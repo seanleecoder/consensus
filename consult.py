@@ -3,18 +3,22 @@
 The driving agent runs the protocol; this script is the part that must not be
 left to judgement: it keeps one counterpart thread per run, numbers plan
 revisions, decides from structured output whether the counterpart agreed, and
-aborts if the counterpart changed the repository.
+aborts if the counterpart changed the repository. In review mode it also keeps a
+registry of every candidate finding from both sides' built-in reviews, which the
+driver's proposal and the counterpart's answer must each decide in full.
 
   consult.py new [--with codex|claude] --mode review|plan|debug --title T [--rounds N] [--base REF]
-  consult.py findings RUN             review mode, first turn: the counterpart's own /review
+  consult.py findings RUN [--side driver|counterpart]   review mode: one side's own /review, listed
+  consult.py register RUN < candidates   review mode: the driver adds candidates (JSON list)
   consult.py ask RUN      < message   free-text answer; no plan is sent
-  consult.py review RUN   < note      sends plan.md, expects a verdict
+  consult.py review RUN   < note      sends plan.md (review mode: proposal.json), expects a verdict
   consult.py status RUN
 
 Exit codes: 0 agreed on the current revision, 3 objections (another round),
-4 round limit reached without agreement, 1 failure, 2 usage. Nothing that
-failed can exit 0: agreement is only ever read from a verdict that validated,
-answered the revision sent, covered every plan item, and agreed on all of them.
+4 ended without agreement (round limit, or a review run that stalled), 1 failure,
+2 usage. Nothing that failed can exit 0: agreement is only ever read from an answer
+that validated, answered the revision sent, covered every plan item (in review mode,
+every registered candidate), and agreed on all of them.
 """
 import argparse
 from collections import Counter
@@ -38,8 +42,11 @@ TIMEOUT = int(os.environ.get('CONSENSUS_TIMEOUT', '900'))
 OK = AGREED = 0  # Agreement is review's success; every other verb's is plain OK.
 OBJECTIONS, NO_CONSENSUS, FAILED, USAGE = 3, 4, 1, 2
 # Runs of another format were made by an older consult.py: 1 left no trace of an
-# interrupted turn, 2 sent the role brief with the first turn, which findings now skips.
-FORMAT = 3
+# interrupted turn, 2 sent the role brief with the first turn, which findings now skips,
+# 3 agreed a review on the plan items alone, so a finding the driver left out vanished.
+FORMAT = 4
+ROUNDS = {'review': 6, 'plan': 3, 'debug': 3}  # Default --rounds.
+OTHER = {'claude': 'codex', 'codex': 'claude'}
 # Ordinary reads must not rewrite the index or wake an fsmonitor daemon, since git's
 # metadata is hashed as files: for consult's own git calls and both counterparts.
 # GIT_OPTIONAL_LOCKS=0 stops `git status` refreshing a stale index but not `git diff`;
@@ -62,6 +69,39 @@ VERDICT = {
             'type': 'object', 'additionalProperties': False, 'required': sorted(ITEM_KEYS),
             'properties': {'id': {'type': 'string'}, 'position': {'type': 'string', 'enum': list(POSITIONS)},
                            'evidence': {'type': 'string'}, 'comment': {'type': 'string'}}}}}}
+
+# Review mode. Codex's --output-schema needs every property required, so absent is "".
+SIDES = ('driver', 'counterpart')
+LINE = re.compile(r'\d+(?:-\d+)?')
+TAGS = ('fix', 'discuss', "won't fix")
+DISPOSITIONS = ('retain', 'withdraw')
+WORDING = ('approve', 'object')
+INVALID_LIMIT = 3  # Consecutive invalid answers that end a review run.
+
+
+def strings(*keys):
+    return {key: {'type': 'string'} for key in keys}
+
+
+def objects(keys, **properties):
+    return {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False, 'required': list(keys),
+                                       'properties': {**strings(*keys), **properties}}}
+
+
+CANDIDATE_KEYS = ('claim', 'path', 'line', 'excerpt')
+INVENTORY = {'type': 'object', 'additionalProperties': False, 'required': ['clean', 'candidates'],
+             'properties': {'clean': {'type': 'boolean'}, 'candidates': objects(CANDIDATE_KEYS)}}
+ANSWER_KEYS = ('id', 'disposition', 'reason', 'evidence', 'wording', 'suggestion')
+ADDITION_KEYS = ('claim', 'path', 'line', 'reason', 'evidence')
+ANSWER = {
+    'type': 'object', 'additionalProperties': False, 'required': ['revision', 'proposal_sha', 'items', 'additions'],
+    'properties': {'revision': {'type': 'integer'}, 'proposal_sha': {'type': 'string'},
+                   'items': objects(ANSWER_KEYS, disposition={'type': 'string', 'enum': list(DISPOSITIONS)},
+                                    wording={'type': 'string', 'enum': list(WORDING)}),
+                   'additions': objects(ADDITION_KEYS)}}
+REGISTER_KEYS = {'claim', 'path', 'line', 'reason'}
+PROPOSAL_KEYS = {'id', 'disposition', 'reason', 'evidence', 'thread'}
+THREAD_KEYS = {'tag', 'path', 'line', 'title', 'body'}
 
 # Claude gets no shell: Bash prefix rules cannot exclude `git diff --output=PATH`,
 # and rg/git grep run programs of the caller's choosing. Git state arrives as files
@@ -112,15 +152,19 @@ directly for anything else.
 """
 CLAUDE_BASE = ', and base.diff: the committed changes in scope (`git diff {range}`)'
 SCOPE = """Scope: the changes from {base} ({base_sha:.12}) to HEAD ({head_sha:.12}):
-`git diff {base_sha}...{head_sha}`. The base is fixed for this run; HEAD and uncommitted
-changes are as of this turn.
+`git diff {base_sha}...{head_sha}`. {fixed}
 
 """
+AS_OF = 'The base is fixed for this run; HEAD and uncommitted changes are as of this turn.'
+FIXED = {'review': 'The base, HEAD and the uncommitted changes are fixed for this run: it stops if any '
+                   'of them changes.', 'plan': AS_OF, 'debug': AS_OF}
 GUIDANCE = {
-    'review': "The plan lists review findings, each tagged [fix], [discuss] or [won't fix], with a "
-              "location and a body written for the merge request's author, which may be posted "
-              "verbatim as a review thread. Check that each finding is real, its tag justified and "
-              "its location right, and add findings the plan missed.",
+    'review': "Both of you have run your own built-in code review of the same changes. Every candidate "
+              "finding from either review is in a registry under a numbered ID, and the driver's "
+              "proposal decides each one: retain it as a merge request review thread, with its exact "
+              "tag, location, title and body, or withdraw it with a reason. Decide every ID yourself, "
+              "check the wording of each thread you would also retain, and add any finding the "
+              "registry is missing.",
     'plan': "The plan lists implementation steps, files touched, risks and how the result will "
             "be verified. Check that it solves the task, fits the codebase, and that the "
             "verification would actually catch a failure.",
@@ -136,6 +180,53 @@ REVIEW = """Plan revision {revision}:
 Reply with exactly one item per plan item ({ids}), its id being the number alone, and an
 "add" item, with an id of your choosing, for each thing the plan is missing. "verdict" is
 "agree" only if every item is "agree" and you have nothing to add. Set "revision" to {revision}."""
+STRUCTURE = """List every finding that your review above reported, as JSON. Do not review again
+and add nothing new: this is an inventory of that review. For each finding: "claim", what is
+wrong and why, in one or two sentences; "path", the file relative to the repository root, or
+""; "line", "42", "42-45" or ""; "excerpt", the review's own words for it, shortened if
+long. "clean" is true exactly when the review reported no findings and "candidates" is empty.
+
+Your review, as stored:
+
+<review>
+{review}
+</review>"""
+CANDIDATES = """Proposal revision {revision} (proposal_sha {sha}).
+
+Every candidate finding from both reviews, by ID ("origin" names the review it came from, or
+who added it later):
+
+<candidates>
+{candidates}
+</candidates>
+
+The driver's proposal decides each ID: "retain" becomes a merge request review thread with
+exactly the tag, location, title and body shown; "withdraw" drops it, for the reason given.
+
+<proposal>
+{proposal}
+</proposal>
+{driver_review}{note}
+Answer every registered ID ({ids}) exactly once, with your own decision, not the driver's:
+- "disposition": "retain" if it is a real problem in these changes that deserves a thread,
+  "withdraw" if not (not real, not in these changes, or a duplicate: then name the ID that
+  stays in "reason").
+- "reason" and "evidence" (file:line, command output, a concrete failing case): never blank.
+- "wording": when you and the driver both retain, "approve" only if the thread is right to
+  post exactly as written (tag, location, title, body), otherwise "object" with your text in
+  "suggestion". When either of you withdraws: "approve" and an empty "suggestion".
+- "additions": each finding the registry is missing, from your own review, the driver's, or
+  found now. A change to a registered candidate is an "object" on its ID, never an addition.
+  Empty when nothing is missing.
+Set "revision" to {revision} and "proposal_sha" to "{sha}"."""
+DRIVER_REVIEW = """
+The driver's own built-in review, verbatim. The session that wrote it listed its findings
+into the registry; report anything in it that the registry lacks as an addition.
+
+<driver-review>
+{review}
+</driver-review>
+"""
 
 
 class Failed(Exception):
@@ -204,24 +295,43 @@ def snapshot(repo):
     between two snapshots name what changed. Alternate object stores outside the git
     directories are not covered.
     """
+    return walk(repo, False)
+
+
+def scope_digest(state):
+    """What a review run reviewed: the pinned base, then the snapshot's walk with each
+    repository's HEAD and staged entries (`ls-files --stage`) in place of its git
+    directory. So every commit, staging change and file content change moves it, binary
+    files and dirty submodules included, which a textual diff misses ("Binary files
+    differ", "-dirty"), while a fetch or a gc, which rewrite only git's own files, do not."""
+    manifest = walk(state['repo'], True)
+    return entry(state['base_sha'] or '', *(field for key in sorted(manifest, key=repr)
+                                            for field in (repr(key), manifest[key])))
+
+
+def walk(repo, scope):
     manifest = {}
     try:
-        add_repo(manifest, repo, '')
+        add_repo(manifest, repo, '', scope)
     except OSError as error:  # Unreadable is unverified: fail, never a traceback or a skip.
         raise Failed(f'cannot read {error.filename or repo}: {error.strerror or error}') from None
     return manifest
 
 
-def add_repo(manifest, repo, prefix):
-    # Git's own state as files, not as answers to queries: each query family missed
-    # something (symrefs, intent-to-add, a middle stash entry's reflog).
-    manifest[prefix, '.git'] = fingerprint(os.path.join(repo, '.git'))
-    dirs = git(repo, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir').decode().splitlines()
-    for gitdir in dict.fromkeys(dirs):
-        add_tree(manifest, gitdir, prefix)
+def add_repo(manifest, repo, prefix, scope):
+    if scope:
+        manifest[prefix, 'HEAD'] = head(repo) or 'unborn'
+        manifest[prefix, 'stage'] = entry(git(repo, 'ls-files', '-z', '--stage'))
+    else:
+        # Git's own state as files, not as answers to queries: each query family missed
+        # something (symrefs, intent-to-add, a middle stash entry's reflog).
+        manifest[prefix, '.git'] = fingerprint(os.path.join(repo, '.git'))
+        dirs = git(repo, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir').decode().splitlines()
+        for gitdir in dict.fromkeys(dirs):
+            add_tree(manifest, gitdir, prefix)
     for name in filter(None, git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')):
         name = os.fsdecode(name)
-        add_path(manifest, os.path.join(repo, name), prefix + name)
+        add_path(manifest, os.path.join(repo, name), prefix + name, scope)
 
 
 def add_tree(manifest, root, prefix):
@@ -247,14 +357,14 @@ def fingerprint(path):
     return entry('dir' if stat.S_ISDIR(st.st_mode) else 'other', st.st_mode)
 
 
-def add_path(manifest, path, name):
+def add_path(manifest, path, name, scope):
     if os.path.isdir(path) and not os.path.islink(path):
         if os.path.lexists(os.path.join(path, '.git')):
             # A submodule, or an untracked repository (listed as `name/`): a repository of its own.
-            add_repo(manifest, path, name.rstrip('/') + '/')
+            add_repo(manifest, path, name.rstrip('/') + '/', scope)
             return
         for child in sorted(os.listdir(path)):  # An uninitialized submodule: a gitlink with no repository.
-            add_path(manifest, os.path.join(path, child), f'{name}/{child}')
+            add_path(manifest, os.path.join(path, child), f'{name}/{child}', scope)
     manifest[name] = fingerprint(path)
 
 
@@ -319,7 +429,7 @@ def codex_review_argv(base_sha, last):
     return ['codex', 'exec', 'review', *(['--base', base_sha] if base_sha else ['--uncommitted']), *codex_flags(last)]
 
 
-def codex_turn(run, state, prompt, schema, scope):
+def codex_turn(run, state, session, prompt, schema, scope):
     with tempfile.TemporaryDirectory(prefix='consensus-') as tmp:
         last, schema_path = Path(tmp) / 'last.txt', Path(tmp) / 'schema.json'
         if schema:
@@ -327,7 +437,7 @@ def codex_turn(run, state, prompt, schema, scope):
         if prompt is None:
             argv = codex_review_argv(state['base_sha'], last)
         else:
-            argv = codex_argv(state.get('thread'), last, schema and schema_path)
+            argv = codex_argv(session, last, schema and schema_path)
         events = []
         for line in bounded(argv, prompt or '', state['repo'], {**os.environ, **QUIET_GIT}).splitlines():
             try:
@@ -341,7 +451,7 @@ def codex_turn(run, state, prompt, schema, scope):
         return thread, last.read_text() if last.exists() else '', []
 
 
-def claude_turn(run, state, prompt, schema, scope):
+def claude_turn(run, state, session, prompt, schema, scope):
     if prompt is None:  # Its /review (code-review) on the run's scope; without a base, the current diff.
         tools, allowed, extra = CLAUDE_REVIEW_TOOLS, CLAUDE_REVIEW_ALLOWED, []
         prompt = ' '.join(['/code-review', *([scope] if scope else [])])
@@ -354,7 +464,7 @@ def claude_turn(run, state, prompt, schema, scope):
             '--tools', tools, '--allowedTools', allowed, '--disallowedTools', 'mcp__*',
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', *extra,
             '--settings', json.dumps({'disableAllHooks': True, 'autoMemoryEnabled': False})]
-    argv += ['--resume', state['thread']] if state.get('thread') else []
+    argv += ['--resume', session] if session else []
     argv += ['--json-schema', json.dumps(schema)] if schema else []
     env = {key: os.environ[key] for key in CLAUDE_ENV if key in os.environ}
     env.update(QUIET_GIT, ENABLE_CLAUDEAI_MCP_SERVERS='false')
@@ -376,10 +486,19 @@ def claude_turn(run, state, prompt, schema, scope):
 TURN = {'codex': codex_turn, 'claude': claude_turn}
 
 
-def turn(run, state, prompt, schema):
-    """One counterpart turn, bracketed by the repository check. A prompt of None runs the
-    counterpart's own /review on the run's scope instead of sending it a message; the
-    role brief then waits for the first message.
+def side_of(state, side):
+    """(harness, the dict holding its session and briefed flag, the session's key). The
+    counterpart's is the run's thread; the driver side's own review is kept apart from it."""
+    if side == 'counterpart':
+        return state['with'], state, 'thread'
+    return state['driver'], state['sides']['driver'], 'session'
+
+
+def turn(run, state, prompt, schema, side='counterpart', brief=True):
+    """One turn of side's harness (the counterpart's, or in review mode the driver's own
+    review), bracketed by the repository check, resuming that side's session. A prompt of
+    None runs the side's own /review on the run's scope instead of sending it a message;
+    the counterpart's role brief then waits for the first message sent with brief.
 
     The run is `in-progress` on disk from before the first snapshot until the second
     one passes. A consult.py killed in between (SIGKILL, OOM, Android's phantom-process
@@ -387,36 +506,44 @@ def turn(run, state, prompt, schema):
     next turn's snapshot would otherwise absorb whatever the counterpart wrote.
     """
     repo = state['repo']
-    state['head'] = head(repo)  # The commit this turn saw; outcome.md and threads.md name the agreeing turn's.
+    harness, holder, key = side_of(state, side)
+    session = holder[key]
+    frozen = state['mode'] == 'review' and state['scope'] is not None
+    if not frozen:  # The commit this turn saw; outcome.md and threads.md name the agreeing turn's.
+        state['head'] = head(repo)
     scope = None
     if state['base_sha']:
         if not head(repo, state['base_sha']):
             raise Failed(f'the pinned base {state["base_sha"]} ({state["base"]}) is no longer in {repo}')
         scope = f'{state["base_sha"]}...{state["head"]}'
         if prompt is not None:
-            prompt = SCOPE.format(base=state['base'], base_sha=state['base_sha'], head_sha=state['head']) + prompt
-    if prompt is not None and not state['briefed']:
+            prompt = SCOPE.format(base=state['base'], base_sha=state['base_sha'], head_sha=state['head'],
+                                  fixed=FIXED[state['mode']]) + prompt
+    briefing = prompt is not None and brief and side == 'counterpart'
+    if briefing and not holder['briefed']:
         prompt = ROLE.format(mode=state['mode'], guidance=GUIDANCE[state['mode']], title=state['title']) \
-            + (REVIEWED if state['thread'] else '') + '\n' + prompt
+            + (REVIEWED if session else '') + '\n' + prompt
     state['status'] = 'in-progress'
     save(run, state)
     before = snapshot(repo)
     answered = None
     try:
+        if state['mode'] == 'review':
+            in_scope(state)
         # Whether the turn sees uncommitted changes: every review reads the working tree, so
         # threads.md must not tie its locations to HEAD. Inside the bracket: `git status`
         # runs clean filters, which can write.
         state['dirty'] = bool(git(repo, 'status', '--porcelain', '--untracked-files=normal').strip())
-        thread, text, denied = TURN[state['with']](run, state, prompt, schema, scope)
-        if not thread or (state.get('thread') and thread != state['thread']):
-            raise Failed(f'{state["with"]} reported thread {thread!r}, expected {state.get("thread") or "a new one"}')
+        thread, text, denied = TURN[harness](run, state, session, prompt, schema, scope)
+        if not thread or (session and thread != session):
+            raise Failed(f'{harness} reported thread {thread!r}, expected {session or "a new one"}')
         if not text.strip():
-            raise Failed(f'{state["with"]} returned an empty answer')
+            raise Failed(f'{harness} returned an empty answer')
         answered = thread
     finally:  # A turn that failed, timed out or was cancelled may still have written.
         try:
             changed = changes(before, snapshot(repo))
-            why = changed and (f'{state["with"]} changed the repository during its turn; run aborted. '
+            why = changed and (f'{harness} changed the repository during its turn; run aborted. '
                                f'Inspect before continuing: {", ".join(changed)}')
         except Failed as error:  # A repository that cannot be read is not a verified one.
             why = f'could not verify the repository after the turn; run aborted: {error}'
@@ -427,10 +554,23 @@ def turn(run, state, prompt, schema):
         # Verified: only now is the run usable again, and only a validated thread is kept.
         state['status'] = 'open'
         if answered:
-            state['thread'] = answered
-            state['briefed'] = state['briefed'] or prompt is not None
+            holder[key] = answered
+            holder['briefed'] = holder['briefed'] or briefing
         save(run, state)
     return text, denied
+
+
+def in_scope(state):
+    """A review run's scope: frozen by its first call, which is a findings call, and checked
+    before every later one. Inside the bracket: status and diff run clean filters."""
+    digest = scope_digest(state)
+    if state['scope'] is None:
+        if head(state['repo']) != state['head']:
+            raise Failed('HEAD moved as the run started; nothing was sent. Start a new run with `new`')
+        state['scope'] = digest
+    elif digest != state['scope']:
+        raise Failed('the reviewed code changed since the first findings (a commit, the index or a file in the '
+                     'working tree); nothing was sent. Start a new run with `new`')
 
 
 @contextmanager
@@ -451,8 +591,6 @@ def locked(run):
 # ---- judging a verdict ---------------------------------------------------------
 
 ITEM = re.compile(r'^(\d+)\.\s', re.M)
-# A review item's first line: its tag, then optionally where, as `path:line` or `path:line-line`.
-FINDING = re.compile(r"\[(fix|discuss|won't fix)\][ \t]*(?:`([^`\s]+?):(\d+(?:-\d+)?)`)?[ \t]*(.*)", re.S)
 
 
 def plan_ids(plan):
@@ -465,17 +603,10 @@ def plan_ids(plan):
     return ids
 
 
-def items(plan):
-    """{id: text} for each numbered item, its text running to the next item or heading."""
-    starts = list(ITEM.finditer(plan))
-    return {m[1]: re.split(r'^#', plan[m.end():end.start() if end else len(plan)], maxsplit=1, flags=re.M)[0].strip()
-            for m, end in zip(starts, starts[1:] + [None])}
-
-
-def check_findings(plan):
-    untagged = [i for i, text in items(plan).items() if not FINDING.match(text)]
-    if untagged:
-        raise Failed(f"review items must start with [fix], [discuss] or [won't fix]; these do not: {untagged}")
+def coverage(given, ids):
+    """(missing, unknown or repeated): the IDs given, against ids, each expected once."""
+    counts = Counter(given)
+    return [i for i in ids if i not in counts], sorted(i for i, n in counts.items() if i not in ids or n > 1)
 
 
 def validate(verdict, revision, ids, counterpart):
@@ -497,16 +628,239 @@ def validate(verdict, revision, ids, counterpart):
             raise bad('item keys')
         if not all(isinstance(item[k], str) for k in ITEM_KEYS - {'position'}) or item['position'] not in POSITIONS:
             raise bad(f'item {item.get("id")!r} fields')
-    answered = Counter(i['id'] for i in verdict['items'] if i['position'] != 'add')
-    if answered != Counter(ids):
-        missing = sorted(set(ids) - set(answered))
-        extra = sorted(i for i, n in answered.items() if i not in ids or n > 1)
+    missing, extra = coverage((i['id'] for i in verdict['items'] if i['position'] != 'add'), ids)
+    if missing or extra:
         raise Failed(f'{counterpart} did not answer each plan item exactly once: missing {missing}, '
                      f'unknown or repeated {extra}')
 
 
 def agreed(verdict):
     return verdict['verdict'] == 'agree' and all(i['position'] == 'agree' for i in verdict['items'])
+
+
+# ---- review mode: the candidate registry, the proposal, the answer ---------------
+
+def located(repo, path, line, what):
+    """A candidate's path relative to repo. A model may give
+    an absolute path (Codex does): inside the repository it is made relative, outside it
+    is refused, like a line that is not N or N-M."""
+    if not isinstance(path, str) or not isinstance(line, str):
+        raise Failed(f'{what}: path and line must be strings')
+    if line and not LINE.fullmatch(line):
+        raise Failed(f'{what}: line {line!r} is not N or N-M')
+    if not path:
+        return ''
+    full = os.path.normpath(os.path.join(repo, path))  # An absolute path replaces repo.
+    for root in dict.fromkeys((os.path.normpath(repo), os.path.realpath(repo))):
+        relative = os.path.relpath(full, root)
+        if relative != os.pardir and not relative.startswith(os.pardir + os.sep):
+            return '' if relative == os.curdir else relative
+    raise Failed(f'{what}: path {path!r} is outside the repository {repo}')
+
+
+def sha256(path):
+    """The file's SHA-256, or None if it does not exist."""
+    try:
+        with open(path, 'rb') as f:
+            return hashlib.file_digest(f, 'sha256').hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def candidates(run, state):
+    """The registry, after checking it and both raw reports against the hashes in state:
+    a candidate removed, renumbered or reworded on disk would change what is agreed."""
+    run = Path(run)
+    if sha256(run / 'candidates.json') != state['registry_sha']:
+        raise Failed('candidates.json does not match its hash in state.json: the registry was changed on '
+                     'disk; run refused. Start a new run with `new`')
+    for side in SIDES:
+        recorded = state['sides'][side]['source_sha']
+        if recorded and sha256(run / 'sources' / f'{side}-review.md') != recorded:
+            raise Failed(f'sources/{side}-review.md does not match its hash in state.json: the raw review was '
+                         f'changed on disk; run refused. Start a new run with `new`')
+    return json.loads((run / 'candidates.json').read_text())
+
+
+def append(run, state, registry, entries):
+    """Adds entries to the registry under the next IDs: candidates.json is written first,
+    then the caller saves its hash with state.json. A crash between the two leaves a
+    mismatch, which refuses the run rather than repairing it."""
+    added = [{'id': str(len(registry) + n), **fields} for n, fields in enumerate(entries, 1)]
+    registry += added
+    if added:
+        atomic(Path(run) / 'candidates.json', json.dumps(registry, indent=1) + '\n')
+        state['registry_sha'] = sha256(Path(run) / 'candidates.json')
+    return added
+
+
+def candidate(repo, raw, keys, what, **fields):
+    """A registry entry from a model's or the driver's dict, which must have exactly keys,
+    all strings, a non-blank claim and a location inside the repository."""
+    if not isinstance(raw, dict) or set(raw) != set(keys) or not all(isinstance(raw[k], str) for k in keys):
+        raise Failed(f'{what}: needs exactly the string fields {sorted(keys)}')
+    if not raw['claim'].strip():
+        raise Failed(f'{what}: blank claim')
+    path = located(repo, raw['path'], raw['line'], what)
+    return {'claim': raw['claim'], 'path': path, 'path_raw': raw['path'], 'line': raw['line'],
+            'excerpt': raw.get('excerpt', ''), 'reason': raw.get('reason', ''), 'evidence': raw.get('evidence', ''),
+            **fields}
+
+
+def inventory(text, state, side):
+    """The candidates a side's structuring turn listed, exactly as INVENTORY declares them."""
+    harness = side_of(state, side)[0]
+    try:
+        found = json.loads(text)
+    except ValueError:
+        raise Failed(f'{harness} listed its findings as something other than JSON: {text[:300]}') from None
+    if not isinstance(found, dict) or set(found) != set(INVENTORY['required']) \
+            or type(found['clean']) is not bool or not isinstance(found['candidates'], list):
+        raise Failed(f'{harness} listed its findings in the wrong shape: {text[:300]}')
+    if found['clean'] != (not found['candidates']):
+        raise Failed(f'{harness} said clean={found["clean"]} with {len(found["candidates"])} candidate(s)')
+    sha = state['sides'][side]['source_sha']
+    return [candidate(state['repo'], c, CANDIDATE_KEYS, f'{harness} candidate {n}', origin=f'{side}-review',
+                      round=0, source_sha=sha) for n, c in enumerate(found['candidates'], 1)]
+
+
+def collected(state):
+    missing = [side for side in SIDES if state['sides'][side]['phase'] != 'inventory-complete']
+    if missing:
+        raise Failed('both reviews must be collected first; still to run: '
+                     + ', '.join(f'findings RUN --side {side}' for side in missing))
+
+
+def proposal_problems(proposal, ids, repo):
+    """Every reason proposal does not decide each registered ID exactly once, completely."""
+    if not isinstance(proposal, dict) or set(proposal) != {'items'} or not isinstance(proposal['items'], list):
+        return ['it must be {"items": [...]}']
+    problems, given = [], []
+    for n, item in enumerate(proposal['items'], 1):
+        if not isinstance(item, dict) or set(item) != PROPOSAL_KEYS or not isinstance(item['id'], str):
+            problems.append(f'item {n}: needs exactly {sorted(PROPOSAL_KEYS)}, with a string id')
+            continue
+        given.append(item['id'])
+        what = f'ID {item["id"]}'
+        if item['disposition'] not in DISPOSITIONS:
+            problems.append(f'{what}: disposition must be retain or withdraw')
+        for key in ('reason', 'evidence'):
+            if not isinstance(item[key], str) or not item[key].strip():
+                problems.append(f'{what}: blank {key}')
+        thread = item['thread']
+        if item['disposition'] == 'withdraw' and thread is not None:
+            problems.append(f'{what}: a withdrawn candidate has "thread": null')
+        if item['disposition'] == 'retain':
+            problems += thread_problems(thread, what, repo)
+    missing, extra = coverage(given, ids)
+    if missing:
+        problems.append(f'no decision for registered IDs {missing}: withdraw a candidate with a reason, '
+                        f'never leave it out')
+    if extra:
+        problems.append(f'unknown or repeated IDs {extra}')
+    return problems
+
+
+def thread_problems(thread, what, repo):
+    if not isinstance(thread, dict) or set(thread) != THREAD_KEYS:
+        return [f'{what}: a retained candidate needs "thread" with exactly {sorted(THREAD_KEYS)}']
+    problems = []
+    if thread['tag'] not in TAGS:
+        problems.append(f"{what}: thread tag must be fix, discuss or won't fix")
+    if not isinstance(thread['title'], str) or not thread['title'].strip():
+        problems.append(f'{what}: blank thread title')
+    if not isinstance(thread['body'], str):
+        problems.append(f'{what}: thread body must be a string')
+    try:
+        path = located(repo, thread['path'], thread['line'], f'{what} thread')
+        if path != thread['path']:
+            problems.append(f'{what}: thread path must be relative to the repository root: {path!r}')
+        if thread['line'] and not path:
+            problems.append(f'{what}: a thread line needs a path')
+    except Failed as error:
+        problems.append(str(error))
+    return problems
+
+
+def read_proposal(run, state, registry):
+    path = Path(run) / 'proposal.json'
+    if not path.is_file():
+        raise Failed(f'{path} does not exist: decide every registered candidate in it before asking for a review')
+    try:
+        proposal = json.loads(path.read_text())
+    except ValueError as error:
+        raise Failed(f'proposal.json is not JSON ({error}); nothing was sent') from None
+    problems = proposal_problems(proposal, [c['id'] for c in registry], state['repo'])
+    if problems:
+        raise Failed('proposal.json does not decide every candidate completely; nothing was sent:\n- '
+                     + '\n- '.join(problems))
+    return proposal
+
+
+def check_answer(answer, state, ids):
+    """The answer exactly as ANSWER declares it, for this revision, deciding every
+    registered ID once; its additions are checked one by one in additions()."""
+    counterpart = state['with']
+
+    def bad(why):
+        return Failed(f'{counterpart} returned an invalid answer ({why})')
+    if not isinstance(answer, dict) or set(answer) != set(ANSWER['required']):
+        raise bad('not JSON with exactly the keys ' + ', '.join(ANSWER['required']))
+    if type(answer['revision']) is not int or not isinstance(answer['proposal_sha'], str):
+        raise bad('revision or proposal_sha type')
+    if (answer['revision'], answer['proposal_sha']) != (state['revision'], state['plan_sha']):
+        raise bad(f'it answered revision {answer["revision"]} ({answer["proposal_sha"][:12]}), not '
+                  f'{state["revision"]} ({state["plan_sha"][:12]})')
+    if not isinstance(answer['items'], list) or not isinstance(answer['additions'], list):
+        raise bad('items or additions is not a list')
+    for item in answer['items']:
+        if not isinstance(item, dict) or set(item) != set(ANSWER_KEYS) \
+                or not all(isinstance(item[k], str) for k in ANSWER_KEYS):
+            raise bad('item keys or types')
+        if item['disposition'] not in DISPOSITIONS or item['wording'] not in WORDING:
+            raise bad(f'item {item["id"]!r}: disposition or wording')
+    missing, extra = coverage((i['id'] for i in answer['items']), ids)
+    if missing or extra:
+        raise bad(f'not every registered ID exactly once: missing {missing}, unknown or repeated {extra}')
+
+
+def additions(answer, state, round_):
+    """(registry entries, problems) for the answer's additions, each judged on its own:
+    one that validates is kept even when the rest of the answer does not."""
+    raw = answer.get('additions') if isinstance(answer, dict) else None
+    if not isinstance(raw, list):
+        return [], []
+    kept, problems = [], []
+    for n, addition in enumerate(raw, 1):
+        try:
+            kept.append(candidate(state['repo'], addition, ADDITION_KEYS, f'addition {n}',
+                                  origin='counterpart-added', round=round_, source_sha=None))
+        except Failed as error:
+            problems.append(str(error))
+    return kept, problems
+
+
+def judge(proposal, answer):
+    """{id: decisions and status} for one valid answer. Incomplete: the counterpart left a
+    reason or evidence blank. Disputed: the dispositions differ. Wording: both retain and
+    the counterpart objects to the thread's text."""
+    theirs = {i['id']: i for i in answer['items']}
+    rows = {}
+    for mine in decisions(proposal):
+        other = theirs[mine['id']]
+        if not (other['reason'].strip() and other['evidence'].strip()):
+            status = 'incomplete'
+        elif other['disposition'] != mine['disposition']:
+            status = 'disputed'
+        elif mine['disposition'] == 'retain' and other['wording'] != 'approve':
+            status = 'wording'
+        else:
+            status = 'agreed'
+        rows[mine['id']] = {'driver': mine['disposition'], 'driver_reason': mine['reason'],
+                            'driver_evidence': mine['evidence'], 'counterpart': other['disposition'],
+                            'reason': other['reason'], 'evidence': other['evidence'], 'wording': other['wording'],
+                            'suggestion': other['suggestion'], 'status': status}
+    return rows
 
 
 # ---- run state -----------------------------------------------------------------
@@ -519,9 +873,13 @@ def load(run):
 
 
 def save(run, state):
-    tmp = Path(run) / 'state.json.tmp'
-    tmp.write_text(json.dumps(state, indent=1) + '\n')
-    tmp.replace(Path(run) / 'state.json')
+    atomic(Path(run) / 'state.json', json.dumps(state, indent=1) + '\n')
+
+
+def atomic(path, text):
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(text)
+    tmp.replace(path)
 
 
 def log(run, heading, body):
@@ -550,11 +908,20 @@ def cmd_new(args):
     slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:40] or 'run'
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f'{dt.datetime.now():%Y%m%d-%H%M}-{slug}-', dir=STATE_ROOT))
-    save(run, {'format': FORMAT, 'with': args.counterpart, 'mode': args.mode, 'title': args.title,
-               'repo': repo, 'base': args.base, 'base_sha': base_sha, 'head': None, 'dirty': None, 'thread': None,
-               'briefed': False,
-               'revision': 0, 'plan_sha': None, 'rounds': 0, 'max_rounds': args.rounds, 'status': 'open'})
-    (run / 'plan.md').write_text('')
+    state = {'format': FORMAT, 'with': args.counterpart, 'driver': OTHER[args.counterpart], 'mode': args.mode,
+             'title': args.title, 'repo': repo, 'base': args.base, 'base_sha': base_sha, 'head': None,
+             'dirty': None, 'thread': None, 'briefed': False, 'revision': 0, 'plan_sha': None, 'rounds': 0,
+             'max_rounds': args.rounds or ROUNDS[args.mode], 'status': 'open'}
+    if args.mode == 'review':
+        (run / 'candidates.json').write_text('[]\n')
+        # The driver side's session is its own review's, never the counterpart's thread.
+        state.update(sides={'driver': {'phase': 'not-started', 'session': None, 'briefed': False, 'source_sha': None},
+                            'counterpart': {'phase': 'not-started', 'source_sha': None}},
+                     registry_sha=sha256(run / 'candidates.json'), scope=None, attempts=0, invalid=0, stalls=0,
+                     last=None)
+    else:
+        (run / 'plan.md').write_text('')
+    save(run, state)
     (run / 'transcript.md').write_text(f'# {args.title}\n\n{args.mode}, counterpart {args.counterpart}, '
                                        f'repo {repo}\n')
     print(run)
@@ -568,16 +935,63 @@ def cmd_findings(args):
 
 
 def findings(args):
-    run, state = Path(args.run), load(args.run)
+    """One side's own /review, stored verbatim, then listed by the same session as candidates.
+    A failed listing leaves the stored review: a retry resumes that session and lists again."""
+    run, state, side = Path(args.run), load(args.run), args.side
     open_or_fail(state)
     if state['mode'] != 'review':
         raise Failed(f'findings runs a code review; this is a {state["mode"]} run: use ask')
-    if state['thread']:
-        raise Failed('findings is the blind round: it must be the first turn of a run')
-    text, denied = turn(run, state, None, None)
-    answer = text + denied_note(denied)
-    log(run, f'{state["with"]} runs its own /review', answer)
-    print(answer)
+    registry = candidates(run, state)
+    progress = state['sides'][side]
+    harness = side_of(state, side)[0]
+    if progress['phase'] == 'inventory-complete':
+        raise Failed(f'the {side} side\'s findings are already registered; add a missed candidate with register')
+    source = run / 'sources' / f'{side}-review.md'
+    if progress['phase'] == 'not-started':
+        if side == 'counterpart' and state['thread']:
+            raise Failed('findings is the blind round: it must be the first turn of the counterpart\'s thread')
+        text, denied = turn(run, state, None, None, side)
+        source.parent.mkdir(exist_ok=True)
+        atomic(source, text)
+        progress.update(phase='raw-complete', source_sha=sha256(source))
+        save(run, state)
+        log(run, f'{side} ({harness}) runs its own /review', text + denied_note(denied))
+        print(text + denied_note(denied))
+    text, _ = turn(run, state, STRUCTURE.format(review=source.read_text().strip()), INVENTORY, side, brief=False)
+    added = append(run, state, registry, inventory(text, state, side))
+    progress['phase'] = 'inventory-complete'
+    save(run, state)
+    found = listed(added) or 'none: the review is clean'
+    log(run, f'{side} ({harness}) lists its findings', found)
+    print(f'\nregistered from the {side} review:\n{found}')
+    return OK
+
+
+def cmd_register(args):
+    with locked(args.run):
+        return register(args)
+
+
+def register(args):
+    """Candidates the driver adds: what a structuring turn dropped, or found later."""
+    run, state = Path(args.run), load(args.run)
+    open_or_fail(state)
+    if state['mode'] != 'review':
+        raise Failed(f'register adds review candidates; this is a {state["mode"]} run')
+    registry = candidates(run, state)
+    collected(state)
+    try:
+        given = json.loads(read_message())
+    except ValueError:
+        raise Failed('register needs a JSON list of {"claim", "path", "line", "reason"} on stdin') from None
+    if not isinstance(given, list) or not given:
+        raise Failed('register needs a non-empty JSON list of {"claim", "path", "line", "reason"} on stdin')
+    entries = [candidate(state['repo'], c, REGISTER_KEYS, f'candidate {n}', origin='driver-added',
+                         round=state['rounds'], source_sha=None) for n, c in enumerate(given, 1)]
+    added = append(run, state, registry, entries)
+    save(run, state)
+    log(run, 'driver registers', listed(added))
+    print(f'registered:\n{listed(added)}\nDecide them in proposal.json before the next review.')
     return OK
 
 
@@ -589,6 +1003,9 @@ def cmd_ask(args):
 def ask(args):
     state = load(args.run)
     open_or_fail(state)
+    if state['mode'] == 'review':  # Free text only, never a round or a vote, and never before both reviews.
+        candidates(args.run, state)
+        collected(state)
     message = read_message()
     if not message.strip():
         raise Failed('ask needs a message on stdin')
@@ -608,21 +1025,17 @@ def cmd_review(args):
 def review(args):
     run, state = Path(args.run), load(args.run)
     open_or_fail(state)
-    threads_md = None
+    if state['mode'] == 'review':
+        return review_candidates(run, state)
     plan = (run / 'plan.md').read_text()
     if not plan.strip():
         raise Failed(f'{run / "plan.md"} is empty: write the plan before asking for a review')
     ids = plan_ids(plan)
-    if state['mode'] == 'review':
-        check_findings(plan)
     sha = hashlib.sha256(plan.encode()).hexdigest()
-    if sha != state['plan_sha']:
-        state['revision'] += 1
-        state['plan_sha'] = sha
-        (run / f'plan.r{state["revision"]}.md').write_text(plan)
+    revise(run, state, sha, {'plan.r{}.md': plan})
     note = read_message().strip()
     prompt = REVIEW.format(revision=state['revision'], plan=plan.strip(), ids=', '.join(ids),
-                           note=f'\nThe driver adds:\n\n{note}\n' if note else '')
+                           note=driver_note(note))
     text, denied = turn(run, state, prompt, VERDICT)
     state['rounds'] += 1
     try:
@@ -637,13 +1050,29 @@ def review(args):
     if agreed(verdict):
         state['status'], code = 'agreed', AGREED
         outcome(run, state, plan, verdict, f'Agreed: revision {state["revision"]}')
-        if state['mode'] == 'review':
-            threads_md = threads(run, state, plan)
     elif state['rounds'] >= state['max_rounds']:
         state['status'], code = 'no-consensus', NO_CONSENSUS
         outcome(run, state, plan, verdict, f'No consensus after {state["rounds"]} rounds')
     else:
         code = OBJECTIONS
+    return conclude(run, state, code)
+
+
+def revise(run, state, sha, archive):
+    """A new revision when what is sent changed, archived under each name template."""
+    if sha != state['plan_sha']:
+        state['revision'] += 1
+        state['plan_sha'] = sha
+        for name, text in archive.items():
+            (run / name.format(state['revision'])).write_text(text)
+
+
+def driver_note(note):
+    return f'\nThe driver adds:\n\n{note}\n' if note else ''
+
+
+def conclude(run, state, code, threads_md=None):
+    """Saves the round and prints the line the driver acts on."""
     save(run, state)
     print(f'\nCONSENSUS: {"objections" if code == OBJECTIONS else state["status"]} '
           f'(revision {state["revision"]}, round {state["rounds"]}/{state["max_rounds"]})')
@@ -654,12 +1083,140 @@ def review(args):
     return code
 
 
+def review_candidates(run, state):
+    """A review run's round: proposal.json must decide every registered candidate before
+    anything is sent, and the answer must decide every one again. Agreement is computed
+    here, from both sides' dispositions and the counterpart's approval of each thread
+    both retain; then the round cap, then the stall rule."""
+    registry = candidates(run, state)
+    collected(state)
+    proposal = read_proposal(run, state, registry)
+    ids = [c['id'] for c in registry]
+    sources = [state['sides'][side]['source_sha'] for side in SIDES]
+    sha = entry(json.dumps(proposal, sort_keys=True, separators=(',', ':')), state['registry_sha'], *sources,
+                state['scope'])
+    plan = render_proposal(proposal, registry)
+    (run / 'plan.md').write_text(plan)
+    revise(run, state, sha, {'proposal.r{}.json': json.dumps(proposal, indent=1) + '\n', 'plan.r{}.md': plan})
+    note = read_message().strip()
+    driver_review = ''
+    if not state['rounds']:  # Round 1: what the driver's structuring turn may have dropped.
+        driver_review = DRIVER_REVIEW.format(review=(run / 'sources/driver-review.md').read_text().strip())
+    shown = [{k: c[k] for k in ('id', 'origin', 'claim', 'path', 'line', 'excerpt', 'reason', 'evidence')}
+             for c in registry]
+    prompt = CANDIDATES.format(revision=state['revision'], sha=state['plan_sha'], proposal=plan.strip(),
+                               candidates=json.dumps(shown, indent=1), driver_review=driver_review,
+                               ids=', '.join(ids) or 'none: the registry is empty, so "items" is []',
+                               note=driver_note(note))
+    # Counted before the call, so that no restart resets it; a call that brought no answer is not one.
+    state['attempts'] += 1
+    state['invalid'] += 1
+    try:
+        text, denied = turn(run, state, prompt, ANSWER)
+    except BaseException:
+        state['invalid'] -= 1
+        save(run, state)
+        raise
+    round_ = state['rounds'] + 1
+    try:
+        answer = json.loads(text)
+    except ValueError:
+        answer = None
+    kept, malformed = additions(answer, state, round_)
+    added = append(run, state, registry, kept)  # Even from an otherwise invalid answer.
+    rounds_dir = run / 'rounds'
+    rounds_dir.mkdir(exist_ok=True)
+    try:
+        check_answer(answer, state, ids)
+        if malformed:
+            raise Failed(f'{state["with"]} returned an invalid answer ({"; ".join(malformed)})')
+    except Failed as error:
+        saved = rounds_dir / f'attempt-{state["attempts"]:03}.invalid.json'
+        saved.write_text(text)
+        ended = state['invalid'] >= INVALID_LIMIT
+        if ended:
+            state['status'] = 'failed'
+        save(run, state)
+        log(run, f'attempt {state["attempts"]}: invalid answer to revision {state["revision"]}',
+            f'{error}\n\nSaved to {saved}.' + (f' Registered additions: {", ".join(c["id"] for c in added)}.'
+                                              if added else ''))
+        raise Failed(f'{error}. No round was used; the raw answer is in {saved}'
+                     + (f'. Its valid additions were registered as {", ".join(c["id"] for c in added)}'
+                        if added else '')
+                     + (f'. That is {INVALID_LIMIT} invalid answers in a row: the run has failed' if ended
+                        else '; review may be retried')) from None
+    state['invalid'] = 0
+    state['rounds'] = round_
+    rows = judge(proposal, answer)
+    previous, earlier = state['last'], last_items(state)
+    for id_, row in rows.items():
+        before = earlier.get(id_)
+        same = before and all(before[k] == row[k] for k in ('driver', 'counterpart', 'wording', 'status'))
+        row['changed'] = before['changed'] if same else round_
+    unresolved = [i for i, row in rows.items() if row['status'] != 'agreed']
+    # Progress: the counterpart moved, the open set changed, or the registry grew. The first
+    # valid round is the baseline; two rounds in a row without progress end the run.
+    progress = previous is None or len(registry) > previous['registry'] \
+        or set(unresolved) != {i for i, row in earlier.items() if row['status'] != 'agreed'} \
+        or any((rows[i]['counterpart'], rows[i]['wording']) != (p['counterpart'], p['wording'])
+               for i, p in earlier.items() if i in rows)
+    state['stalls'] = 0 if progress else state['stalls'] + 1
+    state['last'] = {'items': rows, 'registry': len(registry)}
+    (rounds_dir / f'{round_:03}.json').write_text(json.dumps({
+        'round': round_, 'revision': state['revision'], 'proposal_sha': state['plan_sha'], 'proposal': proposal,
+        'registry_sha': state['registry_sha'], 'sources': dict(zip(SIDES, sources)), 'scope': state['scope'],
+        'answer': answer, 'items': rows, 'additions': [c['id'] for c in added], 'progress': progress}, indent=1) + '\n')
+    log(run, f'round {round_}: driver sends revision {state["revision"]}', note or '(proposal only)')
+    table = round_table(rows, added) + denied_note(denied)
+    log(run, f'round {round_}: {state["with"]} answers', table)
+    print(table)
+    threads_md = None
+    if not unresolved and not added:
+        state['status'], code = 'agreed', AGREED
+        review_outcome(run, state, registry, plan, f'Agreed: revision {state["revision"]}')
+        threads_md = threads(run, state, proposal)
+    elif round_ >= state['max_rounds']:
+        state['status'], code = 'no-consensus', NO_CONSENSUS
+        review_outcome(run, state, registry, plan, f'No consensus after {round_} rounds')
+    elif state['stalls'] >= 2:
+        state['status'], code = 'stalled', NO_CONSENSUS
+        review_outcome(run, state, registry, plan, f'Stalled after {round_} rounds: two rounds in a row changed '
+                                                   f'nothing')
+    else:
+        code = OBJECTIONS
+    return conclude(run, state, code, threads_md)
+
+
 def cmd_status(args):
     state = load(args.run)
     print(json.dumps(state, indent=1))
-    if unusable(state):
-        print(f'\n{unusable(state)}')
+    problem = unusable(state)
+    if state.get('format') == FORMAT and state['mode'] == 'review':
+        try:
+            print('\n' + pending(state, candidates(args.run, state)))
+        except Failed as error:
+            problem = problem or str(error)
+    if problem:
+        print(f'\n{problem}')
     return OK
+
+
+def pending(state, registry):
+    """What a driver resuming from disk needs: each side's collection, and every candidate
+    not yet agreed with both sides' last decisions."""
+    lines = ['Findings: ' + ', '.join(f'{side} {state["sides"][side]["phase"]}' for side in SIDES),
+             f'Registered: {len(registry)}; rounds {state["rounds"]}/{state["max_rounds"]}']
+    last = last_items(state)
+    open_ = [c for c in registry if last.get(c['id'], {}).get('status') != 'agreed']
+    lines.append('Unresolved:' if open_ else 'Unresolved: none')
+    for c in open_:
+        row = last.get(c['id'])
+        decided = (f'driver {row["driver"]}, counterpart {row["counterpart"]} ({row["status"]})' if row
+                   else 'not answered yet')
+        lines.append(f'- {c["id"]} [{c["origin"]}] {where(c)}{c["claim"]}: {decided}')
+        if row and row['status'] == 'wording':
+            lines.append(f'  suggested text:\n{suggested(row)}')
+    return '\n'.join(lines)
 
 
 def unusable(state):
@@ -706,9 +1263,108 @@ def outcome(run, state, plan, verdict, headline):
     (run / 'outcome.md').write_text('\n'.join(parts))
 
 
-def threads(run, state, plan):
-    """An agreed review as merge request threads to paste: one block per [fix] or [discuss]
-    item, its text verbatim from the agreed revision, under its location."""
+# ---- review mode: what the driver and the user read ----------------------------
+
+def decisions(proposal):
+    return sorted(proposal['items'], key=lambda i: int(i['id']))
+
+
+def last_items(state):
+    """{id: both sides' decisions} as of the last valid round."""
+    return state['last']['items'] if state['last'] else {}
+
+
+def listed(added):
+    return '\n'.join(f'- {c["id"]}: {where(c)}{c["claim"]}' for c in added)
+
+
+def where(c):
+    """A location as `path:line `, `path `, or nothing."""
+    return f'`{c["path"]}{":" + c["line"] if c["line"] else ""}` ' if c['path'] else ''
+
+
+def cell(text):
+    return ' '.join(str(text).split()).replace('|', '\\|') or '—'
+
+
+def render_proposal(proposal, registry):
+    """plan.md in review mode: proposal.json for reading, with each candidate's claim."""
+    by_id = {c['id']: c for c in registry}
+    parts = ['# Proposal\n', 'Rendered from proposal.json, which is what is sent and judged; edit that, '
+             'not this.\n']
+    for item in decisions(proposal):
+        c = by_id[item['id']]
+        lines = [f'{item["id"]}. **{item["disposition"]}** {where(c)}{c["claim"]} ({c["origin"]})']
+        if item['thread']:
+            t = item['thread']
+            lines.append(f'   Thread [{t["tag"]}] {where(t) or "general comment "}— {t["title"]}')
+            lines += [f'   > {line}' if line else '   >' for line in t['body'].strip().splitlines()]
+        lines += [f'   Reason: {item["reason"].strip()}', f'   Evidence: {item["evidence"].strip()}']
+        parts.append('\n'.join(lines) + '\n')
+    if not proposal['items']:
+        parts.append('No candidates: both reviews were clean.\n')
+    return '\n'.join(parts)
+
+
+def round_table(rows, added):
+    lines = ['| ID | Driver | Driver\'s reason | Counterpart | Counterpart\'s reason | Evidence | Status |',
+             '| --- | --- | --- | --- | --- | --- | --- |']
+    for id_, row in rows.items():
+        theirs = row['counterpart'] + (' (wording: object)' if row['status'] == 'wording' else '')
+        lines.append(f'| {id_} | {row["driver"]} | {cell(row["driver_reason"])} | {theirs} | {cell(row["reason"])} '
+                     f'| {cell(row["evidence"])} | {row["status"]} |')
+    if not rows:
+        lines.append('| — | | | | | | no candidates |')
+    if added:
+        lines.append('\nAdded by the counterpart: ' + '; '.join(f'{c["id"]} {where(c)}{c["claim"]}' for c in added))
+    objections = [(id_, row) for id_, row in rows.items() if row['status'] == 'wording']
+    if objections:  # Verbatim, outside the table: a cell would flatten a thread body's line breaks.
+        lines.append("\nWording objections, with the text the counterpart would post instead:")
+        lines += [f'\n{id_}:\n{suggested(row)}' for id_, row in objections]
+    return '\n'.join(lines)
+
+
+def suggested(row, indent='    '):
+    return textwrap.indent(row['suggestion'].strip() or '(no text given)', indent)
+
+
+def review_outcome(run, state, registry, plan, headline):
+    """One row per registered candidate: where it came from, each side's last decision,
+    and the round in which any of that last changed. Disputes show both sides' case."""
+    last = last_items(state)
+    parts = [f'# {headline}\n', f'{state["title"]} — review, counterpart {state["with"]}, driver {state["driver"]}, '
+             f'{state["rounds"]} round(s), proposal sha256 {state["plan_sha"][:12]}, '
+             f'HEAD {(state["head"] or "none")[:12]}\n',
+             '## Candidates\n\n| ID | Origin | Claim | Driver | Counterpart | Status | Last changed |\n'
+             '| --- | --- | --- | --- | --- | --- | --- |']
+    disputed = []
+    for c in registry:
+        row = last.get(c['id'])
+        if not row:
+            parts.append(f'| {c["id"]} | {c["origin"]} | {cell(c["claim"])} | — | — | not answered | — |')
+            continue
+        parts.append(f'| {c["id"]} | {c["origin"]} | {cell(c["claim"])} | {row["driver"]} | {row["counterpart"]} '
+                     f'| {row["status"]} | round {row["changed"]} |')
+        if row['status'] != 'agreed':
+            theirs = f'  - counterpart: **{row["counterpart"]}**: {row["reason"]}\n    evidence: {row["evidence"]}'
+            if row['status'] == 'wording':
+                theirs += f'\n    objects to the wording; suggests:\n{suggested(row, "      ")}'
+            disputed.append(f'- **{c["id"]}** {where(c)}{c["claim"]} ({row["status"]})\n'
+                            f'  - driver: **{row["driver"]}**: {row["driver_reason"]}\n'
+                            f'    evidence: {row["driver_evidence"]}\n{theirs}')
+    if not registry:
+        parts.append('| — | | No candidates: both reviews were clean | | | | |')
+    parts[-1] += '\n'
+    if disputed:
+        parts.append('## Not agreed\n\n' + '\n'.join(disputed) + '\n')
+    parts += [f'## Proposal, revision {state["revision"]}\n\n{plan.strip()}\n',
+              f'Transcript: {run / "transcript.md"}\n']
+    (run / 'outcome.md').write_text('\n'.join(parts))
+
+
+def threads(run, state, proposal):
+    """An agreed review as merge request threads to paste: one block per retained fix or
+    discuss item, its title and body verbatim from the agreed proposal, under its location."""
     commit = (state['head'] or 'no commit')[:12]
     scope = (f'{state["base"]} ({state["base_sha"][:12]})...{commit}' if state['base_sha']
              else f'the working tree at {commit}, without --base')
@@ -725,16 +1381,20 @@ def threads(run, state, plan):
              f'Reviewed: {reviewed}\n',
              'Each block is one thread: open the diff at its location and paste the text below the '
              'heading. A general comment goes on the merge request itself.\n']
-    skipped = []
-    for item, text in items(plan).items():
-        tag, path, line, rest = FINDING.match(text).groups()
-        title, _, more = rest.partition('\n')
-        title, where = title.strip(), f'`{path}:{line}`' if path else 'general comment'
-        if tag == "won't fix":
-            skipped.append(f'- **{item}** {where}: {title}')
+    posted, skipped = 0, []
+    for item in decisions(proposal):
+        t = item['thread']
+        if item['disposition'] != 'retain':
             continue
-        body = '\n\n'.join(filter(None, [title and f'**{title}**', textwrap.dedent(more).strip()]))
-        parts.append(f'## {item}. {where} [{tag}]\n\n{body}\n')
+        place = where(t).strip() or 'general comment'
+        if t['tag'] == "won't fix":
+            skipped.append(f'- **{item["id"]}** {place}: {t["title"].strip()}')
+            continue
+        body = '\n\n'.join(filter(None, [f'**{t["title"].strip()}**', textwrap.dedent(t['body']).strip()]))
+        parts.append(f'## {item["id"]}. {place} [{t["tag"]}]\n\n{body}\n')
+        posted += 1
+    if not posted:
+        parts.append('No findings to post.\n')
     if skipped:
         parts.append("## Not to post: [won't fix]\n\n" + '\n'.join(skipped) + '\n')
     (run / 'threads.md').write_text('\n'.join(parts))
@@ -749,16 +1409,18 @@ def main(argv=None):
                      help='default: the harness that is not running this')
     new.add_argument('--mode', required=True, choices=sorted(GUIDANCE))
     new.add_argument('--title', required=True)
-    new.add_argument('--rounds', type=int, default=3)
+    new.add_argument('--rounds', type=int, help='default: 6 in review mode, 3 otherwise')
     new.add_argument('--base', help='for a branch review: the ref it is compared against')
-    for verb in ('findings', 'ask', 'review', 'status'):
+    for verb in ('findings', 'register', 'ask', 'review', 'status'):
         sub.add_parser(verb).add_argument('run')
+    sub.choices['findings'].add_argument('--side', choices=SIDES, default='counterpart',
+                                         help="whose own /review: the driver harness's, or the counterpart's")
     try:
         args = parser.parse_args(argv)
-        if args.verb == 'new' and args.rounds < 1:
+        if args.verb == 'new' and args.rounds is not None and args.rounds < 1:
             parser.error('--rounds must be at least 1')
         if args.verb == 'new' and not args.counterpart:
-            args.counterpart = {'claude': 'codex', 'codex': 'claude'}.get(driver())
+            args.counterpart = OTHER.get(driver())
             if not args.counterpart:
                 parser.error('pass --with: cannot tell whether Claude Code or Codex is running this')
     except SystemExit as exit_:
@@ -766,8 +1428,8 @@ def main(argv=None):
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, cancel)
     try:
-        return {'new': cmd_new, 'findings': cmd_findings, 'ask': cmd_ask, 'review': cmd_review,
-                'status': cmd_status}[args.verb](args)
+        return {'new': cmd_new, 'findings': cmd_findings, 'register': cmd_register, 'ask': cmd_ask,
+                'review': cmd_review, 'status': cmd_status}[args.verb](args)
     except Failed as error:
         print(f'consult: {error}', file=sys.stderr)
         return FAILED

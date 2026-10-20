@@ -5,12 +5,15 @@ Agreement must be unreachable from every failure: each case that ends anywhere b
 Every snapshot escape below was first reproduced by a Codex counterpart reviewing
 this skill; each subtest edits the repository one way the snapshot once missed.
 """
+import hashlib
 import http.server
 import importlib.util
+import itertools
 import json
 import os
 from pathlib import Path
 import fcntl
+import re
 import shutil
 import signal
 import subprocess
@@ -38,8 +41,13 @@ queue = json.loads((fake / f'{name}.json').read_text())
 spec = queue.pop(0)
 (fake / f'{name}.json').write_text(json.dumps(queue))
 argv = sys.argv[1:]
+stdin = sys.stdin.read()
 with open(fake / f'{name}.log', 'a') as log:
-    log.write(json.dumps({'argv': argv, 'stdin': sys.stdin.read(), 'env': dict(os.environ)}) + '\n')
+    log.write(json.dumps({'argv': argv, 'stdin': stdin, 'env': dict(os.environ)}) + '\n')
+if spec.get('answer'):  # A review-mode answer, for the revision the prompt names unless the spec does.
+    import re
+    sent = re.search(r'Proposal revision (\d+) \(proposal_sha ([0-9a-f]+)\)', stdin)
+    spec['text'] = {'revision': int(sent[1]), 'proposal_sha': sent[2], **spec['text']}
 if spec.get('write'):
     Path(spec['write']).write_text('changed')
 if spec.get('ready'):  # Handshake for kill tests: write first if asked, then report the pid and wait.
@@ -96,6 +104,21 @@ def verdict(revision=1, overall='agree', positions=('agree', 'agree'), adds=0):
     return {'revision': revision, 'verdict': overall, 'items': items}
 
 
+def listing(found):
+    """A structuring turn's answer: claims, or whole candidates."""
+    candidates = [c if isinstance(c, dict) else {'claim': c, 'path': 'tracked.txt', 'line': '1', 'excerpt': c}
+                  for c in found]
+    return {'clean': not candidates, 'candidates': candidates}
+
+
+def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, **text):
+    """A review-mode answer: {id: disposition}; the fake fills in the revision it was sent."""
+    items = [{'id': id_, 'disposition': disposition, 'reason': '' if id_ in blank else f'r{id_}',
+              'evidence': ' ' if id_ in blank else f'e{id_}', 'wording': (wording or {}).get(id_, 'approve'),
+              'suggestion': (suggestions or {}).get(id_, '')} for id_, disposition in decisions.items()]
+    return {'answer': True, 'text': {'items': items, 'additions': list(additions), **text}}
+
+
 def run_git(repo, *args):
     subprocess.run(['git', '-C', str(repo), '-c', 'user.email=t@t', '-c', 'user.name=t',
                     '-c', 'protocol.file.allow=always', *args], check=True, capture_output=True)
@@ -142,11 +165,13 @@ class Consult(unittest.TestCase):
         return result.returncode, result.stdout, result.stderr
 
     def new(self, counterpart='codex', rounds=3, plan='1. do a\n2. do b\n', mode='plan', extra=()):
+        """A new run; rounds None takes the mode's default, plan None writes no plan.md."""
         code, out, err = self.consult('new', '--with', counterpart, '--mode', mode, '--title', 'T',
-                                      '--rounds', str(rounds), *extra)
+                                      *(('--rounds', str(rounds)) if rounds else ()), *extra)
         self.assertEqual(code, 0, err)
         run = Path(out.strip())
-        (run / 'plan.md').write_text(plan)
+        if plan is not None:
+            (run / 'plan.md').write_text(plan)
         return run
 
     def state(self, run):
@@ -458,8 +483,8 @@ class Consult(unittest.TestCase):
         self.assertEqual(self.calls('codex'), [])
 
     def test_runs_from_an_older_consult_are_refused(self):
-        for label, legacy in (('no format', {'format': None}), ('base without a pinned commit',
-                                                                {'format': None, 'base': 'HEAD', 'base_sha': None})):
+        for label, legacy in (('no format', {'format': None}), ('format 3', {'format': 3}),
+                              ('base without a pinned commit', {'format': None, 'base': 'HEAD', 'base_sha': None})):
             with self.subTest(label):
                 run = self.new()
                 state = {k: v for k, v in {**self.state(run), **legacy}.items() if v is not None or k == 'thread'}
@@ -534,7 +559,7 @@ class Consult(unittest.TestCase):
         (self.repo / 'feature.txt').write_text('committed change\n')
         run_git(self.repo, 'add', 'feature.txt')
         run_git(self.repo, 'commit', '-qm', 'feature')
-        run = self.new('claude', mode='review', extra=('--base', 'HEAD~1'))
+        run = self.new('claude', mode='plan', extra=('--base', 'HEAD~1'))
         self.script('claude', {'text': 'view'})
         self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
         self.assertIn('+committed change', (run / 'context/base.diff').read_text())
@@ -561,7 +586,7 @@ class Consult(unittest.TestCase):
             with self.subTest(counterpart):
                 run_git(self.repo, 'branch', '-f', default, pinned)
                 (self.home / 'fake' / f'{counterpart}.log').unlink(missing_ok=True)
-                run = self.new(counterpart, mode='review', extra=('--base', default))
+                run = self.new(counterpart, mode='plan', extra=('--base', default))
                 self.assertEqual(self.state(run)['base_sha'], pinned)
                 self.script(counterpart, {'text': 'one'}, {'text': 'two'}, {'text': 'three'})
                 self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
@@ -608,10 +633,6 @@ class Consult(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('--base no-such-ref is not a commit', err)
 
-    # ---- findings: the counterpart's own /review ------------------------------
-
-    FINDINGS_PLAN = "1. [fix] `tracked.txt:1` a\n   why\n2. [won't fix] b\n"
-
     def branch(self):
         run_git(self.repo, 'switch', '-qc', 'feature')
         (self.repo / 'feature.txt').write_text('feature\n')
@@ -619,13 +640,438 @@ class Consult(unittest.TestCase):
         run_git(self.repo, 'commit', '-qm', 'feature')
         return consult.head(self.repo, 'HEAD~1'), consult.head(self.repo)
 
-    def test_findings_runs_codex_review_then_briefs_the_same_thread(self):
+    # ---- review mode: both reviews, every candidate decided ----------------------
+
+    def queue(self, name, *responses):
+        """Appends to name's playback queue, where script() replaces it."""
+        path = self.home / 'fake' / f'{name}.json'
+        self.script(name, *(json.loads(path.read_text()) if path.exists() else []), *responses)
+
+    def review_run(self, counterpart='codex', rounds=None, base=None):
+        return self.new(counterpart, rounds, None, 'review', ('--base', base) if base else ())
+
+    def collect(self, counterpart='codex', mine=(), theirs=(), **new):
+        """A review run with both inventories registered: the driver's review lists mine,
+        the counterpart's theirs (claims, or candidate dicts)."""
+        run = self.review_run(counterpart, **new)
+        self.queue(consult.OTHER[counterpart], {'text': 'driver raw review', 'thread': 'd-1'}, {'text': listing(mine)})
+        self.queue(counterpart, {'text': 'counterpart raw review', 'thread': 'c-1'}, {'text': listing(theirs)})
+        for side in ('driver', 'counterpart'):
+            code, out, err = self.consult('findings', str(run), '--side', side)
+            self.assertEqual(code, 0, err)
+        return run
+
+    def propose(self, run, decisions, tags=None, **overrides):
+        """proposal.json deciding {id: retain|withdraw}; a retained one is a [fix] thread."""
+        items = []
+        for id_, disposition in decisions.items():
+            thread = {'tag': (tags or {}).get(id_, 'fix'), 'path': 'tracked.txt', 'line': '1',
+                      'title': f'Title {id_}', 'body': f'Body {id_}'}
+            items.append({'id': id_, 'disposition': disposition, 'reason': f'because {id_}',
+                          'evidence': f'tracked.txt:{id_}', 'thread': thread if disposition == 'retain' else None,
+                          **overrides.get(id_, {})})
+        (run / 'proposal.json').write_text(json.dumps({'items': items}))
+
+    def review(self, run, decisions, wording=None, blank=(), additions=(), harness='codex', note='',
+               suggestions=None, **text):
+        """One review call whose counterpart answers {id: disposition} for the revision sent."""
+        self.queue(harness, answer(decisions, wording, blank, additions, suggestions, **text))
+        return self.consult('review', str(run), stdin=note)
+
+    def registry(self, run):
+        return json.loads((run / 'candidates.json').read_text())
+
+    SEVEN = [f'bug {n}' for n in range(1, 8)]
+    IDS = [str(n) for n in range(1, 8)]
+
+    def test_the_original_omission_cannot_agree(self):
+        # The run this spec came from: driver clean, counterpart seven, one item sent, six
+        # reasons only in the note, and the counterpart agreeing with the one item.
+        run = self.collect(theirs=self.SEVEN)
+        self.assertEqual([c['id'] for c in self.registry(run)], self.IDS)
+        self.propose(run, {'1': 'retain'})
+        calls = len(self.calls('codex'))
+        code, _, err = self.review(run, {'1': 'retain'}, note='2-7 are not real, see each file.')
+        self.assertEqual(code, 1)
+        self.assertIn("no decision for registered IDs ['2', '3', '4', '5', '6', '7']", err)
+        self.assertEqual(len(self.calls('codex')), calls)  # Refused before any call.
+        self.assertFalse((run / 'outcome.md').exists())
+        self.assertFalse((run / 'threads.md').exists())
+        # Positive control: the same run, every ID decided by both sides, agrees.
+        decisions = {'1': 'retain', **{i: 'withdraw' for i in self.IDS[1:]}}
+        self.propose(run, decisions)
+        self.script('codex')
+        code, out, err = self.review(run, decisions)
+        self.assertEqual(code, 0, err)
+        self.assertIn('CONSENSUS: agreed', out)
+        threads = (run / 'threads.md').read_text()
+        self.assertIn('## 1. `tracked.txt:1` [fix]\n\n**Title 1**\n\nBody 1\n', threads)
+        self.assertEqual(threads.count('\n## '), 1)
+        outcome = (run / 'outcome.md').read_text()
+        self.assertEqual(outcome.count('| withdraw | withdraw | agreed |'), 6)
+        self.assertIn('| 1 | counterpart-review | bug 1 | retain | retain | agreed | round 1 |', outcome)
+
+    def test_each_side_reports_the_same_bug_under_its_own_id(self):
+        same = {'claim': 'off by one', 'path': 'tracked.txt', 'line': '1', 'excerpt': 'x'}
+        run = self.collect(mine=[same], theirs=[same])
+        self.assertEqual([(c['id'], c['origin']) for c in self.registry(run)],
+                         [('1', 'driver-review'), ('2', 'counterpart-review')])
+        decisions = {'1': 'retain', '2': 'withdraw'}
+        self.propose(run, decisions, **{'2': {'reason': 'Duplicate of 1.'}})
+        self.assertEqual(self.review(run, decisions)[0], 0)
+        self.assertIn('Duplicate of 1.', (run / 'plan.md').read_text())
+
+    def test_an_answer_must_decide_every_registered_id(self):
+        run = self.collect(theirs=self.SEVEN)
+        decisions = {'1': 'retain', **{i: 'withdraw' for i in self.IDS[1:]}}
+        self.propose(run, decisions)
+        code, _, err = self.review(run, {'1': 'retain'})
+        self.assertEqual(code, 1)
+        self.assertIn("missing ['2', '3', '4', '5', '6', '7']", err)
+        self.assertEqual(self.state(run)['rounds'], 0)  # No round used.
+        self.assertTrue((run / 'rounds/attempt-001.invalid.json').exists())
+        self.assertEqual(self.state(run)['status'], 'open')
+        self.assertEqual(self.review(run, decisions)[0], 0)  # Retried: the first round.
+        self.assertEqual(self.state(run)['rounds'], 1)
+
+    def test_a_different_disposition_is_disputed(self):
+        run = self.collect(theirs=['a', 'b'])
+        self.propose(run, {'1': 'retain', '2': 'withdraw'})
+        code, out, _ = self.review(run, {'1': 'retain', '2': 'retain'})
+        self.assertEqual(code, 3)
+        self.assertIn('| 2 | withdraw | because 2 | retain | r2 | e2 | disputed |', out)
+        self.assertEqual([i for i, row in self.state(run)['last']['items'].items() if row['status'] != 'agreed'], ['2'])
+        self.assertFalse((run / 'threads.md').exists())
+
+    def test_wording_must_be_approved_on_the_revision_that_agrees(self):
+        run = self.collect(theirs=['a'])
+        self.propose(run, {'1': 'retain'})
+        suggestion = 'Say why.\n\nAnd how.'
+        code, out, _ = self.review(run, {'1': 'retain'}, wording={'1': 'object'}, suggestions={'1': suggestion})
+        self.assertEqual(code, 3)
+        self.assertIn('retain (wording: object)', out)
+        # The driver must see the requested text, line breaks kept, wherever it reads the round.
+        shown = '\n1:\n    Say why.\n\n    And how.'
+        self.assertIn(shown, out)
+        self.assertIn(shown, (run / 'transcript.md').read_text())
+        self.assertIn('suggested text:\n    Say why.\n\n    And how.', self.consult('status', str(run))[1])
+        # Approval of a later revision's text agrees; the objected text never does.
+        self.propose(run, {'1': 'retain'}, **{'1': {'thread': {'tag': 'fix', 'path': 'tracked.txt', 'line': '1',
+                                                             'title': 'Title 1', 'body': 'Say why.'}}})
+        self.assertEqual(self.review(run, {'1': 'retain'})[0], 0)
+        self.assertEqual(self.state(run)['revision'], 2)
+        self.assertIn('Say why.', (run / 'threads.md').read_text())
+
+    def test_wording_only_counts_when_both_retain(self):
+        run = self.collect(theirs=['a'])
+        self.propose(run, {'1': 'withdraw'})
+        self.assertEqual(self.review(run, {'1': 'withdraw'}, wording={'1': 'object'})[0], 0)
+
+    def test_blank_reasons(self):
+        run = self.collect(theirs=['a', 'b'])
+        calls = len(self.calls('codex'))
+        for key in ('reason', 'evidence'):
+            with self.subTest(driver=key):
+                self.propose(run, {'1': 'retain', '2': 'withdraw'}, **{'2': {key: ' \n\t'}})
+                code, _, err = self.consult('review', str(run))
+                self.assertEqual(code, 1)
+                self.assertIn(f'ID 2: blank {key}', err)
+        self.assertEqual(len(self.calls('codex')), calls)
+        self.propose(run, {'1': 'retain', '2': 'withdraw'})
+        code, out, _ = self.review(run, {'1': 'retain', '2': 'withdraw'}, blank=('2',))
+        self.assertEqual(code, 3)  # The counterpart's blank: incomplete, and the round counts.
+        self.assertIn('| incomplete |', out)
+        self.assertEqual(self.state(run)['rounds'], 1)
+
+    def test_a_registry_or_raw_review_changed_on_disk_refuses_the_run(self):
+        def edit(name, change):
+            def apply(run):
+                data = json.loads((run / name).read_text())
+                (run / name).write_text(json.dumps(change(data)))
+            return apply
+        cases = {'claim reworded': edit('candidates.json', lambda r: [{**r[0], 'claim': 'nothing'}] + r[1:]),
+                 'ID removed': edit('candidates.json', lambda r: r[:1]),
+                 'IDs renumbered': edit('candidates.json',
+                                        lambda r: [{**c, 'id': str(10 + n)} for n, c in enumerate(r)]),
+                 'raw review edited': lambda run: (run / 'sources/counterpart-review.md').write_text('clean'),
+                 'driver raw review deleted': lambda run: (run / 'sources/driver-review.md').unlink()}
+        source = self.collect(theirs=['a', 'b'])  # Each case tampers with its own copy of one run.
+        self.propose(source, {'1': 'retain', '2': 'withdraw'})
+        for n, (label, tamper) in enumerate(cases.items()):
+            with self.subTest(label):
+                run = Path(shutil.copytree(source, source.with_name(f'{source.name}-{n}')))
+                calls = len(self.calls('codex')) + len(self.calls('claude'))
+                tamper(run)
+                for verb in (('review',), ('ask',), ('register',), ('findings', '--side', 'driver')):
+                    code, _, err = self.consult(verb[0], str(run), *verb[1:], stdin='[]')
+                    self.assertEqual(code, 1, verb)
+                    self.assertIn('run refused', err)
+                self.assertIn('run refused', self.consult('status', str(run))[1])
+                self.assertEqual(len(self.calls('codex')) + len(self.calls('claude')), calls)
+
+    def test_an_addition_is_registered_and_must_be_decided(self):
+        run = self.collect(theirs=['a'])
+        self.propose(run, {'1': 'retain'})
+        added = {'claim': 'missed one', 'path': str(self.repo / 'tracked.txt'), 'line': '2', 'reason': 'r',
+                 'evidence': 'e'}
+        code, out, _ = self.review(run, {'1': 'retain'}, additions=[added])
+        self.assertEqual(code, 3)  # Everything else agreed: an addition still blocks.
+        new = self.registry(run)[-1]
+        self.assertEqual((new['id'], new['origin'], new['round'], new['path']),
+                         ('2', 'counterpart-added', 1, 'tracked.txt'))
+        self.assertIn('Added by the counterpart: 2', out)
+        calls = len(self.calls('codex'))
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn("no decision for registered IDs ['2']", err)
+        self.assertEqual(len(self.calls('codex')), calls)
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        self.assertEqual(self.review(run, {'1': 'retain', '2': 'retain'})[0], 0)
+
+    def test_additions_in_an_invalid_answer_are_judged_one_by_one(self):
+        run = self.collect(theirs=['a'])
+        self.propose(run, {'1': 'retain'})
+        good = {'claim': 'kept', 'path': '', 'line': '', 'reason': '', 'evidence': ''}
+        bad = {**good, 'claim': 'dropped', 'path': []}
+        outside = {**good, 'claim': 'elsewhere', 'path': '/etc/passwd'}
+        code, _, err = self.review(run, {}, additions=[good, bad, outside])  # Also missing ID 1.
+        self.assertEqual(code, 1)
+        self.assertIn('valid additions were registered as 2', err)
+        self.assertEqual([c['claim'] for c in self.registry(run)], ['a', 'kept'])
+        saved = json.loads((run / 'rounds/attempt-001.invalid.json').read_text())
+        self.assertEqual([a['claim'] for a in saved['additions']], ['kept', 'dropped', 'elsewhere'])
+        # A malformed addition alone makes an otherwise valid answer invalid.
+        self.propose(run, {'1': 'retain', '2': 'withdraw'})
+        code, _, err = self.review(run, {'1': 'retain', '2': 'withdraw'}, additions=[bad])
+        self.assertEqual(code, 1)
+        self.assertIn('addition 1', err)
+        self.assertEqual(len(self.registry(run)), 2)
+
+    def test_a_registered_candidate_must_be_decided_and_answered(self):
+        run = self.collect(theirs=['a'], rounds=6)
+        self.propose(run, {'1': 'retain'})
+        for n in range(2):
+            self.assertEqual(self.review(run, {'1': 'withdraw'})[0], 3)
+            self.propose(run, {'1': 'retain'}, **{'1': {'evidence': f'more {n}'}})
+        code, out, err = self.consult('register', str(run), stdin=json.dumps(
+            [{'claim': 'late', 'path': 'tracked.txt', 'line': '1-2', 'reason': 'seen in round 2'}]))
+        self.assertEqual(code, 0, err)
+        late = self.registry(run)[-1]
+        self.assertEqual((late['id'], late['origin'], late['round'], late['source_sha']),
+                         ('2', 'driver-added', 2, None))
+        calls = len(self.calls('codex'))
+        self.assertEqual(self.consult('review', str(run))[0], 1)
+        self.assertEqual(len(self.calls('codex')), calls)
+        self.propose(run, {'1': 'retain', '2': 'withdraw'})
+        self.assertEqual(self.review(run, {'1': 'retain'})[0], 1)  # Every ID is answered again.
+        self.assertEqual(self.review(run, {'1': 'retain', '2': 'withdraw'})[0], 0)
+
+    def test_register_validates_like_the_reviews(self):
+        run = self.collect()
+        cases = {'not a list': '{}', 'empty': '[]', 'not JSON': 'late',
+                 'blank claim': [{'claim': ' ', 'path': '', 'line': '', 'reason': ''}],
+                 'extra key': [{'claim': 'x', 'path': '', 'line': '', 'reason': '', 'excerpt': ''}],
+                 'bad line': [{'claim': 'x', 'path': 'a', 'line': 'L4', 'reason': ''}],
+                 'outside': [{'claim': 'x', 'path': '../other/a.py', 'line': '', 'reason': ''}]}
+        for label, given in cases.items():
+            with self.subTest(label):
+                stdin = given if isinstance(given, str) else json.dumps(given)
+                self.assertEqual(self.consult('register', str(run), stdin=stdin)[0], 1)
+        self.assertEqual(self.registry(run), [])
+
+    def test_an_answer_for_another_revision_is_invalid(self):
+        run = self.collect(theirs=['a'])
+        self.propose(run, {'1': 'retain'})
+        for label, wrong in (('revision', {'revision': 2}), ('proposal_sha', {'proposal_sha': '0' * 64})):
+            with self.subTest(label):
+                code, _, err = self.review(run, {'1': 'retain'}, **wrong)
+                self.assertEqual(code, 1)
+                self.assertIn('it answered revision', err)
+        self.assertEqual(self.state(run)['rounds'], 0)
+
+    def test_review_mode_ask_waits_for_both_reviews_and_is_never_a_round(self):
+        run = self.review_run()
+        self.queue('claude', {'text': 'driver raw review', 'thread': 'd-1'}, {'text': listing([])})
+        self.queue('codex', {'text': 'counterpart raw review', 'thread': 'c-1'}, {'text': listing([])},
+                   {'text': 'free text'})
+        for side in (None, 'driver'):
+            code, _, err = self.consult('ask', str(run), stdin='q')
+            self.assertEqual(code, 1)
+            self.assertIn('both reviews must be collected first', err)
+            self.assertEqual(self.consult('findings', str(run), '--side', side or 'counterpart')[0], 0)
+        self.assertEqual(self.consult('findings', str(run), '--side', 'driver')[0], 1)  # Already listed.
+        code, out, _ = self.consult('ask', str(run), stdin='q')
+        self.assertEqual((code, out.strip()), (0, 'free text'))
+        self.assertEqual(self.state(run)['rounds'], 0)
+
+    def test_both_reviews_clean_agree_on_an_empty_proposal(self):
+        run = self.collect()
+        self.propose(run, {})
+        code, out, err = self.review(run, {})
+        self.assertEqual(code, 0, err)
+        self.assertIn('none: the registry is empty', self.calls('codex')[-1]['stdin'])
+        self.assertIn('No findings to post.', (run / 'threads.md').read_text())
+        self.assertIn('No candidates: both reviews were clean', (run / 'outcome.md').read_text())
+
+    def test_all_withdrawn_agree_with_nothing_to_post(self):
+        run = self.collect(mine=['x'], theirs=['y'])
+        self.propose(run, {'1': 'withdraw', '2': 'withdraw'})
+        self.assertEqual(self.review(run, {'1': 'withdraw', '2': 'withdraw'})[0], 0)
+        self.assertIn('No findings to post.', (run / 'threads.md').read_text())
+        self.assertEqual((run / 'outcome.md').read_text().count('| withdraw | withdraw | agreed |'), 2)
+
+    def test_default_cap_agrees_in_the_sixth_round(self):
+        run = self.collect(theirs=['a'])
+        self.assertEqual(self.state(run)['max_rounds'], 6)
+        self.propose(run, {'1': 'retain'})
+        # The counterpart moves every round, so no stall: withdraw, then retain but object.
+        for n in range(5):
+            answer_ = ({'1': 'withdraw'}, None) if n % 2 == 0 else ({'1': 'retain'}, {'1': 'object'})
+            self.assertEqual(self.review(run, *answer_)[0], 3, n)
+        code, out, _ = self.review(run, {'1': 'retain'})
+        self.assertEqual(code, 0)
+        self.assertIn('round 6/6', out)
+        reviews = [c for c in self.calls('codex') if 'resume' in c['argv']][1:]
+        self.assertEqual({c['argv'][2] for c in reviews}, {'c-1'})  # The same thread throughout.
+
+    def test_round_limit_reports_both_sides(self):
+        run = self.collect(theirs=['a'], rounds=2)
+        self.propose(run, {'1': 'retain'})
+        self.assertEqual(self.review(run, {'1': 'withdraw'})[0], 3)
+        code, out, _ = self.review(run, {'1': 'withdraw'})
+        self.assertEqual(code, 4)
+        self.assertIn('CONSENSUS: no-consensus', out)
+        outcome = (run / 'outcome.md').read_text()
+        self.assertIn('# No consensus after 2 rounds', outcome)
+        self.assertIn('- driver: **retain**: because 1\n    evidence: tracked.txt:1', outcome)
+        self.assertIn('- counterpart: **withdraw**: r1\n    evidence: e1', outcome)
+        self.assertFalse((run / 'threads.md').exists())
+
+    def test_two_rounds_without_movement_stall(self):
+        run = self.collect(theirs=['a'])
+        self.propose(run, {'1': 'retain'})
+        self.assertEqual(self.review(run, {'1': 'withdraw'})[0], 3)  # Baseline.
+        self.propose(run, {'1': 'retain'}, **{'1': {'reason': 'reworded'}})  # Only the argument changes.
+        self.assertEqual(self.review(run, {'1': 'withdraw'})[0], 3)
+        code, out, _ = self.review(run, {'1': 'withdraw'})
+        self.assertEqual(code, 4)
+        self.assertIn('CONSENSUS: stalled', out)
+        self.assertIn('# Stalled after 3 rounds', (run / 'outcome.md').read_text())
+        self.assertEqual(self.state(run)['status'], 'stalled')
+
+    def test_three_invalid_answers_in_a_row_end_the_run(self):
+        run = self.collect(theirs=['a'])
+        self.propose(run, {'1': 'retain'})
+        self.queue('codex', {'text': 'x', 'exit': 1})  # A failed call is not an invalid answer.
+        self.assertEqual(self.consult('review', str(run))[0], 1)
+        self.assertEqual(self.state(run)['invalid'], 0)
+        for n in (1, 2, 3):  # Each call is a fresh consult.py: the count lives in state.
+            self.queue('codex', {'text': f'not json {n}'})
+            code, _, err = self.consult('review', str(run))
+            self.assertEqual(code, 1)
+            self.assertEqual(self.state(run)['invalid'], n)
+        self.assertIn('the run has failed', err)
+        self.assertEqual(self.state(run)['status'], 'failed')
+        saved = sorted(p.name for p in (run / 'rounds').iterdir())
+        self.assertEqual(saved, ['attempt-002.invalid.json', 'attempt-003.invalid.json', 'attempt-004.invalid.json'])
+        self.assertEqual([(run / 'rounds' / name).read_text() for name in saved],
+                         ['not json 1', 'not json 2', 'not json 3'])
+        self.assertEqual(self.review(run, {'1': 'retain'})[0], 1)  # Failed for good.
+
+    def test_proposal_problems(self):
+        ids, repo = ['1', '2'], str(self.repo)
+        good = [{'id': '1', 'disposition': 'retain', 'reason': 'r', 'evidence': 'e',
+                 'thread': {'tag': "won't fix", 'path': 'a.py', 'line': '3-4', 'title': 't', 'body': ''}},
+                {'id': '2', 'disposition': 'withdraw', 'reason': 'r', 'evidence': 'e', 'thread': None}]
+        self.assertEqual(consult.proposal_problems({'items': good}, ids, repo), [])
+
+        def thread(**change):
+            return {'items': [{**good[0], 'thread': {**good[0]['thread'], **change}}, good[1]]}
+        cases = {'not an object': ([], 'it must be'),
+                 'one missing': ({'items': good[:1]}, "no decision for registered IDs ['2']"),
+                 'one repeated': ({'items': good + good[1:]}, "repeated IDs ['2']"),
+                 'unknown id': ({'items': good + [{**good[1], 'id': '9'}]}, "unknown or repeated IDs ['9']"),
+                 'numeric id': ({'items': [{**good[0], 'id': 1}, good[1]]}, 'with a string id'),
+                 'extra key': ({'items': [{**good[0], 'note': ''}, good[1]]}, 'needs exactly'),
+                 'unknown disposition': ({'items': [good[0], {**good[1], 'disposition': 'drop'}]},
+                                         'retain or withdraw'),
+                 'withdrawn with a thread': ({'items': [good[0], {**good[1], 'thread': good[0]['thread']}]},
+                                             '"thread": null'),
+                 'retained without a thread': ({'items': [{**good[0], 'thread': None}, good[1]]}, 'needs "thread"'),
+                 'unknown tag': (thread(tag='nit'), 'tag must be'),
+                 'blank title': (thread(title=' '), 'blank thread title'),
+                 'body not a string': (thread(body=None), 'body must be a string'),
+                 'bad line': (thread(line='3:4'), 'is not N or N-M'),
+                 'line without a path': (thread(path='', line='3'), 'needs a path'),
+                 'absolute path': (thread(path=f'{self.repo}/a.py'), 'relative to the repository root'),
+                 'path outside': (thread(path='../a.py'), 'outside the repository')}
+        for label, (proposal, message) in cases.items():
+            with self.subTest(label):
+                self.assertIn(message, '\n'.join(consult.proposal_problems(proposal, ids, repo)))
+
+    def test_answer_schema_is_enforced_locally(self):
+        state = {'with': 'codex', 'revision': 2, 'plan_sha': 'a' * 64}
+        good = answer({'1': 'retain', '2': 'withdraw'})['text'] | {'revision': 2, 'proposal_sha': 'a' * 64}
+        consult.check_answer(good, state, ['1', '2'])
+        items = good['items']
+        cases = {'revision is a bool': {**good, 'revision': True},
+                 'extra top-level key': {**good, 'verdict': 'agree'},
+                 'missing additions': {k: v for k, v in good.items() if k != 'additions'},
+                 'item missing wording': {**good, 'items': [{k: v for k, v in i.items() if k != 'wording'}
+                                                            for i in items]},
+                 'disposition unknown': {**good, 'items': [{**items[0], 'disposition': 'agree'}, items[1]]},
+                 'wording unknown': {**good, 'items': [{**items[0], 'wording': 'fine'}, items[1]]},
+                 'suggestion not a string': {**good, 'items': [{**items[0], 'suggestion': None}, items[1]]},
+                 'an ID missing': {**good, 'items': items[:1]},
+                 'an ID repeated': {**good, 'items': items + items[:1]},
+                 'an unknown ID': {**good, 'items': items + [{**items[0], 'id': '3'}]}}
+        for label, bad in cases.items():
+            with self.subTest(label), self.assertRaises(consult.Failed):
+                consult.check_answer(bad, state, ['1', '2'])
+
+    def test_end_to_end_both_sides_move(self):
+        # Driver clean, counterpart 1-7. The driver gives way on 5, the counterpart on 2 and 7.
+        def retain(*ids):
+            return {**{i: 'withdraw' for i in self.IDS}, **{i: 'retain' for i in ids}}
+        rounds = [(retain('1'), retain('1', '2', '5', '7')),  # (driver, counterpart) per round.
+                  (retain('1', '5'), retain('1', '5', '7')),
+                  (retain('1', '5'), retain('1', '5'))]
+        for counterpart in ('codex', 'claude'):
+            with self.subTest(counterpart):
+                for name in ('codex', 'claude'):
+                    (self.home / 'fake' / f'{name}.log').unlink(missing_ok=True)
+                run = self.collect(counterpart, theirs=self.SEVEN)
+                for (mine, theirs), expected in zip(rounds, (3, 3, 0)):
+                    self.propose(run, mine)
+                    code, _, err = self.review(run, theirs, harness=counterpart)
+                    self.assertEqual(code, expected, err)
+                statuses = [{i: row['status'] for i, row in
+                             json.loads((run / f'rounds/00{n}.json').read_text())['items'].items()} for n in (1, 2, 3)]
+                self.assertEqual([sorted(i for i, s in r.items() if s != 'agreed') for r in statuses],
+                                 [['2', '5', '7'], ['7'], []])
+                outcome = (run / 'outcome.md').read_text()
+                for row in ('| 1 | counterpart-review | bug 1 | retain | retain | agreed | round 1 |',
+                            '| 2 | counterpart-review | bug 2 | withdraw | withdraw | agreed | round 2 |',
+                            '| 3 | counterpart-review | bug 3 | withdraw | withdraw | agreed | round 1 |',
+                            '| 5 | counterpart-review | bug 5 | retain | retain | agreed | round 2 |',
+                            '| 7 | counterpart-review | bug 7 | withdraw | withdraw | agreed | round 3 |'):
+                    self.assertIn(row, outcome)
+                threads = (run / 'threads.md').read_text()
+                self.assertEqual(re.findall(r'^## (\d+)\.', threads, re.M), ['1', '5'])
+
+    # ---- review mode: collecting both reviews ---------------------------------
+
+    def test_findings_runs_codex_review_then_lists_it_in_the_same_thread(self):
         base, head = self.branch()
-        run = self.new(mode='review', plan=self.FINDINGS_PLAN, extra=('--base', 'HEAD~1'))
-        self.script('codex', {'text': '[P1] tracked.txt:1 bug', 'thread': 'rv-1'}, {'text': verdict()})
+        run = self.review_run(base='HEAD~1')
+        self.queue('claude', {'text': 'driver raw', 'thread': 'd-1'}, {'text': listing([])})
+        self.assertEqual(self.consult('findings', str(run), '--side', 'driver')[0], 0)
+        found = {'claim': 'bug', 'path': str(self.repo / 'tracked.txt'), 'line': '1', 'excerpt': '[P1] bug'}
+        self.queue('codex', {'text': '[P1] tracked.txt:1 bug', 'thread': 'rv-1'}, {'text': listing([found])})
         code, out, err = self.consult('findings', str(run), stdin='ignored')
-        self.assertEqual((code, out.strip()), (0, '[P1] tracked.txt:1 bug'), err)
-        self.assertEqual(self.consult('review', str(run))[0], 0)
+        self.assertEqual(code, 0, err)
+        self.assertIn('[P1] tracked.txt:1 bug', out)
+        self.assertIn('- 1: `tracked.txt:1` bug', out)
         first, second = self.calls('codex')
         self.assertEqual(first['argv'][:4], ['exec', 'review', '--base', base])
         self.assertEqual(first['stdin'], '')  # --base takes no instructions.
@@ -635,120 +1081,248 @@ class Consult(unittest.TestCase):
         self.assertLessEqual({'apps', 'plugins', 'hooks'},
                              {first['argv'][i + 1] for i, a in enumerate(first['argv']) if a == '--disable'})
         self.assertEqual(second['argv'][:3], ['exec', 'resume', 'rv-1'])
-        self.assertIn('You are the counterpart', second['stdin'])  # The brief waited for the first message.
-        self.assertIn('Earlier in this thread you reviewed', second['stdin'])
-        self.assertIn(f'`git diff {base}...{head}`', second['stdin'])
+        self.assertIn('--output-schema', second['argv'])
+        self.assertIn('List every finding that your review above reported', second['stdin'])
+        self.assertIn('[P1] tracked.txt:1 bug', second['stdin'])  # The stored review.
+        self.assertNotIn('You are the counterpart', second['stdin'])  # Not briefed by the inventory.
+        entry = self.registry(run)[0]
+        self.assertEqual((entry['path'], entry['path_raw'], entry['origin'], entry['round']),
+                         ('tracked.txt', str(self.repo / 'tracked.txt'), 'counterpart-review', 0))
+        self.assertEqual(entry['source_sha'], hashlib.sha256(b'[P1] tracked.txt:1 bug').hexdigest())
+        self.assertEqual((run / 'sources/counterpart-review.md').read_text(), '[P1] tracked.txt:1 bug')
+        # The first review round briefs the same thread, which remembers its review.
+        self.propose(run, {'1': 'retain'})
+        self.assertEqual(self.review(run, {'1': 'retain'})[0], 0)
+        third = self.calls('codex')[2]
+        self.assertEqual(third['argv'][:3], ['exec', 'resume', 'rv-1'])
+        self.assertIn('You are the counterpart', third['stdin'])
+        self.assertIn('Earlier in this thread you reviewed', third['stdin'])
+        self.assertIn(f'`git diff {base}...{head}`', third['stdin'])
+        self.assertIn('<driver-review>\ndriver raw\n</driver-review>', third['stdin'])
         self.assertIn('runs its own /review', (run / 'transcript.md').read_text())
         self.assertIn(f'HEAD {head[:12]}', (run / 'outcome.md').read_text())
+
+    def test_the_driver_side_review_runs_headless_in_a_session_of_its_own(self):
+        base, head = self.branch()
+        for counterpart, driver in (('codex', 'claude'), ('claude', 'codex')):
+            with self.subTest(driver=driver):
+                for name in ('codex', 'claude'):
+                    (self.home / 'fake' / f'{name}.log').unlink(missing_ok=True)
+                run = self.review_run(counterpart, base='HEAD~1')
+                self.assertEqual(self.state(run)['driver'], driver)
+                self.queue(driver, {'text': 'driver raw', 'thread': 'd-1', 'denied': ['ls ~']},
+                           {'text': listing(['x'])})
+                code, out, err = self.consult('findings', str(run), '--side', 'driver')
+                self.assertEqual(code, 0, err)
+                state = self.state(run)
+                self.assertEqual(state['sides']['driver']['session'], 'd-1')
+                self.assertIsNone(state['thread'])  # Not the counterpart's thread.
+                self.assertEqual(state['sides']['driver']['phase'], 'inventory-complete')
+                self.assertEqual(self.registry(run)[0]['origin'], 'driver-review')
+                self.assertEqual((run / 'sources/driver-review.md').read_text(), 'driver raw')
+                self.assertEqual(self.calls(counterpart), [])
+                raw, listed = self.calls(driver)
+                if driver == 'claude':
+                    self.assertEqual(raw['stdin'], f'/code-review {base}...{head}')
+                    self.assertEqual(raw['argv'][raw['argv'].index('--tools') + 1], 'Read,Grep,Glob,Agent,Bash')
+                    self.assertEqual(raw['argv'][raw['argv'].index('--disallowedTools') + 1], 'mcp__*')
+                    self.assertNotIn('BUN_OPTIONS', raw['env'])
+                    self.assertIn('denied tool calls: ls ~', out)
+                    self.assertEqual(listed['argv'][listed['argv'].index('--resume') + 1], 'd-1')
+                    self.assertEqual(listed['argv'][listed['argv'].index('--tools') + 1], 'Read,Grep,Glob')
+                else:
+                    self.assertEqual(raw['argv'][:4], ['exec', 'review', '--base', base])
+                    self.assertIn('--ignore-user-config', raw['argv'])
+                    self.assertEqual(listed['argv'][:3], ['exec', 'resume', 'd-1'])
+                self.assertIn('--json-schema' if driver == 'claude' else '--output-schema', listed['argv'])
 
     def test_findings_without_base_review_the_working_tree(self):
         for counterpart, sent in (('codex', lambda call: call['argv'][:3] == ['exec', 'review', '--uncommitted']),
                                   ('claude', lambda call: call['stdin'] == '/code-review')):
             with self.subTest(counterpart):
-                run = self.new(counterpart, mode='review')
-                self.script(counterpart, {'text': 'nothing'})
+                (self.home / 'fake' / f'{counterpart}.log').unlink(missing_ok=True)
+                run = self.review_run(counterpart)
+                self.queue(counterpart, {'text': 'nothing'}, {'text': listing([])})
                 self.assertEqual(self.consult('findings', str(run))[0], 0)
                 self.assertTrue(sent(self.calls(counterpart)[0]), self.calls(counterpart)[0])
 
-    def test_findings_runs_claude_code_review_with_read_only_git(self):
-        base, head = self.branch()
-        run = self.new('claude', mode='review', plan=self.FINDINGS_PLAN, extra=('--base', 'HEAD~1'))
-        self.script('claude', {'text': '[{"file": "a"}]', 'thread': 's-1', 'denied': ['ls ~']}, {'text': verdict()})
-        code, out, _ = self.consult('findings', str(run))
-        self.assertEqual(code, 0)
-        self.assertIn('denied tool calls: ls ~', out)
-        self.assertEqual(self.consult('review', str(run))[0], 0)
-        first, second = self.calls('claude')
-        argv = first['argv']
-        self.assertEqual(first['stdin'], f'/code-review {base}...{head}')  # A slash command must lead.
-        self.assertEqual(argv[argv.index('--tools') + 1], 'Read,Grep,Glob,Agent,Bash')
-        allowed = argv[argv.index('--allowedTools') + 1].split(',')
-        self.assertNotIn('Bash', allowed)  # Only prefix rules: no unrestricted shell.
-        self.assertTrue(all(a.startswith(('Bash(git ', 'Bash(ls ')) for a in allowed if a.startswith('Bash')))
-        self.assertIn('Bash(git diff *)', allowed)
-        self.assertEqual(argv[argv.index('--disallowedTools') + 1], 'mcp__*')
-        self.assertNotIn('--add-dir', argv)
-        self.assertNotIn('BUN_OPTIONS', first['env'])
-        # Every later turn is shell-less again, and briefed once.
-        self.assertEqual(second['argv'][second['argv'].index('--tools') + 1], 'Read,Grep,Glob')
-        self.assertEqual(second['argv'][second['argv'].index('--resume') + 1], 's-1')
-        self.assertIn('You are the counterpart', second['stdin'])
-        self.assertIn('Earlier in this thread you reviewed', second['stdin'])
-
-    def test_findings_is_only_the_first_turn_of_a_review(self):
+    def test_findings_is_only_the_first_turn_of_the_counterpart_thread(self):
         plan_run = self.new()
         code, _, err = self.consult('findings', str(plan_run))
         self.assertEqual(code, 1)
         self.assertIn('use ask', err)
-        run = self.new(mode='review')
-        self.script('codex', {'text': 'view'})
-        self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
+        run = self.review_run()
+        state = self.state(run)
+        (run / 'state.json').write_text(json.dumps({**state, 'thread': 'earlier'}))
         code, _, err = self.consult('findings', str(run))
         self.assertEqual(code, 1)
         self.assertIn('must be the first turn', err)
-        self.assertEqual(len(self.calls('codex')), 1)
-
-    def test_findings_turn_that_edits_the_repo_aborts_the_run(self):
-        run = self.new(mode='review')
-        self.script('codex', {'text': 'found', 'write': str(self.repo / 'tracked.txt')})
-        code, _, err = self.consult('findings', str(run))
-        self.assertEqual(code, 1)
-        self.assertIn('changed the repository', err)
-        self.assertEqual(self.state(run)['status'], 'aborted')
-
-    def test_review_items_need_a_tag_before_any_turn(self):
-        cases = {'no tag': ('1. [fix] a\n2. b\n', "['2']"),
-                 'unknown tag': ('1. [nit] a\n', "['1']"),
-                 'tag not first': ('1. a [fix]\n', "['1']")}
-        for label, (plan, missing) in cases.items():
-            with self.subTest(label):
-                run = self.new(mode='review', plan=plan)
-                code, _, err = self.consult('review', str(run))
-                self.assertEqual(code, 1)
-                self.assertIn(f"[won't fix]; these do not: {missing}", err)
         self.assertEqual(self.calls('codex'), [])
 
-    def test_items_run_to_the_next_item_or_heading(self):
-        plan = "Intro\n\n1. [fix] `a.py:3-5` one\n   more\n2. [discuss] two\n\n## Notes\nnot an item\n"
-        self.assertEqual(consult.items(plan), {'1': "[fix] `a.py:3-5` one\n   more", '2': '[discuss] two'})
-        self.assertEqual(consult.FINDING.match(consult.items(plan)['1']).groups()[:3], ('fix', 'a.py', '3-5'))
-
-    # ---- threads.md: an agreed review, ready to paste ----------------------------
-
-    THREADS_PLAN = ("Agreed findings.\n\n"
-                    "1. [fix] `calc.py:3-4` Include the first element\n"
-                    "   `average([2, 4])` returns 2.0, not 3.0.\n\n"
-                    "   Restore `sum(xs)`.\n"
-                    "2. [won't fix] `calc.py:9` Rename `total`\n"
-                    "   Style only.\n"
-                    "3. [discuss] Should this accept generators?\n"
-                    "\n## Notes for us\nnot a thread\n")
-
-    def agree(self, plan, **new):
-        run = self.new(plan=plan, **new)
-        self.script('codex', {'text': verdict(positions=('agree',) * len(consult.plan_ids(plan)))})
-        code, out, err = self.consult('review', str(run))
+    def test_a_failed_listing_is_retried_in_the_same_session(self):
+        run = self.review_run()
+        self.queue('codex', {'text': 'raw review', 'thread': 'c-1'}, {'text': {'clean': True, 'candidates': [
+            {'claim': 'a', 'path': '', 'line': '', 'excerpt': ''}]}})
+        code, _, err = self.consult('findings', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('clean=True with 1 candidate', err)
+        state = self.state(run)
+        self.assertEqual(state['sides']['counterpart']['phase'], 'raw-complete')
+        self.assertEqual(self.registry(run), [])  # Never an empty inventory from a failure.
+        source_sha = state['sides']['counterpart']['source_sha']
+        self.queue('codex', {'text': listing(['a'])})
+        code, out, err = self.consult('findings', str(run))
         self.assertEqual(code, 0, err)
-        return run, out
+        self.assertNotIn('raw review', out.split('registered')[0])  # Not run again.
+        calls = self.calls('codex')
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2]['argv'][:3], ['exec', 'resume', 'c-1'])
+        self.assertIn('raw review', calls[2]['stdin'])
+        self.assertEqual(self.state(run)['sides']['counterpart']['source_sha'], source_sha)
+        self.assertEqual((run / 'sources/counterpart-review.md').read_text(), 'raw review')
+        self.assertEqual([c['claim'] for c in self.registry(run)], ['a'])
 
-    def test_an_agreed_review_is_written_out_as_threads_to_paste(self):
+    def test_a_completed_inventory_is_never_collected_again(self):
+        for theirs in ([], ['a']):
+            with self.subTest(theirs=theirs):
+                run = self.collect(theirs=theirs)
+                calls = len(self.calls('codex'))
+                code, _, err = self.consult('findings', str(run))
+                self.assertEqual(code, 1)
+                self.assertIn('already registered', err)
+                self.assertEqual(len(self.calls('codex')), calls)
+
+    def test_a_listing_with_a_location_outside_the_repository_fails(self):
+        for label, found in (('absolute', {'path': '/etc/hosts', 'line': '1'}),
+                             ('relative', {'path': '../x.py', 'line': ''}), ('line', {'path': 'a', 'line': 'one'})):
+            with self.subTest(label):
+                run = self.review_run()
+                self.queue('codex', {'text': 'raw'}, {'text': listing([{'claim': 'c', 'excerpt': '', **found}])})
+                self.assertEqual(self.consult('findings', str(run))[0], 1)
+                self.assertEqual(self.state(run)['sides']['counterpart']['phase'], 'raw-complete')
+                self.assertEqual(self.registry(run), [])
+
+    def test_each_new_call_phase_keeps_the_turn_guarantees(self):
+        target = self.repo / 'tracked.txt'
+        failures = {'nonzero exit': ({'exit': 1}, 'exited 1', 'open'),
+                    'timeout': ({'sleep': 20}, 'timed out', 'open'),
+                    'repo mutation': ({'write': str(target)}, 'changed the repository', 'aborted'),
+                    'surviving child': ({'background': {'delay': 1, 'target': str(target)}}, None, 'open')}
+        phases = {'driver review': ('driver', 0), 'driver listing': ('driver', 1),
+                  'counterpart review': ('counterpart', 0), 'counterpart listing': ('counterpart', 1)}
+        for (phase, (side, step)), (label, (spec, message, status)) in itertools.product(phases.items(),
+                                                                                        failures.items()):
+            with self.subTest(phase=phase, failure=label):
+                run_git(self.repo, 'checkout', '-q', '--', '.')
+                self.env['CONSENSUS_TIMEOUT'] = '3' if 'sleep' in spec else '30'
+                run = self.review_run()
+                harness = 'claude' if side == 'driver' else 'codex'
+                responses = [{'text': 'raw', 'thread': 's-1'}, {'text': listing(['a'])}]
+                responses[step] = {**responses[step], **spec}
+                self.script(harness, *responses)
+                code, _, err = self.consult('findings', str(run), '--side', side)
+                state = self.state(run)
+                self.assertEqual(state['status'], status)
+                if message:
+                    self.assertEqual(code, 1)
+                    self.assertIn(message, err)
+                    self.assertEqual(self.registry(run), [])
+                    self.assertEqual(state['sides'][side]['phase'], ['not-started', 'raw-complete'][step])
+                else:  # The child was killed with the group: nothing landed after the check.
+                    self.assertEqual(code, 0, err)
+                    time.sleep(1.5)
+                    self.assertEqual(target.read_text(), 'x\n')
+        with self.subTest('wrong thread in a listing'):
+            run = self.review_run()
+            self.script('codex', {'text': 'raw', 'thread': 'c-1'}, {'text': listing(['a']), 'thread': 'other'})
+            code, _, err = self.consult('findings', str(run))
+            self.assertEqual(code, 1)
+            self.assertIn("reported thread 'other', expected c-1", err)
+            self.assertEqual(self.registry(run), [])
+
+    def test_a_cancelled_listing_stops_the_harness(self):
+        run = self.review_run()
+        target = self.repo / 'tracked.txt'
+        self.script('claude', {'text': 'raw', 'thread': 'd-1'},
+                    {'text': listing([]), 'sleep': 20, 'background': {'delay': 1, 'target': str(target)}})
+        proc = subprocess.Popen([sys.executable, '-I', str(CONSULT), 'findings', str(run), '--side', 'driver'],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                cwd=self.repo, env=self.env)
+        started, deadline = self.home / 'fake/bg-started', time.time() + 15
+        while not started.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(started.exists(), 'background child never started')
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('cancelled (SIGTERM)', err)
+        time.sleep(1.5)
+        self.assertEqual(target.read_text(), 'x\n')
+        self.assertEqual(self.state(run)['sides']['driver']['phase'], 'raw-complete')
+        self.assertEqual(self.registry(run), [])
+
+    def test_a_held_lock_refuses_every_review_verb(self):
+        run = self.review_run()
+        with open(run / 'lock', 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for verb in (('findings', '--side', 'driver'), ('findings',), ('register',), ('review',)):
+                code, _, err = self.consult(verb[0], str(run), *verb[1:], stdin='[]')
+                self.assertEqual(code, 1)
+                self.assertIn('another consult.py is running', err)
+        self.assertEqual(self.calls('codex') + self.calls('claude'), [])
+
+    def test_code_that_changes_between_calls_is_refused(self):
+        cases = {'commit': lambda: run_git(self.repo, 'commit', '-qam', 'later'),
+                 'staged only': lambda: run_git(self.repo, 'add', 'tracked.txt'),
+                 'unstaged edit': lambda: (self.repo / 'tracked.txt').write_text('again\n'),
+                 'untracked file': lambda: (self.repo / 'new.txt').write_text('new\n')}
+        for label, drift in cases.items():
+            with self.subTest(label):
+                run_git(self.repo, 'reset', '-q', '--hard')
+                run_git(self.repo, 'clean', '-fdq')
+                (self.repo / 'tracked.txt').write_text(f'dirty: {label}\n')  # Dirty before the run: in scope.
+                run = self.collect(theirs=['a'])
+                self.propose(run, {'1': 'retain'})
+                self.assertEqual(self.review(run, {'1': 'withdraw'})[0], 3)  # Unchanged dirty state is usable.
+                head_before = self.state(run)['head']
+                drift()
+                calls = len(self.calls('codex'))
+                code, _, err = self.consult('review', str(run))
+                self.assertEqual(code, 1)
+                self.assertIn('the reviewed code changed', err)
+                self.assertEqual(len(self.calls('codex')), calls)  # Nothing sent.
+                self.assertEqual(self.state(run)['head'], head_before)  # The frozen HEAD stays.
+        with self.subTest('a fetch alone'):
+            run_git(self.repo, 'reset', '-q', '--hard')
+            remote = make_repo(self.home / 'remote', {'r.txt': 'r\n'})
+            run_git(self.repo, 'remote', 'add', 'origin', str(remote))
+            run = self.collect(theirs=['a'])
+            self.propose(run, {'1': 'retain'})
+            run_git(self.repo, 'fetch', '-q', 'origin')
+            self.assertEqual(self.review(run, {'1': 'retain'})[0], 0)
+
+    def test_threads_for_a_mixed_proposal(self):
         base, head = self.branch()
-        run, out = self.agree(self.THREADS_PLAN, mode='review', extra=('--base', 'HEAD~1'))
+        run = self.collect(theirs=['a', 'b', 'c', 'd'], base='HEAD~1')
+        decisions = {'1': 'retain', '2': 'retain', '3': 'retain', '4': 'withdraw'}
+        tags = {'1': 'fix', '2': 'discuss', '3': "won't fix"}
+        self.propose(run, decisions, tags, **{'2': {'thread': {'tag': 'discuss', 'path': '', 'line': '',
+                                                             'title': 'Generators?', 'body': '  Indented.\n'}}})
+        code, out, err = self.review(run, decisions)
+        self.assertEqual(code, 0, err)
         self.assertIn(f'threads: {run / "threads.md"}', out)
         text = (run / 'threads.md').read_text()
-        self.assertIn('## 1. `calc.py:3-4` [fix]\n\n**Include the first element**\n\n'
-                      '`average([2, 4])` returns 2.0, not 3.0.\n\nRestore `sum(xs)`.\n', text)  # Verbatim, dedented.
-        self.assertIn('## 3. general comment [discuss]\n\n**Should this accept generators?**\n', text)
-        self.assertIn("## Not to post: [won't fix]\n\n- **2** `calc.py:9`: Rename `total`", text)
-        self.assertNotIn('## 2.', text)
-        self.assertNotIn('not a thread', text)  # An item ends at a heading.
+        self.assertIn('## 1. `tracked.txt:1` [fix]\n\n**Title 1**\n\nBody 1\n', text)
+        self.assertIn('## 2. general comment [discuss]\n\n**Generators?**\n\nIndented.\n', text)
+        self.assertIn("## Not to post: [won't fix]\n\n- **3** `tracked.txt:1`: Title 3", text)
+        self.assertNotIn('## 3.', text)
+        self.assertNotIn('Title 4', text)
+        self.assertNotIn('No findings to post', text)
         self.assertIn(f'HEAD~1 ({base[:12]})...{head[:12]}', text)
         self.assertIn(f'Line numbers refer to {head[:12]}', text)
-        self.assertNotIn('uncommitted', text)
         self.assertFalse(self.state(run)['dirty'])
 
     def test_threads_from_a_dirty_tree_do_not_vouch_for_head(self):
-        # Every review reads the working tree, so a location may exist only there.
         self.branch()
         for label, edit in (('tracked edit', lambda: (self.repo / 'feature.txt').write_text('feature\nmore\n')),
                             ('untracked file', lambda: (self.repo / 'scratch.py').write_text('x = 1\n'))):
@@ -756,33 +1330,44 @@ class Consult(unittest.TestCase):
                 run_git(self.repo, 'checkout', '-q', '--', '.')
                 run_git(self.repo, 'clean', '-fdq')
                 edit()
-                run, _ = self.agree(self.THREADS_PLAN, mode='review', extra=('--base', 'HEAD~1'))
+                run = self.collect(theirs=['a'], base='HEAD~1')
+                self.propose(run, {'1': 'retain'})
+                self.assertEqual(self.review(run, {'1': 'retain'})[0], 0)
                 text = (run / 'threads.md').read_text()
                 self.assertTrue(self.state(run)['dirty'])
                 self.assertIn('with uncommitted or untracked changes, which the review read too', text)
                 self.assertNotIn('Line numbers refer to', text)
-                self.assertNotIn('check that the merge request is at that commit', text)
 
     def test_threads_from_a_run_that_never_recorded_dirtiness(self):
-        run = self.new(plan=self.THREADS_PLAN, mode='review', extra=('--base', 'HEAD'))
+        run = self.review_run(base='HEAD')
         self.assertIsNone(self.state(run)['dirty'])  # As `new` writes it, before any turn has looked.
-        consult.threads(run, {**self.state(run), 'revision': 1, 'rounds': 1}, self.THREADS_PLAN)
+        consult.threads(run, {**self.state(run), 'revision': 1, 'rounds': 1}, {'items': []})
         self.assertIn('uncommitted or untracked changes', (run / 'threads.md').read_text())
 
     def test_threads_without_a_base_warn_that_lines_may_not_match(self):
-        run, _ = self.agree(self.THREADS_PLAN, mode='review')
+        run = self.collect(theirs=['a'])
+        self.propose(run, {'1': 'retain'})
+        self.assertEqual(self.review(run, {'1': 'retain'})[0], 0)
         self.assertIn('without --base: its line numbers may not match', (run / 'threads.md').read_text())
 
     def test_threads_only_for_an_agreed_review(self):
-        plan_run, out = self.agree('1. do a\n', mode='plan')
+        plan_run = self.new(plan='1. do a\n')
+        self.script('codex', {'text': verdict(positions=('agree',))})
+        code, out, _ = self.consult('review', str(plan_run))
+        self.assertEqual(code, 0)
         self.assertFalse((plan_run / 'threads.md').exists())
         self.assertNotIn('threads:', out)
-        for rounds, code in ((3, 3), (1, 4)):  # Objections, then the round limit without consensus.
-            with self.subTest(code=code):
-                run = self.new(mode='review', plan=self.FINDINGS_PLAN, rounds=rounds)
-                self.script('codex', {'text': verdict(positions=('agree', 'object'))})
-                self.assertEqual(self.consult('review', str(run))[0], code)
-                self.assertFalse((run / 'threads.md').exists())
+
+    def test_status_lists_what_is_unresolved(self):
+        run = self.collect(theirs=['a', 'b'])
+        self.propose(run, {'1': 'retain', '2': 'withdraw'})
+        self.assertEqual(self.review(run, {'1': 'retain', '2': 'retain'})[0], 3)
+        self.consult('register', str(run), stdin=json.dumps([{'claim': 'c', 'path': '', 'line': '', 'reason': ''}]))
+        code, out, _ = self.consult('status', str(run))
+        self.assertEqual(code, 0)
+        self.assertIn('Unresolved:\n- 2 [counterpart-review] `tracked.txt:1` b: driver withdraw, counterpart '
+                      'retain (disputed)\n- 3 [driver-added] c: not answered yet', out)
+        self.assertNotIn('- 1 ', out)
 
     def test_counterpart_defaults_to_the_other_harness(self):
         for markers, counterpart in (({'CLAUDECODE': '1'}, 'codex'), ({'CODEX_THREAD_ID': 't'}, 'claude')):
@@ -799,13 +1384,15 @@ class Consult(unittest.TestCase):
                 self.assertIn('pass --with', err)
 
 
-class Snapshot(unittest.TestCase):
-    """snapshot() must change for every edit a counterpart can make, and only then."""
-
+class TempRoot:
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+
+class Snapshot(TempRoot, unittest.TestCase):
+    """snapshot() must change for every edit a counterpart can make, and only then."""
 
     def repo(self, name='repo'):
         repo = make_repo(self.root / name, {'tracked.txt': 'before\n', 'run.sh': 'echo\n'})
@@ -1043,6 +1630,74 @@ class Snapshot(unittest.TestCase):
     def test_git_failure_is_not_an_empty_snapshot(self):
         with self.assertRaises(consult.Failed):
             consult.snapshot(str(self.root))  # Not a repository.
+
+
+class Scope(TempRoot, unittest.TestCase):
+    """scope_digest() must move with the reviewed code, and not with git's bookkeeping."""
+
+    def repo(self, name):
+        repo = make_repo(self.root / name, {'tracked.txt': 'before\n'})
+        (repo / 'blob.bin').write_bytes(b'\x00\x01binary\xff')
+        os.symlink('tracked.txt', repo / 'link')
+        sub = make_repo(self.root / f'{name}-sub', {'s.txt': 's\n'})
+        run_git(repo, 'submodule', 'add', '-q', str(sub), 'sub')
+        run_git(repo, 'add', '.')
+        run_git(repo, 'commit', '-qm', 'more')
+        return repo
+
+    def digest(self, repo, base=None):
+        return consult.scope_digest({'repo': str(repo), 'base_sha': base})
+
+    def test_every_change_to_the_reviewed_code_moves_it(self):
+        def write(name, data):
+            return lambda r: (r / name).write_bytes(data)
+
+        def stage_only(r):  # The index changes; the working tree ends where it began.
+            write('tracked.txt', b'staged\n')(r)
+            run_git(r, 'add', 'tracked.txt')
+            write('tracked.txt', b'before\n')(r)
+        cases = {  # label: (prepare, edits): each edit must move the digest from the last.
+            'staged only': (None, [stage_only]),
+            'unstaged edit': (None, [write('tracked.txt', b'after\n')]),
+            'untracked file': (None, [write('new.txt', b'new\n')]),
+            'symlink retarget': (None, [lambda r: (os.unlink(r / 'link'), os.symlink('blob.bin', r / 'link'))]),
+            'mode change': (None, [lambda r: os.chmod(r / 'tracked.txt', 0o755)]),
+            'commit': (None, [lambda r: run_git(r, 'commit', '-q', '--allow-empty', '-m', 'x')]),
+            'submodule commit': (None, [lambda r: run_git(r / 'sub', 'commit', '-q', '--allow-empty', '-m', 'x')]),
+            'already modified binary file': (write('blob.bin', b'\x00dirty-1'),
+                                             [write('blob.bin', b'\x00dirty-2'), write('blob.bin', b'\x00dirty-3')]),
+            'already dirty submodule': (write('sub/s.txt', b'dirty 1\n'),
+                                        [write('sub/s.txt', b'dirty 2\n'), write('sub/s.txt', b'dirty 3\n')]),
+        }
+        for label, (prepare, edits) in cases.items():
+            with self.subTest(label):
+                repo = self.repo(label.replace(' ', '-'))
+                if prepare:
+                    prepare(repo)
+                last = self.digest(repo)
+                self.assertEqual(self.digest(repo), last, 'not stable over an unchanged dirty tree')
+                for edit in edits:
+                    edit(repo)
+                    now = self.digest(repo)
+                    self.assertNotEqual(now, last)
+                    last = now
+        repo = self.repo('base')
+        self.assertNotEqual(self.digest(repo), self.digest(repo, consult.head(repo)))
+
+    def test_git_bookkeeping_does_not_move_it(self):
+        remote = make_repo(self.root / 'remote', {'r.txt': 'r\n'})
+        cases = {'fetch': lambda r: (run_git(r, 'remote', 'add', 'origin', str(remote)),
+                                     run_git(r, 'fetch', '-q', 'origin')),
+                 'gc': lambda r: run_git(r, 'gc', '-q'),
+                 'new branch': lambda r: run_git(r, 'branch', 'other')}
+        for label, act in cases.items():
+            with self.subTest(label):
+                repo = self.repo(label.replace(' ', '-'))
+                (repo / 'tracked.txt').write_text('dirty\n')
+                digest, snapshot = self.digest(repo), consult.snapshot(str(repo))
+                act(repo)
+                self.assertNotEqual(consult.snapshot(str(repo)), snapshot)  # Control: git's files did change.
+                self.assertEqual(self.digest(repo), digest)
 
 
 @unittest.skipUnless(os.environ.get('CONSENSUS_CAPTURE') == '1' and shutil.which('codex'),
