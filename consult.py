@@ -7,7 +7,7 @@ aborts if the counterpart changed the repository. In review mode it also keeps a
 registry of every candidate finding from both sides' built-in reviews, which the
 driver's proposal and the counterpart's answer must each decide in full.
 
-  consult.py new [--with codex|claude] --mode review|plan|debug --title T [--rounds N] [--base REF]
+  consult.py new [--with codex|claude|antigravity] [--driver codex|claude] --mode review|plan|debug --title T [--rounds N] [--base REF]
   consult.py findings RUN [--side driver|counterpart]   review mode: one side's own /review, listed
   consult.py register RUN < candidates   review mode: the driver adds candidates (JSON list)
   consult.py ask RUN      < message   free-text answer; no plan is sent
@@ -31,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import stat
 import subprocess
 import sys
@@ -46,7 +47,7 @@ OBJECTIONS, NO_CONSENSUS, FAILED, USAGE = 3, 4, 1, 2
 # 3 agreed a review on the plan items alone, so a finding the driver left out vanished.
 FORMAT = 4
 ROUNDS = {'review': 6, 'plan': 3, 'debug': 3}  # Default --rounds.
-OTHER = {'claude': 'codex', 'codex': 'claude'}
+DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}
 # Ordinary reads must not rewrite the index or wake an fsmonitor daemon, since git's
 # metadata is hashed as files: for consult's own git calls and both counterparts.
 # GIT_OPTIONAL_LOCKS=0 stops `git status` refreshing a stale index but not `git diff`;
@@ -113,10 +114,16 @@ CLAUDE_TOOLS = 'Read,Grep,Glob'
 GIT_READS = ('diff', 'log', 'show', 'status', 'blame', 'merge-base', 'rev-parse', 'ls-files')
 CLAUDE_REVIEW_TOOLS = 'Read,Grep,Glob,Agent,Bash'
 CLAUDE_REVIEW_ALLOWED = ','.join(['Read,Grep,Glob,Agent', *(f'Bash(git {verb} *)' for verb in GIT_READS), 'Bash(ls *)'])
-# standup's allowlisted environment: an inherited BUN_OPTIONS preload with a
-# relative path makes claude exit before it starts, from any other cwd.
-CLAUDE_ENV = ('HOME', 'PATH', 'PREFIX', 'TMPDIR', 'LANG', 'USER', 'ANDROID_ROOT', 'ANDROID_DATA',
+# standup's allowlisted environment, for every shell-free harness: an inherited
+# BUN_OPTIONS preload with a relative path makes claude exit before it starts.
+HARNESS_ENV = ('HOME', 'PATH', 'PREFIX', 'TMPDIR', 'LANG', 'USER', 'ANDROID_ROOT', 'ANDROID_DATA',
               'LD_LIBRARY_PATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
+
+
+def harness_env(**extra):
+    return {**{key: os.environ[key] for key in HARNESS_ENV if key in os.environ}, **QUIET_GIT, **extra}
+
+
 # Codex keeps its shell (it may run tests) and loses everything that reaches beyond
 # it: user config (its MCP servers), rules, connectors, plugins, browser and computer
 # use, hooks. The model catalog still forces code-mode exec and collaboration tools;
@@ -124,6 +131,31 @@ CLAUDE_ENV = ('HOME', 'PATH', 'PREFIX', 'TMPDIR', 'LANG', 'USER', 'ANDROID_ROOT'
 # test_consensus.CodexCapture, except connectors, which never load against loopback.
 CODEX_DISABLED = ('apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_use_external', 'computer_use',
                   'in_app_browser', 'multi_agent', 'hooks')
+
+# Revalidate the live gates before accepting another build, even of the same version.
+AGY_VERSION = '1.4.4'
+AGY_SHA256 = '66f669024fe2f81446ba98b5502ecb43ff966a4d1e7ddd78acfc4c66c39ac3c8'
+AGY_AGENT_NAME = 'consensus-counterpart'
+AGY_TOOLS = ('view_file', 'grep_search', 'find_by_name', 'list_dir', 'finish')
+AGY_AGENT = f'''---
+name: {AGY_AGENT_NAME}
+description: Read-only consensus counterpart.
+mainAgent: true
+subagent: false
+inheritMcp: false
+inheritCustomizations: false
+excludeDefaultComponents: true
+tools:
+{chr(10).join('  - ' + tool for tool in AGY_TOOLS)}
+---
+# System Prompt
+You are a read-only consensus counterpart. The user supplies absolute repository
+and context paths. Read and search those paths directly. Do not modify files,
+execute commands, delegate, or contact services. Complete every response by calling
+finish with the requested schema, including when the schema has only an answer field.
+'''
+AGY_TEXT = {'type': 'object', 'additionalProperties': False, 'required': ['answer'],
+            'properties': {'answer': {'type': 'string'}}}
 
 ROLE = """You are the counterpart in a consensus protocol with another AI coding agent, the
 driver. Before anything is implemented, the two of you must agree on a plan of action
@@ -374,7 +406,7 @@ def changes(before, after):
 
 
 def write_context(repo, directory, scope=None):
-    """Claude's view of git state, as files, and the preamble that names them: it has no
+    """A shell-free counterpart's view of git state, as files, and the preamble: it has no
     shell to ask. With a scope range, also the committed changes in it, which a branch
     review needs and an uncommitted diff lacks."""
     directory.mkdir(exist_ok=True)
@@ -402,15 +434,25 @@ def cancel(signum, frame):
     raise Cancelled(signal.Signals(signum).name)
 
 
-def bounded(argv, prompt, cwd, env=None):
-    """A counterpart's stdout: argv with prompt on stdin, grouped and bounded by TIMEOUT."""
+def bounded_result(argv, prompt, cwd, env=None, diagnostics=None):
+    """A grouped, bounded call; optionally retain stderr, including on failure."""
     try:
         code, out, err = grouped(argv, prompt, TIMEOUT, text=True, cwd=cwd, env=env)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
+        if diagnostics:
+            err = error.stderr or ''
+            diagnostics.write_text(err.decode(errors='replace') if isinstance(err, bytes) else err)
         raise Failed(f'{argv[0]} timed out after {TIMEOUT}s (CONSENSUS_TIMEOUT)') from None
+    if diagnostics:
+        diagnostics.write_text(err)
     if code:
         raise Failed(f'{argv[0]} exited {code}: {err.strip()[-600:]}')
-    return out
+    return out, err
+
+
+def bounded(argv, prompt, cwd, env=None):
+    """A counterpart's stdout: argv with prompt on stdin, grouped and bounded by TIMEOUT."""
+    return bounded_result(argv, prompt, cwd, env)[0]
 
 
 def codex_flags(last):
@@ -466,10 +508,8 @@ def claude_turn(run, state, session, prompt, schema, scope):
             '--settings', json.dumps({'disableAllHooks': True, 'autoMemoryEnabled': False})]
     argv += ['--resume', session] if session else []
     argv += ['--json-schema', json.dumps(schema)] if schema else []
-    env = {key: os.environ[key] for key in CLAUDE_ENV if key in os.environ}
-    env.update(QUIET_GIT, ENABLE_CLAUDEAI_MCP_SERVERS='false')
     try:
-        event = json.loads(bounded(argv, prompt, state['repo'], env))
+        event = json.loads(bounded(argv, prompt, state['repo'], harness_env(ENABLE_CLAUDEAI_MCP_SERVERS='false')))
     except ValueError:
         raise Failed('claude printed no JSON result') from None
     if not isinstance(event, dict) or event.get('type') != 'result' or event.get('is_error') is not False \
@@ -483,7 +523,136 @@ def claude_turn(run, state, session, prompt, schema, scope):
     return event.get('session_id'), text, denied
 
 
-TURN = {'codex': codex_turn, 'claude': claude_turn}
+def antigravity_env():
+    return harness_env(AGY_CLI_DISABLE_AUTO_UPDATE='true', AGENT_NOTIFY='0')
+
+
+def antigravity_config(gemini):
+    """Flags for a fresh global discovery root that uses the login in place."""
+    return ['--gemini_dir', str(gemini), '--app_data_dir',
+            os.path.relpath(Path.home() / '.gemini/antigravity-cli', gemini)]
+
+
+def antigravity_runtime():
+    """Check the resolved executable, without loading a project or making a model call."""
+    executable = shutil.which('agy')
+    if not executable:
+        raise Failed('antigravity requires agy on PATH')
+    try:
+        path = Path(executable).resolve(strict=True)
+        before = sha256(path)
+        out = bounded([str(path), '--version'], '', tempfile.gettempdir(), antigravity_env())
+        after = sha256(path)
+        if before != after or Path(shutil.which('agy') or '').resolve() != path:
+            raise Failed('antigravity executable changed during verification')
+    except OSError as error:
+        raise Failed(f'cannot verify antigravity executable: {error}') from None
+    version = out.strip()
+    if (version, after) != (AGY_VERSION, AGY_SHA256):
+        raise Failed(f'unsupported agy build ({version}); revalidate the Antigravity gates before updating the pin')
+    return {'path': str(path), 'version': version, 'sha256': after}
+
+
+def antigravity_result(out, err, session, schema):
+    try:
+        events = [json.loads(line) for line in out.splitlines() if line.strip()]
+    except ValueError:
+        raise Failed('antigravity printed malformed or truncated NDJSON') from None
+    if not events or not all(isinstance(event, dict) for event in events):
+        raise Failed('antigravity printed a non-object event or no events')
+    results = [event.get('result') for event in events if event.get('event') == 'result']
+    if len(results) != 1 or events[-1].get('event') != 'result' or not isinstance(results[0], dict):
+        raise Failed('antigravity did not return exactly one terminal result')
+    result = results[0]
+    if result.get('status') != 'SUCCESS':
+        raise Failed(f'antigravity turn did not succeed: {result.get("status")!r}')
+    identifier = result.get('conversation_id')
+    init_ids = [event.get('conversation_id') for event in events if event.get('event') == 'init']
+    if not isinstance(identifier, str) or not identifier.strip() or init_ids != [identifier] \
+            or (session and identifier != session):
+        raise Failed('antigravity returned missing or mismatched conversation IDs')
+    if re.search(r'conversation[^\n]*(?:not found|starting (?:a )?new)', err, re.I):
+        raise Failed('antigravity resumed a missing conversation by starting a new one')
+    denials = result.get('denied_actions', [])
+    if not isinstance(denials, list) or not all(isinstance(d, dict) for d in denials):
+        raise Failed('antigravity returned malformed denied_actions')
+    denied = [str(d.get('display_name') or d.get('action') or 'unknown tool') for d in denials]
+    if re.search(r'auto.denied|permission.denied', err, re.I):
+        denied.append('Antigravity reported a permission denial; see antigravity/stderr.txt')
+    structured = result.get('structured_output')
+    if not isinstance(structured, dict):
+        raise Failed('antigravity returned no structured answer; inspect antigravity/stderr.txt'
+                     + denied_note(denied))
+    if schema:
+        text = json.dumps(structured)
+    else:
+        if set(structured) != {'answer'} or not isinstance(structured['answer'], str):
+            raise Failed('antigravity returned an invalid text-answer envelope')
+        text = structured['answer']
+    return identifier, text, denied
+
+
+def antigravity_workspace(run, create=True):
+    """Only our agent may be discovered here. Never --add-dir the target repository:
+    on 1.4.4 its same-name agent wins. Read external absolute paths instead."""
+    workspace = Path(run) / 'antigravity/workspace'
+    agents = workspace / '.agents/agents'
+    agent = agents / f'{AGY_AGENT_NAME}.md'
+    if workspace.parent.is_symlink() or workspace.is_symlink():
+        raise Failed('antigravity controlled workspace is a symlink')
+    if not workspace.exists():
+        if not create:
+            raise Failed('antigravity controlled workspace disappeared')
+        workspace.mkdir(parents=True)
+        git(workspace, 'init', '-q', '--template=')
+        agents.mkdir(parents=True)
+        agent.write_text(AGY_AGENT)
+    if agents.parent.is_symlink() or agents.is_symlink():
+        raise Failed('antigravity controlled agent directory is a symlink')
+    if (workspace / '.git').is_symlink() or not (workspace / '.git').is_dir() \
+            or agent.is_symlink() or not agent.is_file() or agent.read_text() != AGY_AGENT \
+            or set(p.name for p in workspace.iterdir()) != {'.git', '.agents'} \
+            or set(p.name for p in agents.parent.iterdir()) != {'agents'} \
+            or set(p.name for p in agents.iterdir()) != {agent.name}:
+        raise Failed('antigravity controlled agent or workspace changed; start a new run')
+    return workspace
+
+
+def antigravity_turn(run, state, session, prompt, schema, scope):
+    if state['mode'] not in ('plan', 'debug') or state['driver'] not in DEFAULT_WITH or prompt is None:
+        raise Failed('antigravity supports only a Claude or Codex driver in plan/debug mode; native review is unverified')
+    runtime = state.get('antigravity_runtime')
+    if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
+        raise Failed('antigravity runtime is missing or changed; start a new verified run')
+    workspace = antigravity_workspace(run)
+    context = Path(run) / 'context'
+    prompt = (f'The repository to investigate is {state["repo"]}. '
+              'Read and search absolute paths directly.\n\n'
+              + write_context(state['repo'], context, scope) + prompt)
+    message = json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n'
+    # Global MCP starts before inheritCustomizations takes effect. Give each
+    # call a fresh global discovery root, retaining the login in its original
+    # app-data directory. Neither credentials nor settings are copied/edited.
+    with tempfile.TemporaryDirectory(prefix='consensus-agy-config-') as tmp:
+        gemini = Path(tmp)
+        (gemini / 'config').mkdir()
+        argv = [runtime['path'], *antigravity_config(gemini), '--agent', AGY_AGENT_NAME, '--input-format', 'stream-json',
+                '--output-format', 'stream-json', '--disable-slash-commands',
+                '--print-timeout=0', '--json-schema', json.dumps(schema or AGY_TEXT)]
+        if session:
+            argv += ['--conversation', session]
+        out, err = bounded_result(argv, message, workspace, antigravity_env(),
+                                   Path(run) / 'antigravity/stderr.txt')
+    # Refuse a changed runtime/agent before accepting an answer. A failed call
+    # has no answer to accept: preserve its error or cancellation without
+    # starting more processes. turn() still verifies the repository on failure.
+    if antigravity_runtime() != runtime:
+        raise Failed('antigravity runtime changed during the turn; answer refused')
+    antigravity_workspace(run, create=False)
+    return antigravity_result(out, err, session, schema)
+
+
+TURN = {'codex': codex_turn, 'claude': claude_turn, 'antigravity': antigravity_turn}
 
 
 def side_of(state, side):
@@ -905,13 +1074,16 @@ def cmd_new(args):
     base_sha = args.base and head(repo, args.base)  # Pinned: a fetch mid-run must not move the scope.
     if args.base and not base_sha:  # Now, not on the first turn: a typo must not cost a run.
         raise Failed(f'--base {args.base} is not a commit in {repo}')
+    runtime = antigravity_runtime() if args.counterpart == 'antigravity' else None
     slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:40] or 'run'
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f'{dt.datetime.now():%Y%m%d-%H%M}-{slug}-', dir=STATE_ROOT))
-    state = {'format': FORMAT, 'with': args.counterpart, 'driver': OTHER[args.counterpart], 'mode': args.mode,
+    state = {'format': FORMAT, 'with': args.counterpart, 'driver': args.driver, 'mode': args.mode,
              'title': args.title, 'repo': repo, 'base': args.base, 'base_sha': base_sha, 'head': None,
              'dirty': None, 'thread': None, 'briefed': False, 'revision': 0, 'plan_sha': None, 'rounds': 0,
              'max_rounds': args.rounds or ROUNDS[args.mode], 'status': 'open'}
+    if runtime:
+        state['antigravity_runtime'] = runtime
     if args.mode == 'review':
         (run / 'candidates.json').write_text('[]\n')
         # The driver side's session is its own review's, never the counterpart's thread.
@@ -1407,6 +1579,7 @@ def main(argv=None):
     new = sub.add_parser('new')
     new.add_argument('--with', dest='counterpart', choices=sorted(TURN),
                      help='default: the harness that is not running this')
+    new.add_argument('--driver', choices=sorted(DEFAULT_WITH), help='override the uniquely detected driving harness')
     new.add_argument('--mode', required=True, choices=sorted(GUIDANCE))
     new.add_argument('--title', required=True)
     new.add_argument('--rounds', type=int, help='default: 6 in review mode, 3 otherwise')
@@ -1419,10 +1592,15 @@ def main(argv=None):
         args = parser.parse_args(argv)
         if args.verb == 'new' and args.rounds is not None and args.rounds < 1:
             parser.error('--rounds must be at least 1')
-        if args.verb == 'new' and not args.counterpart:
-            args.counterpart = OTHER.get(driver())
-            if not args.counterpart:
-                parser.error('pass --with: cannot tell whether Claude Code or Codex is running this')
+        if args.verb == 'new':
+            args.driver = args.driver or driver()
+            if not args.driver:
+                parser.error('pass --driver claude|codex: cannot identify a unique driving harness')
+            args.counterpart = args.counterpart or DEFAULT_WITH[args.driver]
+            if args.counterpart == args.driver:
+                parser.error('driver and counterpart must be different harnesses')
+            if args.counterpart == 'antigravity' and args.mode == 'review':
+                parser.error('antigravity review is unsupported: its native review workflow is unverified; use plan or debug')
     except SystemExit as exit_:
         return USAGE if exit_.code else OK
     for signum in (signal.SIGTERM, signal.SIGHUP):

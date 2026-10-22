@@ -1,12 +1,13 @@
 ---
 name: consensus
-description: Reach agreement with a second agent harness (Codex or Claude Code) on a code review's findings (both run their built-in /review), an implementation plan, or the next debugging step, then report the outcome — an agreed review also as merge request threads ready to paste — instead of implementing it. Works from either harness. Use when the user asks to get consensus, a second opinion, sign-off, or agreement from Codex or Claude, or to have the agents agree before anyone writes code or posts a review.
+description: Reach agreement from Codex or Claude Code with a second harness on review findings, an implementation plan, or a debugging step, then report instead of implementing. Antigravity CLI is an optional counterpart for plan/debug. Use when the user asks for consensus, a second opinion, sign-off, or agreement from Codex, Claude, or Antigravity before anyone writes code or posts a review.
 ---
 
 # Consensus
 
 You are the **driver**: whichever harness the user is talking to, Claude Code or Codex.
-The **counterpart** is the other one, run headless by `consult.py`. It investigates on
+The **counterpart** defaults to the other one; Antigravity CLI is also available for
+plan and debug mode with `--with antigravity`. It runs headless through `consult.py`, investigates on
 its own and answers every item you send it. You and the counterpart exchange messages
 directly through `consult.py`, so the user is not the relay.
 
@@ -20,7 +21,7 @@ repository the task is about, and **always give it stdin** (`<<'EOF'`, a file, o
 call blocks while a harness works, often for several minutes.
 
 ```
-python3 -I consult.py new --mode review|plan|debug --title "..." [--with codex|claude] [--rounds N] [--base REF]
+python3 -I consult.py new --mode review|plan|debug --title "..." [--with codex|claude|antigravity] [--driver codex|claude] [--rounds N] [--base REF]
 python3 -I consult.py findings RUN --side driver </dev/null   # review: your harness's own /review, headless
 python3 -I consult.py findings RUN </dev/null                 # review: the counterpart's own /review
 python3 -I consult.py register RUN <<'EOF' [...] EOF          # review: add candidates the listings missed
@@ -35,10 +36,12 @@ ends. In plan and debug mode you write `RUN/plan.md`. In review mode you write
 (both raw reviews), `rounds/` (each answer) and renders `plan.md` from your proposal.
 An agreed review adds `threads.md`. `--rounds` defaults to 6 in review mode, 3 otherwise.
 
-`--with` defaults to the harness you are not, read from `CLAUDECODE` (Claude Code's
-shell) and `CODEX_THREAD_ID` (Codex's). If both are set, because one harness was started
-from the other, or neither is, `new` exits 2: pass `--with` yourself, naming the harness
-you are not. The driver side's review runs the other harness from `--with`: yours.
+The driver is detected from `CLAUDECODE` (Claude Code's shell) and `CODEX_THREAD_ID`
+(Codex's). If both or neither are set, pass `--driver claude|codex`, including when
+you explicitly pass `--with`. An explicit `--driver` overrides detection. The driver
+and counterpart must differ. Omitted `--with` still defaults to the other harness.
+Antigravity cannot drive this skill, and `--with antigravity --mode review` is refused
+before creating a run: its native review workflow has not been verified.
 
 ## Driving from Claude Code or Codex
 
@@ -251,6 +254,21 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
   `git diff|log|show|status|blame|merge-base|rev-parse|ls-files` and `ls`. A
   `git diff --output=FILE` outside the repository would go unseen there, an exposure
   Codex's shell has on every turn. Denied calls are listed under the answer.
+- **Antigravity** is a plan/debug counterpart with read/search tools and `finish` only.
+  It launches from a controlled workspace with `inheritCustomizations: false`, and
+  a fresh global configuration directory excludes MCP startup before agent selection.
+  The target repository is read by absolute paths; attaching it with `--add-dir`
+  would let it shadow the controlled agent. The existing login is used in place;
+  normal settings and trust are not changed. Like Claude it reads git state from
+  `RUN/context/` and cannot run tests. Every answer uses `structured_output`, even
+  free-text `ask`; the response string may legitimately be empty. Denials are listed
+  under the answer, and the latest native stderr is in `RUN/antigravity/stderr.txt`.
+  The verified Termux agy 1.4.4 build is pinned by resolved path, version and SHA-256,
+  checked before each turn and before accepting its answer, with its updater disabled
+  per process. Failed calls preserve their original error or cancellation; the shared
+  repository check still runs. A CLI update requires revalidating the
+  [live gates](../../tests/test_antigravity_gates.py)
+  and updating the pin; there is no automatic fallback to another provider.
 - **For a branch review, pass `--base <ref>` to `new`** (e.g. `--base origin/main`),
   whichever counterpart you use. The ref is resolved to a commit once, at `new`, and
   every turn's prompt states the scope as `git diff <base commit>...<HEAD commit>`; a

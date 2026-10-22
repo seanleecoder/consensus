@@ -37,13 +37,20 @@ FAKE = r'''import json, os, sys, time
 from pathlib import Path
 name = Path(sys.argv[0]).name
 fake = Path(os.environ['HOME']) / 'fake'
+if name == 'agy' and '--version' in sys.argv:
+    runtime = fake / 'runtime.json'
+    versions = json.loads(runtime.read_text()) if runtime.exists() else ['1.4.4']
+    print(versions[0])
+    if len(versions) > 1:
+        runtime.write_text(json.dumps(versions[1:]))
+    sys.exit(0)
 queue = json.loads((fake / f'{name}.json').read_text())
 spec = queue.pop(0)
 (fake / f'{name}.json').write_text(json.dumps(queue))
 argv = sys.argv[1:]
 stdin = sys.stdin.read()
 with open(fake / f'{name}.log', 'a') as log:
-    log.write(json.dumps({'argv': argv, 'stdin': stdin, 'env': dict(os.environ)}) + '\n')
+    log.write(json.dumps({'argv': argv, 'stdin': stdin, 'env': dict(os.environ), 'cwd': os.getcwd()}) + '\n')
 if spec.get('answer'):  # A review-mode answer, for the revision the prompt names unless the spec does.
     import re
     sent = re.search(r'Proposal revision (\d+) \(proposal_sha ([0-9a-f]+)\)', stdin)
@@ -71,7 +78,15 @@ if spec.get('background'):  # A child left running in the counterpart's process 
         time.sleep(0.05)
 time.sleep(spec.get('sleep', 0))
 text = spec['text'] if isinstance(spec['text'], str) else json.dumps(spec['text'])
-if name == 'codex':
+if name == 'agy':
+    thread = spec.get('thread') or (argv[argv.index('--conversation') + 1] if '--conversation' in argv else 'agy-1')
+    data = spec['text'] if isinstance(spec['text'], dict) else {'answer': spec['text']}
+    result = {'status': 'SUCCESS', 'conversation_id': thread, 'response': None, 'structured_output': data}
+    result.update(spec.get('result', {}))
+    events = spec.get('events', [{'event': 'init', 'conversation_id': thread}, {'event': 'result', 'result': result}])
+    print(spec['raw'] if 'raw' in spec else '\n'.join(json.dumps(event) for event in events))
+    print(spec.get('stderr', ''), file=sys.stderr)
+elif name == 'codex':
     thread = spec.get('thread') or (argv[argv.index('resume') + 1] if 'resume' in argv else 'codex-1')
     print(json.dumps({'type': 'thread.started', 'thread_id': thread}))
     print('not json')
@@ -134,7 +149,10 @@ def make_repo(path, files=None):
     return path
 
 
-class Consult(unittest.TestCase):
+class ConsultFixture:
+    """A repository and fake harnesses on PATH; `fake` is the counterpart's executable."""
+    entry, counterpart, fake = CONSULT, 'codex', 'codex'
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -143,7 +161,7 @@ class Consult(unittest.TestCase):
         bin_ = self.home / 'bin'
         bin_.mkdir()
         (self.home / 'fake').mkdir()
-        for name in ('codex', 'claude'):
+        for name in ('codex', 'claude', 'agy'):
             (bin_ / name).write_text(f'#!{sys.executable}\n' + FAKE)
             (bin_ / name).chmod(0o755)
         self.env = {**os.environ, 'HOME': str(self.home), 'XDG_STATE_HOME': str(self.home / 'state'),
@@ -160,13 +178,15 @@ class Consult(unittest.TestCase):
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def consult(self, *args, stdin='', env=None):
-        result = subprocess.run([sys.executable, '-I', str(CONSULT), *args], input=stdin, capture_output=True,
+        result = subprocess.run([sys.executable, '-I', str(self.entry), *args], input=stdin, capture_output=True,
                                 text=True, cwd=self.repo, env=env or self.env)
         return result.returncode, result.stdout, result.stderr
 
-    def new(self, counterpart='codex', rounds=3, plan='1. do a\n2. do b\n', mode='plan', extra=()):
+    def new(self, counterpart=None, rounds=3, plan='1. do a\n2. do b\n', mode='plan', extra=(), driver=None):
         """A new run; rounds None takes the mode's default, plan None writes no plan.md."""
-        code, out, err = self.consult('new', '--with', counterpart, '--mode', mode, '--title', 'T',
+        counterpart = counterpart or self.counterpart
+        code, out, err = self.consult('new', '--with', counterpart, '--driver',
+                                      driver or consult.DEFAULT_WITH.get(counterpart, 'codex'), '--mode', mode, '--title', 'T',
                                       *(('--rounds', str(rounds)) if rounds else ()), *extra)
         self.assertEqual(code, 0, err)
         run = Path(out.strip())
@@ -177,6 +197,66 @@ class Consult(unittest.TestCase):
     def state(self, run):
         return json.loads((run / 'state.json').read_text())
 
+
+class Guards:
+    """The tripwire, timeout and lock bracket every counterpart's turn alike."""
+
+    def test_timeout_kills_the_turn(self):
+        run = self.new()
+        self.script(self.fake, {'text': verdict(), 'sleep': 20})
+        self.env['CONSENSUS_TIMEOUT'] = '1'
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('timed out', err)
+
+    def test_background_child_is_killed_before_it_can_write(self):
+        run = self.new()
+        target = self.repo / 'tracked.txt'
+        self.script(self.fake, {'text': verdict(), 'background': {'delay': 1, 'target': str(target)}})
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, err)  # Nothing changed, so the verdict stands.
+        time.sleep(1.5)  # Past the child's 1 s delay: had it survived, it would have written.
+        self.assertEqual(target.read_text(), 'x\n')
+
+    def test_background_write_that_landed_aborts_the_run(self):
+        run = self.new()
+        self.script(self.fake, {'text': verdict(), 'background': {'delay': 0, 'target': str(self.repo / 'tracked.txt'),
+                                                                  'wait': True}})
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('changed the repository', err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
+
+    def test_cancelled_consult_stops_the_counterpart(self):
+        run = self.new()
+        target = self.repo / 'tracked.txt'
+        self.script(self.fake, {'text': verdict(), 'sleep': 20,
+                                 'background': {'delay': 1, 'target': str(target)}})
+        proc = subprocess.Popen([sys.executable, '-I', str(self.entry), 'review', str(run)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.repo, env=self.env)
+        started, deadline = self.home / 'fake/bg-started', time.time() + 10
+        while not started.exists() and time.time() < deadline:  # The child exists to be killed.
+            time.sleep(0.05)
+        self.assertTrue(started.exists(), 'background child never started')
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('cancelled (SIGTERM)', err)
+        time.sleep(1.5)
+        self.assertEqual(target.read_text(), 'x\n')
+        self.assertEqual(self.state(run)['status'], 'open')
+
+    def test_a_held_lock_refuses_a_second_invocation(self):
+        run = self.new()
+        with open(run / 'lock', 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('another consult.py is running', err)
+        self.assertEqual(self.calls(self.fake), [])
+
+
+class Consult(ConsultFixture, Guards, unittest.TestCase):
     # ---- agreement ------------------------------------------------------------
 
     def test_agreement_on_current_revision(self):
@@ -336,50 +416,6 @@ class Consult(unittest.TestCase):
                 self.assertEqual(self.state(run)['status'], 'aborted')
                 self.assertEqual(self.consult('review', str(run))[0], 1)  # Aborted for good.
 
-    def test_timeout_kills_the_turn(self):
-        run = self.new()
-        self.script('codex', {'text': verdict(), 'sleep': 20})
-        self.env['CONSENSUS_TIMEOUT'] = '1'
-        code, _, err = self.consult('review', str(run))
-        self.assertEqual(code, 1)
-        self.assertIn('timed out', err)
-
-    def test_background_child_is_killed_before_it_can_write(self):
-        run = self.new()
-        target = self.repo / 'tracked.txt'
-        self.script('codex', {'text': verdict(), 'background': {'delay': 1, 'target': str(target)}})
-        code, _, err = self.consult('review', str(run))
-        self.assertEqual(code, 0, err)  # Nothing changed, so the verdict stands.
-        time.sleep(1.5)  # Past the child's 1 s delay: had it survived, it would have written.
-        self.assertEqual(target.read_text(), 'x\n')
-
-    def test_background_write_that_landed_aborts_the_run(self):
-        run = self.new()
-        self.script('codex', {'text': verdict(), 'background': {'delay': 0, 'target': str(self.repo / 'tracked.txt'),
-                                                                'wait': True}})
-        code, _, err = self.consult('review', str(run))
-        self.assertEqual(code, 1)
-        self.assertIn('changed the repository', err)
-        self.assertEqual(self.state(run)['status'], 'aborted')
-
-    def test_cancelled_consult_stops_the_counterpart(self):
-        run = self.new()
-        target = self.repo / 'tracked.txt'
-        self.script('codex', {'text': verdict(), 'sleep': 20,
-                              'background': {'delay': 1, 'target': str(target)}})
-        proc = subprocess.Popen([sys.executable, '-I', str(CONSULT), 'review', str(run)], stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.repo, env=self.env)
-        started, deadline = self.home / 'fake/bg-started', time.time() + 10
-        while not started.exists() and time.time() < deadline:  # The child exists to be killed.
-            time.sleep(0.05)
-        self.assertTrue(started.exists(), 'background child never started')
-        proc.send_signal(signal.SIGTERM)
-        _, err = proc.communicate(timeout=30)
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn('cancelled (SIGTERM)', err)
-        time.sleep(1.5)
-        self.assertEqual(target.read_text(), 'x\n')
-
     def clean_filter(self, command):
         """Every file through `command` as git's clean filter, and tracked.txt modified, so
         that `git status` reads it through the filter (same size: content decides)."""
@@ -472,15 +508,6 @@ class Consult(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertIn('unverified', err)
                 self.assertEqual(len(self.calls('codex')), 1)  # Refused before any counterpart launch.
-
-    def test_a_held_lock_refuses_a_second_invocation(self):
-        run = self.new()
-        with open(run / 'lock', 'a') as held:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            code, _, err = self.consult('review', str(run))
-        self.assertEqual(code, 1)
-        self.assertIn('another consult.py is running', err)
-        self.assertEqual(self.calls('codex'), [])
 
     def test_runs_from_an_older_consult_are_refused(self):
         for label, legacy in (('no format', {'format': None}), ('format 3', {'format': 3}),
@@ -626,10 +653,10 @@ class Consult(unittest.TestCase):
     def test_usage_errors(self):
         self.assertEqual(self.consult('new', '--with', 'agy', '--mode', 'plan', '--title', 'T')[0], 2)
         self.assertEqual(self.consult('new', '--with', 'codex', '--mode', 'plan', '--title', 'T',
-                                      '--rounds', '0')[0], 2)
+                                      '--driver', 'claude', '--rounds', '0')[0], 2)
         self.assertEqual(self.consult('review', str(self.home / 'nope'))[0], 1)
         code, _, err = self.consult('new', '--with', 'claude', '--mode', 'review', '--title', 'T',
-                                    '--base', 'no-such-ref')
+                                    '--driver', 'codex', '--base', 'no-such-ref')
         self.assertEqual(code, 1)
         self.assertIn('--base no-such-ref is not a commit', err)
 
@@ -654,7 +681,7 @@ class Consult(unittest.TestCase):
         """A review run with both inventories registered: the driver's review lists mine,
         the counterpart's theirs (claims, or candidate dicts)."""
         run = self.review_run(counterpart, **new)
-        self.queue(consult.OTHER[counterpart], {'text': 'driver raw review', 'thread': 'd-1'}, {'text': listing(mine)})
+        self.queue(consult.DEFAULT_WITH[counterpart], {'text': 'driver raw review', 'thread': 'd-1'}, {'text': listing(mine)})
         self.queue(counterpart, {'text': 'counterpart raw review', 'thread': 'c-1'}, {'text': listing(theirs)})
         for side in ('driver', 'counterpart'):
             code, out, err = self.consult('findings', str(run), '--side', side)
@@ -1381,8 +1408,230 @@ class Consult(unittest.TestCase):
             with self.subTest(markers):
                 code, _, err = self.consult('new', '--mode', 'plan', '--title', 'T', env={**self.env, **markers})
                 self.assertEqual(code, 2)
-                self.assertIn('pass --with', err)
+                self.assertIn('pass --driver', err)
 
+
+class Antigravity(ConsultFixture, Guards, unittest.TestCase):
+    """The real adapter and tripwire against the captured native event contract.
+
+    Pin only this temporary script copy to our fake executable. Production has no
+    environment override that could bypass its verified build pin.
+    """
+    counterpart, fake = 'antigravity', 'agy'
+
+    def setUp(self):
+        super().setUp()
+        self.entry = self.home / 'consult.py'
+        source = CONSULT.read_text()
+        anchor = f"AGY_SHA256 = '{consult.AGY_SHA256}'"
+        self.assertEqual(source.count(anchor), 1)
+        digest = hashlib.sha256((self.home / 'bin/agy').read_bytes()).hexdigest()
+        self.entry.write_text(source.replace(anchor, f"AGY_SHA256 = '{digest}'"))
+
+    def test_plan_and_debug_from_both_drivers_resume_and_agree(self):
+        for mode, driver in itertools.product(('plan', 'debug'), ('claude', 'codex')):
+            with self.subTest(mode=mode, driver=driver):
+                run = self.new(mode=mode, driver=driver)
+                self.script('agy', {'text': 'independent view'},
+                            {'text': verdict(overall='object', positions=('object', 'agree'))},
+                            {'text': verdict()})
+                self.assertEqual(self.consult('ask', str(run), stdin='blind question')[0], 0)
+                self.assertEqual(self.consult('review', str(run))[0], 3)
+                code, _, err = self.consult('review', str(run))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.state(run)['driver'], driver)
+                self.assertEqual(self.state(run)['thread'], 'agy-1')
+                self.assertEqual(self.state(run)['status'], 'agreed')
+                calls = self.calls('agy')[-3:]
+                self.assertNotIn('--conversation', calls[0]['argv'])
+                for call in calls[1:]:
+                    self.assertEqual(call['argv'][call['argv'].index('--conversation') + 1], 'agy-1')
+
+    def test_transport_environment_and_external_context(self):
+        run = self.new(extra=('--base', 'HEAD'))
+        self.env.update(ANTIGRAVITY_LS_ADDRESS='poison', AGY_ACCOUNT='poison', AGENT_NOTIFY='1')
+        self.script('agy', {'text': 'view', 'stderr': 'successful diagnostic'})
+        code, out, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 0, err)
+        call = self.calls('agy')[0]
+        argv, env = call['argv'], call['env']
+        self.assertEqual(json.loads(call['stdin'])['event'], 'user')
+        self.assertIn(str(run / 'context'), json.loads(call['stdin'])['message']['content'])
+        self.assertIn(str(self.repo), json.loads(call['stdin'])['message']['content'])
+        self.assertTrue((run / 'context/base.diff').exists())
+        self.assertEqual(Path(call['cwd']), run / 'antigravity/workspace')
+        self.assertEqual((Path(call['cwd']) / '.agents/agents' / f'{consult.AGY_AGENT_NAME}.md').read_text(), consult.AGY_AGENT)
+        self.assertEqual(argv[argv.index('--input-format') + 1], 'stream-json')
+        self.assertEqual(argv[argv.index('--output-format') + 1], 'stream-json')
+        self.assertEqual(json.loads(argv[argv.index('--json-schema') + 1]), consult.AGY_TEXT)
+        self.assertIn('--print-timeout=0', argv)
+        self.assertIn('--disable-slash-commands', argv)
+        for forbidden in ('--continue', '-c', '--dangerously-skip-permissions', '--add-dir'):
+            self.assertNotIn(forbidden, argv)
+        gemini = Path(argv[argv.index('--gemini_dir') + 1])
+        self.assertEqual((gemini / argv[argv.index('--app_data_dir') + 1]).resolve(),
+                         self.home / '.gemini/antigravity-cli')
+        self.assertFalse(gemini.exists(), 'temporary global configuration was not removed')
+        for forbidden in ('BUN_OPTIONS', 'ANTIGRAVITY_LS_ADDRESS', 'AGY_ACCOUNT', 'CODEX_THREAD_ID'):
+            self.assertNotIn(forbidden, env)
+        self.assertEqual(env['AGY_CLI_DISABLE_AUTO_UPDATE'], 'true')
+        self.assertEqual(env['AGENT_NOTIFY'], '0')
+        for key, value in consult.QUIET_GIT.items():
+            self.assertEqual(env[key], value)
+        self.assertIn('successful diagnostic', (run / 'antigravity/stderr.txt').read_text())
+
+    def test_invalid_streams_never_agree(self):
+        good = {'status': 'SUCCESS', 'conversation_id': 'agy-1', 'structured_output': verdict()}
+        init = {'event': 'init', 'conversation_id': 'agy-1'}
+        terminal = {'event': 'result', 'result': good}
+        cases = [
+            {'raw': '{'}, {'raw': '[]'}, {'events': []}, {'events': [init]},
+            {'events': [init, terminal, terminal]}, {'events': [init, terminal, init]},
+            {'events': [init, {'event': 'result', 'result': None}]},
+            {'events': [terminal]}, {'events': [init, init, terminal]},
+            {'result': {'status': 'RUNNING'}}, {'result': {'structured_output': None}},
+            {'result': {'conversation_id': ''}}, {'result': {'conversation_id': 'wrong-id'}},
+            {'stderr': 'Conversation agy-1 not found; starting a new conversation'},
+            {'result': {'structured_output': verdict(revision=2)}},
+            {'exit': 7, 'stderr': 'native failure'},
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                run = self.new()
+                self.script('agy', {'text': verdict(), **case})
+                code, _, _ = self.consult('review', str(run))
+                self.assertEqual(code, 1)
+                self.assertNotEqual(self.state(run)['status'], 'agreed')
+
+    def test_resume_fallback_is_refused(self):
+        run = self.new()
+        self.script('agy', {'text': 'view'}, {'text': verdict(), 'thread': 'replacement'})
+        self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('mismatched conversation IDs', err)
+        self.assertEqual(self.state(run)['thread'], 'agy-1')
+
+    def test_schema_only_and_denials_are_preserved(self):
+        run = self.new()
+        self.script('agy', {'text': verdict(), 'result': {'response': None,
+                            'denied_actions': [{'action': 'read_file', 'display_name': 'ListDir'}]},
+                            'stderr': 'permission auto-denied'})
+        code, out, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, err)
+        self.assertIn('ListDir', (run / 'transcript.md').read_text())
+        self.assertIn('permission auto-denied', (run / 'antigravity/stderr.txt').read_text())
+        run = self.new()
+        self.script('agy', {'text': verdict(), 'result': {'structured_output': None,
+                            'denied_actions': [{'action': 'read_file', 'display_name': 'ListDir'}]}})
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('ListDir', err, 'missing schema output hid its actual permission denial')
+
+    def test_driver_validation_precedes_state_and_runtime_creation(self):
+        for counterpart in ('claude', 'codex', 'antigravity'):
+            for markers in ({}, {'CLAUDECODE': '1', 'CODEX_THREAD_ID': 't'}):
+                code, _, err = self.consult('new', '--with', counterpart, '--mode', 'plan', '--title', 'T',
+                                            env={**self.env, **markers})
+                self.assertEqual(code, 2)
+                self.assertIn('pass --driver', err)
+        for extra in (('--driver', 'codex', '--with', 'codex', '--mode', 'plan'),
+                      ('--driver', 'antigravity', '--with', 'claude', '--mode', 'plan'),
+                      ('--driver', 'codex', '--with', 'antigravity', '--mode', 'review')):
+            self.assertEqual(self.consult('new', *extra, '--title', 'T')[0], 2)
+        self.assertFalse((self.home / 'state').exists())
+        self.assertEqual(self.calls('agy'), [])
+
+    def test_old_format_four_runs_need_no_antigravity_metadata(self):
+        run = self.new(counterpart='claude')
+        self.assertEqual(self.state(run)['format'], 4)
+        self.assertNotIn('antigravity_runtime', self.state(run))
+        self.script('claude', {'text': verdict()})
+        self.assertEqual(self.consult('review', str(run))[0], 0)
+
+    def test_runtime_version_hash_and_missing_contract_are_refused(self):
+        for versions in (['1.4.5'], ['1.4.4', '1.4.5'], ['1.4.4', '1.4.4', '1.4.5']):
+            with self.subTest(versions=versions):
+                (self.home / 'fake/runtime.json').write_text(json.dumps(versions))
+                self.script('agy', {'text': verdict()})
+                code, out, err = self.consult('new', '--with', 'antigravity', '--driver', 'codex',
+                                              '--mode', 'plan', '--title', 'T')
+                if len(versions) == 1:
+                    self.assertEqual(code, 1)
+                    continue
+                self.assertEqual(code, 0, err)
+                run = Path(out.strip())
+                (run / 'plan.md').write_text('1. a\n2. b\n')
+                self.assertEqual(self.consult('review', str(run))[0], 1)
+                self.assertNotEqual(self.state(run)['status'], 'agreed')
+        (self.home / 'fake/runtime.json').unlink()
+        run = self.new()
+        state = self.state(run)
+        del state['antigravity_runtime']
+        (run / 'state.json').write_text(json.dumps(state))
+        before = len(self.calls('agy'))
+        self.assertEqual(self.consult('review', str(run))[0], 1)
+        self.assertEqual(len(self.calls('agy')), before)
+        run = self.new()
+        with (self.home / 'bin/agy').open('a') as file:
+            file.write('\n# replaced executable\n')
+        self.assertEqual(self.consult('review', str(run))[0], 1)
+        self.assertEqual(self.consult('new', '--with', 'antigravity', '--driver', 'codex',
+                                      '--mode', 'plan', '--title', 'T')[0], 1)
+
+    def test_changed_controlled_agent_is_refused_before_resume(self):
+        run = self.new()
+        self.script('agy', {'text': 'view'}, {'text': verdict()})
+        self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
+        (run / 'antigravity/workspace/.agents/agents' / f'{consult.AGY_AGENT_NAME}.md').unlink()
+        self.assertEqual(self.consult('review', str(run))[0], 1)
+        self.assertEqual(len(self.calls('agy')), 1)
+
+    def test_workspace_initialization_error_is_preserved(self):
+        run = self.home / 'initialization-error'
+        run.mkdir()
+        runtime = {'path': 'unused-agy'}
+        state = {'mode': 'plan', 'driver': 'codex', 'antigravity_runtime': runtime}
+        original = consult.Failed('git init failed')
+        with mock.patch.object(consult, 'antigravity_runtime', return_value=runtime) as check, \
+                mock.patch.object(consult, 'git', side_effect=original):
+            with self.assertRaises(consult.Failed) as raised:
+                consult.antigravity_turn(run, state, None, 'question', None, None)
+        self.assertIs(raised.exception, original)
+        self.assertEqual(check.call_count, 1, 'a failed setup started another runtime check')
+
+    def test_failed_native_calls_preserve_the_error_without_extra_checks(self):
+        runtime = {'path': 'unused-agy'}
+        state = {'mode': 'plan', 'driver': 'codex', 'repo': str(self.repo), 'antigravity_runtime': runtime}
+        errors = (consult.Failed('original native failure'), consult.Failed('original timeout'),
+                  consult.Cancelled('SIGTERM'), KeyboardInterrupt())
+        for index, original in enumerate(errors):
+            with self.subTest(error=type(original).__name__, message=str(original)):
+                run = self.home / f'native-error-{index}'
+                run.mkdir()
+                with mock.patch.object(consult, 'antigravity_runtime',
+                                       side_effect=[runtime, consult.Failed('secondary runtime failure')]) as check, \
+                        mock.patch.object(consult, 'antigravity_workspace',
+                                          side_effect=[self.home, consult.Failed('secondary workspace failure')]) as workspace, \
+                        mock.patch.object(consult, 'bounded_result', side_effect=original):
+                    with self.assertRaises(type(original)) as raised:
+                        consult.antigravity_turn(run, state, None, 'question', None, None)
+                self.assertIs(raised.exception, original)
+                self.assertEqual(check.call_count, 1, 'a failed call started another runtime check')
+                workspace.assert_called_once_with(run)
+
+    def test_successful_call_with_changed_controlled_agent_is_refused(self):
+        run = self.new()
+        agent = run / 'antigravity/workspace/.agents/agents' / f'{consult.AGY_AGENT_NAME}.md'
+        self.script('agy', {'text': verdict(), 'write': str(agent)})
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('controlled agent or workspace changed', err)
+        self.assertNotEqual(self.state(run)['status'], 'agreed')
+
+    def test_unsupported_state_cannot_call_native_review(self):
+        with self.assertRaisesRegex(consult.Failed, 'native review is unverified'):
+            consult.antigravity_turn(self.home, {'mode': 'review', 'driver': 'codex'}, None, None, None, None)
 
 class TempRoot:
     def setUp(self):
