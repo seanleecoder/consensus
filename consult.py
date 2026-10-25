@@ -22,7 +22,7 @@ every registered candidate), and agreed on all of them.
 """
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import datetime as dt
 import fcntl
 import hashlib
@@ -45,7 +45,8 @@ OBJECTIONS, NO_CONSENSUS, FAILED, USAGE = 3, 4, 1, 2
 # Runs of another format were made by an older consult.py: 1 left no trace of an
 # interrupted turn, 2 sent the role brief with the first turn, which findings now skips,
 # 3 agreed a review on the plan items alone, so a finding the driver left out vanished.
-FORMAT = 4
+# 4 had no verification option, execution provenance or per-ID checking contract.
+FORMAT = 5
 ROUNDS = {'review': 6, 'plan': 3, 'debug': 3}  # Default --rounds.
 DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}
 # Ordinary reads must not rewrite the index or wake an fsmonitor daemon, since git's
@@ -94,20 +95,25 @@ INVENTORY = {'type': 'object', 'additionalProperties': False, 'required': ['clea
              'properties': {'clean': {'type': 'boolean'}, 'candidates': objects(CANDIDATE_KEYS)}}
 ANSWER_KEYS = ('id', 'disposition', 'reason', 'evidence', 'wording', 'suggestion')
 ADDITION_KEYS = ('claim', 'path', 'line', 'reason', 'evidence')
+ITEM_ENUMS = {'disposition': {'type': 'string', 'enum': list(DISPOSITIONS)},
+              'wording': {'type': 'string', 'enum': list(WORDING)}}
 ANSWER = {
     'type': 'object', 'additionalProperties': False, 'required': ['revision', 'proposal_sha', 'items', 'additions'],
     'properties': {'revision': {'type': 'integer'}, 'proposal_sha': {'type': 'string'},
-                   'items': objects(ANSWER_KEYS, disposition={'type': 'string', 'enum': list(DISPOSITIONS)},
-                                    wording={'type': 'string', 'enum': list(WORDING)}),
-                   'additions': objects(ADDITION_KEYS)}}
+                   'items': objects(ANSWER_KEYS, **ITEM_ENUMS), 'additions': objects(ADDITION_KEYS)}}
+CHECKS = ('executed', 'static', 'blocked')
+VERIFY_KEYS = (*ANSWER_KEYS, 'check')
+VERIFY_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'], 'items': objects(
+    VERIFY_KEYS, **ITEM_ENUMS, check={'type': 'string', 'enum': list(CHECKS)})}}
 REGISTER_KEYS = {'claim', 'path', 'line', 'reason'}
 PROPOSAL_KEYS = {'id', 'disposition', 'reason', 'evidence', 'thread'}
 THREAD_KEYS = {'tag', 'path', 'line', 'title', 'body'}
 
-# Claude gets no shell: Bash prefix rules cannot exclude `git diff --output=PATH`,
+# Ordinary Claude discussion gets no shell: Bash prefix rules cannot exclude `git diff --output=PATH`,
 # and rg/git grep run programs of the caller's choosing. Git state arrives as files
 # in RUN/context instead. MCP servers and claude.ai connectors are off.
 CLAUDE_TOOLS = 'Read,Grep,Glob'
+CLAUDE_VERIFY_TOOLS = CLAUDE_TOOLS + ',Bash'
 # Except for its own /review (findings), which reads git and starts finder sub-agents:
 # read-only git and ls. `git diff --output=PATH` can still write outside the repository,
 # where the tripwire does not look; accepted, as Codex's unrestricted shell is.
@@ -177,7 +183,7 @@ Task: {title}
 REVIEWED = """Earlier in this thread you reviewed these changes with your own built-in code
 review, before seeing the driver's view: that review is your independent position.
 """
-CLAUDE_CONTEXT = """You have no shell. The repository's git state as of this turn is in
+CLAUDE_CONTEXT = """{shell} The repository's git state as of this turn is in
 {context}: status.txt, diff.txt (all uncommitted changes) and log.txt{base}. Read files
 directly for anything else.
 
@@ -259,6 +265,42 @@ into the registry; report anything in it that the registry lacks as an addition.
 {review}
 </driver-review>
 """
+VERIFY = """
+Begin a new verification phase. The native review's finder/no-verify instructions applied
+to that review, not this discussion. Independently substantiate or refute EVERY candidate:
+supported runtime/platform, reachable callers/inputs, changed-code causation, duplicates
+and intentional behavior. For runtime-dependent claims prefer a bounded targeted probe;
+rerun the driver's quoted command when useful. Do not invent findings or force an
+executable reproduction for a claim that source inspection settles.
+
+For each answer ID, check is executed, static or blocked. Evidence for executed must name
+the exact command, working directory/runtime, expected versus observed result and exit
+status. A clean/absence claim needs a control that detects a failure. Static evidence
+needs concrete source locations and a causal trace. A denial, missing dependency or
+startup failure is blocked, never a refutation: name the missing tool, variable or
+prerequisite when known; distinguish known absence from an undiagnosed startup failure.
+A blocked item can agree ONLY if both retain it, the driver uses a discuss thread, and
+you approve wording that explains the limitation. Blocked withdrawal is incomplete;
+duplicate/out-of-scope withdrawals need independent static evidence and check=static.
+
+Claude receives only HARNESS_ENV ({environment}), plus protocol settings; Codex inherits
+the driver's environment. Claude may lack project variables or toolchain setup. Do not
+copy credentials or BUN_OPTIONS into it. PYTHONDONTWRITEBYTECODE=1 is set for this turn.
+Pass -B explicitly on Python probes, including with -I/-E: isolated/ignore-environment
+mode ignores PYTHONDONTWRITEBYTECODE and otherwise writes __pycache__ into the tree.
+Use scratch {scratch} for fixtures and output (it is outside the reviewed repository).
+Use a writable system temporary directory when provider restrictions require it. Do not
+edit the reviewed tree or git metadata. If a test needs those writes, use a disposable
+copy or report that restriction; no repository-copy service is provided.
+
+Shell commands can write indirectly. The tripwire covers tracked and non-ignored files
+and git metadata, not ignored files, external files or escaped process groups. Termux
+does not enforce Codex's read-only setting. Keep commands bounded and read-only here.
+The cumulative ledger below records observed commands, not candidate truth or per-ID
+coverage. External runtimes/dependencies are NOT frozen by the source hash: retain
+runtime/prerequisite evidence and recheck if those conditions change.
+{ledger}
+"""
 
 
 class Failed(Exception):
@@ -267,13 +309,15 @@ class Failed(Exception):
 
 # ---- the repository tripwire ---------------------------------------------------
 
-def grouped(argv, stdin=None, timeout=None, **popen):
+def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
     """(returncode, stdout, stderr) of argv, run in a session of its own whose process
     group is killed on every exit, success included: a child it left in the background
-    could otherwise write after the final snapshot. A descendant that calls setsid() has
-    left the group and is not reached. Raises TimeoutExpired after the kill."""
+    could otherwise write after the final snapshot. A descendant that calls setsid()
+    or setpgid() has left the group and is not reached (shell tools can do this).
+    Raises TimeoutExpired after the kill."""
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **popen)
+                            stdout=stdout_file if stdout_file is not None else subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True, **popen)
     try:
         out, err = proc.communicate(stdin, timeout=timeout)
     finally:
@@ -323,7 +367,7 @@ def snapshot(repo):
     are not used: a write can leave them unchanged. Reads leave the index alone only
     under QUIET_GIT, which consult.py gives every git it starts. Any OSError, from a
     path or from git, is a Failed naming what failed. Codex's read-only sandbox is not enforced
-    under Termux, so this is the guarantee, not a backstop. The keys that differ
+    under Termux, so these snapshots provide repository change detection. The keys that differ
     between two snapshots name what changed. Alternate object stores outside the git
     directories are not covered.
     """
@@ -405,9 +449,9 @@ def changes(before, after):
                   for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
-def write_context(repo, directory, scope=None):
-    """A shell-free counterpart's view of git state, as files, and the preamble: it has no
-    shell to ask. With a scope range, also the committed changes in it, which a branch
+def write_context(repo, directory, scope=None, shell='You have no shell.'):
+    """A counterpart's view of git state, as files, and the preamble: a shell-free one has
+    no shell to ask. With a scope range, also the committed changes in it, which a branch
     review needs and an uncommitted diff lacks."""
     directory.mkdir(exist_ok=True)
     if scope:
@@ -421,7 +465,8 @@ def write_context(repo, directory, scope=None):
         log = b'no commits yet\n'
     for name, data in (('status.txt', status), ('diff.txt', diff), ('log.txt', log)):
         (directory / name).write_bytes(data)
-    return CLAUDE_CONTEXT.format(context=directory, base=CLAUDE_BASE.format(range=scope) if scope else '')
+    return CLAUDE_CONTEXT.format(shell=shell, context=directory,
+                                 base=CLAUDE_BASE.format(range=scope) if scope else '')
 
 
 # ---- running a counterpart turn ------------------------------------------------
@@ -434,10 +479,11 @@ def cancel(signum, frame):
     raise Cancelled(signal.Signals(signum).name)
 
 
-def bounded_result(argv, prompt, cwd, env=None, diagnostics=None):
+def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None):
     """A grouped, bounded call; optionally retain stderr, including on failure."""
     try:
-        code, out, err = grouped(argv, prompt, TIMEOUT, text=True, cwd=cwd, env=env)
+        with raw.open('w') if raw else nullcontext() as output:
+            code, out, err = grouped(argv, prompt, TIMEOUT, stdout_file=output, text=True, cwd=cwd, env=env)
     except subprocess.TimeoutExpired as error:
         if diagnostics:
             err = error.stderr or ''
@@ -445,6 +491,8 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None):
         raise Failed(f'{argv[0]} timed out after {TIMEOUT}s (CONSENSUS_TIMEOUT)') from None
     if diagnostics:
         diagnostics.write_text(err)
+    if raw:
+        out = raw.read_text()
     if code:
         raise Failed(f'{argv[0]} exited {code}: {err.strip()[-600:]}')
     return out, err
@@ -512,7 +560,167 @@ def codex_env(cwd):
     return env
 
 
-def codex_turn(run, state, session, prompt, schema, scope):
+def stream_events(out, provider):
+    try:
+        events = [json.loads(line) for line in out.splitlines() if line.strip()]
+    except ValueError:
+        raise Failed(f'{provider} printed malformed or truncated NDJSON') from None
+    if not events or not all(isinstance(e, dict) for e in events):
+        raise Failed(f'{provider} printed a non-object event or no events')
+    return events
+
+
+def command_events(provider, events):
+    """Observed activity only. Missing metadata stays null; requests/denials are not
+    executions. Unknown formats are visible and cannot certify an executed claim."""
+    commands, limitations = {}, []
+    cwd = None
+    if provider == 'codex':
+        for event in events:
+            kind, item = event.get('type'), event.get('item', {})
+            if kind in ('item.started', 'item.updated', 'item.completed'):
+                if not isinstance(item, dict):
+                    raise Failed('codex returned a malformed item event')
+                if item.get('type') == 'command_execution':
+                    id_ = item.get('id')
+                    if not isinstance(id_, str) or not isinstance(item.get('command'), str):
+                        raise Failed('codex returned a malformed command event')
+                    code = item.get('exit_code')
+                    completed = (kind == 'item.completed' and type(code) is int
+                                 and item.get('status') in ('completed', 'failed'))
+                    commands[id_] = {'id': id_, 'command': item['command'], 'cwd': item.get('cwd'),
+                                     'output': item.get('aggregated_output'), 'exit_code': code,
+                                     'status': 'completed' if completed else 'uncompleted',
+                                     'metadata': {'event': kind, 'status': item.get('status')}}
+                    if kind == 'item.completed' and not completed:
+                        limitations.append(f'unrecognized command completion {id_}')
+                elif item.get('type') not in ('agent_message', 'reasoning', 'todo_list'):
+                    limitations.append(f'unsupported Codex item: {item.get("type")}')
+            elif kind not in ('thread.started', 'turn.started', 'turn.completed'):
+                limitations.append(f'unsupported Codex event: {kind}')
+    else:
+        uses, results, denials = {}, {}, set()
+        for event in events:
+            kind = event.get('type')
+            if kind == 'system' and event.get('subtype') == 'init':
+                cwd = event.get('cwd')
+            elif kind in ('assistant', 'user'):
+                content = event.get('message', {}).get('content', [])
+                if not isinstance(content, list):
+                    raise Failed('claude returned malformed message content')
+                for block in content:
+                    if not isinstance(block, dict):
+                        raise Failed('claude returned a non-object message block')
+                    if block.get('type') == 'tool_use':
+                        uses[block.get('id')] = block
+                        if block.get('name') not in (*CLAUDE_VERIFY_TOOLS.split(','), 'StructuredOutput'):
+                            limitations.append(f'unsupported Claude tool: {block.get("name")}')
+                    elif block.get('type') == 'tool_result':
+                        results[block.get('tool_use_id')] = (block, event)
+                for meta in event.get('tool_result_meta', []):
+                    if meta.get('permission_decision', {}).get('decision') in ('deny', 'reject'):
+                        denials.add(meta.get('id'))
+            elif kind == 'result':
+                for denial in event.get('permission_denials') or []:
+                    if denial.get('tool_use_id'):
+                        denials.add(denial['tool_use_id'])
+                    elif denial.get('tool_name') == 'Bash':
+                        limitations.append('Bash denial without tool_use_id; execution cannot be correlated')
+            elif kind not in ('system', 'rate_limit_event'):
+                limitations.append(f'unsupported Claude event: {kind}')
+        for id_, use in uses.items():
+            if use.get('name') != 'Bash':  # StructuredOutput never counts as Bash.
+                continue
+            command = use.get('input', {}).get('command')
+            if not isinstance(id_, str) or not isinstance(command, str):
+                raise Failed('claude returned a malformed Bash request')
+            block, event = results.get(id_, ({}, {}))
+            native = event.get('tool_use_result')
+            output = block.get('content')
+            background = isinstance(native, dict) and bool(native.get('backgroundTaskId'))
+            # Foreground failures use a string wrapper in Claude 2.1.310. Require
+            # both its error flag and the matching native wrapper; stdout alone
+            # (even "Exit code 7") is never exit metadata.
+            error_exit = (re.match(r'Exit code ([1-9]\d*)(?:\n|$)', output)
+                          if block.get('is_error') is True and isinstance(output, str)
+                          and isinstance(native, str) and native == 'Error: ' + output else None)
+            terminal = (isinstance(native, dict) and not background
+                        and isinstance(native.get('stdout'), str) and isinstance(native.get('stderr'), str)
+                        and native.get('interrupted') is False) or error_exit is not None
+            executed = id_ not in denials and terminal
+            code = native.get('exitCode', native.get('exit_code')) if isinstance(native, dict) else None
+            if error_exit is not None:
+                code = int(error_exit[1])
+            commands[id_] = {'id': id_, 'command': command, 'cwd': cwd, 'output': output,
+                             'exit_code': code, 'status': ('denied' if id_ in denials else
+                                                         'completed' if executed else
+                                                         'background' if background else 'uncompleted'),
+                             'metadata': {'is_error': block.get('is_error'), 'native': native,
+                                          'permission': event.get('tool_result_meta')}}
+            if id_ not in denials and not executed and not background:
+                limitations.append(f'Bash request {id_} has no recognized completed execution')
+        for id_, (block, event) in results.items():
+            if id_ not in uses:
+                limitations.append(f'unmatched Claude tool result: {id_}')
+    if any(c['status'] == 'uncompleted' for c in commands.values()):
+        limitations.append('uncompleted command requests are not execution evidence')
+    return {'commands': list(commands.values()), 'limitations': list(dict.fromkeys(limitations))}
+
+
+def execution_history(run, state):
+    """Hash-pinned cumulative artifacts, on the same frozen source and counterpart."""
+    history = []
+    for pin in state['executions']:
+        n = pin['turn']
+        root = Path(run) / 'executions' / f'{n:03}'
+        if sha256(root / 'raw.ndjson') != pin['raw_sha'] or sha256(root / 'commands.json') != pin['sha']:
+            raise Failed(f'execution ledger {n} does not match its hash; run refused')
+        data = json.loads((root / 'commands.json').read_text())
+        if data['scope'] != state['scope'] or data['provider'] != state['with'] \
+                or data['session'] != state['thread'] or data['turn'] != n:
+            raise Failed(f'execution ledger {n} has wrong scope, provider, session or turn; run refused')
+        history.append(data)
+    return history
+
+
+def execution_note(history):
+    lines = ['\nObserved counterpart commands (cumulative; source-bound, not proof of candidate truth):']
+    if not history:
+        lines.append('No completed commands observed yet.')
+    for turn_ in history:
+        lines.append(f'Turn {turn_["turn"]} ({turn_["phase"]}, {turn_["provider"]}, '
+                     f'session {turn_["session"]}): {turn_["artifact"]}')
+        for command in turn_['commands']:
+            lines.append(f'- {command["status"]}; cwd={command["cwd"]!r}; exit={command["exit_code"]!r}; '
+                         f'{command["command"][:1000]}\n  output: {str(command["output"])[:1000]}')
+        if not turn_['commands']:
+            lines.append('No command activity observed in this turn.')
+        if turn_['limitations']:
+            lines.append('Capture incomplete: ' + '; '.join(turn_['limitations'])
+                         + '. Re-run CONSENSUS_VERIFY=1 python3 -m unittest '
+                         'toolkit.tests.test_consensus_verify_gates -v on the installed runtimes.')
+    return '\n'.join(lines)
+
+
+def has_execution(history):
+    return any(not t['limitations'] and any(c['status'] == 'completed' for c in t['commands']) for t in history)
+
+
+def verification_scratch(repo):
+    """Use writable system tmp, even when TMPDIR points inside the reviewed tree."""
+    roots = (tempfile.gettempdir(), str(Path(sys.base_prefix) / 'tmp'),
+             str(Path(os.environ.get('PREFIX') or sys.base_prefix) / 'tmp'), '/tmp')
+    for root in dict.fromkeys(roots):
+        if Path(root).resolve().is_relative_to(Path(repo).resolve()):
+            continue
+        try:
+            return tempfile.TemporaryDirectory(prefix='consensus-verify-', dir=root)
+        except OSError:
+            continue
+    raise Failed('verification needs a writable system temporary directory outside the repository')
+
+
+def codex_turn(run, state, session, prompt, schema, scope, capture=None):
     with tempfile.TemporaryDirectory(prefix='consensus-') as tmp:
         last, schema_path = Path(tmp) / 'last.txt', Path(tmp) / 'schema.json'
         if schema:
@@ -521,36 +729,70 @@ def codex_turn(run, state, session, prompt, schema, scope):
             argv = codex_review_argv(state['base_sha'], last)
         else:
             argv = codex_argv(session, last, schema and schema_path)
-        events = []
-        for line in bounded(argv, prompt or '', state['repo'], codex_env(state['repo'])).splitlines():
-            try:
-                events.append(json.loads(line))
-            except ValueError:
-                continue  # Codex prints the odd non-JSON line; the checks below decide.
+        env = codex_env(state['repo'])
+        if capture is not None:
+            env['PYTHONDONTWRITEBYTECODE'] = '1'
+        out, _ = bounded_result(argv, prompt or '', state['repo'], env,
+                                raw=capture['raw'] if capture is not None else None)
+        if capture is not None:
+            events = stream_events(out, 'codex')
+        else:
+            events = []
+            for line in out.splitlines():
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    continue  # Codex prints the odd non-JSON line; the checks below decide.
         if not any(e.get('type') == 'turn.completed' for e in events):
             errors = [e for e in events if e.get('type') in ('turn.failed', 'error')]
             raise Failed(f'codex turn did not complete: {json.dumps(errors)[:600]}')
         thread = next((e.get('thread_id') for e in events if e.get('type') == 'thread.started'), None)
+        if capture is not None:
+            if sum(e.get('type') == 'turn.completed' for e in events) != 1 \
+                    or events[-1].get('type') != 'turn.completed' \
+                    or [e.get('thread_id') for e in events if e.get('type') == 'thread.started'] != [thread]:
+                raise Failed('codex verification stream has missing or ambiguous terminal/session events')
+            capture.update(command_events('codex', events))
         return thread, last.read_text() if last.exists() else '', []
 
 
-def claude_turn(run, state, session, prompt, schema, scope):
+def claude_turn(run, state, session, prompt, schema, scope, capture=None):
     if prompt is None:  # Its /review (code-review) on the run's scope; without a base, the current diff.
         tools, allowed, extra = CLAUDE_REVIEW_TOOLS, CLAUDE_REVIEW_ALLOWED, []
         prompt = ' '.join(['/code-review', *([scope] if scope else [])])
     else:
         context = Path(run) / 'context'
-        tools = allowed = CLAUDE_TOOLS
+        tools = allowed = CLAUDE_VERIFY_TOOLS if capture is not None else CLAUDE_TOOLS
         extra = ['--add-dir', str(context)]
-        prompt = write_context(state['repo'], context, scope) + prompt
-    argv = ['claude', '-p', '--output-format', 'json', '--permission-mode', 'dontAsk',
+        if capture is not None:
+            prompt = write_context(state['repo'], context, scope,
+                                   'You have Bash for this verification discussion.') + prompt
+            extra += ['--add-dir', str(capture['scratch'])]
+        else:
+            prompt = write_context(state['repo'], context, scope) + prompt
+    argv = ['claude', '-p', '--output-format', 'stream-json' if capture is not None else 'json',
+            *(['--verbose'] if capture is not None else []), '--permission-mode', 'dontAsk',
             '--tools', tools, '--allowedTools', allowed, '--disallowedTools', 'mcp__*',
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', *extra,
             '--settings', json.dumps({'disableAllHooks': True, 'autoMemoryEnabled': False})]
     argv += ['--resume', session] if session else []
     argv += ['--json-schema', json.dumps(schema)] if schema else []
+    env = harness_env(ENABLE_CLAUDEAI_MCP_SERVERS='false',
+                      **({'PYTHONDONTWRITEBYTECODE': '1'} if capture is not None else {}))
+    out, _ = bounded_result(argv, prompt, state['repo'], env,
+                            raw=capture['raw'] if capture is not None else None)
     try:
-        event = json.loads(bounded(argv, prompt, state['repo'], harness_env(ENABLE_CLAUDEAI_MCP_SERVERS='false')))
+        if capture is not None:
+            events = stream_events(out, 'claude')
+            results = [e for e in events if e.get('type') == 'result']
+            if len(results) != 1 or events[-1].get('type') != 'result':
+                raise Failed('claude verification stream needs exactly one terminal result')
+            event = results[0]
+            if any(e.get('session_id', event.get('session_id')) != event.get('session_id') for e in events):
+                raise Failed('claude verification stream has mismatched session IDs')
+            capture.update(command_events('claude', events))
+        else:
+            event = json.loads(out)
     except ValueError:
         raise Failed('claude printed no JSON result') from None
     if not isinstance(event, dict) or event.get('type') != 'result' or event.get('is_error') is not False \
@@ -595,12 +837,7 @@ def antigravity_runtime():
 
 
 def antigravity_result(out, err, session, schema):
-    try:
-        events = [json.loads(line) for line in out.splitlines() if line.strip()]
-    except ValueError:
-        raise Failed('antigravity printed malformed or truncated NDJSON') from None
-    if not events or not all(isinstance(event, dict) for event in events):
-        raise Failed('antigravity printed a non-object event or no events')
+    events = stream_events(out, 'antigravity')
     results = [event.get('result') for event in events if event.get('event') == 'result']
     if len(results) != 1 or events[-1].get('event') != 'result' or not isinstance(results[0], dict):
         raise Failed('antigravity did not return exactly one terminal result')
@@ -659,7 +896,7 @@ def antigravity_workspace(run, create=True):
     return workspace
 
 
-def antigravity_turn(run, state, session, prompt, schema, scope):
+def antigravity_turn(run, state, session, prompt, schema, scope, capture=None):  # Never verifies.
     if state['mode'] not in ('plan', 'debug') or state['driver'] not in DEFAULT_WITH or prompt is None:
         raise Failed('antigravity supports only a Claude or Codex driver in plan/debug mode; native review is unverified')
     runtime = state.get('antigravity_runtime')
@@ -704,7 +941,7 @@ def side_of(state, side):
     return state['driver'], state['sides']['driver'], 'session'
 
 
-def turn(run, state, prompt, schema, side='counterpart', brief=True):
+def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None):
     """One turn of side's harness (the counterpart's, or in review mode the driver's own
     review), bracketed by the repository check, resuming that side's session. A prompt of
     None runs the side's own /review on the run's scope instead of sending it a message;
@@ -718,6 +955,26 @@ def turn(run, state, prompt, schema, side='counterpart', brief=True):
     repo = state['repo']
     harness, holder, key = side_of(state, side)
     session = holder[key]
+    capture, scratch = None, None
+    if (state['verify'] and state['mode'] == 'review' and side == 'counterpart'
+            and phase in ('ask', 'review')):
+        collected(state)
+        history = execution_history(run, state)
+        state['execution_attempts'] += 1
+        # Reserve the number durably before mkdir, scratch setup or a signal can
+        # leave an orphan directory that the next ask would otherwise allocate again.
+        save(run, state)
+        root = Path(run) / 'executions' / f'{state["execution_attempts"]:03}'
+        root.mkdir(parents=True)
+        (root / 'raw.ndjson').touch()
+        scratch = verification_scratch(repo)
+        capture = {'raw': root / 'raw.ndjson', 'scratch': scratch.name}
+        ledger_note = execution_note(history)
+        if len(ledger_note) > 16000:
+            ledger_note = (f'Earlier ledger output omitted here; read the full pinned artifacts under '
+                           f'{Path(run) / "executions"} or use status RUN.\n' + ledger_note[-16000:])
+        prompt += VERIFY.format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
+                                ledger=ledger_note)
     frozen = state['mode'] == 'review' and state['scope'] is not None
     if not frozen:  # The commit this turn saw; outcome.md and threads.md name the agreeing turn's.
         state['head'] = head(repo)
@@ -744,29 +1001,48 @@ def turn(run, state, prompt, schema, side='counterpart', brief=True):
         # threads.md must not tie its locations to HEAD. Inside the bracket: `git status`
         # runs clean filters, which can write.
         state['dirty'] = bool(git(repo, 'status', '--porcelain', '--untracked-files=normal').strip())
-        thread, text, denied = TURN[harness](run, state, session, prompt, schema, scope)
+        thread, text, denied = TURN[harness](run, state, session, prompt, schema, scope, capture=capture)
         if not thread or (session and thread != session):
             raise Failed(f'{harness} reported thread {thread!r}, expected {session or "a new one"}')
         if not text.strip():
             raise Failed(f'{harness} returned an empty answer')
         answered = thread
     finally:  # A turn that failed, timed out or was cancelled may still have written.
+        cleanup_warning = None
+        if scratch:
+            try:
+                scratch.cleanup()
+            except OSError as error:
+                cleanup_warning = f'scratch cleanup failed ({scratch.name}): {error}'
         try:
-            changed = changes(before, snapshot(repo))
-            why = changed and (f'{harness} changed the repository during its turn; run aborted. '
-                               f'Inspect before continuing: {", ".join(changed)}')
-        except Failed as error:  # A repository that cannot be read is not a verified one.
-            why = f'could not verify the repository after the turn; run aborted: {error}'
-        if why:
-            state['status'] = 'aborted'
+            try:
+                changed = changes(before, snapshot(repo))
+                why = changed and (f'{harness} changed the repository during its turn; run aborted. '
+                                   f'Inspect before continuing: {", ".join(changed)}')
+            except Failed as error:  # A repository that cannot be read is not a verified one.
+                why = f'could not verify the repository after the turn; run aborted: {error}'
+            if why:
+                state['status'] = 'aborted'
+                save(run, state)
+                raise Failed(why) from None
+            # Verified: only now is the run usable again, and only a validated thread is kept.
+            state['status'] = 'open'
+            if answered:
+                holder[key] = answered
+                holder['briefed'] = holder['briefed'] or briefing
+                if capture is not None:
+                    ledger = {'turn': state['execution_attempts'], 'phase': phase, 'provider': harness,
+                              'session': answered, 'scope': state['scope'],
+                              'artifact': str(root / 'commands.json'), 'commands': capture['commands'],
+                              'limitations': capture['limitations'], 'cwd': repo,
+                              'observed_at': dt.datetime.now(dt.timezone.utc).isoformat()}
+                    atomic(root / 'commands.json', json.dumps(ledger, indent=1) + '\n')
+                    state['executions'].append({'turn': ledger['turn'], 'sha': sha256(root / 'commands.json'),
+                                                'raw_sha': sha256(root / 'raw.ndjson')})
             save(run, state)
-            raise Failed(why) from None
-        # Verified: only now is the run usable again, and only a validated thread is kept.
-        state['status'] = 'open'
-        if answered:
-            holder[key] = answered
-            holder['briefed'] = holder['briefed'] or briefing
-        save(run, state)
+        finally:
+            if cleanup_warning:
+                print(f'consult: {cleanup_warning}', file=sys.stderr)
     return text, denied
 
 
@@ -881,6 +1157,8 @@ def candidates(run, state):
     """The registry, after checking it and both raw reports against the hashes in state:
     a candidate removed, renumbered or reworded on disk would change what is agreed."""
     run = Path(run)
+    if state['verify']:
+        execution_history(run, state)
     if sha256(run / 'candidates.json') != state['registry_sha']:
         raise Failed('candidates.json does not match its hash in state.json: the registry was changed on '
                      'disk; run refused. Start a new run with `new`')
@@ -1023,12 +1301,15 @@ def check_answer(answer, state, ids):
                   f'{state["revision"]} ({state["plan_sha"][:12]})')
     if not isinstance(answer['items'], list) or not isinstance(answer['additions'], list):
         raise bad('items or additions is not a list')
+    keys = VERIFY_KEYS if state.get('verify') else ANSWER_KEYS
     for item in answer['items']:
-        if not isinstance(item, dict) or set(item) != set(ANSWER_KEYS) \
-                or not all(isinstance(item[k], str) for k in ANSWER_KEYS):
+        if not isinstance(item, dict) or set(item) != set(keys) \
+                or not all(isinstance(item[k], str) for k in keys):
             raise bad('item keys or types')
         if item['disposition'] not in DISPOSITIONS or item['wording'] not in WORDING:
             raise bad(f'item {item["id"]!r}: disposition or wording')
+        if state.get('verify') and item['check'] not in CHECKS:
+            raise bad(f'item {item["id"]!r}: check must be executed, static or blocked')
     missing, extra = coverage((i['id'] for i in answer['items']), ids)
     if missing or extra:
         raise bad(f'not every registered ID exactly once: missing {missing}, unknown or repeated {extra}')
@@ -1050,7 +1331,7 @@ def additions(answer, state, round_):
     return kept, problems
 
 
-def judge(proposal, answer):
+def judge(proposal, answer, verify=False, observed=False):
     """{id: decisions and status} for one valid answer. Incomplete: the counterpart left a
     reason or evidence blank. Disputed: the dispositions differ. Wording: both retain and
     the counterpart objects to the thread's text."""
@@ -1066,10 +1347,22 @@ def judge(proposal, answer):
             status = 'wording'
         else:
             status = 'agreed'
+        limitation = ''
+        if verify:
+            if other['check'] == 'executed' and not observed:
+                limitation = 'executed claimed without recognized completed command in cumulative history'
+            if other['check'] == 'blocked' and not (
+                    mine['disposition'] == other['disposition'] == 'retain'
+                    and mine['thread']['tag'] == 'discuss' and other['wording'] == 'approve'):
+                limitation = 'blocked check requires both retain, a discuss thread and approved limitation wording'
+            if limitation:
+                status = 'incomplete'
         rows[mine['id']] = {'driver': mine['disposition'], 'driver_reason': mine['reason'],
                             'driver_evidence': mine['evidence'], 'counterpart': other['disposition'],
                             'reason': other['reason'], 'evidence': other['evidence'], 'wording': other['wording'],
                             'suggestion': other['suggestion'], 'status': status}
+        if verify:
+            rows[mine['id']].update(check=other['check'], limitation=limitation)
     return rows
 
 
@@ -1112,6 +1405,8 @@ def driver():
 
 def cmd_new(args):
     repo = git(Path.cwd(), 'rev-parse', '--show-toplevel').decode().strip()
+    if args.verify and STATE_ROOT.resolve().is_relative_to(Path(repo).resolve()):
+        raise Failed('verification artifacts must live outside the repository; set XDG_STATE_HOME accordingly')
     base_sha = args.base and head(repo, args.base)  # Pinned: a fetch mid-run must not move the scope.
     if args.base and not base_sha:  # Now, not on the first turn: a typo must not cost a run.
         raise Failed(f'--base {args.base} is not a commit in {repo}')
@@ -1120,6 +1415,7 @@ def cmd_new(args):
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f'{dt.datetime.now():%Y%m%d-%H%M}-{slug}-', dir=STATE_ROOT))
     state = {'format': FORMAT, 'with': args.counterpart, 'driver': args.driver, 'mode': args.mode,
+             'verify': args.verify, 'executions': [], 'execution_attempts': 0,
              'title': args.title, 'repo': repo, 'base': args.base, 'base_sha': base_sha, 'head': None,
              'dirty': None, 'thread': None, 'briefed': False, 'revision': 0, 'plan_sha': None, 'rounds': 0,
              'max_rounds': args.rounds or ROUNDS[args.mode], 'status': 'open'}
@@ -1222,8 +1518,10 @@ def ask(args):
     message = read_message()
     if not message.strip():
         raise Failed('ask needs a message on stdin')
-    text, denied = turn(args.run, state, message, None)
+    text, denied = turn(args.run, state, message, None, phase='ask')
     answer = text + denied_note(denied)
+    if state['verify']:
+        answer += execution_note(execution_history(args.run, state)[-1:])
     log(args.run, 'driver asks', message)
     log(args.run, f'{state["with"]} answers', answer)
     print(answer)
@@ -1325,12 +1623,14 @@ def review_candidates(run, state):
     state['attempts'] += 1
     state['invalid'] += 1
     try:
-        text, denied = turn(run, state, prompt, ANSWER)
+        text, denied = turn(run, state, prompt, VERIFY_ANSWER if state['verify'] else ANSWER, phase='review')
     except BaseException:
         state['invalid'] -= 1
         save(run, state)
         raise
     round_ = state['rounds'] + 1
+    history = execution_history(run, state) if state['verify'] else []
+    execution = execution_note(history[-1:]) if state['verify'] else ''
     try:
         answer = json.loads(text)
     except ValueError:
@@ -1352,7 +1652,9 @@ def review_candidates(run, state):
         save(run, state)
         log(run, f'attempt {state["attempts"]}: invalid answer to revision {state["revision"]}',
             f'{error}\n\nSaved to {saved}.' + (f' Registered additions: {", ".join(c["id"] for c in added)}.'
-                                              if added else ''))
+                                              if added else '') + execution)
+        if execution:
+            print(execution)
         raise Failed(f'{error}. No round was used; the raw answer is in {saved}'
                      + (f'. Its valid additions were registered as {", ".join(c["id"] for c in added)}'
                         if added else '')
@@ -1360,7 +1662,7 @@ def review_candidates(run, state):
                         else '; review may be retried')) from None
     state['invalid'] = 0
     state['rounds'] = round_
-    rows = judge(proposal, answer)
+    rows = judge(proposal, answer, state['verify'], has_execution(history))
     previous, earlier = state['last'], last_items(state)
     for id_, row in rows.items():
         before = earlier.get(id_)
@@ -1378,9 +1680,10 @@ def review_candidates(run, state):
     (rounds_dir / f'{round_:03}.json').write_text(json.dumps({
         'round': round_, 'revision': state['revision'], 'proposal_sha': state['plan_sha'], 'proposal': proposal,
         'registry_sha': state['registry_sha'], 'sources': dict(zip(SIDES, sources)), 'scope': state['scope'],
-        'answer': answer, 'items': rows, 'additions': [c['id'] for c in added], 'progress': progress}, indent=1) + '\n')
+        'answer': answer, 'items': rows, 'additions': [c['id'] for c in added], 'progress': progress,
+        **({'execution': history[-1]} if history else {})}, indent=1) + '\n')
     log(run, f'round {round_}: driver sends revision {state["revision"]}', note or '(proposal only)')
-    table = round_table(rows, added) + denied_note(denied)
+    table = round_table(rows, added) + denied_note(denied) + execution
     log(run, f'round {round_}: {state["with"]} answers', table)
     print(table)
     threads_md = None
@@ -1404,9 +1707,14 @@ def cmd_status(args):
     state = load(args.run)
     print(json.dumps(state, indent=1))
     problem = unusable(state)
-    if state.get('format') == FORMAT and state['mode'] == 'review':
+    if state.get('format') == FORMAT and type(state.get('verify')) is bool and state['mode'] == 'review':
         try:
             print('\n' + pending(state, candidates(args.run, state)))
+            if state['verify']:
+                print(round_table(last_items(state), []))
+                print(execution_note(execution_history(args.run, state)))
+                print(f'Capture attempts: {state["execution_attempts"]}; reusable turns: {len(state["executions"])}. '
+                      f'Raw attempts (including failed turns): {Path(args.run) / "executions"}')
         except Failed as error:
             problem = problem or str(error)
     if problem:
@@ -1427,7 +1735,7 @@ def pending(state, registry):
         decided = (f'driver {row["driver"]}, counterpart {row["counterpart"]} ({row["status"]})' if row
                    else 'not answered yet')
         lines.append(f'- {c["id"]} [{c["origin"]}] {where(c)}{c["claim"]}: {decided}')
-        if row and row['status'] == 'wording':
+        if row and wording_objected(row):
             lines.append(f'  suggested text:\n{suggested(row)}')
     return '\n'.join(lines)
 
@@ -1435,6 +1743,8 @@ def pending(state, registry):
 def unusable(state):
     if state.get('format') != FORMAT:
         return 'run created by an older consult.py; start a new run with `new`'
+    if type(state.get('verify')) is not bool or (state['verify'] and state['mode'] != 'review'):
+        return 'run has invalid or missing verify state; start a new run with `new`'
     if state['status'] == 'in-progress':
         return ('a turn ended before its repository check finished; the repository is unverified: '
                 'inspect it, then start a new run with `new`. A counterpart that outlived the killed '
@@ -1523,14 +1833,17 @@ def round_table(rows, added):
     lines = ['| ID | Driver | Driver\'s reason | Counterpart | Counterpart\'s reason | Evidence | Status |',
              '| --- | --- | --- | --- | --- | --- | --- |']
     for id_, row in rows.items():
-        theirs = row['counterpart'] + (' (wording: object)' if row['status'] == 'wording' else '')
+        theirs = row['counterpart'] + (' (wording: object)' if wording_objected(row) else '')
         lines.append(f'| {id_} | {row["driver"]} | {cell(row["driver_reason"])} | {theirs} | {cell(row["reason"])} '
                      f'| {cell(row["evidence"])} | {row["status"]} |')
     if not rows:
         lines.append('| — | | | | | | no candidates |')
+    for id_, row in rows.items():
+        if 'check' in row:
+            lines.append(f'\nID {id_}: check={row["check"]}. {row["limitation"]}')
     if added:
         lines.append('\nAdded by the counterpart: ' + '; '.join(f'{c["id"]} {where(c)}{c["claim"]}' for c in added))
-    objections = [(id_, row) for id_, row in rows.items() if row['status'] == 'wording']
+    objections = [(id_, row) for id_, row in rows.items() if wording_objected(row)]
     if objections:  # Verbatim, outside the table: a cell would flatten a thread body's line breaks.
         lines.append("\nWording objections, with the text the counterpart would post instead:")
         lines += [f'\n{id_}:\n{suggested(row)}' for id_, row in objections]
@@ -1539,6 +1852,10 @@ def round_table(rows, added):
 
 def suggested(row, indent='    '):
     return textwrap.indent(row['suggestion'].strip() or '(no text given)', indent)
+
+
+def wording_objected(row):
+    return row['driver'] == row['counterpart'] == 'retain' and row['wording'] == 'object'
 
 
 def review_outcome(run, state, registry, plan, headline):
@@ -1560,7 +1877,7 @@ def review_outcome(run, state, registry, plan, headline):
                      f'| {row["status"]} | round {row["changed"]} |')
         if row['status'] != 'agreed':
             theirs = f'  - counterpart: **{row["counterpart"]}**: {row["reason"]}\n    evidence: {row["evidence"]}'
-            if row['status'] == 'wording':
+            if wording_objected(row):
                 theirs += f'\n    objects to the wording; suggests:\n{suggested(row, "      ")}'
             disputed.append(f'- **{c["id"]}** {where(c)}{c["claim"]} ({row["status"]})\n'
                             f'  - driver: **{row["driver"]}**: {row["driver_reason"]}\n'
@@ -1572,6 +1889,8 @@ def review_outcome(run, state, registry, plan, headline):
         parts.append('## Not agreed\n\n' + '\n'.join(disputed) + '\n')
     parts += [f'## Proposal, revision {state["revision"]}\n\n{plan.strip()}\n',
               f'Transcript: {run / "transcript.md"}\n']
+    if state['verify']:
+        parts.append(round_table(last, []) + '\n' + execution_note(execution_history(run, state)) + '\n')
     (run / 'outcome.md').write_text('\n'.join(parts))
 
 
@@ -1625,6 +1944,7 @@ def main(argv=None):
     new.add_argument('--title', required=True)
     new.add_argument('--rounds', type=int, help='default: 6 in review mode, 3 otherwise')
     new.add_argument('--base', help='for a branch review: the ref it is compared against')
+    new.add_argument('--verify', action='store_true', help='review: independently check candidates with command capture')
     for verb in ('findings', 'register', 'ask', 'review', 'status'):
         sub.add_parser(verb).add_argument('run')
     sub.choices['findings'].add_argument('--side', choices=SIDES, default='counterpart',
@@ -1634,6 +1954,8 @@ def main(argv=None):
         if args.verb == 'new' and args.rounds is not None and args.rounds < 1:
             parser.error('--rounds must be at least 1')
         if args.verb == 'new':
+            if args.verify and args.mode != 'review':
+                parser.error('--verify is supported only in review mode')
             args.driver = args.driver or driver()
             if not args.driver:
                 parser.error('pass --driver claude|codex: cannot identify a unique driving harness')

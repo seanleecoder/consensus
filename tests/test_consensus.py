@@ -8,6 +8,7 @@ this skill; each subtest edits the repository one way the snapshot once missed.
 import hashlib
 import http.server
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -76,6 +77,8 @@ if spec.get('background'):  # A child left running in the counterpart's process 
                      stderr=subprocess.DEVNULL)
     while bg.get('wait') and not marker.exists():
         time.sleep(0.05)
+for event in spec.get('early_events', []):
+    print(json.dumps(event), flush=True)
 time.sleep(spec.get('sleep', 0))
 text = spec['text'] if isinstance(spec['text'], str) else json.dumps(spec['text'])
 if name == 'agy':
@@ -89,17 +92,29 @@ if name == 'agy':
 elif name == 'codex':
     thread = spec.get('thread') or (argv[argv.index('resume') + 1] if 'resume' in argv else 'codex-1')
     print(json.dumps({'type': 'thread.started', 'thread_id': thread}))
-    print('not json')
+    if 'Begin a new verification phase.' not in stdin:
+        print('not json')
+    for event in spec.get('events', []):
+        print(json.dumps(event))
     if spec.get('complete', True):
         print(json.dumps({'type': 'turn.completed'}))
     Path(argv[argv.index('-o') + 1]).write_text(text)
+    if 'raw' in spec:
+        print(spec['raw'])
 else:
     thread = spec.get('thread') or (argv[argv.index('--resume') + 1] if '--resume' in argv else 'claude-1')
     event = {'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': thread, 'result': text,
              'permission_denials': [{'tool_name': 'Read', 'tool_input': {'command': c}} for c in spec.get('denied', [])]}
     if '--json-schema' in argv:
         event['structured_output'] = json.loads(text)
-    print(json.dumps(event))
+    event.update(spec.get('result', {}))
+    if 'stream-json' in argv:
+        print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': thread, 'cwd': os.getcwd()}))
+        for item in spec.get('events', []):
+            print(json.dumps(item))
+        print(spec['raw'] if 'raw' in spec else json.dumps(event))
+    else:
+        print(json.dumps(event))
 sys.exit(spec.get('exit', 0))
 '''
 
@@ -126,11 +141,13 @@ def listing(found):
     return {'clean': not candidates, 'candidates': candidates}
 
 
-def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, **text):
-    """A review-mode answer: {id: disposition}; the fake fills in the revision it was sent."""
+def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, checks=None, **text):
+    """A review-mode answer: {id: disposition}; the fake fills in the revision it was sent.
+    With checks ({id: check}), a verify-mode answer."""
     items = [{'id': id_, 'disposition': disposition, 'reason': '' if id_ in blank else f'r{id_}',
               'evidence': ' ' if id_ in blank else f'e{id_}', 'wording': (wording or {}).get(id_, 'approve'),
-              'suggestion': (suggestions or {}).get(id_, '')} for id_, disposition in decisions.items()]
+              'suggestion': (suggestions or {}).get(id_, ''), **({'check': checks[id_]} if checks else {})}
+             for id_, disposition in decisions.items()]
     return {'answer': True, 'text': {'items': items, 'additions': list(additions), **text}}
 
 
@@ -606,7 +623,7 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         run = self.new()
         state = self.state(run)
         with mock.patch.object(consult, 'snapshot', side_effect=[{}, consult.Cancelled('SIGTERM')]), \
-                mock.patch.dict(consult.TURN, {'codex': lambda *args: ('t-1', 'answer', [])}), \
+                mock.patch.dict(consult.TURN, {'codex': lambda *args, capture=None: ('t-1', 'answer', [])}), \
                 self.assertRaises(consult.Cancelled):
             consult.turn(str(run), state, 'prompt', None)
         self.assertEqual(self.state(run)['status'], 'in-progress')  # Unverified, on disk.
@@ -1545,6 +1562,435 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
                 self.assertIn('pass --driver', err)
 
 
+def execution_events(provider, code=0, denied=False, transport=False):
+    """The installed runtimes' command/result shapes, including Claude's missing exit."""
+    if provider == 'codex':
+        item = {'id': 'cmd-1', 'type': 'command_execution', 'command': 'python3 probe.py',
+                'aggregated_output': 'bug reproduced\ncontrol passed', 'exit_code': code,
+                'status': 'completed' if code == 0 else 'failed'}
+        return [{'type': 'item.started', 'item': {**item, 'status': 'in_progress', 'exit_code': None}},
+                {'type': 'item.completed', 'item': {**item, **({'exit_code': None, 'status': 'denied'}
+                                                             if denied or transport else {})}}]
+    native = {'stdout': 'bug reproduced\ncontrol passed', 'stderr': '', 'interrupted': False}
+    output = 'bug reproduced\ncontrol passed'
+    if code:
+        output = f'Exit code {code}\n{output}'
+        native = f'Error: {output}'
+    return [{'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'id': 'cmd-1', 'name': 'Bash', 'input': {'command': 'python3 probe.py'}}]}},
+            {'type': 'user', 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': 'cmd-1', 'is_error': bool(code or denied or transport),
+                 'content': 'denied' if denied else output}]},
+             'tool_use_result': 'tool error' if transport or denied else native,
+             'tool_result_meta': [{'id': 'cmd-1', 'permission_decision': {
+                 'decision': 'deny' if denied else 'accept'}}]}]
+
+
+class ClaudeCommandResults(unittest.TestCase):
+    def history(self, events):
+        return [consult.command_events('claude', events)]
+
+    def test_background_launch_has_no_completion_credit(self):
+        events = execution_events('claude')
+        events[-1]['tool_use_result']['backgroundTaskId'] = 'running-task'
+        captured = self.history(events)
+        self.assertNotEqual(captured[0]['commands'][0]['status'], 'completed')
+        self.assertFalse(consult.has_execution(captured))
+        # Positive control: a foreground completion, including an error, counts.
+        self.assertTrue(consult.has_execution(self.history(execution_events('claude'))))
+        self.assertTrue(consult.has_execution(self.history(execution_events('claude', code=7))))
+
+    def test_successful_exit_code_text_is_stdout_not_exit_metadata(self):
+        events = execution_events('claude')
+        events[-1]['message']['content'][0]['content'] = 'Exit code 7'
+        events[-1]['tool_use_result']['stdout'] = 'Exit code 7'
+        captured = self.history(events)
+        self.assertTrue(consult.has_execution(captured))
+        self.assertIsNone(captured[0]['commands'][0]['exit_code'])
+        events[-1]['tool_use_result']['exitCode'] = 0
+        self.assertEqual(self.history(events)[0]['commands'][0]['exit_code'], 0)
+
+    def test_native_nonzero_wrapper_is_completed_but_denial_or_transport_is_not(self):
+        events = execution_events('claude', code=7)
+        captured = self.history(events)
+        self.assertTrue(consult.has_execution(captured))
+        self.assertEqual(captured[0]['commands'][0]['exit_code'], 7)
+        # The wrapper is execution evidence only for a matching error tool result.
+        for change in ('not-error', 'mismatch', 'transport', 'denied'):
+            broken = json.loads(json.dumps(events))
+            if change == 'not-error':
+                broken[-1]['message']['content'][0]['is_error'] = False
+            elif change == 'mismatch':
+                broken[-1]['tool_use_result'] = 'Error: Exit code 8\ndifferent result'
+            elif change == 'transport':
+                broken[-1]['tool_use_result'] = 'Error: tool transport failed'
+            else:
+                broken[-1]['tool_result_meta'][0]['permission_decision']['decision'] = 'deny'
+            self.assertFalse(consult.has_execution(self.history(broken)), change)
+
+
+class Verification(ConsultFixture, unittest.TestCase):
+    queue, collect, propose, registry = Consult.queue, Consult.collect, Consult.propose, Consult.registry
+
+    def review_run(self, counterpart='codex', rounds=None, base=None):
+        return self.new(counterpart, rounds, None, 'review',
+                        ('--verify', *(('--base', base) if base else ())))
+
+    def verify(self, run, checks=None, decisions=None, events=(), **extra):
+        decisions = decisions or {'1': 'retain'}
+        spec_ = answer(decisions, checks={id_: (checks or {}).get(id_, 'executed') for id_ in decisions})
+        spec_.update(events=events, **extra)
+        self.queue(self.state(run)['with'], spec_)
+        return self.consult('review', str(run))
+
+    def test_profiles_keep_native_reviews_and_listings_blind_and_resume(self):
+        for provider in ('claude', 'codex'):
+            with self.subTest(provider=provider):
+                self.script('claude')
+                self.script('codex')
+                run = self.collect(provider, mine=['x'])
+                for name in ('claude', 'codex'):
+                    native, inventory_ = self.calls(name)[-2:]
+                    self.assertNotIn('Begin a new verification phase.', native['stdin'])
+                    self.assertNotIn('Begin a new verification phase.', inventory_['stdin'])
+                    self.assertNotIn('driver raw review', native['stdin'])
+                    if name == 'claude':
+                        self.assertEqual(native['argv'][native['argv'].index('--allowedTools') + 1],
+                                         consult.CLAUDE_REVIEW_ALLOWED)
+                        self.assertEqual(inventory_['argv'][inventory_['argv'].index('--tools') + 1],
+                                         consult.CLAUDE_TOOLS)
+                self.propose(run, {'1': 'retain'})
+                code, out, err = self.verify(run, events=execution_events(provider))
+                self.assertEqual(code, 0, err)
+                call = self.calls(provider)[-1]
+                self.assertIn('c-1', call['argv'])
+                self.assertEqual(call['env']['PYTHONDONTWRITEBYTECODE'], '1')
+                self.assertIn('HARNESS_ENV', call['stdin'])
+                self.assertIn('BUN_OPTIONS', call['stdin'])
+                if provider == 'claude':
+                    self.assertEqual(call['argv'][call['argv'].index('--tools') + 1], consult.CLAUDE_VERIFY_TOOLS)
+                    self.assertIn('--verbose', call['argv'])
+                    self.assertNotIn('BUN_OPTIONS', call['env'])
+                    self.assertGreaterEqual(call['argv'].count('--add-dir'), 2)
+                else:
+                    self.assertIn('BUN_OPTIONS', call['env'])
+                ledger = consult.execution_history(run, self.state(run))
+                self.assertTrue(consult.has_execution(ledger))
+                self.assertIn('bug reproduced', out)
+                self.assertIn('Observed counterpart commands', (run / 'outcome.md').read_text())
+                self.assertEqual(json.loads((run / 'rounds/001.json').read_text())['execution'], ledger[0])
+
+    def test_executed_requires_observed_execution_with_nonzero_control(self):
+        for provider in ('claude', 'codex'):
+            run = self.collect(provider, mine=['x'])
+            self.propose(run, {'1': 'retain'})
+            code, out, err = self.verify(run)
+            self.assertEqual(code, 3, err)
+            self.assertIn('without recognized completed command', out)
+            code, out, err = self.verify(run, events=execution_events(provider, code=7))
+            self.assertEqual(code, 0, err)
+            ledger = consult.execution_history(run, self.state(run))[-1]
+            self.assertEqual(ledger['commands'][0]['exit_code'], 7)
+
+    def test_ask_and_earlier_round_execution_survive_wording_only_round(self):
+        for provider in ('claude', 'codex'):
+            for phase in ('ask', 'review', 'invalid'):
+                with self.subTest(provider=provider, phase=phase):
+                    run = self.collect(provider, mine=['x'])
+                    self.propose(run, {'1': 'retain'})
+                    events = execution_events(provider)
+                    if phase == 'ask':
+                        self.queue(provider, {'text': 'checked', 'events': events})
+                        self.assertEqual(self.consult('ask', str(run), stdin='verify the behavior')[0], 0)
+                    elif phase == 'invalid':
+                        spec_ = answer({'1': 'retain'})  # No check: invalid decision, verified turn.
+                        self.queue(provider, {**spec_, 'events': events})
+                        self.assertEqual(self.consult('review', str(run))[0], 1)
+                    else:
+                        spec_ = answer({'1': 'retain'}, {'1': 'object'}, suggestions={'1': 'clearer text'},
+                                       checks={'1': 'executed'})
+                        self.queue(provider, {**spec_, 'events': events})
+                        self.assertEqual(self.consult('review', str(run))[0], 3)
+                    self.propose(run, {'1': 'retain'}, **{'1': {'reason': 'wording changed'}})
+                    code, _, err = self.verify(run)
+                    self.assertEqual(code, 0, err)
+                    history = consult.execution_history(run, self.state(run))
+                    self.assertTrue(consult.has_execution(history))
+                    self.assertEqual(history[-1]['commands'], [])
+                    self.assertIn('python3 probe.py', self.calls(provider)[-1]['stdin'])
+
+    def test_blocked_can_agree_only_as_approved_discuss(self):
+        for provider in ('claude', 'codex'):
+            for disposition, tag, expected in (('retain', 'fix', 3), ('withdraw', 'fix', 3),
+                                                ('retain', 'discuss', 0), ('retain', "won't fix", 3)):
+                run = self.collect(provider, mine=['x'])
+                self.propose(run, {'1': disposition}, tags={'1': tag})
+                code, out, err = self.verify(run, {'1': 'blocked'}, {'1': disposition})
+                self.assertEqual(code, expected, err)
+                self.assertIn('check=blocked', out)
+            run = self.collect(provider, mine=['x'])
+            self.propose(run, {'1': 'withdraw'})
+            self.assertEqual(self.verify(run, {'1': 'static'}, {'1': 'withdraw'})[0], 0)
+
+    def test_permission_denials_transport_and_structured_output_are_not_execution(self):
+        for provider in ('claude', 'codex'):
+            for events in (execution_events(provider, denied=True), execution_events(provider, transport=True),
+                           [{'type': 'assistant', 'message': {'content': [
+                               {'type': 'tool_use', 'id': 's', 'name': 'StructuredOutput', 'input': {}}]}}]
+                           if provider == 'claude' else []):
+                run = self.collect(provider, mine=['x'])
+                self.propose(run, {'1': 'retain'})
+                code, out, err = self.verify(run, events=events)
+                self.assertEqual(code, 3, err)
+                self.assertFalse(consult.has_execution(consult.execution_history(run, self.state(run))))
+
+    def test_late_denial_uses_tool_id_even_when_commands_match(self):
+        events = execution_events('claude')
+        events += [{'type': 'result', 'permission_denials': [
+            {'tool_use_id': 'different-id', 'tool_name': 'Bash', 'tool_input': {'command': 'python3 probe.py'}}]}]
+        self.assertEqual(consult.command_events('claude', events)['commands'][0]['status'], 'completed')
+        events[-1]['permission_denials'][0]['tool_use_id'] = 'cmd-1'
+        self.assertEqual(consult.command_events('claude', events)['commands'][0]['status'], 'denied')
+
+    def test_tampered_raw_normalized_and_wrong_scope_are_refused(self):
+        for change in ('raw.ndjson', 'commands.json', 'scope'):
+            run = self.collect(mine=['x'])
+            self.queue('codex', {'text': 'checked', 'events': execution_events('codex')})
+            self.assertEqual(self.consult('ask', str(run), stdin='check')[0], 0)
+            state = self.state(run)
+            if change == 'scope':
+                path = run / 'executions/001/commands.json'
+                data = json.loads(path.read_text())
+                data['scope'] = 'other scope'
+                path.write_text(json.dumps(data))
+                state['executions'][0]['sha'] = consult.sha256(path)  # Hash valid, binding wrong.
+                consult.save(run, state)
+            else:
+                (run / 'executions/001' / change).write_text('tampered')
+            self.propose(run, {'1': 'retain'})
+            code, _, err = self.consult('review', str(run))
+            self.assertEqual(code, 1)
+            self.assertIn('execution ledger', err)
+            self.assertIn('execution ledger', self.consult('status', str(run))[1])
+
+    def test_missing_invalid_checks_and_new_candidates_cannot_be_omitted(self):
+        run = self.collect(mine=['x'])
+        self.propose(run, {'1': 'retain'})
+        self.assertEqual(self.verify(run, {'1': 'magic'})[0], 1)
+        addition = {'claim': 'new', 'path': 'tracked.txt', 'line': '1', 'reason': 'r', 'evidence': 'e'}
+        spec_ = answer({'1': 'retain'}, additions=[addition], checks={'1': 'static'})
+        self.queue('codex', spec_)
+        self.assertEqual(self.consult('review', str(run))[0], 3)
+        self.assertEqual(self.verify(run, {'1': 'static'})[0], 1)  # Proposal missing added ID.
+        self.script('codex')  # Refused before calling the fake: discard that unused answer.
+        self.propose(run, {'1': 'retain', '2': 'withdraw'})
+        self.assertEqual(self.verify(run, {'1': 'static'})[0], 1)  # Answer missing added ID.
+        self.assertEqual(self.verify(run, {'1': 'static', '2': 'static'},
+                                     {'1': 'retain', '2': 'withdraw'})[0], 0)
+
+    def test_unknown_events_visible_truncation_and_result_session_failures_fail(self):
+        for provider in ('claude', 'codex'):
+            run = self.collect(provider, mine=['x'])
+            self.propose(run, {'1': 'retain'})
+            code, out, err = self.verify(run, events=[{'type': 'future_execution'}])
+            self.assertEqual(code, 3, err)
+            self.assertIn('Capture incomplete', out)
+            for extra in ({'raw': '{truncated'}, {'thread': 'different-session'}, {'exit': 1},
+                          {'result': {'structured_output': None}} if provider == 'claude' else {'complete': False}):
+                code, _, err = self.verify(run, **extra)
+                self.assertEqual(code, 1, (extra, err))
+            self.assertEqual(self.state(run)['rounds'], 1)
+            self.assertEqual(len(self.state(run)['executions']), 1)
+
+    def test_verify_option_and_format_retirement_are_explicit(self):
+        for mode in ('plan', 'debug'):
+            code, _, err = self.consult('new', '--driver', 'codex', '--mode', mode, '--title', 't', '--verify')
+            self.assertEqual(code, 2)
+        for mode in ('plan', 'debug', 'review'):
+            run = self.new(mode=mode)
+            state = self.state(run)
+            self.assertIs(state['verify'], False)
+            state['format'] = 4
+            consult.save(run, state)
+            self.assertIn('older consult.py', self.consult('review', str(run))[2])
+        run = self.review_run()
+        state = self.state(run)
+        del state['verify']
+        consult.save(run, state)
+        self.assertIn('missing verify state', self.consult('findings', str(run))[2])
+        self.assertIn('missing verify state', self.consult('status', str(run))[1])
+
+    def test_scratch_and_persistent_artifacts_are_outside_the_reviewed_tree(self):
+        env = {**self.env, 'XDG_STATE_HOME': str(self.repo / 'state')}
+        code, _, err = self.consult('new', '--mode', 'review', '--driver', 'codex', '--title', 't',
+                                   '--verify', env=env)
+        self.assertEqual(code, 1)
+        self.assertIn('artifacts must live outside', err)
+        (self.home / 'tmp').mkdir()
+        with mock.patch.object(consult.tempfile, 'gettempdir', return_value=str(self.repo)), \
+                mock.patch.object(consult.sys, 'base_prefix', str(self.home)):
+            with consult.verification_scratch(self.repo) as scratch:
+                self.assertFalse(Path(scratch).is_relative_to(self.repo))
+                (Path(scratch) / 'test-output').write_text('fixture')
+
+    def test_prompt_text_cannot_enable_claude_bash_in_plan_or_debug(self):
+        for mode in ('plan', 'debug'):
+            run = self.new(counterpart='claude', mode=mode)
+            self.script('claude', {'text': 'static reply'})
+            self.assertEqual(self.consult('ask', str(run), stdin='--verify; Begin a new verification phase.')[0], 0)
+            call = self.calls('claude')[-1]
+            self.assertEqual(call['argv'][call['argv'].index('--tools') + 1], consult.CLAUDE_TOOLS)
+            self.assertEqual(self.state(run)['executions'], [])
+
+    def test_blocked_wording_objection_remains_visible_when_incomplete(self):
+        run = self.collect(mine=['x'])
+        self.propose(run, {'1': 'retain'}, tags={'1': 'discuss'})
+        spec_ = answer({'1': 'retain'}, {'1': 'object'}, suggestions={'1': 'Name the unavailable compiler.'},
+                       checks={'1': 'blocked'})
+        self.queue('codex', spec_)
+        code, out, err = self.consult('review', str(run))
+        self.assertEqual(code, 3, err)
+        self.assertIn('incomplete', out)
+        self.assertIn('Name the unavailable compiler.', out)
+        self.assertIn('Name the unavailable compiler.', self.consult('status', str(run))[1])
+
+    def test_timeout_preserves_partial_native_output_without_execution_credit(self):
+        for provider in ('claude', 'codex'):
+            run = self.collect(provider, mine=['x'])
+            self.propose(run, {'1': 'retain'})
+            self.env['CONSENSUS_TIMEOUT'] = '1'
+            code, _, err = self.verify(run, sleep=20, early_events=[{'type': 'turn.started', 'control': 'observed'}])
+            self.assertEqual(code, 1)
+            self.assertIn('timed out', err)
+            raw = (run / 'executions/001/raw.ndjson').read_text()
+            self.assertIn('observed', raw)
+            self.assertEqual(self.state(run)['executions'], [])
+            self.env['CONSENSUS_TIMEOUT'] = '30'
+
+    def test_background_launch_cannot_satisfy_executed_answer(self):
+        run = self.collect('claude', mine=['x'])
+        self.propose(run, {'1': 'retain'})
+        events = execution_events('claude')
+        events[-1]['tool_use_result']['backgroundTaskId'] = 'running-task'
+        code, _, err = self.verify(run, events=events)
+        self.assertEqual(code, 3, err)
+        code, _, err = self.verify(run, events=execution_events('claude', code=7))
+        self.assertEqual(code, 0, err)
+
+    def test_execution_allocation_survives_setup_failure_and_interruption(self):
+        for error in (consult.Failed('scratch unavailable'), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                run = self.collect(mine=['x'])
+                state = consult.load(run)
+                with mock.patch.object(consult, 'verification_scratch', side_effect=error):
+                    with self.assertRaises(type(error)):
+                        consult.turn(run, state, 'check', None, phase='ask')
+                self.assertEqual(self.state(run)['execution_attempts'], 1)
+                self.assertTrue((run / 'executions/001').is_dir())
+                self.queue('codex', {'text': 'retried', 'events': execution_events('codex')})
+                code, _, err = self.consult('ask', str(run), stdin='retry')
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.state(run)['execution_attempts'], 2)
+                self.assertEqual([pin['turn'] for pin in self.state(run)['executions']], [2])
+
+    def test_cleanup_failure_preserves_repository_check_and_original_outcome(self):
+        for mutation in (False, True):
+            for failure in (None, consult.Failed('original provider failure'), consult.Cancelled('SIGTERM')):
+                with self.subTest(mutation=mutation, failure=type(failure).__name__):
+                    run = self.collect(mine=['x'])
+                    state = consult.load(run)
+                    scratch = mock.Mock()
+                    scratch.name = str(self.home / 'scratch')
+                    scratch.cleanup.side_effect = OSError('scratch cleanup control')
+
+                    def provider(*args, capture=None):
+                        if mutation:
+                            (self.repo / 'tracked.txt').write_text('mutated')
+                        if failure:
+                            raise failure
+                        capture['raw'].write_text('{}\n')
+                        capture.update(consult.command_events('codex', execution_events('codex')))
+                        return state['thread'], 'verified answer', []
+
+                    stderr = io.StringIO()
+                    with mock.patch.object(consult, 'verification_scratch', return_value=scratch), \
+                            mock.patch.dict(consult.TURN, {'codex': provider}), \
+                            mock.patch.object(consult, 'snapshot', wraps=consult.snapshot) as snapshots, \
+                            mock.patch.object(sys, 'stderr', stderr):
+                        if mutation:
+                            with self.assertRaisesRegex(consult.Failed, 'changed the repository'):
+                                consult.turn(run, state, 'check', None, phase='ask')
+                        elif failure:
+                            with self.assertRaises(type(failure)) as caught:
+                                consult.turn(run, state, 'check', None, phase='ask')
+                            self.assertIs(caught.exception, failure)
+                        else:
+                            self.assertEqual(consult.turn(run, state, 'check', None, phase='ask')[0], 'verified answer')
+                    self.assertEqual(snapshots.call_count, 2)
+                    self.assertIn('scratch cleanup control', stderr.getvalue())
+                    self.assertEqual(self.state(run)['status'], 'aborted' if mutation else 'open')
+                    (self.repo / 'tracked.txt').write_text('x\n')
+
+    def test_repository_writes_abort_verification_discussion(self):
+        for provider in ('claude', 'codex'):
+            run = self.collect(provider, mine=['x'])
+            self.propose(run, {'1': 'retain'})
+            code, _, err = self.verify(run, events=execution_events(provider), write=str(self.repo / 'tracked.txt'))
+            self.assertEqual(code, 1)
+            self.assertIn('changed the repository', err)
+            self.assertEqual(self.state(run)['executions'], [])
+            (self.repo / 'tracked.txt').write_text('x\n')
+
+
+class VerificationGuards(ConsultFixture, Guards, unittest.TestCase):
+    # Reuse the bounded-call, group cleanup, cancellation and lock probes on an
+    # enabled, collected discussion, rather than only on a plan-mode turn.
+    queue, collect, propose = Consult.queue, Consult.collect, Consult.propose
+    review_run = Verification.review_run
+
+    def new(self, *args, **kwargs):
+        if args or kwargs:
+            return super().new(*args, **kwargs)
+        run = self.collect(self.counterpart, mine=['x', 'y'])
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        for name in ('claude', 'codex'):
+            (self.home / 'fake' / f'{name}.log').unlink()
+        return run
+
+    def script(self, name, *responses):
+        for response in responses:
+            if isinstance(response.get('text'), dict) and 'verdict' in response['text']:
+                response.update(answer({'1': 'retain', '2': 'retain'}, checks={'1': 'static', '2': 'static'}))
+        return super().script(name, *responses)
+
+
+class VerificationClaudeGuards(VerificationGuards):
+    counterpart = fake = 'claude'
+
+
+class VerificationMutationGates(unittest.TestCase):
+    def test_the_new_tests_detect_missing_gates(self):
+        source = CONSULT.read_text()
+        cases = [
+            ("if other['check'] == 'executed' and not observed:", 'if False:',
+             'test_executed_requires_observed_execution_with_nonzero_control'),
+            ('CLAUDE_VERIFY_TOOLS if capture is not None else CLAUDE_TOOLS', 'CLAUDE_VERIFY_TOOLS',
+             'test_profiles_keep_native_reviews_and_listings_blind_and_resume'),
+            ("state['verify'], has_execution(history))", "state['verify'], has_execution(history[-1:]))",
+             'test_ask_and_earlier_round_execution_survive_wording_only_round')]
+        with tempfile.TemporaryDirectory() as tmp:
+            for anchor, replacement, test in cases:
+                with self.subTest(gate=anchor):
+                    self.assertEqual(source.count(anchor), 1)
+                    mutated = Path(tmp) / 'consult.py'
+                    mutated.write_text(source.replace(anchor, replacement))
+                    with mock.patch.object(Verification, 'entry', mutated):
+                        result = unittest.TestResult()
+                        Verification(test).run(result)
+                    self.assertTrue(result.failures, f'mutation escaped {test}: {result.errors}')
+                    self.assertEqual(result.errors, [], 'probe failed for an unrelated harness error')
+
+
 class Antigravity(ConsultFixture, Guards, unittest.TestCase):
     """The real adapter and tripwire against the captured native event contract.
 
@@ -1676,9 +2122,9 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         self.assertFalse((self.home / 'state').exists())
         self.assertEqual(self.calls('agy'), [])
 
-    def test_old_format_four_runs_need_no_antigravity_metadata(self):
+    def test_non_antigravity_runs_need_no_antigravity_metadata(self):
         run = self.new(counterpart='claude')
-        self.assertEqual(self.state(run)['format'], 4)
+        self.assertEqual(self.state(run)['format'], 5)
         self.assertNotIn('antigravity_runtime', self.state(run))
         self.script('claude', {'text': verdict()})
         self.assertEqual(self.consult('review', str(run))[0], 0)

@@ -21,7 +21,7 @@ repository the task is about, and **always give it stdin** (`<<'EOF'`, a file, o
 call blocks while a harness works, often for several minutes.
 
 ```
-python3 -I consult.py new --mode review|plan|debug --title "..." [--with codex|claude|antigravity] [--driver codex|claude] [--rounds N] [--base REF]
+python3 -I consult.py new --mode review|plan|debug --title "..." [--with codex|claude|antigravity] [--driver codex|claude] [--rounds N] [--base REF] [--verify]
 python3 -I consult.py findings RUN --side driver </dev/null   # review: your harness's own /review, headless
 python3 -I consult.py findings RUN </dev/null                 # review: the counterpart's own /review
 python3 -I consult.py register RUN <<'EOF' [...] EOF          # review: add candidates the listings missed
@@ -35,6 +35,12 @@ ends. In plan and debug mode you write `RUN/plan.md`. In review mode you write
 `RUN/proposal.json`; `consult.py` keeps `candidates.json` (the registry), `sources/`
 (both raw reviews), `rounds/` (each answer) and renders `plan.md` from your proposal.
 An agreed review adds `threads.md`. `--rounds` defaults to 6 in review mode, 3 otherwise.
+For substantive candidate verification, start with `new --mode review --verify`.
+The option is explicit per run and applies only to post-collection `ask` and `review`;
+both native blind reviews and their inventories keep their existing permissions.
+Ordinary review without `--verify`, plan/debug and Antigravity keep their existing behavior.
+Format 5 retires all older in-flight runs, including plan/debug; start them anew.
+Completed older outcome/transcript files remain readable and are never rewritten.
 
 The driver is detected from `CLAUDECODE` (Claude Code's shell) and `CODEX_THREAD_ID`
 (Codex's). If both or neither are set, pass `--driver claude|codex`, including when
@@ -74,7 +80,11 @@ refuses it.
    EOF
    ```
 
-3. **Investigate every candidate yourself**, against the code.
+3. **Investigate every candidate yourself**, against the code, running targeted behavior
+   checks where useful. Keep exact commands, working directory/runtime, expected and observed
+   results and exit status in your proposal's evidence. A clean result needs a positive
+   control showing that the probe detects failure. The script has no driver-side execution
+   checkbox: you are responsible for the evidence and its relevance.
 4. **Write `RUN/proposal.json`**, deciding **every** registered ID exactly once:
 
    ```json
@@ -103,7 +113,7 @@ refuses it.
    and may add candidates. The per-ID table shows each status: `agreed`, `disputed`
    (dispositions differ), `wording` (both retain, it objects: the text it would post
    instead is printed under the table, in `transcript.md`, and by `status`),
-   `incomplete` (it gave no reason or evidence). For each open ID check
+   `incomplete` (missing evidence or a verification gate below failed). For each open ID check
    its case against the code:
    - correct → change `proposal.json` (the revision number goes up by itself);
    - wrong → keep your decision and rebut it in the next note **with evidence**.
@@ -115,6 +125,64 @@ refuses it.
 The code under review is frozen by the first `findings`: a commit, a staging change or
 an edited, added or deleted file afterwards makes every later call exit 1 ("the reviewed
 code changed"). Start a new run then. A `git fetch` does not count.
+
+### Verification-enabled discussions
+
+After both inventories, `--verify` explicitly starts a checking phase in the existing
+counterpart session, superseding the native review's finder/no-verify instructions.
+Claude receives Bash plus Read/Grep/Glob; Codex keeps its shell. Each counterpart answer
+must add `check`: `executed`, `static` or `blocked`, for every registered ID, including
+later additions. Inspect runtime/platform support, reachable inputs/callers, changed-code
+causation, intentional behavior and duplicates. Prefer a bounded probe for runtime claims;
+rerun the driver's quoted probe when useful. Static evidence needs source locations and
+a causal trace; executable evidence needs exact commands, cwd/runtime, expected versus
+observed output and exit status. Do not force every issue into a runnable reproduction.
+
+Denials, missing dependencies and command startup failures are `blocked`, never a
+refutation. Name the missing tool, variable or prerequisite when known, distinguishing
+known absence from an undiagnosed failure. Blocked checks can agree only when **both retain**,
+the driver uses a **discuss** thread and the counterpart **approves its wording**. That
+wording must explain the limitation; the script checks the observable combination, not
+the meaning of prose. Blocked withdrawals are incomplete. Withdraw duplicates or out-of-scope
+claims with independent static evidence and `check=static`.
+
+`PYTHONDONTWRITEBYTECODE=1` is set. Use the supplied writable system scratch directory
+outside the repository for fixtures/output. A test needing tree or git writes must use
+a disposable copy or report the restriction; there is no automatic copy service.
+Pass `-B` explicitly to Python, including with `-I`/`-E`, which ignore the environment
+variable and can otherwise write bytecode into the reviewed tree.
+Claude receives only the `HARNESS_ENV` allowlist in `consult.py` and protocol settings; Codex
+inherits the driver environment. Missing project variables or toolchain setup can block
+Claude. Do not copy credentials or `BUN_OPTIONS` across to overcome that restriction.
+
+`RUN/executions/NNN/` holds raw NDJSON and a normalized command ledger, hash-pinned in
+state and bound to the frozen source, provider and session. Metadata absent from a native
+event stays absent (Claude success may omit exit status). Bash results and denials are
+correlated by tool_use_id; StructuredOutput is not Bash. Requests, denials and transport
+errors do not count as completed execution; completed nonzero tests do. Background
+launches grant no completion credit; use a foreground probe.
+Claude's native nonzero error wrapper supplies its exit code. Successful stdout beginning
+with `Exit code N` remains ordinary output with missing exit metadata left unset. The reusable
+history includes verified `ask` and `review` turns, including a turn whose final decision
+was invalid. Current commands appear under each answer and in its valid round record;
+`status`, `outcome.md` and later prompts show/link cumulative evidence. Failed attempts'
+raw output is also retained; they never add reusable commands.
+
+An `executed` classification with no recognized completed command in this cumulative
+history is incomplete. This catches claims with no observed execution; a command count
+does **not** attest each candidate's truth or relevance. External runtimes/dependencies
+are not frozen: keep runtime/prerequisite evidence and recheck when they change.
+Unknown capture formats are visibly incomplete and do not supply execution credit;
+malformed/truncated streams fail the turn. Re-run the committed live gate after either
+Claude or Codex updates, before relying on capture:
+
+```bash
+CONSENSUS_VERIFY=1 python3 -m unittest toolkit.tests.test_consensus_verify_gates -v
+```
+
+Shell access permits indirect writes. The tripwire has the scope described below;
+gitignored/external files and escaped process groups remain outside it. Codex's
+read-only setting is not enforced on Termux. Verification does not add containment.
 
 ## Protocol: plan and debug mode
 
@@ -214,7 +282,9 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
   be read. Its own git calls run the same way, each in a process group killed when git
   exits, so a clean filter cannot leave a writer behind. Gitignored paths, files outside
   the repository and alternate object stores are not checked, and a process that left
-  the group with `setsid()` survives the kill.
+  the group with `setsid()` or `setpgid()` survives the kill. The live verification
+  cancellation probe observed both Claude and Codex shell children doing this; fixture
+  children are cleaned explicitly by the gate. Cancelling the harness does not guarantee its commands stopped.
 - **Review mode's scope check** is a second hash, taken inside that bracket before every
   call: the pinned base, each repository's HEAD and staged entries, and the contents of
   every tracked and non-ignored untracked file, submodules included. It leaves out
@@ -236,7 +306,7 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
   time may work on a run (a second exits 1).
 - **Codex** keeps its shell, so it can run tests, but a test that writes a tracked or
   non-ignored file aborts the run. Its read-only sandbox **is not enforced under
-  Termux** (a write succeeds), so the tripwire is the guarantee. User config, MCP
+  Termux** (a write succeeds), so snapshots provide repository change detection. User config, MCP
   servers, connectors, plugins, browser and computer use, and hooks are off; a loopback
   capture of its outgoing request proves that for plugins (opt-in:
   `CONSENSUS_CAPTURE=1 python3 -m unittest toolkit.tests.test_consensus.CodexCapture`,
@@ -245,12 +315,13 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
   `exec` and sub-agent tools; sub-agents run under the same flags. Its review is
   `codex exec review --base <base sha>` (`--uncommitted` without a base), under the
   same flags. It takes no instructions with `--base`; later turns resume its thread.
-- **Claude** has no shell in `ask`, `review` and its listing turn — only Read, Grep and
+- **Claude** ordinarily has no shell in `ask`, `review` and its listing turn — only Read, Grep and
   Glob, no MCP — because Bash prefix rules cannot exclude `git diff --output=PATH`. It
   gets `git status`, the uncommitted diff and the log as files in `RUN/context/`, and
-  cannot run tests. Pick Codex when the question needs code executed. Its review is
+  cannot run tests there. Review runs with explicit `--verify` gain Bash only in
+  post-collection discussions, as described above. Its review is
   `/code-review <base sha>...<HEAD>` (the working tree without a base), which needs git
-  and finder sub-agents. That turn alone gets Agent, plus Bash limited to
+  and finder sub-agents. That native turn gets Agent, plus Bash limited to
   `git diff|log|show|status|blame|merge-base|rev-parse|ls-files` and `ls`. A
   `git diff --output=FILE` outside the repository would go unseen there, an exposure
   Codex's shell has on every turn. Denied calls are listed under the answer.
