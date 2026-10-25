@@ -471,6 +471,47 @@ def codex_review_argv(base_sha, last):
     return ['codex', 'exec', 'review', *(['--base', base_sha] if base_sha else ['--uncommitted']), *codex_flags(last)]
 
 
+def termux_codex_private(directory):
+    """Whether a directory belongs to a recognized Termux Codex runtime bundle."""
+    try:
+        private = Path(directory).resolve(strict=True)
+        if private.name != 'bin':
+            return False
+        package = json.loads((private.parent / 'package.json').read_text())
+        return isinstance(package, dict) and package.get('name') == '@mmmbuto/codex-cli-termux' \
+            and isinstance(package.get('bin'), dict) and package['bin'].get('codex') == 'bin/codex.js' \
+            and all((private / name).is_file() for name in ('codex.js', 'codex.bin', 'libc++_shared.so'))
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def codex_env(cwd):
+    """Let the Termux Node launcher start without Codex's inherited private libc++.
+
+    The JS launcher adds its bundle back for the native child. The parent may
+    have used another installation, so recognize each inherited directory too,
+    relative entries against the child's `cwd`. Other launchers, unrecognized
+    layouts and unrelated library paths keep their environment. Never change
+    the parent's environment.
+    """
+    env = {**os.environ, **QUIET_GIT}
+    executable = shutil.which('codex')
+    if not env.get('LD_LIBRARY_PATH') or not executable:
+        return env
+    launcher = Path(os.path.realpath(executable))
+    if launcher.name != 'codex.js' or not termux_codex_private(launcher.parent):
+        return env
+    paths = env['LD_LIBRARY_PATH'].split(os.pathsep)
+    kept = [path for path in paths if not path or not termux_codex_private(Path(cwd) / path)]
+    if kept == paths:
+        return env
+    if any(kept):
+        env['LD_LIBRARY_PATH'] = os.pathsep.join(kept)
+    else:
+        del env['LD_LIBRARY_PATH']
+    return env
+
+
 def codex_turn(run, state, session, prompt, schema, scope):
     with tempfile.TemporaryDirectory(prefix='consensus-') as tmp:
         last, schema_path = Path(tmp) / 'last.txt', Path(tmp) / 'schema.json'
@@ -481,7 +522,7 @@ def codex_turn(run, state, session, prompt, schema, scope):
         else:
             argv = codex_argv(session, last, schema and schema_path)
         events = []
-        for line in bounded(argv, prompt or '', state['repo'], {**os.environ, **QUIET_GIT}).splitlines():
+        for line in bounded(argv, prompt or '', state['repo'], codex_env(state['repo'])).splitlines():
             try:
                 events.append(json.loads(line))
             except ValueError:

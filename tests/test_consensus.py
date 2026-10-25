@@ -198,6 +198,140 @@ class ConsultFixture:
         return json.loads((run / 'state.json').read_text())
 
 
+class CodexEnvironment(ConsultFixture, unittest.TestCase):
+    """A Termux-shaped launcher that fails before Codex if its libc++ is inherited."""
+
+    def setUp(self):
+        super().setUp()
+        self.package = self.home / 'lib/node_modules/@mmmbuto/codex-cli-termux'
+        self.private = self.package / 'bin'
+        self.private.mkdir(parents=True)
+        self.metadata = {'name': '@mmmbuto/codex-cli-termux',
+                         'bin': {'codex': 'bin/codex.js', 'codex-exec': 'bin/codex-exec.js'}}
+        (self.package / 'package.json').write_text(json.dumps(self.metadata))
+        for name in ('codex.bin', 'libc++_shared.so'):
+            (self.private / name).touch()
+        launcher = self.private / 'codex.js'
+        launcher.write_text(f'#!{sys.executable}\n' + r'''import os, sys
+from pathlib import Path
+if any(p and Path(p).resolve().name == 'bin' and (Path(p) / 'libc++_shared.so').is_file()
+       for p in os.environ.get('LD_LIBRARY_PATH', '').split(':')):
+    print('CANNOT LINK EXECUTABLE node: private libc++ collision', file=sys.stderr)
+    sys.exit(1)
+sys.argv[0] = 'codex'
+''' + FAKE)
+        launcher.chmod(0o755)
+        command = self.home / 'bin/codex'
+        command.unlink()
+        command.symlink_to(launcher)
+
+    def turn(self, session=None, prompt='question', schema=None):
+        return consult.codex_turn(None, {'repo': str(self.repo), 'base_sha': 'a' * 40},
+                                  session, prompt, schema, None)
+
+    def test_launch_filters_every_recognized_bundle_and_nothing_else(self):
+        alias = self.home / 'private-alias'
+        alias.symlink_to(self.private, target_is_directory=True)
+        second = Path(shutil.copytree(self.package, self.home / 'second-package')) / 'bin'
+        commands = self.home / 'second-commands'
+        commands.mkdir()
+        (commands / 'codex').symlink_to(second / 'codex.js')
+        first, selected = self.env['PATH'], str(commands) + os.pathsep + self.env['PATH']
+        cases = (
+            ('private only', first, str(self.private), None),
+            ('mixed', first, f'/other:{self.private}:/more', '/other:/more'),
+            ('aliases and duplicates', first, f'{alias}:{self.private}/.:/other:{self.private}/', '/other'),
+            ('relative to child cwd', first, os.path.relpath(self.private, self.repo), None),
+            ('no variable', first, None, None),
+            ('unrelated only', first, '/other:/more', '/other:/more'),
+            ('empty variable', first, '', ''),
+            ('empty entries only', first, ':', ':'),
+            ('unrelated empty entry', first, f'/other::{self.private}:/more', '/other::/more'),
+            ('private and empty entries', first, f':{self.private}:', None),
+            ('other installation', first, f'/other:{second}:/more', '/other:/more'),
+            ('relative other installation', first, os.path.relpath(second, self.repo), None),
+            ('other installation selected', selected, f'/other:{self.private}:{second}:/more', '/other:/more'),
+        )
+        for label, search_path, inherited, expected in cases:
+            with self.subTest(label):
+                env = {**self.env, 'PATH': search_path, 'GIT_OPTIONAL_LOCKS': '1', 'GIT_CONFIG_COUNT': '0'}
+                if inherited is None:
+                    env.pop('LD_LIBRARY_PATH', None)
+                else:
+                    env['LD_LIBRARY_PATH'] = inherited
+                self.script('codex', {'text': 'started'})
+                with mock.patch.dict(os.environ, env, clear=True):
+                    before = dict(os.environ)
+                    self.assertEqual(self.turn()[:2], ('codex-1', 'started'))
+                    self.assertEqual(dict(os.environ), before)
+                call = self.calls('codex')[-1]
+                self.assertEqual(call['env'].get('LD_LIBRARY_PATH'), expected)
+                self.assertLessEqual(consult.QUIET_GIT.items(), call['env'].items())
+                self.assertEqual(call['env']['BUN_OPTIONS'], self.env['BUN_OPTIONS'])
+
+    def test_every_codex_launch_uses_the_filtered_environment(self):
+        self.script('codex', *[{'text': 'started'} for _ in range(4)])
+        with mock.patch.dict(os.environ, {**self.env, 'LD_LIBRARY_PATH': str(self.private)}, clear=True):
+            self.turn(prompt=None)  # Built-in review.
+            self.turn(session='review-thread', prompt='list findings', schema=consult.INVENTORY)
+            self.turn()  # Ordinary first turn.
+            self.turn(session='ordinary-thread', schema=consult.VERDICT)
+        calls = self.calls('codex')
+        self.assertEqual(calls[0]['argv'][:4], ['exec', 'review', '--base', 'a' * 40])
+        self.assertEqual(calls[1]['argv'][:3], ['exec', 'resume', 'review-thread'])
+        self.assertNotIn('resume', calls[2]['argv'])
+        self.assertEqual(calls[3]['argv'][:3], ['exec', 'resume', 'ordinary-thread'])
+        for call in calls:
+            self.assertNotIn('LD_LIBRARY_PATH', call['env'])
+
+    def test_only_a_complete_bundle_is_recognized(self):
+        manifest = lambda **fields: json.dumps({**self.metadata, **fields})
+        cases = {
+            'complete bundle': lambda root: None,  # The probe: an untouched copy must match.
+            'missing package': lambda root: (root / 'package.json').unlink(),
+            'invalid JSON': lambda root: (root / 'package.json').write_text('{'),
+            'wrong JSON type': lambda root: (root / 'package.json').write_text('[]'),
+            'other package': lambda root: (root / 'package.json').write_text(manifest(name='other')),
+            'other launcher': lambda root: (root / 'package.json').write_text(manifest(bin={'codex': 'other.js'})),
+            'missing launcher': lambda root: (root / 'bin/codex.js').unlink(),
+            'missing native binary': lambda root: (root / 'bin/codex.bin').unlink(),
+            'missing private library': lambda root: (root / 'bin/libc++_shared.so').unlink(),
+        }
+        for n, (label, change) in enumerate(cases.items()):
+            with self.subTest(label):
+                root = Path(shutil.copytree(self.package, self.home / f'bundle-{n}'))
+                change(root)
+                self.assertEqual(consult.termux_codex_private(root / 'bin'), label == 'complete bundle')
+
+    def test_unrecognized_layouts_keep_their_paths(self):
+        other = Path(shutil.copytree(self.package, self.home / 'other-package')) / 'bin'
+        (other / 'libc++_shared.so').unlink()
+        commands, empty = self.home / 'other-commands', self.home / 'empty'
+        commands.mkdir()
+        empty.mkdir()
+        (commands / 'codex').symlink_to(other / 'codex.js')
+
+        def library_path(inherited, search_path):
+            env = {**self.env, 'PATH': search_path, 'LD_LIBRARY_PATH': inherited}
+            with mock.patch.dict(os.environ, env, clear=True):
+                before = dict(os.environ)
+                result = consult.codex_env(self.repo)['LD_LIBRARY_PATH']
+                self.assertEqual(dict(os.environ), before)
+            return result
+
+        inherited = f'{self.private}:{other}:/other'
+        self.assertEqual(library_path(inherited, self.env['PATH']), f'{other}:/other')  # Directory unrecognized.
+        self.assertEqual(library_path(inherited, str(commands)), inherited)  # Launcher's bundle unrecognized.
+        self.assertEqual(library_path(inherited, str(empty)), inherited)  # Command not found.
+
+    def test_without_filtering_the_launcher_fails(self):
+        with mock.patch.dict(os.environ, {**self.env, 'LD_LIBRARY_PATH': str(self.private)}, clear=True), \
+                mock.patch.object(consult, 'codex_env', side_effect=lambda cwd: {**os.environ, **consult.QUIET_GIT}):
+            with self.assertRaisesRegex(consult.Failed, 'private libc\\+\\+ collision'):
+                self.turn()
+        self.assertEqual(self.calls('codex'), [])  # Failure precedes the harness itself.
+
+
 class Guards:
     """The tripwire, timeout and lock bracket every counterpart's turn alike."""
 
