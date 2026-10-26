@@ -38,6 +38,10 @@ import sys
 import tempfile
 import textwrap
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'lib'))
+import harness_config  # noqa: E402
+import procgroup  # noqa: E402
+
 STATE_ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'agent-config/consensus'
 TIMEOUT = int(os.environ.get('CONSENSUS_TIMEOUT', '900'))
 OK = AGREED = 0  # Agreement is review's success; every other verb's is plain OK.
@@ -120,14 +124,13 @@ CLAUDE_VERIFY_TOOLS = CLAUDE_TOOLS + ',Bash'
 GIT_READS = ('diff', 'log', 'show', 'status', 'blame', 'merge-base', 'rev-parse', 'ls-files')
 CLAUDE_REVIEW_TOOLS = 'Read,Grep,Glob,Agent,Bash'
 CLAUDE_REVIEW_ALLOWED = ','.join(['Read,Grep,Glob,Agent', *(f'Bash(git {verb} *)' for verb in GIT_READS), 'Bash(ls *)'])
-# standup's allowlisted environment, for every shell-free harness: an inherited
+# harness_config's allowlisted environment, for every shell-free harness: an inherited
 # BUN_OPTIONS preload with a relative path makes claude exit before it starts.
-HARNESS_ENV = ('HOME', 'PATH', 'PREFIX', 'TMPDIR', 'LANG', 'USER', 'ANDROID_ROOT', 'ANDROID_DATA',
-              'LD_LIBRARY_PATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
+HARNESS_ENV = harness_config.ENV_ALLOWLIST
 
 
-def harness_env(**extra):
-    return {**{key: os.environ[key] for key in HARNESS_ENV if key in os.environ}, **QUIET_GIT, **extra}
+def harness_env(base=harness_config.base_env, **extra):
+    return base(**QUIET_GIT, **extra)
 
 
 # Codex keeps its shell (it may run tests) and loses everything that reaches beyond
@@ -310,23 +313,18 @@ class Failed(Exception):
 # ---- the repository tripwire ---------------------------------------------------
 
 def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
-    """(returncode, stdout, stderr) of argv, run in a session of its own whose process
-    group is killed on every exit, success included: a child it left in the background
-    could otherwise write after the final snapshot. A descendant that calls setsid()
-    or setpgid() has left the group and is not reached (shell tools can do this).
-    Raises TimeoutExpired after the kill."""
-    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
-                            stdout=stdout_file if stdout_file is not None else subprocess.PIPE,
-                            stderr=subprocess.PIPE, start_new_session=True, **popen)
+    """Existing tuple contract over shared process-group cleanup (see procgroup)."""
     try:
-        out, err = proc.communicate(stdin, timeout=timeout)
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass  # Nothing left in the group.
-        proc.wait()
-    return proc.returncode, out, err
+        result = procgroup.run(
+            argv, input=stdin, timeout=timeout,
+            stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+            stdout=stdout_file if stdout_file is not None else subprocess.PIPE,
+            stderr=subprocess.PIPE, signals=(signal.SIGTERM, signal.SIGINT, signal.SIGHUP),
+            on_cleanup_error=lambda error: print('consult: process cleanup failed', file=sys.stderr),
+            **popen)
+    except procgroup.CleanupError:
+        raise Failed('process cleanup failed') from None
+    return result.returncode, result.stdout, result.stderr
 
 
 def git(repo, *args, quiet=False):
@@ -771,13 +769,13 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
         else:
             prompt = write_context(state['repo'], context, scope) + prompt
     argv = ['claude', '-p', '--output-format', 'stream-json' if capture is not None else 'json',
-            *(['--verbose'] if capture is not None else []), '--permission-mode', 'dontAsk',
+            *(['--verbose'] if capture is not None else []), *harness_config.CLAUDE_FLAGS,
             '--tools', tools, '--allowedTools', allowed, '--disallowedTools', 'mcp__*',
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', *extra,
-            '--settings', json.dumps({'disableAllHooks': True, 'autoMemoryEnabled': False})]
+            '--settings', json.dumps(harness_config.claude_settings())]
     argv += ['--resume', session] if session else []
     argv += ['--json-schema', json.dumps(schema)] if schema else []
-    env = harness_env(ENABLE_CLAUDEAI_MCP_SERVERS='false',
+    env = harness_env(harness_config.claude_env, ENABLE_CLAUDEAI_MCP_SERVERS='false',
                       **({'PYTHONDONTWRITEBYTECODE': '1'} if capture is not None else {}))
     out, _ = bounded_result(argv, prompt, state['repo'], env,
                             raw=capture['raw'] if capture is not None else None)

@@ -285,6 +285,7 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
   the group with `setsid()` or `setpgid()` survives the kill. The live verification
   cancellation probe observed both Claude and Codex shell children doing this; fixture
   children are cleaned explicitly by the gate. Cancelling the harness does not guarantee its commands stopped.
+  The kill is `toolkit/lib/procgroup.py`'s; its docstrings state the remaining limits.
 - **Review mode's scope check** is a second hash, taken inside that bracket before every
   call: the pinned base, each repository's HEAD and staged entries, and the contents of
   every tracked and non-ignored untracked file, submodules included. It leaves out

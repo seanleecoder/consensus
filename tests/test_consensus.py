@@ -32,6 +32,16 @@ consult = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(consult)
 QUIET = {**os.environ, **consult.QUIET_GIT}  # What consult.py gives every git it starts.
 
+
+def copy_consult(root, source):
+    """A mutated entry point keeps the canonical layout and its library imports."""
+    target = root / 'toolkit/skills/consensus/consult.py'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(source)
+    shutil.copytree(REPO / 'toolkit/lib', root / 'toolkit/lib', dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns('__pycache__'))
+    return target
+
 # Plays back $HOME/fake/<name>.json, one response per call, and logs each call.
 # Written behind an absolute shebang: Termux resolves /usr/bin/env only with termux-exec preloaded.
 FAKE = r'''import json, os, sys, time
@@ -1982,8 +1992,7 @@ class VerificationMutationGates(unittest.TestCase):
             for anchor, replacement, test in cases:
                 with self.subTest(gate=anchor):
                     self.assertEqual(source.count(anchor), 1)
-                    mutated = Path(tmp) / 'consult.py'
-                    mutated.write_text(source.replace(anchor, replacement))
+                    mutated = copy_consult(Path(tmp), source.replace(anchor, replacement))
                     with mock.patch.object(Verification, 'entry', mutated):
                         result = unittest.TestResult()
                         Verification(test).run(result)
@@ -2001,12 +2010,11 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        self.entry = self.home / 'consult.py'
         source = CONSULT.read_text()
         anchor = f"AGY_SHA256 = '{consult.AGY_SHA256}'"
         self.assertEqual(source.count(anchor), 1)
         digest = hashlib.sha256((self.home / 'bin/agy').read_bytes()).hexdigest()
-        self.entry.write_text(source.replace(anchor, f"AGY_SHA256 = '{digest}'"))
+        self.entry = copy_consult(self.home, source.replace(anchor, f"AGY_SHA256 = '{digest}'"))
 
     def test_plan_and_debug_from_both_drivers_resume_and_agree(self):
         for mode, driver in itertools.product(('plan', 'debug'), ('claude', 'codex')):
