@@ -177,7 +177,7 @@ malformed/truncated streams fail the turn. Re-run the committed live gate after 
 Claude or Codex updates, before relying on capture:
 
 ```bash
-CONSENSUS_VERIFY=1 python3 -m unittest toolkit.tests.test_consensus_verify_gates -v
+CONSENSUS_VERIFY=1 agent-check -- work/local/venv/bin/python -B -m unittest toolkit.tests.test_consensus_verify_gates -v
 ```
 
 Shell access permits indirect writes. The tripwire has the scope described below;
@@ -310,7 +310,7 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
   Termux** (a write succeeds), so snapshots provide repository change detection. User config, MCP
   servers, connectors, plugins, browser and computer use, and hooks are off; a loopback
   capture of its outgoing request proves that for plugins (opt-in:
-  `CONSENSUS_CAPTURE=1 python3 -m unittest toolkit.tests.test_consensus.CodexCapture`,
+  `CONSENSUS_CAPTURE=1 agent-check -- work/local/venv/bin/python -B -m unittest toolkit.tests.test_consensus.CodexCapture`,
   re-run after a Codex update), but app connectors never load against loopback, so
   their removal rests on `--disable apps`. The model catalog still forces code-mode
   `exec` and sub-agent tools; sub-agents run under the same flags. Its review is

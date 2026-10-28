@@ -34,12 +34,13 @@ QUIET = {**os.environ, **consult.QUIET_GIT}  # What consult.py gives every git i
 
 
 def copy_consult(root, source):
-    """A mutated entry point keeps the canonical layout and its library imports."""
+    """A disposable entry point keeps its canonical layout and support files."""
     target = root / 'toolkit/skills/consensus/consult.py'
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(source)
     shutil.copytree(REPO / 'toolkit/lib', root / 'toolkit/lib', dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('__pycache__'))
+    shutil.copy2(REPO / 'toolkit/check-guidance.md.in', root / 'toolkit/check-guidance.md.in')
     return target
 
 # Plays back $HOME/fake/<name>.json, one response per call, and logs each call.
@@ -274,7 +275,7 @@ sys.argv[0] = 'codex'
             ('empty variable', first, '', ''),
             ('empty entries only', first, ':', ':'),
             ('unrelated empty entry', first, f'/other::{self.private}:/more', '/other::/more'),
-            ('private and empty entries', first, f':{self.private}:', None),
+            ('private and empty entries', first, f':{self.private}:', ':'),
             ('other installation', first, f'/other:{second}:/more', '/other:/more'),
             ('relative other installation', first, os.path.relpath(second, self.repo), None),
             ('other installation selected', selected, f'/other:{self.private}:{second}:/more', '/other:/more'),
@@ -328,7 +329,7 @@ sys.argv[0] = 'codex'
             with self.subTest(label):
                 root = Path(shutil.copytree(self.package, self.home / f'bundle-{n}'))
                 change(root)
-                self.assertEqual(consult.termux_codex_private(root / 'bin'), label == 'complete bundle')
+                self.assertEqual(consult.check_env.termux_codex_private(root / 'bin'), label == 'complete bundle')
 
     def test_unrecognized_layouts_keep_their_paths(self):
         other = Path(shutil.copytree(self.package, self.home / 'other-package')) / 'bin'
@@ -1677,6 +1678,10 @@ class Verification(ConsultFixture, unittest.TestCase):
                 self.assertEqual(call['env']['PYTHONDONTWRITEBYTECODE'], '1')
                 self.assertIn('HARNESS_ENV', call['stdin'])
                 self.assertIn('BUN_OPTIONS', call['stdin'])
+                toolkit = self.entry.resolve().parents[2]
+                self.assertIn(str(toolkit / 'run-check.py'), call['stdin'])
+                with mock.patch.object(consult.check_env, 'TOOLKIT', toolkit):
+                    self.assertIn(consult.check_env.guidance().strip(), call['stdin'])
                 if provider == 'claude':
                     self.assertEqual(call['argv'][call['argv'].index('--tools') + 1], consult.CLAUDE_VERIFY_TOOLS)
                     self.assertIn('--verbose', call['argv'])
@@ -1989,9 +1994,15 @@ class VerificationMutationGates(unittest.TestCase):
             ("state['verify'], has_execution(history))", "state['verify'], has_execution(history[-1:]))",
              'test_ask_and_earlier_round_execution_survive_wording_only_round')]
         with tempfile.TemporaryDirectory() as tmp:
+            control = copy_consult(Path(tmp) / 'control', source)
             for anchor, replacement, test in cases:
                 with self.subTest(gate=anchor):
                     self.assertEqual(source.count(anchor), 1)
+                    with mock.patch.object(Verification, 'entry', control):
+                        result = unittest.TestResult()
+                        Verification(test).run(result)
+                    self.assertTrue(result.wasSuccessful(),
+                                    f'unmodified fixture failed {test}: {result.failures} {result.errors}')
                     mutated = copy_consult(Path(tmp), source.replace(anchor, replacement))
                     with mock.patch.object(Verification, 'entry', mutated):
                         result = unittest.TestResult()

@@ -50,6 +50,19 @@ class Defaults(unittest.TestCase):
         settings['disableAllHooks'] = False
         self.assertTrue(config.claude_settings()['disableAllHooks'])
 
+    def test_writer_guidance_exclusion_preserves_existing_rules_and_permissions(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, HOME=directory):
+            rule = Path(directory) / '.claude/rules/agent-checks.md'
+            rule.parent.mkdir(parents=True)
+            target = Path(directory) / 'canonical-guidance.md'
+            target.touch()
+            rule.symlink_to(target)
+            settings = config.claude_settings(exclude_check_guidance=True,
+                claudeMdExcludes=['existing'], permissions={'deny': ['write']})
+            self.assertEqual(settings['claudeMdExcludes'], ['existing', str(rule), str(target)])
+            self.assertEqual(settings['permissions'], {'deny': ['write']})
+            self.assertNotIn('claudeMdExcludes', config.claude_settings())
+
     def test_consensus_keeps_project_settings_and_persistent_native_review(self):
         result = json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False,
                              'session_id': 'existing', 'result': 'answer'})

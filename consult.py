@@ -41,6 +41,7 @@ import textwrap
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'lib'))
 import harness_config  # noqa: E402
 import procgroup  # noqa: E402
+import check_env  # noqa: E402
 
 STATE_ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'agent-config/consensus'
 TIMEOUT = int(os.environ.get('CONSENSUS_TIMEOUT', '900'))
@@ -296,6 +297,12 @@ Use a writable system temporary directory when provider restrictions require it.
 edit the reviewed tree or git metadata. If a test needs those writes, use a disposable
 copy or report that restriction; no repository-copy service is provided.
 
+{check_guidance}
+
+Use that absolute command here, including from disposable copies. If the wrapper or
+interpreter is unavailable, name that prerequisite as blocked; do not silently
+substitute a command.
+
 Shell commands can write indirectly. The tripwire covers tracked and non-ignored files
 and git metadata, not ignored files, external files or escaped process groups. Termux
 does not enforce Codex's read-only setting. Keep commands bounded and read-only here.
@@ -517,45 +524,9 @@ def codex_review_argv(base_sha, last):
     return ['codex', 'exec', 'review', *(['--base', base_sha] if base_sha else ['--uncommitted']), *codex_flags(last)]
 
 
-def termux_codex_private(directory):
-    """Whether a directory belongs to a recognized Termux Codex runtime bundle."""
-    try:
-        private = Path(directory).resolve(strict=True)
-        if private.name != 'bin':
-            return False
-        package = json.loads((private.parent / 'package.json').read_text())
-        return isinstance(package, dict) and package.get('name') == '@mmmbuto/codex-cli-termux' \
-            and isinstance(package.get('bin'), dict) and package['bin'].get('codex') == 'bin/codex.js' \
-            and all((private / name).is_file() for name in ('codex.js', 'codex.bin', 'libc++_shared.so'))
-    except (OSError, ValueError, RuntimeError):
-        return False
-
-
 def codex_env(cwd):
-    """Let the Termux Node launcher start without Codex's inherited private libc++.
-
-    The JS launcher adds its bundle back for the native child. The parent may
-    have used another installation, so recognize each inherited directory too,
-    relative entries against the child's `cwd`. Other launchers, unrecognized
-    layouts and unrelated library paths keep their environment. Never change
-    the parent's environment.
-    """
-    env = {**os.environ, **QUIET_GIT}
-    executable = shutil.which('codex')
-    if not env.get('LD_LIBRARY_PATH') or not executable:
-        return env
-    launcher = Path(os.path.realpath(executable))
-    if launcher.name != 'codex.js' or not termux_codex_private(launcher.parent):
-        return env
-    paths = env['LD_LIBRARY_PATH'].split(os.pathsep)
-    kept = [path for path in paths if not path or not termux_codex_private(Path(cwd) / path)]
-    if kept == paths:
-        return env
-    if any(kept):
-        env['LD_LIBRARY_PATH'] = os.pathsep.join(kept)
-    else:
-        del env['LD_LIBRARY_PATH']
-    return env
+    """A child environment for the Codex launcher; the parent's is never changed."""
+    return check_env.codex_launch_env({**os.environ, **QUIET_GIT}, cwd)
 
 
 def stream_events(out, provider):
@@ -706,16 +677,10 @@ def has_execution(history):
 
 def verification_scratch(repo):
     """Use writable system tmp, even when TMPDIR points inside the reviewed tree."""
-    roots = (tempfile.gettempdir(), str(Path(sys.base_prefix) / 'tmp'),
-             str(Path(os.environ.get('PREFIX') or sys.base_prefix) / 'tmp'), '/tmp')
-    for root in dict.fromkeys(roots):
-        if Path(root).resolve().is_relative_to(Path(repo).resolve()):
-            continue
-        try:
-            return tempfile.TemporaryDirectory(prefix='consensus-verify-', dir=root)
-        except OSError:
-            continue
-    raise Failed('verification needs a writable system temporary directory outside the repository')
+    try:
+        return check_env.scratch(outside=repo)
+    except check_env.Unavailable as error:
+        raise Failed('verification needs a writable system temporary directory outside the repository') from error
 
 
 def codex_turn(run, state, session, prompt, schema, scope, capture=None):
@@ -972,7 +937,7 @@ def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None)
             ledger_note = (f'Earlier ledger output omitted here; read the full pinned artifacts under '
                            f'{Path(run) / "executions"} or use status RUN.\n' + ledger_note[-16000:])
         prompt += VERIFY.format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
-                                ledger=ledger_note)
+                                ledger=ledger_note, check_guidance=check_env.guidance().strip())
     frozen = state['mode'] == 'review' and state['scope'] is not None
     if not frozen:  # The commit this turn saw; outcome.md and threads.md name the agreeing turn's.
         state['head'] = head(repo)
