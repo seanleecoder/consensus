@@ -68,7 +68,7 @@ if spec.get('answer'):  # A review-mode answer, for the revision the prompt name
     sent = re.search(r'Proposal revision (\d+) \(proposal_sha ([0-9a-f]+)\)', stdin)
     spec['text'] = {'revision': int(sent[1]), 'proposal_sha': sent[2], **spec['text']}
 if spec.get('write'):
-    Path(spec['write']).write_text('changed')
+    Path(spec['write']).write_text(spec.get('write_text', 'changed'))
 if spec.get('ready'):  # Handshake for kill tests: write first if asked, then report the pid and wait.
     if spec.get('ready_write'):
         Path(spec['ready_write']).write_text('changed')
@@ -998,6 +998,22 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
                 self.assertIn('run refused', self.consult('status', str(run))[1])
                 self.assertEqual(len(self.calls('codex')) + len(self.calls('claude')), calls)
 
+    def test_raw_review_tampered_during_agreement_aborts(self):
+        for provider in ('codex', 'claude'):
+            with self.subTest(provider=provider):
+                run = self.collect(counterpart=provider, theirs=['a'])
+                self.propose(run, {'1': 'retain'})
+                response = answer({'1': 'retain'})
+                response['write'] = str(run / 'sources/driver-review.md')
+                self.queue(provider, response)
+                code, _, err = self.consult('review', str(run))
+                self.assertEqual(code, 1, err)
+                self.assertIn('hash', err)
+                self.assertEqual(self.state(run)['status'], 'aborted')
+                self.assertEqual(self.state(run)['rounds'], 0)
+                self.assertFalse((run / 'outcome.md').exists())
+                self.assertFalse((run / 'threads.md').exists())
+
     def test_an_addition_is_registered_and_must_be_decided(self):
         run = self.collect(theirs=['a'])
         self.propose(run, {'1': 'retain'})
@@ -1530,7 +1546,7 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
     def test_threads_from_a_run_that_never_recorded_dirtiness(self):
         run = self.review_run(base='HEAD')
         self.assertIsNone(self.state(run)['dirty'])  # As `new` writes it, before any turn has looked.
-        consult.threads(run, {**self.state(run), 'revision': 1, 'rounds': 1}, {'items': []})
+        consult.threads(run, {**self.state(run), 'revision': 1, 'rounds': 1}, {'items': []}, [])
         self.assertIn('uncommitted or untracked changes', (run / 'threads.md').read_text())
 
     def test_threads_without_a_base_warn_that_lines_may_not_match(self):

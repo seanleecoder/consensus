@@ -1,6 +1,6 @@
 ---
 name: consensus
-description: Reach agreement from Codex or Claude Code with a second harness on review findings, an implementation plan, or a debugging step, then report instead of implementing. Antigravity CLI is an optional counterpart for plan/debug. Use when the user asks for consensus, a second opinion, sign-off, or agreement from Codex, Claude, or Antigravity before anyone writes code or posts a review.
+description: Reach agreement from Codex or Claude Code with a second harness on a fresh review, supplied review findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off, including validation of pasted or PR/MR findings. Antigravity is an optional counterpart for plan/debug.
 ---
 
 # Consensus
@@ -17,28 +17,31 @@ nothing.
 
 `consult.py` is in this skill's directory: `~/.claude/skills/consensus/` in Claude
 Code, `~/.agents/skills/consensus/` in Codex. Run it with `python3 -I`, from inside the
-repository the task is about, and **always give it stdin** (`<<'EOF'`, a file, or `</dev/null`). A `findings`, `ask` or `review`
+repository the task is about, and **always give it stdin** (`<<'EOF'`, a file, or `</dev/null`). A `findings`, `assess`, `ask` or `review`
 call blocks while a harness works, often for several minutes.
 
 ```
-python3 -I consult.py new --mode review|plan|debug --title "..." [--with codex|claude|antigravity] [--driver codex|claude] [--rounds N] [--base REF] [--verify]
+python3 -I -B consult.py new --mode review|respond|plan|debug --title "..." [--with codex|claude|antigravity] [--driver codex|claude] [--rounds N] [--base REF] [--verify]
+python3 -I -B consult.py supply RUN < source.json            # respond: saved source and findings
+python3 -I -B consult.py assess RUN </dev/null                # respond: independent candidate validation
 python3 -I consult.py findings RUN --side driver </dev/null   # review: your harness's own /review, headless
 python3 -I consult.py findings RUN </dev/null                 # review: the counterpart's own /review
-python3 -I consult.py register RUN <<'EOF' [...] EOF          # review: add candidates the listings missed
+python3 -I consult.py register RUN <<'EOF' [...] EOF          # review/respond: add missed or new candidates
 python3 -I consult.py ask    RUN <<'EOF' … EOF       # free-text question, never a round
 python3 -I consult.py review RUN <<'EOF' … EOF       # sends plan.md (review: proposal.json), returns the answer
 python3 -I consult.py status RUN                     # review: also what is still unresolved
 ```
 
 `new` prints `RUN`, a directory holding `transcript.md`, and `outcome.md` once the run
-ends. In plan and debug mode you write `RUN/plan.md`. In review mode you write
+ends. In plan and debug mode you write `RUN/plan.md`. In review/respond you write
 `RUN/proposal.json`; `consult.py` keeps `candidates.json` (the registry), `sources/`
 (both raw reviews), `rounds/` (each answer) and renders `plan.md` from your proposal.
-An agreed review adds `threads.md`. `--rounds` defaults to 6 in review mode, 3 otherwise.
+An agreed review/respond run adds `threads.md`. `--rounds` defaults to 6 in those modes, 3 otherwise.
 For substantive candidate verification, start with `new --mode review --verify`.
 The option is explicit per run and applies only to post-collection `ask` and `review`;
 both native blind reviews and their inventories keep their existing permissions.
 Ordinary review without `--verify`, plan/debug and Antigravity keep their existing behavior.
+Respond implies verification, beginning with `assess`; it preserves existing format-5 runs.
 Format 5 retires all older in-flight runs, including plan/debug; start them anew.
 Completed older outcome/transcript files remain readable and are never rewritten.
 
@@ -46,7 +49,7 @@ The driver is detected from `CLAUDECODE` (Claude Code's shell) and `CODEX_THREAD
 (Codex's). If both or neither are set, pass `--driver claude|codex`, including when
 you explicitly pass `--with`. An explicit `--driver` overrides detection. The driver
 and counterpart must differ. Omitted `--with` still defaults to the other harness.
-Antigravity cannot drive this skill, and `--with antigravity --mode review` is refused
+Antigravity cannot drive this skill, and `--with antigravity` in review/respond is refused
 before creating a run: its native review workflow has not been verified.
 
 ## Driving from Claude Code or Codex
@@ -60,6 +63,13 @@ Do not run an interactive /review of your own in review mode: `findings --side d
 runs your harness's built-in review headless, on the run's pinned scope, and stores its
 output verbatim. While a call runs, start no second one on the same run: the lock
 refuses it.
+
+## Protocol: respond mode
+
+For **existing findings**, read [references/respond.md](references/respond.md):
+the input schema, acquisition, `supply` → driver investigation/initial draft →
+independent `assess` → agreement loop, and example prompts. No native blind review
+runs. Every imported finding receives explicit decisions.
 
 ## Protocol: review mode
 
@@ -130,6 +140,7 @@ code changed"). Start a new run then. A `git fetch` does not count.
 
 After both inventories, `--verify` explicitly starts a checking phase in the existing
 counterpart session, superseding the native review's finder/no-verify instructions.
+Respond uses this same contract from its first independent `assess` onward.
 Claude receives Bash plus Read/Grep/Glob; Codex keeps its shell. Each counterpart answer
 must add `check`: `executed`, `static` or `blocked`, for every registered ID, including
 later additions. Inspect runtime/platform support, reachable inputs/callers, changed-code
@@ -239,6 +250,9 @@ the user, concisely:
     round it last changed. Retained items with tag, `path:line` and title first;
     `won't fix` and withdrawn items last, each with its reason.
   - **plan** — the steps.
+  - **respond** — the per-candidate decisions with source refs, original anchor limits,
+    judged local HEAD and any review-head mismatch, blocked checks and changed initial
+    driver decisions. Supplied findings are validation results, not new-thread drafts.
   - **debug** — the experiment and what each result would mean.
 - **Not agreed** (4 only): each open item with both sides' decision, reason and evidence.
 - **Next — the user chooses:**
@@ -260,6 +274,10 @@ for its line numbers only when that is true. It warns instead when the run had n
 `--base`, or when the reviewed tree had uncommitted or untracked changes, which every
 review reads too.
 
+In respond mode, supplied findings appear as a source-linked validation index.
+Only genuinely new additions produce paste-ready thread blocks; this avoids
+reposting an existing review comment. The report never claims the whole PR/MR is clean.
+
 ## If the user picks Implement
 
 Implement the agreed revision. If it has to change materially — a step proves wrong,
@@ -270,7 +288,7 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
 
 - **Do not touch the repository while a turn runs.** The tripwire below sees changes,
   not who made them: your edit during a turn aborts the run as the harness's. Wait for
-  `findings`, `ask` and `review` to finish. In review mode, do not touch it between
+  `findings`, `assess`, `ask` and `review` to finish. In review/respond, do not touch it between
   calls either: the scope check refuses the run.
 - **No harness may edit the repository.** After every turn — also one that failed,
   timed out or was cancelled, and the driver side's review and listing included —
@@ -286,10 +304,12 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
   cancellation probe observed both Claude and Codex shell children doing this; fixture
   children are cleaned explicitly by the gate. Cancelling the harness does not guarantee its commands stopped.
   The kill is `toolkit/lib/procgroup.py`'s; its docstrings state the remaining limits.
-- **Review mode's scope check** is a second hash, taken inside that bracket before every
+- **Review/respond scope check** is a second hash, taken inside that bracket before every
   call: the pinned base, each repository's HEAD and staged entries, and the contents of
   every tracked and non-ignored untracked file, submodules included. It leaves out
   git's object store and refs, so a fetch or a gc passes.
+  Respond freezes at `supply`, including before any counterpart turn; local imports
+  and registry changes also run inside the repository check.
 - **The registry and the raw reviews are hashed in `state.json`.** Editing, removing or
   renumbering a candidate on disk refuses the run (exit 1) from every command. Add
   candidates only with `register`; never edit `candidates.json` or `sources/`.
@@ -320,7 +340,7 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
   Glob, no MCP — because Bash prefix rules cannot exclude `git diff --output=PATH`. It
   gets `git status`, the uncommitted diff and the log as files in `RUN/context/`, and
   cannot run tests there. Review runs with explicit `--verify` gain Bash only in
-  post-collection discussions, as described above. Its review is
+  post-collection discussions; respond gains Bash from `assess` onward. Its review is
   `/code-review <base sha>...<HEAD>` (the working tree without a base), which needs git
   and finder sub-agents. That native turn gets Agent, plus Bash limited to
   `git diff|log|show|status|blame|merge-base|rev-parse|ls-files` and `ls`. A
@@ -351,6 +371,7 @@ is closed) or ask the user. A silent deviation turns the agreement into fiction.
   failure, not a pass.
 - **In review mode, `ask`** is refused until both reviews are collected, and is never a
   round or a vote: only `review` answers count.
+  In respond mode, `ask` and `review` require successful supply and assessment.
 - The repository must be a git repository: the tripwire needs it.
 - Runs live under `~/.local/state/agent-config/consensus/`, never in the repository.
 - One counterpart per run, one counterpart thread per run: every turn resumes the same

@@ -1,0 +1,562 @@
+"""Supplied-finding validation against fake harnesses and real git; no provider network."""
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from toolkit.tests import test_consensus as fixtures
+
+consult = fixtures.consult
+
+
+class Respond(fixtures.ConsultFixture, unittest.TestCase):
+    queue, propose, registry = fixtures.Consult.queue, fixtures.Consult.propose, fixtures.Consult.registry
+
+    def envelope(self, claims=('boundary bug', 'false sorted claim'), **source):
+        return {'source': {'kind': 'pasted', 'label': 'Existing findings', 'url': '', 'head': '',
+                           'retrieval': '', **source},
+                'raw': '\n'.join([*claims, 'omitted source claim']),
+                'items': [{'ref': f'p{n}', 'claim': claim, 'excerpt': claim, 'path': 'tracked.txt',
+                           'line': '1', 'side': '', 'commit': '', 'url': ''}
+                          for n, claim in enumerate(claims, 1)]}
+
+    def create(self, supplied=True, data=None, extra=()):
+        run = self.new(mode='respond', plan=None, rounds=None, extra=extra)
+        if supplied:
+            result = self.consult('supply', str(run), stdin=json.dumps(data or self.envelope()))
+            self.assertEqual(result[0], 0, result)
+        return run
+
+    def assess(self, run, choices=None, checks=None, additions=(), events=(), **spec):
+        choices = choices or {c['id']: 'retain' for c in self.registry(run)}
+        items = [{'id': id_, 'disposition': choice, 'reason': 'independent reason',
+                  'evidence': 'tracked.txt:1 causal trace', 'check': (checks or {}).get(id_, 'static')}
+                 for id_, choice in choices.items()]
+        self.queue(self.counterpart, {'text': {'items': items, 'additions': list(additions)},
+                                      'events': events, **spec})
+        return self.consult('assess', str(run))
+
+    def review(self, run, choices=None, checks=None, **kwargs):
+        choices = choices or {c['id']: 'retain' for c in self.registry(run)}
+        self.queue(self.counterpart, fixtures.answer(
+            choices, checks={id_: (checks or {}).get(id_, 'static') for id_ in choices}, **kwargs))
+        return self.consult('review', str(run))
+
+    def ready(self, **kwargs):
+        run = self.create(**kwargs)
+        choices = {c['id']: 'retain' for c in self.registry(run)}
+        self.propose(run, choices)
+        result = self.assess(run)
+        self.assertEqual(result[0], 0, result)
+        return run
+
+    def test_workflow_is_candidate_only_and_does_not_repost_supplied_findings(self):
+        before = consult.snapshot(self.repo)
+        data = self.envelope(kind='mr', url='https://example.test/mr/1', head='a' * 40,
+                             retrieval='read-only paginated; exit 0; all original finding comments')
+        run = self.create(data=data, extra=('--base', 'HEAD'))
+        self.propose(run, {'1': 'retain', '2': 'retain'}, **{
+            '1': {'reason': 'DRIVER_PRIVATE_ARGUMENT', 'evidence': 'DRIVER_PRIVATE_EVIDENCE'}})
+        self.assertEqual(self.assess(run, {'1': 'retain', '2': 'withdraw'})[0], 0)
+        state = self.state(run)
+        self.assertTrue(state['verify'])
+        self.assertEqual(state['max_rounds'], 6)
+        self.assertEqual(state['rounds'], 0)
+        call = self.calls(self.counterpart)[-1]
+        self.assertNotIn('DRIVER_PRIVATE_ARGUMENT', call['stdin'])
+        self.assertNotIn('DRIVER_PRIVATE_EVIDENCE', call['stdin'])
+        self.assertIn('boundary bug', call['stdin'])
+        self.assertIn('false sorted claim', call['stdin'])
+        self.assertNotIn('Earlier in this thread you reviewed', call['stdin'])
+        self.assertNotIn('native review\'s finder', call['stdin'])
+        if self.counterpart == 'claude':
+            self.assertIn('Read,Grep,Glob,Bash', call['argv'])
+            self.assertIn(str(run / 'sources'), call['argv'])
+        addition = {'claim': 'genuinely new bug', 'path': 'tracked.txt', 'line': '1',
+                    'reason': 'new source trace', 'ref': '', 'excerpt': ''}
+        self.assertEqual(self.consult('register', str(run), stdin=json.dumps([addition]))[0], 0)
+        self.propose(run, {'1': 'retain', '2': 'withdraw', '3': 'retain'})
+        result = self.review(run, {'1': 'retain', '2': 'withdraw', '3': 'retain'})
+        self.assertEqual(result[0], 0, result)
+        state = self.state(run)
+        self.assertEqual((state['status'], state['rounds']), ('agreed', 1))
+        self.assertEqual(self.calls(fixtures.consult.DEFAULT_WITH[self.counterpart]), [])
+        for call in self.calls(self.counterpart):
+            self.assertNotIn('/code-review', call['stdin'])
+            self.assertNotEqual(call['argv'][:2], ['exec', 'review'])
+        self.assertFalse((run / 'sources/driver-review.md').exists())
+        text = (run / 'threads.md').read_text()
+        self.assertNotIn('## 1.', text)
+        self.assertNotIn('## 2.', text)
+        self.assertIn('## 3.', text)
+        self.assertIn('p1', text)
+        self.assertIn('already raised', text)
+        self.assertIn('Review-head mismatch', text)
+        outcome = (run / 'outcome.md').read_text()
+        self.assertIn('2: retain -> withdraw', outcome)
+        self.assertIn('not the entire PR/MR', outcome)
+        history = consult.execution_history(run, state)
+        self.assertEqual([h['phase'] for h in history], ['assess', 'review'])
+        self.assertEqual({h['session'] for h in history}, {state['thread']})
+        self.assertEqual(consult.changes(before, consult.snapshot(self.repo)), [])
+
+    def test_readiness_and_native_review_refusals(self):
+        run = self.create(supplied=False)
+        for verb in ('assess', 'ask', 'register', 'review'):
+            result = self.consult(verb, str(run), stdin='[]')
+            self.assertEqual(result[0], 1, result)
+            self.assertIn('supplied findings first', result[2])
+        self.assertEqual(self.consult('supply', str(run), stdin=json.dumps(self.envelope()))[0], 0)
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        for verb in ('ask', 'review'):
+            result = self.consult(verb, str(run), stdin='verify')
+            self.assertEqual(result[0], 1, result)
+            self.assertIn('assessment first', result[2])
+        for side in ('driver', 'counterpart'):
+            self.assertEqual(self.consult('findings', str(run), '--side', side)[0], 1)
+        self.assertEqual(self.calls(self.counterpart), [])
+
+    def test_assess_pins_once_requires_complete_draft_and_caps_invalid_answers(self):
+        run = self.create()
+        self.assertEqual(self.consult('assess', str(run))[0], 1)
+        self.propose(run, {'1': 'retain'})
+        self.assertEqual(self.consult('assess', str(run))[0], 1)
+        self.assertEqual(self.calls(self.counterpart), [])
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        for n in range(3):
+            result = self.assess(run, {'1': 'retain'})
+            self.assertEqual(result[0], 1, result)
+            self.assertEqual(self.state(run)['rounds'], 0)
+            pinned = (run / 'initial-proposal.json').read_bytes()
+            self.propose(run, {'1': 'withdraw', '2': 'withdraw'})
+            if n == 0:
+                original = pinned
+            self.assertEqual(pinned, original)
+        self.assertEqual(self.state(run)['status'], 'failed')
+        self.assertEqual(len(self.calls(self.counterpart)), 3)
+        self.assertEqual(self.consult('assess', str(run))[0], 1)
+
+    def test_invalid_assessment_additions_are_preserved_and_initial_is_not_repinned(self):
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        addition = {'claim': 'missed claim', 'path': '', 'line': '', 'reason': 'raw source omitted',
+                    'evidence': 'verbatim source', 'ref': 'p3', 'excerpt': 'omitted source claim'}
+        self.assertEqual(self.assess(run, {'1': 'retain'}, additions=[addition])[0], 1)
+        pin = self.state(run)['initial']
+        self.assertEqual(self.registry(run)[2]['origin'], 'supplied')
+        self.assertEqual(self.assess(run)[0], 1)  # Proposal has not decided the addition.
+        self.propose(run, {'1': 'withdraw', '2': 'retain', '3': 'retain'})
+        result = self.assess(run)
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.state(run)['initial'], pin)
+        self.assertEqual(self.consult('assess', str(run))[0], 1)
+        self.assertEqual(len(self.calls(self.counterpart)), 2)
+
+    def test_supply_rejects_missing_or_fabricated_input_without_launching_a_harness(self):
+        cases = []
+        for field, value in (('raw', ''), ('items', []), ('source', {})):
+            data = self.envelope()
+            data[field] = value
+            cases.append(data)
+        for field, value in (('ref', ''), ('claim', ''), ('excerpt', 'fabricated interpretation'),
+                             ('path', '../outside'), ('line', '0'), ('line', '3-1'),
+                             ('side', 'wrong'), ('commit', 'HEAD')):
+            data = self.envelope()
+            data['items'][0][field] = value
+            cases.append(data)
+        data = self.envelope()
+        data['items'][1]['ref'] = 'p1'
+        cases.append(data)
+        for data in cases:
+            with self.subTest(data=data):
+                run = self.create(supplied=False)
+                result = self.consult('supply', str(run), stdin=json.dumps(data))
+                self.assertEqual(result[0], 1, result)
+                self.assertEqual(self.state(run)['supplied'], None)
+                self.assertEqual(self.registry(run), [])
+        data = self.envelope()
+        data['raw'] = json.dumps({'body': 'boundary\nbug', 'comments': ['false sorted claim']})
+        run = self.create(data=data)
+        self.assertEqual(len(self.registry(run)), 2)  # Decoded JSON leaves and whitespace control.
+        self.assertEqual(self.consult('supply', str(run), stdin=json.dumps(data))[0], 1)
+        self.assertEqual(self.calls(self.counterpart), [])
+
+    def test_verbatim_raw_and_decoded_json_excerpts_are_both_accepted(self):
+        raw = json.dumps({'body': 'Use "foo" here\nthen'})
+        for text, excerpt in ((raw, r'Use \"foo\" here'), (raw, 'Use "foo" here then'),
+                              ('12345', '12345'), ('null', 'null'), ('true', 'true')):
+            with self.subTest(raw=text, excerpt=excerpt):
+                data = self.envelope(claims=('source finding',))
+                data['raw'], data['items'][0]['excerpt'] = text, excerpt
+                run = self.create(data=data)
+                self.assertEqual((run / 'sources/supplied.raw').read_text(), text)
+        data['items'][0]['excerpt'] = 'fabricated excerpt'
+        run = self.create(supplied=False)
+        result = self.consult('supply', str(run), stdin=json.dumps(data))
+        self.assertEqual(result[0], 1, result)
+        self.assertIsNone(self.state(run)['supplied'])
+        self.assertEqual(self.calls(self.counterpart), [])
+
+    def test_supply_rejects_unpaired_surrogates_before_freezing(self):
+        for field in ('raw', 'label', 'claim'):
+            with self.subTest(field=field):
+                data = self.envelope()
+                target = data if field == 'raw' else data['source'] if field == 'label' else data['items'][0]
+                target[field] += '\ud83d'
+                run = self.create(supplied=False)
+                result = self.consult('supply', str(run), stdin=json.dumps(data))
+                self.assertEqual(result[0], 1, result)
+                self.assertIn('UTF-8', result[2])
+                self.assertNotIn('Traceback', result[2])
+                state = self.state(run)
+                self.assertEqual(state['status'], 'open')
+                self.assertIsNone(state['scope'])
+                self.assertIsNone(state['supplied'])
+                self.assertFalse((run / 'sources').exists())
+                good = self.envelope(claims=('Unicode \U0001f600 caf\u00e9',))
+                result = self.consult('supply', str(run), stdin=json.dumps(good))
+                self.assertEqual(result[0], 0, result)
+                self.assertEqual((run / 'sources/supplied.raw').read_bytes(), good['raw'].encode('utf-8'))
+        self.assertEqual(self.calls(self.counterpart), [])
+
+    def test_turn_tampering_cannot_pin_assessment_or_agree(self):
+        names = ('sources/supplied.json', 'sources/supplied.raw', 'candidates.json', 'initial-proposal.json')
+        for phase in ('assess', 'ask', 'review'):
+            files = (('sources/supplied.json',) if phase == 'ask' else
+                     (*names, 'sources/counterpart-assessment.json') if phase == 'review' else names)
+            for name in files:
+                with self.subTest(phase=phase, name=name):
+                    run = self.create() if phase == 'assess' else self.ready()
+                    self.propose(run, {'1': 'retain', '2': 'retain'})
+                    # assess pins this exact draft before starting the provider.
+                    path = run / name
+                    if name == 'initial-proposal.json' and phase == 'assess':
+                        original = json.loads((run / 'proposal.json').read_text())
+                    elif name.endswith('.json'):
+                        original = json.loads(path.read_text())
+                    else:
+                        original = path.read_text()
+                    if name == 'sources/supplied.json':
+                        original['raw'] += '\nforged during turn'
+                        original['source']['label'] = 'rewritten during turn'
+                    elif name == 'candidates.json':
+                        original[0]['claim'] = 'rewritten claim'
+                    elif name == 'sources/counterpart-assessment.json':
+                        original['answer']['items'][0]['reason'] = 'rewritten assessment'
+                    elif name == 'initial-proposal.json':
+                        original['items'][0]['reason'] = 'rewritten initial decision'
+                    else:
+                        original += '\nrewritten raw'
+                    changed = json.dumps(original, indent=1) + '\n' if name.endswith('.json') else original
+                    before, registry = self.state(run), (run / 'candidates.json').read_bytes()
+                    extra = {'write': str(path), 'write_text': changed}
+                    addition = {'claim': 'forged claim', 'path': '', 'line': '', 'reason': 'forged',
+                                'evidence': 'forged', 'ref': 'forged', 'excerpt': 'forged during turn'}
+                    added = [addition] if name == 'sources/supplied.json' and phase != 'ask' else []
+                    if phase == 'assess':
+                        result = self.assess(run, additions=added, **extra)
+                    else:
+                        response = ({'text': 'source checked'} if phase == 'ask' else
+                                    fixtures.answer({'1': 'retain', '2': 'retain'},
+                                                    checks={'1': 'static', '2': 'static'}, additions=added))
+                        self.queue(self.counterpart, {**response, **extra})
+                        result = self.consult(phase, str(run), stdin='check source')
+                    self.assertEqual(result[0], 1, result)
+                    self.assertIn('hash', result[2])
+                    self.assertNotIn('Traceback', result[2])
+                    state = self.state(run)
+                    self.assertEqual(state['status'], 'aborted')
+                    self.assertEqual(state['rounds'], 0)
+                    self.assertEqual(state['assessment'], before['assessment'])
+                    self.assertEqual(state['executions'], before['executions'])
+                    self.assertFalse((run / 'outcome.md').exists())
+                    self.assertFalse((run / 'threads.md').exists())
+                    if name != 'candidates.json':
+                        self.assertEqual((run / 'candidates.json').read_bytes(), registry)
+
+    def test_provider_source_needs_base_url_and_retrieval_record(self):
+        for kind in ('pr', 'mr'):
+            data = self.envelope(kind=kind, url='https://example.test/review', retrieval='complete; exit 0')
+            run = self.create(supplied=False)
+            self.assertIn('--base', self.consult('supply', str(run), stdin=json.dumps(data))[2])
+            for key in ('url', 'retrieval'):
+                incomplete = copy.deepcopy(data)
+                incomplete['source'][key] = ''
+                run = self.create(supplied=False, extra=('--base', 'HEAD'))
+                self.assertEqual(self.consult('supply', str(run), stdin=json.dumps(incomplete))[0], 1)
+
+    def test_source_registry_initial_and_assessment_tampering_refuse_work(self):
+        run = self.ready()
+        for name in ('sources/supplied.raw', 'sources/supplied.json', 'candidates.json',
+                     'initial-proposal.json', 'sources/counterpart-assessment.json'):
+            path = run / name
+            original = path.read_bytes()
+            path.write_text('changed')
+            for verb in ('ask', 'review', 'register', 'assess', 'supply'):
+                result = self.consult(verb, str(run), stdin='[]')
+                self.assertEqual(result[0], 1, (name, verb, result))
+                self.assertIn('hash', result[2])
+            self.assertIn('hash', self.consult('status', str(run))[1])
+            path.write_bytes(original)
+        self.assertEqual(len(self.calls(self.counterpart)), 1)
+
+    def test_freeze_at_supply_refuses_changed_source_before_registry_mutation(self):
+        for n, change in enumerate(('head', 'index', 'tracked', 'untracked')):
+            self.repo = fixtures.make_repo(self.home / f'drift-{n}')
+            run = self.create()
+            if change == 'head':
+                fixtures.run_git(self.repo, 'commit', '--allow-empty', '-qm', 'moved')
+            elif change == 'index':
+                fixtures.run_git(self.repo, 'rm', '--cached', 'tracked.txt')
+            else:
+                (self.repo / ('tracked.txt' if change == 'tracked' else 'new.txt')).write_text('changed')
+            addition = {'claim': 'new', 'path': '', 'line': '', 'reason': 'e', 'ref': '', 'excerpt': ''}
+            result = self.consult('register', str(run), stdin=json.dumps([addition]))
+            self.assertEqual(result[0], 1, (change, result))
+            self.assertIn('reviewed code changed', result[2])
+            self.assertEqual(len(self.registry(run)), 2)
+
+    def test_scope_is_checked_before_assessment_and_later_turns(self):
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        (self.repo / 'tracked.txt').write_text('changed')
+        result = self.assess(run)
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('reviewed code changed', result[2])
+        self.assertEqual(self.calls(self.counterpart), [])
+        (self.repo / 'tracked.txt').write_text('x\n')
+        run = self.ready()
+        (self.repo / 'tracked.txt').write_text('changed again')
+        before = len(self.calls(self.counterpart))
+        result = self.consult('ask', str(run), stdin='recheck after assessment')
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('reviewed code changed', result[2])
+        self.assertEqual(len(self.calls(self.counterpart)), before)
+
+    def test_interrupted_supply_never_absorbs_a_partial_import(self):
+        run = self.create(supplied=False)
+        original = consult.atomic
+
+        def interrupted(path, text):
+            original(path, text)
+            if path.name == 'supplied.raw':
+                raise KeyboardInterrupt()
+
+        with mock.patch.object(consult, 'read_message', return_value=json.dumps(self.envelope())), \
+                mock.patch.object(consult, 'atomic', side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                consult.cmd_supply(SimpleNamespace(run=str(run)))
+        self.assertEqual(self.state(run)['status'], 'aborted')
+        self.assertTrue((run / 'sources/supplied.raw').exists())
+        self.assertEqual(self.consult('supply', str(run), stdin=json.dumps(self.envelope()))[0], 1)
+        # A hard interruption before the initial snapshot leaves a durable unverified marker.
+        run = self.create(supplied=False)
+        with mock.patch.object(consult, 'read_message', return_value=json.dumps(self.envelope())), \
+                mock.patch.object(consult, 'snapshot', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                consult.cmd_supply(SimpleNamespace(run=str(run)))
+        self.assertEqual(self.state(run)['status'], 'in-progress')
+        self.assertIn('unverified', self.consult('supply', str(run), stdin=json.dumps(self.envelope()))[2])
+
+    def test_killed_assessment_stays_unverified_and_cannot_complete(self):
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        self.queue(self.counterpart, {'text': {'items': [], 'additions': []}, 'ready': True})
+        proc = subprocess.Popen([sys.executable, '-I', '-B', str(self.entry), 'assess', str(run)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                cwd=self.repo, env=self.env)
+        ready, deadline = self.home / 'fake/ready', time.monotonic() + 15
+        try:
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), 'assessment harness never started')
+            pid = int(ready.read_text())
+            proc.kill()
+            proc.wait(timeout=10)
+            self.assertEqual(self.state(run)['status'], 'in-progress')
+            self.assertIsNone(self.state(run)['assessment'])
+            self.assertIn('unverified', self.consult('assess', str(run))[2])
+            self.assertEqual(len(self.calls(self.counterpart)), 1)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            if ready.exists():
+                try:
+                    os.killpg(int(ready.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_assessment_status_reports_initial_decisions_without_claiming_agreement(self):
+        run = self.ready()
+        result = self.consult('status', str(run))
+        self.assertEqual(result[0], 0, result)
+        self.assertIn('Independent assessment (not an agreement)', result[1])
+        self.assertIn('initial assessment; awaiting agreement round', result[1])
+        self.assertEqual(self.state(run)['rounds'], 0)
+
+    def test_unknown_old_deleted_and_rebased_anchors_do_not_refute_a_claim(self):
+        current = consult.head(self.repo)
+        unrelated = consult.git(self.repo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test',
+                                'commit-tree', current + '^{tree}', '-m', 'Unrelated source history').decode().strip()
+        control = subprocess.run(['git', '-C', str(self.repo), 'merge-base', '--is-ancestor', unrelated, current],
+                                 capture_output=True)
+        self.assertEqual(control.returncode, 1)  # Real non-ancestor, not merely an unknown SHA.
+        data = self.envelope(claims=('unknown commit', 'old side', 'missing path', 'current', 'unanchored',
+                                     'rebased source anchor'))
+        for item in data['items']:
+            item['commit'] = current
+        data['items'][0]['commit'] = 'a' * 40
+        data['items'][1]['side'] = 'old'
+        data['items'][2]['path'] = 'deleted.txt'
+        data['items'][4]['commit'] = ''
+        data['items'][5]['commit'] = unrelated
+        run = self.create(data=data)
+        status = [c['location_status'] for c in self.registry(run)]
+        self.assertIn('unverified', status[0])
+        self.assertEqual(status[1:3], ['old-side', 'missing'])
+        self.assertIn('current', status[3])
+        self.assertEqual(status[4], 'unanchored')
+        self.assertIn('stale', status[5])
+        self.propose(run, {str(n): 'withdraw' for n in range(1, 7)})
+        self.assertEqual(self.assess(run)[0], 0)
+        self.assertEqual([c['orig_commit'] for c in self.registry(run)][:1], ['a' * 40])
+
+    def test_executed_requires_completion_and_history_survives_assess(self):
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        checks = {'1': 'executed', '2': 'static'}
+        result = self.assess(run, checks=checks)
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('without recognized completed command', result[2])
+        self.assertIsNone(self.state(run)['assessment'])
+        result = self.assess(run, checks=checks, events=fixtures.execution_events(self.counterpart, code=7))
+        self.assertEqual(result[0], 0, result)
+        result = self.review(run, checks=checks)
+        self.assertEqual(result[0], 0, result)
+        history = consult.execution_history(run, self.state(run))
+        self.assertTrue(consult.has_execution(history))
+        self.assertEqual(history[-1]['commands'], [])
+        self.assertIn('python3 probe.py', self.calls(self.counterpart)[-1]['stdin'])
+
+    def test_blocked_withdrawal_is_incomplete_and_discuss_can_agree(self):
+        run = self.ready()
+        self.propose(run, {'1': 'withdraw', '2': 'retain'})
+        result = self.review(run, {'1': 'withdraw', '2': 'retain'}, checks={'1': 'blocked'})
+        self.assertEqual(result[0], 3, result)
+        self.assertEqual(self.state(run)['last']['items']['1']['status'], 'incomplete')
+        self.propose(run, {'1': 'retain', '2': 'retain'}, tags={'1': 'discuss'})
+        result = self.review(run, checks={'1': 'blocked'})
+        self.assertEqual(result[0], 0, result)
+        self.assertIn('blocked; limited, not substantiated', (run / 'outcome.md').read_text())
+        self.assertIn('No new findings to post', (run / 'threads.md').read_text())
+
+    def test_coverage_additions_wording_and_stalls_cannot_silently_agree(self):
+        run = self.ready()
+        self.propose(run, {'1': 'retain'})
+        result = self.consult('review', str(run))
+        self.assertEqual(result[0], 1, result)
+        self.assertEqual(len(self.calls(self.counterpart)), 1)
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        addition = {'claim': 'missing input', 'path': '', 'line': '', 'reason': 'raw omission',
+                    'evidence': 'raw', 'ref': 'p3', 'excerpt': 'omitted source claim'}
+        result = self.review(run, additions=[addition])
+        self.assertEqual(result[0], 3, result)
+        self.assertEqual(self.registry(run)[2]['origin'], 'supplied')
+        self.assertEqual(self.consult('review', str(run))[0], 1)
+        self.propose(run, {'1': 'retain', '2': 'retain', '3': 'retain'})
+        for expected in (3, 3, 4):
+            result = self.review(run, wording={'1': 'object'}, suggestions={'1': 'corrected text'})
+            self.assertEqual(result[0], expected, result)
+        self.assertEqual(self.state(run)['status'], 'stalled')
+        self.assertFalse((run / 'threads.md').exists())
+
+    def test_respond_requires_verification_and_rejects_antigravity_before_artifacts(self):
+        result = self.consult('new', '--mode', 'respond', '--title', 'T', '--with', 'antigravity',
+                              '--driver', 'codex')
+        self.assertEqual(result[0], 2, result)
+        self.assertFalse((self.home / 'state').exists())
+        run = self.create(supplied=False, extra=('--verify',))
+        state = self.state(run)
+        self.assertTrue(state['verify'])
+        state['verify'] = False
+        consult.save(run, state)
+        self.assertIn('invalid or missing verify', self.consult('assess', str(run))[2])
+
+    def test_original_format_five_loader_refuses_respond_before_provider_dispatch(self):
+        # Original format-5 loader guard, before this feature (not missing-plan.md).
+        guard = """def unusable(state):
+    if state.get('format') != 5:
+        return 'old format'
+    if type(state.get('verify')) is not bool or (state['verify'] and state['mode'] != 'review'):
+        return 'invalid or missing verify state'
+    return None
+"""
+        namespace = {}
+        exec(guard, namespace)
+        run = self.create()
+        self.assertEqual(namespace['unusable'](self.state(run)), 'invalid or missing verify state')
+
+
+class ClaudeRespond(Respond):
+    counterpart = fake = 'claude'
+
+
+class RespondMutationGates(unittest.TestCase):
+    def test_weakened_protocols_fail_their_behavior_controls(self):
+        source = fixtures.CONSULT.read_text()
+        cases = [
+            ("or not excerpt_present(text, raw['excerpt'])", 'or False',
+             'test_supply_rejects_missing_or_fabricated_input_without_launching_a_harness'),
+            ("if recorded and sha256(run / PINNED[key]) != recorded:", 'if False:',
+             'test_source_registry_initial_and_assessment_tampering_refuse_work'),
+            ("if not state['initial']:\n                path", 'if True:\n                path',
+             'test_assess_pins_once_requires_complete_draft_and_caps_invalid_answers'),
+            ('source=source_note(run, state), candidates=json.dumps(registry, indent=1)',
+             'source=source_note(run, state) + json.dumps(proposal), candidates=json.dumps(registry, indent=1)',
+             'test_workflow_is_candidate_only_and_does_not_repost_supplied_findings'),
+            ("in_scope(state)\n        yield", 'pass\n        yield',
+             'test_freeze_at_supply_refuses_changed_source_before_registry_mutation'),
+            ("or item['id'] in supplied_ids", 'or False',
+             'test_workflow_is_candidate_only_and_does_not_repost_supplied_findings'),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            control = fixtures.copy_consult(Path(tmp) / 'control', source)
+            for test in {test for _, _, test in cases}:  # Each control once; several gates share one.
+                with self.subTest(control=test), mock.patch.object(Respond, 'entry', control):
+                    result = unittest.TestResult()
+                    Respond(test).run(result)
+                    self.assertTrue(result.wasSuccessful(), (result.failures, result.errors))
+            for anchor, replacement, test in cases:
+                with self.subTest(gate=anchor):
+                    self.assertEqual(source.count(anchor), 1)
+                    mutated = fixtures.copy_consult(Path(tmp) / 'mutant', source.replace(anchor, replacement))
+                    with mock.patch.object(Respond, 'entry', mutated):
+                        result = unittest.TestResult()
+                        Respond(test).run(result)
+                    self.assertTrue(result.failures, (anchor, result.errors))
+                    self.assertEqual(result.errors, [], 'unrelated fixture error')
+
+    def test_assessment_readiness_has_a_positive_failure_control(self):
+        state = {'mode': 'respond', 'supplied': {'sha': 'x'}, 'assessment': None}
+        consult.collected(state, assessing=True)
+        with self.assertRaisesRegex(consult.Failed, 'assessment first'):
+            consult.collected(state)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = fixtures.CONSULT.read_text()
+            anchor = "if not assessing and not state['assessment']:"
+            self.assertEqual(source.count(anchor), 1)
+            path = fixtures.copy_consult(Path(tmp), source.replace(anchor, 'if False:'))
+            spec = importlib.util.spec_from_file_location('respond_mutated', path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.collected(state)  # The known-bad mutant wrongly allows readiness.

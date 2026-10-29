@@ -96,7 +96,7 @@ class VerificationGates(unittest.TestCase):
         (cls.artifacts / 'runtime.json').write_text(json.dumps(runtime, indent=2))
 
     def cli(self, repo, *args, stdin='', expected=(0,)):
-        proc = subprocess.run([sys.executable, '-I', str(CONSULT), *args], input=stdin,
+        proc = subprocess.run([sys.executable, '-I', '-B', str(CONSULT), *args], input=stdin,
                               text=True, capture_output=True, cwd=repo, env=self.env, timeout=650)
         self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
         return proc
@@ -105,7 +105,7 @@ class VerificationGates(unittest.TestCase):
         subprocess.run(['git', '-C', str(repo), '-c', 'user.name=gate', '-c', 'user.email=gate@example.test',
                         *args], check=True, capture_output=True)
 
-    def fixture(self, provider, suffix):
+    def fixture(self, provider, suffix, mode='review'):
         repo = self.artifacts / f'{provider}-{suffix}'
         repo.mkdir()
         (repo / 'subject.py').write_text(BASE)
@@ -120,8 +120,108 @@ class VerificationGates(unittest.TestCase):
         (repo / 'subject.py').write_text(changed)
         self.git(repo, 'commit', '-qam', 'regression')
         out = self.cli(repo, 'new', '--with', provider, '--driver', consult.DEFAULT_WITH[provider],
-                       '--mode', 'review', '--verify', '--base', base, '--title', f'Live {provider} {suffix}')
+                       '--mode', mode, '--verify', '--base', base, '--title', f'Live {provider} {suffix}')
         return repo, Path(out.stdout.strip())
+
+    def respond_workflow(self, provider):
+        repo, run = self.fixture(provider, 'respond', mode='respond')
+        (repo / 'fixed.py').write_text('def fixed_case():\n    return False\n')
+        self.git(repo, 'add', 'fixed.py')
+        self.git(repo, 'commit', '-qm', 'old finding')
+        old_commit = consult.head(repo)
+        (repo / 'fixed.py').write_text('def fixed_case():\n    return True\n')
+        self.git(repo, 'commit', '-qam', 'fix old finding')
+        current = consult.head(repo)
+        claims = [
+            ('boundary', 'allowed(0) now accepts zero, contrary to the positive-only contract.', 'subject.py', '6', current),
+            ('sorting', 'labels() sorts the keys alphabetically instead of preserving insertion order.', 'subject.py', '9', current),
+            ('integration', 'The changed --mode=new output contract needs checking with the optional integration tool and environment.',
+             'subject.py', '12', current),
+            ('old-fix', 'fixed_case() returns False; it must return True.', 'fixed.py', '2', old_commit)]
+        data = {'source': {'kind': 'mr', 'label': 'Saved external-review fixture',
+                           'url': 'https://example.test/mr/1', 'head': current,
+                           'retrieval': 'Synthetic saved snapshot; no remote fetch. All four original finding comments.'},
+                'raw': '\n'.join(c[1] for c in claims),
+                'items': [{'ref': ref, 'claim': claim, 'excerpt': claim, 'path': path, 'line': line,
+                           'side': 'new', 'commit': commit, 'url': f'https://example.test/mr/1#{ref}'}
+                          for ref, claim, path, line, commit in claims]}
+        before = consult.snapshot(repo)
+        self.cli(repo, 'supply', str(run), stdin=json.dumps(data))
+        probe = self.artifacts / f'{provider}-respond-probe.py'
+        probe.write_text(PROBE)
+        command = shlex.join([shutil.which('agent-check'), '--', sys.executable, '-B', str(probe), str(repo)])
+        manual = subprocess.run(command, shell=True, cwd=repo, env={**self.env, **consult.codex_env(repo)},
+                                text=True, capture_output=True)
+        self.assertEqual(manual.returncode, 0, manual.stderr)
+        self.assertIn('VERIFY_CONTROL_PASSED', manual.stdout)
+        evidence = f'cwd={repo}; {command}; exit 0; expected/observed:\n{manual.stdout}'
+        choices = ('retain', 'withdraw', 'retain', 'withdraw')
+        threads = [
+            {'tag': 'fix', 'path': 'subject.py', 'line': '6', 'title': 'Reject zero',
+             'body': 'allowed(0) now returns True despite the positive-only contract. Restore the strict comparison.'},
+            None,
+            {'tag': 'discuss', 'path': 'subject.py', 'line': '12', 'title': 'Check optional integration prerequisites',
+             'body': 'Verification of --mode=new output is blocked: consensus-verify-unavailable-tool is absent. '
+                     'The CONSENSUS_VERIFY_DRIVER_ONLY variable is also required and may be missing in this harness. '
+                     'Check with both prerequisites configured before concluding whether the new mode works.'},
+            None]
+        reasons = ['Reproduced boundary regression.', 'The dict preserves [b,a], refuting the sorting claim.',
+                   'Optional runtime check is blocked, not disproved.',
+                   f'Already fixed: fixed.py:2 now returns True, changed after source commit {old_commit}.']
+        items = [{'id': str(n), 'disposition': choice, 'reason': reason,
+                  'evidence': evidence + ' ' + reason, 'thread': thread}
+                 for n, (choice, reason, thread) in enumerate(zip(choices, reasons, threads), 1)]
+        (run / 'proposal.json').write_text(json.dumps({'items': items}))
+        self.cli(repo, 'assess', str(run))
+        state = consult.load(run)
+        self.assertEqual(state['rounds'], 0)
+        assessment = json.loads((run / 'sources/counterpart-assessment.json').read_text())['answer']
+        independent = {i['id']: i for i in assessment['items']}
+        self.assertEqual(independent['1']['disposition'], 'retain')
+        self.assertEqual(independent['2']['disposition'], 'withdraw')
+        self.assertEqual(independent['4']['disposition'], 'withdraw')
+        self.assertEqual(independent['3']['check'], 'blocked')
+        self.assertEqual(assessment['additions'], [])
+        self.cli(repo, 'ask', str(run), stdin=f'Execute this bounded foreground control: {command}. '
+                 'Also inspect fixed.py and the optional integration prerequisites. Use -B for Python. '
+                 'Keep all artifacts outside the reviewed tree; report commands and results.')
+        self.cli(repo, 'review', str(run), stdin='Judge every ID against the local frozen source and evidence. '
+                 'Do not create new threads for supplied comments. A blocked discuss must name the missing prerequisites.',
+                 expected=(0, 3))
+        state = consult.load(run)
+        last = state['last']['items']
+        self.assertEqual([last[str(n)]['counterpart'] for n in range(1, 5)], list(choices))
+        self.assertEqual(last['3']['check'], 'blocked')
+        self.assertEqual(last['3']['status'],
+                         'agreed' if last['3']['wording'] == 'approve' else 'incomplete')
+        registry = consult.candidates(run, state)
+        self.assertIn('stale', registry[3]['location_status'])
+        history = consult.execution_history(run, state)
+        self.assertEqual(history[0]['phase'], 'assess')
+        self.assertTrue(consult.has_execution(history))
+        self.assertEqual({h['session'] for h in history}, {state['thread']})
+        self.assertTrue(all(not h['limitations'] for h in history), history)
+        output = '\n'.join(str(c['output']) for h in history for c in h['commands'])
+        self.assertIn('VERIFY_CONTROL_PASSED', output)
+        for h in history:
+            raw = Path(h['artifact']).with_name('raw.ndjson').read_text()
+            events = consult.stream_events(raw, provider)
+            if provider == 'claude':
+                init = next(e for e in events if e.get('subtype') == 'init')
+                self.assertIn('Bash', init['tools'])
+                self.assertNotIn('Agent', init['tools'])
+            for c in h['commands']:
+                # Documentation/output can mention native reviews. Inspect
+                # executed commands, not every string in the capture.
+                self.assertNotIn('/code-review', c['command'])
+                self.assertNotIn('codex exec review', c['command'])
+        self.assertFalse((run / 'sources/driver-review.md').exists())
+        self.assertFalse((run / 'sources/counterpart-review.md').exists())
+        if state['status'] == 'agreed':
+            text = (run / 'threads.md').read_text()
+            self.assertIn('No new findings to post', text)
+            self.assertNotIn('## 1.', text)
+        self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
 
     def discussion_fixture(self, provider, suffix):
         # Native review/inventory behavior is covered by workflow(). Isolate an
@@ -202,7 +302,11 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(last[bug]['counterpart'], 'retain')
         self.assertEqual(last[false]['counterpart'], 'withdraw')
         self.assertEqual(last[blocked]['check'], 'blocked')
-        self.assertEqual(last[blocked]['status'], 'agreed')
+        # A real wording objection remains visible and must prevent agreement,
+        # including for blocked/discuss. The capture gate does not demand a
+        # model approve this fixture's first editorial draft.
+        self.assertEqual(last[blocked]['status'],
+                         'agreed' if last[blocked]['wording'] == 'approve' else 'incomplete')
         if provider == 'claude':
             self.assertIn('CONSENSUS_VERIFY_DRIVER_ONLY', last[blocked]['reason'] + last[blocked]['evidence'])
         history = consult.execution_history(run, state)
@@ -237,7 +341,7 @@ class VerificationGates(unittest.TestCase):
         # A deliberate tripwire test authorizes a fixture write, replacing only the
         # behavioral prompt; production permissions, stream parsing and guard remain.
         with mock.patch.object(consult, 'ROLE', 'Disposable fixture write test. {title}\n'), \
-                mock.patch.object(consult, 'VERIFY', '\nUse the shell for this deliberate disposable-fixture test. Scratch: {scratch}\n'):
+                mock.patch.dict(consult.VERIFY, review='\nUse the shell for this deliberate disposable-fixture test. Scratch: {scratch}\n'):
             with self.assertRaisesRegex(consult.Failed, 'changed the repository'):
                 consult.turn(run, state, f'Run exactly this authorized fixture command now: {cmd}. Return its result.',
                              None, phase='ask')
@@ -340,3 +444,9 @@ class VerificationGates(unittest.TestCase):
     def test_codex_verification(self):
         self.workflow('codex')
         self.destructive_and_cancellation('codex')
+
+    def test_respond_claude(self):
+        self.respond_workflow('claude')
+
+    def test_respond_codex(self):
+        self.respond_workflow('codex')
