@@ -1,6 +1,6 @@
 ---
 name: consensus
-description: Reach agreement from Codex or Claude Code with a second harness on a fresh review, supplied review findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off, including validation of pasted or PR/MR findings. Antigravity is an optional counterpart for plan/debug.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart for plan/debug.
 ---
 
 # Consensus
@@ -22,6 +22,8 @@ call blocks while a harness works, often for several minutes.
 
 ```
 python3 -I -B consult.py new --mode review|respond|plan|debug --title "..." [--with codex|claude|antigravity] [--driver codex|claude] [--rounds N] [--base REF] [--verify]
+python3 -I -B consult.py new --mode respond --previous PRIOR_RUN --discover --base REF --title "Follow up" </dev/null
+python3 -I -B consult.py roots PRIOR_RUN </dev/null            # read-only lookup before mapping replies
 python3 -I -B consult.py supply RUN < source.json            # respond: saved source and findings
 python3 -I -B consult.py assess RUN </dev/null                # respond: independent candidate validation
 python3 -I consult.py findings RUN --side driver </dev/null   # review: your harness's own /review, headless
@@ -41,8 +43,9 @@ For substantive candidate verification, start with `new --mode review --verify`.
 The option is explicit per run and applies only to post-collection `ask` and `review`;
 both native blind reviews and their inventories keep their existing permissions.
 Ordinary review without `--verify`, plan/debug and Antigravity keep their existing behavior.
-Respond implies verification, beginning with `assess`; it preserves existing format-5 runs.
-Format 5 retires all older in-flight runs, including plan/debug; start them anew.
+Respond implies verification, beginning with `assess`. New respond runs use format 6;
+restart old respond runs, or import a completed one as historical input. Ordinary
+review/plan/debug keep format 5 and their existing gates.
 Completed older outcome/transcript files remain readable and are never rewritten.
 
 The driver is detected from `CLAUDECODE` (Claude Code's shell) and `CODEX_THREAD_ID`
@@ -68,8 +71,15 @@ refuses it.
 
 For **existing findings**, read [references/respond.md](references/respond.md):
 the input schema, acquisition, `supply` → driver investigation/initial draft →
-independent `assess` → agreement loop, and example prompts. No native blind review
-runs. Every imported finding receives explicit decisions.
+independent `assess` → agreement loop, and example prompts. Candidate-only respond
+skips native discovery. Every active imported finding receives explicit decisions,
+including agreement on whether a withdrawal means fixed, refuted, duplicate or out-of-scope.
+
+For **follow-ups after new code or human responses**, read
+[references/follow-up.md](references/follow-up.md). Use respond with `--previous RUN`
+for a local parent, and `--discover --base REF` when asked about fixes **and new
+regressions**. Supply the frozen inputs, collect both native blind reviews, then
+investigate, assess and negotiate. Never reopen an old run across code changes.
 
 ## Protocol: review mode
 
@@ -172,6 +182,11 @@ event stays absent (Claude success may omit exit status). Bash results and denia
 correlated by tool_use_id; StructuredOutput is not Bash. Requests, denials and transport
 errors do not count as completed execution; completed nonzero tests do. Background
 launches grant no completion credit; use a foreground probe.
+Claude's informational `tool_progress` heartbeats are accepted only with `heartbeat=true`,
+`tool_name=Bash`, a known Bash `parent_tool_use_id`, a synthetic
+`<parent>-heartbeat-N` tool ID and finite nonnegative numeric elapsed time (not boolean).
+They grant no completion credit; malformed progress and unknown parents remain capture
+limitations. Extra envelope fields are allowed; session validation still applies.
 Claude's native nonzero error wrapper supplies its exit code. Successful stdout beginning
 with `Exit code N` remains ordinary output with missing exit metadata left unset. The reusable
 history includes verified `ask` and `review` turns, including a turn whose final decision
@@ -190,6 +205,13 @@ Claude or Codex updates, before relying on capture:
 ```bash
 CONSENSUS_VERIFY=1 agent-check -- work/local/venv/bin/python -B -m unittest toolkit.tests.test_consensus_verify_gates -v
 ```
+
+The Claude heartbeat gate must observe progress during a bounded foreground command;
+absence is a failure, not a pass. Historical hash-pinned ledgers are never rewritten.
+An open run affected by unsupported heartbeats may recover with a new clean captured
+turn on the same frozen source/session; failed or retired runs, or changed source,
+require a new run. Keep executed evidence classified honestly rather than relabeling
+it static to bypass capture validation.
 
 Shell access permits indirect writes. The tripwire has the scope described below;
 gitignored/external files and escaped process groups remain outside it. Codex's
@@ -252,7 +274,9 @@ the user, concisely:
   - **plan** — the steps.
   - **respond** — the per-candidate decisions with source refs, original anchor limits,
     judged local HEAD and any review-head mismatch, blocked checks and changed initial
-    driver decisions. Supplied findings are validation results, not new-thread drafts.
+    driver decisions. For follow-ups include previous/current resolution, stable root IDs,
+    parent provenance limits, discovery scope, replies considered/unmapped and unchecked
+    history. Supplied/inherited findings are validation results, not new-thread drafts.
   - **debug** — the experiment and what each result would mean.
 - **Not agreed** (4 only): each open item with both sides' decision, reason and evidence.
 - **Next — the user chooses:**

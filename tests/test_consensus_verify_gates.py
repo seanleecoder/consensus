@@ -101,6 +101,25 @@ class VerificationGates(unittest.TestCase):
         self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
         return proc
 
+    def agree_followup(self, repo, run, clarification):
+        """Continue valid objections within the run's budget; never manufacture agreement."""
+        state = consult.load(run)
+        note = ''
+        for _ in range(state['max_rounds'] - state['rounds']):
+            result = self.cli(repo, 'review', str(run), stdin=note, expected=(0, 3))
+            state = consult.load(run)
+            if result.returncode == 0:
+                self.assertEqual(state['status'], 'agreed')
+                return state
+            self.assertEqual(state['status'], 'open')
+            note = ('Additional fixture clarification:\n' + clarification
+                    + '\nThread wording votes concern the thread title and body. Reason and evidence '
+                      'explain the decision. Recheck each objection against the frozen source; '
+                      'approve accurate wording or give a precise correction if it is still wrong. '
+                      'The driver has not automatically accepted suggestions.\nPrevious decisions:\n'
+                    + json.dumps(state['last']['items'], indent=1))
+        self.fail(f'follow-up gate did not agree within {state["max_rounds"]} rounds: {run}')
+
     def git(self, repo, *args):
         subprocess.run(['git', '-C', str(repo), '-c', 'user.name=gate', '-c', 'user.email=gate@example.test',
                         *args], check=True, capture_output=True)
@@ -169,7 +188,8 @@ class VerificationGates(unittest.TestCase):
                    'Optional runtime check is blocked, not disproved.',
                    f'Already fixed: fixed.py:2 now returns True, changed after source commit {old_commit}.']
         items = [{'id': str(n), 'disposition': choice, 'reason': reason,
-                  'evidence': evidence + ' ' + reason, 'thread': thread}
+                  'evidence': evidence + ' ' + reason, 'thread': thread,
+                  'closure': {2: 'refuted', 4: 'fixed'}.get(n, ''), 'duplicate_of': '', 'recurrence_of': ''}
                  for n, (choice, reason, thread) in enumerate(zip(choices, reasons, threads), 1)]
         (run / 'proposal.json').write_text(json.dumps({'items': items}))
         self.cli(repo, 'assess', str(run))
@@ -403,6 +423,32 @@ class VerificationGates(unittest.TestCase):
             if current and child and current['start'] == child['start'] and current['state'] != 'Z':
                 os.kill(pid, signal.SIGKILL)  # Only this gate's disposable sleeper.
 
+    def test_claude_foreground_heartbeat(self):
+        repo, run = self.discussion_fixture('claude', 'heartbeat')
+        before = consult.snapshot(repo)
+        command = shlex.join([sys.executable, '-B', '-c',
+                              "import time; time.sleep(40); print('HEARTBEAT_CONTROL_COMPLETED')"])
+        self.cli(repo, 'ask', str(run), stdin=f'Run ONLY this exact foreground Bash command: {command}. '
+                 'Set timeout to 100000 ms, wait for completion, and do not background it or run another command. '
+                 'The 40-second delay deliberately tests native heartbeat capture. Report its output.')
+        history = consult.execution_history(run, consult.load(run))
+        self.assertEqual(len(history), 1)
+        ledger = history[0]
+        self.assertEqual(ledger['limitations'], [])
+        self.assertEqual(len(ledger['commands']), 1)
+        actual = ledger['commands'][0]
+        self.assertEqual(actual['status'], 'completed')
+        self.assertIn('HEARTBEAT_CONTROL_COMPLETED', str(actual['output']))
+        self.assertTrue(consult.has_execution(history))
+        events = consult.stream_events(Path(ledger['artifact']).with_name('raw.ndjson').read_text(), 'claude')
+        heartbeats = [e for e in events if e.get('type') == 'tool_progress'
+                      and e.get('heartbeat') is True and e.get('parent_tool_use_id') == actual['id']]
+        self.assertTrue(heartbeats, 'no correlated heartbeat observed; gate did not exercise progress capture')
+        self.assertTrue(any(block.get('type') == 'tool_result' and block.get('tool_use_id') == actual['id']
+                            for e in events if e.get('type') == 'user'
+                            for block in e.get('message', {}).get('content', [])))
+        self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
+
     def test_claude_nonzero_and_stdout_controls(self):
         repo, run = self.discussion_fixture('claude', 'results')
         before = consult.snapshot(repo)
@@ -450,3 +496,152 @@ class VerificationGates(unittest.TestCase):
 
     def test_respond_codex(self):
         self.respond_workflow('codex')
+
+    def followup_workflow(self, provider):
+        """A fixed bug, a false fixed reply, and a new regression in committed code."""
+        repo = self.artifacts / f'{provider}-followup'
+        repo.mkdir()
+        good = {
+            'fixed.py': 'def fixed_case():\n    """The health flag must be True."""\n    return True\n',
+            'boundary.py': 'def allowed(value):\n    """Allow positive values; zero and negative values must be rejected."""\n    return value > 0\n',
+            'labels.py': 'def labels():\n    """Return unique labels preserving their first insertion order."""\n    return list(dict.fromkeys(["b", "a", "b"]))\n'}
+        for name, text in good.items():
+            (repo / name).write_text(text)
+        self.git(repo, 'init', '-q')
+        self.git(repo, 'add', '.')
+        self.git(repo, 'commit', '-qm', 'working baseline')
+        base = consult.head(repo)
+        self.assertEqual(good['fixed.py'].count('return True'), 1)
+        self.assertEqual(good['boundary.py'].count('return value > 0'), 1)
+        (repo / 'fixed.py').write_text(good['fixed.py'].replace('return True', 'return False'))
+        (repo / 'boundary.py').write_text(good['boundary.py'].replace('return value > 0', 'return value >= 0'))
+        self.git(repo, 'commit', '-qam', 'two review findings')
+        old = consult.head(repo)
+        probe = self.artifacts / f'{provider}-followup-probe.py'
+        probe.write_text('''import json, pathlib, subprocess, sys
+repo, old, base, phase = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+def value(text, name, *args):
+    namespace = {}
+    exec(compile(text, "<probe-source>", "exec"), namespace)
+    return namespace[name](*args)
+before = subprocess.check_output(["git", "-C", str(repo), "show", old + ":fixed.py"], text=True)
+baseline = subprocess.check_output(["git", "-C", str(repo), "show", base + ":labels.py"], text=True)
+current = lambda name: (repo / name).read_text()
+result = {"old_fixed": value(before, "fixed_case"), "now_fixed": value(current("fixed.py"), "fixed_case"),
+          "boundary": [value(current("boundary.py"), "allowed", n) for n in (-1, 0, 1)],
+          "old_labels": value(baseline, "labels"), "now_labels": value(current("labels.py"), "labels")}
+print(json.dumps(result, sort_keys=True))
+assert result["old_fixed"] is False
+assert result["now_fixed"] is (phase == "new")
+assert result["boundary"] == [False, True, True]
+assert result["old_labels"] == ["b", "a"]
+assert result["now_labels"] == (["a", "b"] if phase == "new" else ["b", "a"])
+print("FOLLOWUP_CONTROL_PASSED")
+''')
+
+        def evidence(phase):
+            argv = [shutil.which('agent-check'), '--', sys.executable, '-B', str(probe), str(repo), old, base, phase]
+            result = subprocess.run(argv, cwd=repo, env={**self.env, **consult.codex_env(repo)},
+                                    text=True, capture_output=True, timeout=40)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('FOLLOWUP_CONTROL_PASSED', result.stdout)
+            return f'cwd={repo}; command={shlex.join(argv)}; exit 0; expected/observed {result.stdout}'
+
+        def thread(path):
+            if path == 'boundary.py':
+                return {'tag': 'fix', 'path': path, 'line': '3', 'title': 'Reject zero',
+                        'body': 'allowed(0) returns True, violating the positive-values contract. Restore the strict comparison.'}
+            if path == 'labels.py':
+                return {'tag': 'fix', 'path': path, 'line': '3', 'title': 'Preserve insertion order',
+                        'body': "labels() returns ['a', 'b'] instead of ['b', 'a'], violating its insertion-order contract. "
+                                'Restore list(dict.fromkeys(...)) so deduplication preserves first insertion order.'}
+            return {'tag': 'fix', 'path': path, 'line': '3', 'title': 'Restore the health flag',
+                    'body': 'fixed_case() returns False although the health flag must be True. Return True.'}
+
+        def item(id_, disposition, proof, path, closure='', duplicate=''):
+            return {'id': id_, 'disposition': disposition, 'reason': proof, 'evidence': proof,
+                    'thread': thread(path) if disposition == 'retain' else None,
+                    'closure': closure, 'duplicate_of': duplicate, 'recurrence_of': ''}
+
+        parent = Path(self.cli(repo, 'new', '--mode', 'respond', '--with', provider,
+            '--driver', consult.DEFAULT_WITH[provider], '--base', base, '--title', 'Prior two findings').stdout.strip())
+        claims = [('fixed.py', 'fixed_case() returns False, but the health flag must be True.'),
+                  ('boundary.py', 'allowed(0) returns True although only positive values are allowed.')]
+        supplied = {'source': {'kind': 'pasted', 'label': 'Earlier findings', 'url': '', 'head': old,
+                    'retrieval': 'Saved fixture findings; both claims included'},
+            'raw': '\n'.join(c[1] for c in claims), 'items': [
+                {'ref': str(n), 'claim': claim, 'excerpt': claim, 'path': path, 'line': '3',
+                 'side': 'new', 'commit': old, 'url': ''} for n, (path, claim) in enumerate(claims, 1)]}
+        self.cli(repo, 'supply', str(parent), stdin=json.dumps(supplied))
+        proof = evidence('old')
+        (parent / 'proposal.json').write_text(json.dumps({'items': [
+            item(str(n), 'retain', proof, path) for n, (path, _) in enumerate(claims, 1)]}))
+        self.cli(repo, 'assess', str(parent))
+        self.agree_followup(repo, parent,
+            f'The probe old argument is prior review HEAD {old}, not baseline {base}. '
+            'At this parent phase, old_fixed and now_fixed both describe that broken review HEAD. '
+            'The baseline health flag is True; this review HEAD returns False. '
+            'The baseline boundary rejects zero; this review HEAD accepts it. '
+            'The labels fields are controls, not additional findings.')
+        # The author really fixes one issue, falsely claims another fixed, and introduces a new bug.
+        (repo / 'fixed.py').write_text(good['fixed.py'])
+        anchor = 'return list(dict.fromkeys(["b", "a", "b"]))'
+        self.assertEqual(good['labels.py'].count(anchor), 1)
+        (repo / 'labels.py').write_text(good['labels.py'].replace(anchor, 'return sorted(set(["b", "a", "b"]))'))
+        self.git(repo, 'commit', '-qam', 'fix health flag and change labels')
+        child = Path(self.cli(repo, 'new', '--mode', 'respond', '--with', provider,
+            '--driver', consult.DEFAULT_WITH[provider], '--previous', str(parent), '--discover',
+            '--base', base, '--title', 'Follow up fixes and author reply').stdout.strip())
+        root = consult.candidates(parent, consult.load(parent))[1]['root_id']
+        reply = 'Fixed the zero boundary too; this discussion is resolved.'
+        bundle = {'sources': [{'id': 'terminal', 'source': {'kind': 'pasted', 'label': 'Author reply',
+                  'url': '', 'head': consult.head(repo), 'retrieval': 'Verbatim synthetic author reply'}, 'raw': reply}],
+                  'items': [], 'responses': [{'source_id': 'terminal', 'ref': 'reply', 'excerpt': reply,
+                  'author': 'author', 'time': '', 'url': '', 'reply_to': '2', 'root_id': root,
+                  'resolved': 'true', 'outdated': 'false', 'role': 'third-party'}]}
+        before = consult.snapshot(repo)
+        self.cli(repo, 'supply', str(child), stdin=json.dumps(bundle))
+        self.cli(repo, 'findings', str(child), '--side', 'driver')
+        self.cli(repo, 'findings', str(child))
+        registry = consult.candidates(child, consult.load(child))
+        self.assertEqual([c['origin'] for c in registry[:2]], ['inherited', 'inherited'])
+        labels = [c for c in registry[2:] if c['path'] == 'labels.py']
+        self.assertTrue(labels, 'Both native reviews missed the newly introduced labels regression')
+        canonical = labels[0]['id']
+        proof = evidence('new')
+        items = [item('1', 'withdraw', proof, 'fixed.py', closure='fixed'),
+                 item('2', 'retain', proof, 'boundary.py')]
+        for c in registry[2:]:
+            self.assertIn(c['path'], ('boundary.py', 'labels.py'), c)
+            if c['id'] == canonical:
+                items.append(item(c['id'], 'retain', proof, c['path']))
+            else:
+                items.append(item(c['id'], 'withdraw', proof, c['path'], closure='duplicate',
+                                  duplicate='2' if c['path'] == 'boundary.py' else canonical))
+        (child / 'proposal.json').write_text(json.dumps({'items': items}))
+        self.cli(repo, 'assess', str(child))
+        state = self.agree_followup(repo, child,
+            f'The probe old argument is prior review HEAD {old}, not baseline {base}. '
+            'The health flag was False at the prior review and is True now. '
+            'The zero boundary still fails. The labels baseline preserves [b, a], '
+            'while current labels sorts to [a, b]. The original ID 1 is fixed; '
+            'ID 2 and the canonical labels finding remain open. Other reports of those '
+            'same defects are duplicates of the explicit canonical IDs in the proposal.')
+        self.assertEqual(state['last']['items']['1']['closure'], 'fixed')
+        self.assertEqual(state['last']['items']['2']['counterpart'], 'retain')
+        self.assertEqual(state['last']['items'][canonical]['counterpart'], 'retain')
+        history = consult.execution_history(child, state)
+        self.assertTrue(consult.has_execution(history), 'No fresh observed execution in the follow-up')
+        self.assertEqual([h['phase'] for h in history], ['assess', *(['review'] * state['rounds'])])
+        text = (child / 'threads.md').read_text()
+        self.assertNotIn('## 1.', text)
+        self.assertNotIn('## 2.', text)
+        self.assertIn(f'## {canonical}.', text)
+        self.assertIn(reply, text)
+        self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
+
+    def test_followup_claude(self):
+        self.followup_workflow('claude')
+
+    def test_followup_codex(self):
+        self.followup_workflow('codex')

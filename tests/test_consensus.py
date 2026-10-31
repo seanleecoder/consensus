@@ -1613,9 +1613,75 @@ def execution_events(provider, code=0, denied=False, transport=False):
                  'decision': 'deny' if denied else 'accept'}}]}]
 
 
+def claude_heartbeat(parent='cmd-1', n=1, **fields):
+    """Sanitized native heartbeat envelope from retained Claude captures."""
+    return {'type': 'tool_progress', 'tool_use_id': f'{parent}-heartbeat-{n}',
+            'tool_name': 'Bash', 'parent_tool_use_id': parent,
+            'elapsed_time_seconds': n * 30, 'heartbeat': True,
+            'session_id': 'claude-1', 'uuid': f'heartbeat-{n}', **fields}
+
+
+def claude_progress_events(code=0):
+    request, result = execution_events('claude', code=code)
+    return [request, {'type': 'system', 'subtype': 'task_started'}, claude_heartbeat(),
+            claude_heartbeat(n=2, future_envelope_field='informational'), result,
+            {'type': 'system', 'subtype': 'task_notification'}]
+
+
 class ClaudeCommandResults(unittest.TestCase):
     def history(self, events):
         return [consult.command_events('claude', events)]
+
+    def test_heartbeats_preserve_only_terminal_execution_credit(self):
+        for code in (0, 7):
+            with self.subTest(code=code):
+                captured = self.history(claude_progress_events(code))
+                self.assertEqual(captured[0]['limitations'], [])
+                self.assertTrue(consult.has_execution(captured))
+                self.assertEqual(captured[0]['commands'],
+                                 consult.command_events('claude', execution_events('claude', code))['commands'])
+
+    def test_heartbeats_never_complete_a_command(self):
+        request = execution_events('claude')[0]
+        cases = {'alone': [claude_heartbeat()], 'no result': [request, claude_heartbeat()]}
+        for name, events in cases.items():
+            with self.subTest(case=name):
+                captured = self.history(events)
+                self.assertFalse(consult.has_execution(captured))
+                self.assertTrue(captured[0]['limitations'])
+                self.assertFalse(any(c['status'] == 'completed' for c in captured[0]['commands']))
+        for name in ('denied', 'background', 'interrupted', 'transport'):
+            events = execution_events('claude', denied=name == 'denied', transport=name == 'transport')
+            if name == 'background':
+                events[-1]['tool_use_result']['backgroundTaskId'] = 'still-running'
+            if name == 'interrupted':
+                events[-1]['tool_use_result']['interrupted'] = True
+            with self.subTest(case=name):
+                captured = self.history([events[0], claude_heartbeat(), events[-1]])
+                self.assertFalse(consult.has_execution(captured))
+                self.assertNotEqual(captured[0]['commands'][0]['status'], 'completed')
+
+    def test_unrecognized_progress_blocks_otherwise_completed_commands(self):
+        cases = [claude_heartbeat(parent='unknown'), claude_heartbeat(tool_name='Read'),
+                 claude_heartbeat(tool_use_id='cmd-1-heartbeat-1-extra'),
+                 claude_heartbeat(tool_use_id='unrelated-heartbeat-1'),
+                 claude_heartbeat(tool_use_id=None), claude_heartbeat(parent_tool_use_id=[]),
+                 claude_heartbeat(parent_tool_use_id=''), claude_heartbeat(heartbeat=False),
+                 {k: v for k, v in claude_heartbeat().items() if k != 'heartbeat'},
+                 *[claude_heartbeat(elapsed_time_seconds=value)
+                   for value in (True, '30', -1, float('nan'), float('inf'), float('-inf'), None)],
+                 {'type': 'future_execution'}]
+        for event in cases:
+            with self.subTest(event=event):
+                captured = self.history([*execution_events('claude'), event])
+                self.assertEqual(captured[0]['commands'][0]['status'], 'completed')
+                self.assertTrue(captured[0]['limitations'])
+                self.assertFalse(consult.has_execution(captured))
+        non_bash = {'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'id': 'structured', 'name': 'StructuredOutput', 'input': {}}]}}
+        captured = self.history([*execution_events('claude'), non_bash, claude_heartbeat(parent='structured')])
+        self.assertTrue(captured[0]['limitations'])
+        self.assertFalse(consult.has_execution(captured))
 
     def test_background_launch_has_no_completion_credit(self):
         events = execution_events('claude')
@@ -1669,6 +1735,21 @@ class Verification(ConsultFixture, unittest.TestCase):
         spec_.update(events=events, **extra)
         self.queue(self.state(run)['with'], spec_)
         return self.consult('review', str(run))
+
+    def test_claude_heartbeat_review_requires_terminal_completion(self):
+        for complete in (False, True):
+            with self.subTest(complete=complete):
+                run = self.collect('claude', mine=['x'])
+                self.propose(run, {'1': 'retain'})
+                events = claude_progress_events() if complete else [execution_events('claude')[0], claude_heartbeat()]
+                for event in events:
+                    if 'session_id' in event:
+                        event['session_id'] = self.state(run)['thread']
+                code, out, err = self.verify(run, events=events)
+                self.assertEqual(code, 0 if complete else 3, out + err)
+                history = consult.execution_history(run, self.state(run))
+                self.assertEqual(consult.has_execution(history), complete)
+                self.assertEqual(self.state(run)['status'], 'agreed' if complete else 'open')
 
     def test_profiles_keep_native_reviews_and_listings_blind_and_resume(self):
         for provider in ('claude', 'codex'):
@@ -2003,6 +2084,11 @@ class VerificationMutationGates(unittest.TestCase):
     def test_the_new_tests_detect_missing_gates(self):
         source = CONSULT.read_text()
         cases = [
+            ("elif kind == 'tool_progress':", 'elif False:',
+             'test_claude_heartbeat_review_requires_terminal_completion'),
+            ('executed = id_ not in denials and terminal',
+             'executed = id_ not in denials and (terminal or id_ in progress)',
+             'test_claude_heartbeat_review_requires_terminal_completion'),
             ("if other['check'] == 'executed' and not observed:", 'if False:',
              'test_executed_requires_observed_execution_with_nonzero_control'),
             ('CLAUDE_VERIFY_TOOLS if capture is not None else CLAUDE_TOOLS', 'CLAUDE_VERIFY_TOOLS',

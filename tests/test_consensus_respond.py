@@ -18,8 +18,18 @@ from toolkit.tests import test_consensus as fixtures
 consult = fixtures.consult
 
 
+def relation_fields(id_, choice, closures, relations):
+    return {'closure': (closures or {}).get(id_, 'refuted' if choice == 'withdraw' else ''),
+            'duplicate_of': '', 'recurrence_of': '', **(relations or {}).get(id_, {})}
+
+
 class Respond(fixtures.ConsultFixture, unittest.TestCase):
-    queue, propose, registry = fixtures.Consult.queue, fixtures.Consult.propose, fixtures.Consult.registry
+    queue, registry = fixtures.Consult.queue, fixtures.Consult.registry
+
+    def propose(self, run, choices, tags=None, closures=None, relations=None, **overrides):
+        fields = {id_: {**relation_fields(id_, choice, closures, relations), **overrides.get(id_, {})}
+                  for id_, choice in choices.items()}
+        fixtures.Consult.propose(self, run, choices, tags=tags, **fields)
 
     def envelope(self, claims=('boundary bug', 'false sorted claim'), **source):
         return {'source': {'kind': 'pasted', 'label': 'Existing findings', 'url': '', 'head': '',
@@ -36,19 +46,22 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
             self.assertEqual(result[0], 0, result)
         return run
 
-    def assess(self, run, choices=None, checks=None, additions=(), events=(), **spec):
+    def assess(self, run, choices=None, checks=None, additions=(), events=(), closures=None, relations=None, **spec):
         choices = choices or {c['id']: 'retain' for c in self.registry(run)}
         items = [{'id': id_, 'disposition': choice, 'reason': 'independent reason',
-                  'evidence': 'tracked.txt:1 causal trace', 'check': (checks or {}).get(id_, 'static')}
+                  'evidence': 'tracked.txt:1 causal trace', 'check': (checks or {}).get(id_, 'static'),
+                  **relation_fields(id_, choice, closures, relations)}
                  for id_, choice in choices.items()]
         self.queue(self.counterpart, {'text': {'items': items, 'additions': list(additions)},
                                       'events': events, **spec})
         return self.consult('assess', str(run))
 
-    def review(self, run, choices=None, checks=None, **kwargs):
+    def review(self, run, choices=None, checks=None, closures=None, relations=None, **kwargs):
         choices = choices or {c['id']: 'retain' for c in self.registry(run)}
-        self.queue(self.counterpart, fixtures.answer(
-            choices, checks={id_: (checks or {}).get(id_, 'static') for id_ in choices}, **kwargs))
+        spec = fixtures.answer(choices, checks={id_: (checks or {}).get(id_, 'static') for id_ in choices}, **kwargs)
+        for item in spec['text']['items']:
+            item.update(relation_fields(item['id'], item['disposition'], closures, relations))
+        self.queue(self.counterpart, spec)
         return self.consult('review', str(run))
 
     def ready(self, **kwargs):
@@ -82,7 +95,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
             self.assertIn('Read,Grep,Glob,Bash', call['argv'])
             self.assertIn(str(run / 'sources'), call['argv'])
         addition = {'claim': 'genuinely new bug', 'path': 'tracked.txt', 'line': '1',
-                    'reason': 'new source trace', 'ref': '', 'excerpt': ''}
+                    'reason': 'new source trace', 'ref': '', 'excerpt': '', 'source_id': '', 'root_id': '', 'closure': '', 'duplicate_of': '', 'recurrence_of': ''}
         self.assertEqual(self.consult('register', str(run), stdin=json.dumps([addition]))[0], 0)
         self.propose(run, {'1': 'retain', '2': 'withdraw', '3': 'retain'})
         result = self.review(run, {'1': 'retain', '2': 'withdraw', '3': 'retain'})
@@ -149,7 +162,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         run = self.create()
         self.propose(run, {'1': 'retain', '2': 'retain'})
         addition = {'claim': 'missed claim', 'path': '', 'line': '', 'reason': 'raw source omitted',
-                    'evidence': 'verbatim source', 'ref': 'p3', 'excerpt': 'omitted source claim'}
+                    'evidence': 'verbatim source', 'ref': 'p3', 'excerpt': 'omitted source claim', 'source_id': 's1', 'root_id': '', 'closure': '', 'duplicate_of': '', 'recurrence_of': ''}
         self.assertEqual(self.assess(run, {'1': 'retain'}, additions=[addition])[0], 1)
         pin = self.state(run)['initial']
         self.assertEqual(self.registry(run)[2]['origin'], 'supplied')
@@ -319,7 +332,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
                 fixtures.run_git(self.repo, 'rm', '--cached', 'tracked.txt')
             else:
                 (self.repo / ('tracked.txt' if change == 'tracked' else 'new.txt')).write_text('changed')
-            addition = {'claim': 'new', 'path': '', 'line': '', 'reason': 'e', 'ref': '', 'excerpt': ''}
+            addition = {'claim': 'new', 'path': '', 'line': '', 'reason': 'e', 'ref': '', 'excerpt': '', 'source_id': '', 'root_id': '', 'closure': '', 'duplicate_of': '', 'recurrence_of': ''}
             result = self.consult('register', str(run), stdin=json.dumps([addition]))
             self.assertEqual(result[0], 1, (change, result))
             self.assertIn('reviewed code changed', result[2])
@@ -468,7 +481,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(len(self.calls(self.counterpart)), 1)
         self.propose(run, {'1': 'retain', '2': 'retain'})
         addition = {'claim': 'missing input', 'path': '', 'line': '', 'reason': 'raw omission',
-                    'evidence': 'raw', 'ref': 'p3', 'excerpt': 'omitted source claim'}
+                    'evidence': 'raw', 'ref': 'p3', 'excerpt': 'omitted source claim', 'source_id': 's1', 'root_id': '', 'closure': '', 'duplicate_of': '', 'recurrence_of': ''}
         result = self.review(run, additions=[addition])
         self.assertEqual(result[0], 3, result)
         self.assertEqual(self.registry(run)[2]['origin'], 'supplied')
@@ -504,11 +517,24 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         namespace = {}
         exec(guard, namespace)
         run = self.create()
-        self.assertEqual(namespace['unusable'](self.state(run)), 'invalid or missing verify state')
+        self.assertEqual(namespace['unusable'](self.state(run)), 'old format')
 
 
 class ClaudeRespond(Respond):
     counterpart = fake = 'claude'
+
+    def test_heartbeat_assessment_requires_terminal_completion(self):
+        for complete in (False, True):
+            with self.subTest(complete=complete):
+                run = self.create()
+                self.propose(run, {'1': 'retain', '2': 'retain'})
+                events = (fixtures.claude_progress_events() if complete else
+                          [fixtures.execution_events('claude')[0], fixtures.claude_heartbeat()])
+                result = self.assess(run, checks={'1': 'executed', '2': 'executed'}, events=events)
+                self.assertEqual(result[0], 0 if complete else 1, result)
+                self.assertEqual(bool(self.state(run)['assessment']), complete)
+                if not complete:
+                    self.assertIn('executed claimed without recognized completed command', result[2])
 
 
 class RespondMutationGates(unittest.TestCase):
@@ -517,7 +543,7 @@ class RespondMutationGates(unittest.TestCase):
         cases = [
             ("or not excerpt_present(text, raw['excerpt'])", 'or False',
              'test_supply_rejects_missing_or_fabricated_input_without_launching_a_harness'),
-            ("if recorded and sha256(run / PINNED[key]) != recorded:", 'if False:',
+            ("if recorded and sha256(run / pin_path(key)) != recorded:", 'if False:',
              'test_source_registry_initial_and_assessment_tampering_refuse_work'),
             ("if not state['initial']:\n                path", 'if True:\n                path',
              'test_assess_pins_once_requires_complete_draft_and_caps_invalid_answers'),

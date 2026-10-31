@@ -1,0 +1,1063 @@
+"""Follow-up protocol with fake providers and real Git, including negative controls."""
+import copy
+import fcntl
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from toolkit.tests import test_consensus as fixtures
+from toolkit.tests import test_consensus_respond as respond_fixtures
+from toolkit.tests import test_consensus_verify_gates as live_gates
+
+consult = fixtures.consult
+
+
+def tree(directory):
+    return {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+
+
+class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
+    queue, registry = respond_fixtures.Respond.queue, respond_fixtures.Respond.registry
+    envelope, create, propose, assess, review, ready = (
+        respond_fixtures.Respond.envelope, respond_fixtures.Respond.create, respond_fixtures.Respond.propose,
+        respond_fixtures.Respond.assess, respond_fixtures.Respond.review, respond_fixtures.Respond.ready)
+    review_run = fixtures.Consult.review_run
+
+    def agree(self, run, choices, tags=None, **relations):
+        self.propose(run, choices, tags=tags, **relations)
+        for step in (self.assess, self.review):
+            result = step(run, choices, **relations)
+            self.assertEqual(result[0], 0, result)
+
+    def parent(self, closed=False):
+        run = self.create(data=self.envelope(claims=('old boundary failure',)))
+        self.agree(run, {'1': 'withdraw' if closed else 'retain'}, closures={'1': 'fixed'} if closed else None)
+        return run
+
+    def review_parent(self, claims=('old boundary failure',), additions=()):
+        run = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=claims, rounds=1)
+        choices = {str(n): 'retain' for n in range(1, len(claims) + 1)}
+        fixtures.Consult.propose(self, run, choices)
+        result = fixtures.Consult.review(self, run, choices, harness=self.counterpart, additions=additions)
+        self.assertEqual(result[0], 4 if additions else 0, result)
+        return run
+
+    def child(self, parent, data=None, discover=False):
+        extra = ('--previous', str(parent), *(('--discover', '--base', 'HEAD') if discover else ()))
+        run = self.new(mode='respond', plan=None, rounds=None, extra=extra)
+        result = self.consult('supply', str(run), stdin=json.dumps(data) if data is not None else '')
+        self.assertEqual(result[0], 0, result)
+        return run
+
+    def discover(self, run, mine=(), theirs=()):
+        for side, claims, thread in (('driver', mine, 'driver-discovery'),
+                                      ('counterpart', theirs, 'counterpart-discovery')):
+            provider = self.state(run)['driver'] if side == 'driver' else self.counterpart
+            self.queue(provider, {'text': 'native report ' + ' '.join(claims), 'thread': thread},
+                       {'text': fixtures.listing(claims)})
+            result = self.consult('findings', str(run), '--side', side)
+            self.assertEqual(result[0], 0, result)
+
+    def addition(self, claim='additional issue', **extra):
+        return {'claim': claim, 'path': 'tracked.txt', 'line': '1', 'reason': 'source trace',
+                'source_id': '', 'ref': '', 'excerpt': '', 'root_id': '', 'closure': '',
+                'duplicate_of': '', 'recurrence_of': '', **extra}
+
+    def response_bundle(self, root='', raw='Fixed now, please check.', sid='terminal'):
+        return {'sources': [{'id': sid, 'source': {'kind': 'pasted', 'label': 'Human response',
+            'url': '', 'head': '', 'retrieval': 'Verbatim terminal input'}, 'raw': raw}], 'items': [],
+            'responses': [{'source_id': sid, 'ref': 'reply1', 'excerpt': raw, 'author': 'author',
+                'time': '2026-10-30', 'url': '', 'reply_to': 'finding1', 'root_id': root,
+                'resolved': 'true', 'outdated': 'false', 'role': 'third-party'}]}
+
+    def refetched(self, data, sid='refetched'):
+        """Resupply an envelope's first item under a new bundle alias and display label."""
+        return {'sources': [{'id': sid, 'source': {**data['source'], 'label': 'Refetched review'},
+            'raw': data['raw']}], 'items': [{**data['items'][0], 'source_id': sid}], 'responses': []}
+
+    def legacy_provider_parent(self, kind, closed=False, intermediate=False):
+        """Old provider hashes and archives without the new provider-key metadata."""
+        source = self.entry.read_text()
+        anchor = "if __name__ == '__main__':"
+        self.assertEqual(source.count(anchor), 1)
+        shim = '''
+def source_root(state, source, ref, known=()):
+    metadata = source['source']
+    return entry(source['id'], metadata['kind'], metadata['url'], metadata['label'], ref)
+
+def historical_provider_keys(*args):
+    return {}
+
+_current_append = append
+def append(run, state, registry, entries):
+    for item in entries:
+        item.pop('provider_keys', None)
+    return _current_append(run, state, registry, entries)
+
+'''
+        legacy = fixtures.copy_consult(self.home / 'legacy', source.replace(anchor, shim + anchor))
+        data = self.envelope(claims=('old provider finding',), kind=kind,
+                             url='https://example.test/review/1', retrieval='complete snapshot')
+        with mock.patch.object(self, 'entry', legacy):
+            parent = self.create(data=data, extra=('--base', 'HEAD'))
+            root = self.registry(parent)[0]['root_id']
+            self.assertNotIn('provider_keys', self.registry(parent)[0])
+            self.agree(parent, {'1': 'withdraw' if closed else 'retain'},
+                       closures={'1': 'fixed'} if closed else None)
+            if intermediate:
+                parent = self.child(parent)
+                self.agree(parent, {} if closed else {'1': 'retain'})
+        return parent, data, root
+
+    def test_legacy_provider_roots_reject_active_duplicates(self):
+        for kind in ('pr', 'mr'):
+            with self.subTest(kind=kind):
+                parent, data, root = self.legacy_provider_parent(kind)
+                child = self.new(mode='respond', plan=None,
+                                 extra=('--previous', str(parent), '--base', 'HEAD'))
+                before = tree(parent)
+                result = self.consult('supply', str(child), stdin=json.dumps(self.refetched(data)))
+                self.assertEqual(result[0], 1, result)
+                self.assertIn('already inherited', result[2])
+                self.assertIsNone(self.state(child)['supplied'])
+                self.assertEqual(self.consult('supply', str(child))[0], 0)
+                self.assertEqual([c['root_id'] for c in self.registry(child)], [root])
+                self.assertEqual(tree(parent), before)
+
+    def test_legacy_provider_roots_reopen_from_archived_ancestors(self):
+        for kind in ('pr', 'mr'):
+            with self.subTest(kind=kind):
+                parent, data, root = self.legacy_provider_parent(kind, closed=True, intermediate=True)
+                self.assertEqual(self.registry(parent), [])
+                ancestor = Path(consult.pinned_json(parent, 'bundle')['parent']['path'])
+                (ancestor / 'sources/bundle.json').write_text('original archive is now unavailable')
+                child = self.new(mode='respond', plan=None,
+                                 extra=('--previous', str(parent), '--base', 'HEAD'))
+                result = self.consult('supply', str(child), stdin=json.dumps(self.refetched(data)))
+                self.assertEqual(result[0], 0, result)
+                candidate = self.registry(child)[0]
+                self.assertEqual(candidate['root_id'], root)
+                self.assertEqual(candidate['origin'], 'inherited')
+                self.assertEqual(candidate['previous']['closure'], 'fixed')
+                self.agree(child, {'1': 'retain'})
+                grandchild = self.child(child)
+                self.assertEqual(self.registry(grandchild)[0]['root_id'], root)
+
+    def test_provider_root_ambiguity_needs_an_explicit_choice(self):
+        data = self.envelope(claims=('same provider finding',), kind='pr',
+                             url='https://example.test/review/1', retrieval='complete snapshot')
+        bundle = {'sources': [{'id': sid, 'source': data['source'], 'raw': data['raw']}
+                              for sid in ('a', 'b')],
+                  'items': [{**data['items'][0], 'source_id': sid, 'root_id': f'root-{sid}'}
+                            for sid in ('a', 'b')], 'responses': []}
+        parent = self.create(data=bundle, extra=('--base', 'HEAD'))
+        self.agree(parent, {'1': 'withdraw', '2': 'withdraw'}, closures={'1': 'fixed', '2': 'fixed'})
+        child = self.new(mode='respond', plan=None,
+                         extra=('--previous', str(parent), '--base', 'HEAD'))
+        refreshed = self.refetched(data)
+        result = self.consult('supply', str(child), stdin=json.dumps(refreshed))
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('multiple historical roots', result[2])
+        self.assertIsNone(self.state(child)['supplied'])
+        refreshed['items'][0]['root_id'] = 'root-a'
+        self.assertEqual(self.consult('supply', str(child), stdin=json.dumps(refreshed))[0], 0)
+        self.assertEqual(self.registry(child)[0]['root_id'], 'root-a')
+
+    def test_legacy_provider_roots_apply_to_source_additions(self):
+        parent, data, root = self.legacy_provider_parent('pr', closed=True)
+        bundle = self.refetched(data)
+        bundle['items'] = []
+        child = self.new(mode='respond', plan=None,
+                         extra=('--previous', str(parent), '--base', 'HEAD'))
+        self.assertEqual(self.consult('supply', str(child), stdin=json.dumps(bundle))[0], 0)
+        addition = self.addition(data['items'][0]['claim'], source_id='refetched',
+                                 ref=data['items'][0]['ref'], excerpt=data['items'][0]['excerpt'])
+        result = self.consult('register', str(child), stdin=json.dumps([addition]))
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.registry(child)[0]['root_id'], root)
+        self.assertEqual(self.registry(child)[0]['previous']['closure'], 'fixed')
+
+    def test_dirty_review_parent_does_not_invent_a_commit_anchor(self):
+        target = self.repo / 'tracked.txt'
+        original = target.read_text()
+        target.write_text('uncommitted reviewed content\n')
+        parent = self.review_parent()
+        self.assertTrue(self.state(parent)['dirty'])
+        target.write_text(original)
+        child = self.child(parent)
+        self.assertFalse(self.state(child)['dirty'])
+        candidate = self.registry(child)[0]
+        self.assertEqual(candidate['orig_commit'], '')
+        self.assertEqual(candidate['location_status'], 'unanchored')
+        self.agree(child, {'1': 'retain'})
+        grandchild = self.child(child)
+        self.assertEqual(self.registry(grandchild)[0]['orig_commit'], '')
+        self.assertEqual(self.registry(grandchild)[0]['location_status'], 'unanchored')
+        clean = self.child(self.review_parent())
+        self.assertEqual(self.registry(clean)[0]['orig_commit'], self.state(clean)['head'])
+        self.assertEqual(self.registry(clean)[0]['location_status'], 'current source anchor; verify relevance')
+
+    def test_dirty_parent_preserves_an_explicit_source_commit(self):
+        target = self.repo / 'tracked.txt'
+        original = target.read_text()
+        data = self.envelope(claims=('source-anchored finding',))
+        data['items'][0]['commit'] = consult.head(self.repo)
+        target.write_text('uncommitted local content\n')
+        parent = self.create(data=data)
+        self.agree(parent, {'1': 'retain'})
+        target.write_text(original)
+        child = self.child(parent)
+        self.assertEqual(self.registry(child)[0]['orig_commit'], self.state(child)['head'])
+        self.assertEqual(self.registry(child)[0]['location_status'], 'current source anchor; verify relevance')
+
+    def test_discovery_requires_base_before_artifacts_and_rejects_wrong_mode(self):
+        for extra in (('--mode', 'respond', '--discover'), ('--mode', 'review', '--previous', '/tmp/old')):
+            result = self.consult('new', '--title', 'T', '--driver', 'codex', *extra)
+            self.assertEqual(result[0], 2, result)
+        self.assertFalse((self.home / 'state').exists())
+        self.assertEqual(self.calls(self.counterpart), [])
+
+    def test_full_discovery_order_blindness_coverage_and_output(self):
+        parent = self.parent()
+        root = self.registry(parent)[0]['root_id']
+        bundle = self.response_bundle(root, 'PRIVATE_REPLY says fixed, but verify it.')
+        run = self.new(mode='respond', plan=None, rounds=None, extra=('--previous', str(parent), '--discover', '--base', 'HEAD'))
+        self.assertEqual(self.consult('findings', str(run))[0], 1)
+        self.assertEqual(self.consult('supply', str(run), stdin=json.dumps(bundle))[0], 0)
+        self.propose(run, {'1': 'retain'})
+        self.assertEqual(self.consult('assess', str(run))[0], 1)
+        self.discover(run, mine=('new regression',), theirs=('rediscovered old boundary failure',))
+        for provider in (self.counterpart, self.state(run)['driver']):
+            native = [c for c in self.calls(provider) if
+                      c['argv'][:2] == ['exec', 'review'] or c['stdin'].startswith('/code-review')][-1]
+            self.assertNotIn('PRIVATE_REPLY', native['stdin'])
+            self.assertNotIn('old boundary failure', native['stdin'])
+            base = self.state(run)['base_sha']
+            if provider == 'codex':
+                self.assertEqual(native['argv'][native['argv'].index('--base') + 1], base)
+            else:
+                self.assertIn(base + '...', native['stdin'])
+                self.assertNotIn(str(run / 'sources'), native['argv'])
+        choices = {'1': 'retain', '2': 'retain', '3': 'withdraw'}
+        closures, relations = {'3': 'duplicate'}, {'3': {'duplicate_of': '1'}}
+        self.propose(run, choices, closures=closures, relations=relations)
+        self.assertEqual(self.assess(run, choices, closures=closures, relations=relations)[0], 0)
+        self.assertEqual(self.consult('findings', str(run))[0], 1)
+        result = self.review(run, choices, closures=closures, relations=relations)
+        self.assertEqual(result[0], 0, result)
+        text = (run / 'threads.md').read_text()
+        self.assertNotIn('## 1.', text)
+        self.assertIn('## 2.', text)
+        self.assertNotIn('## 3.', text)
+        self.assertIn('PRIVATE_REPLY', text)
+        self.assertIn('still open', text)
+        self.assertIn('full ', text)
+        self.assertEqual([h['phase'] for h in consult.execution_history(run, self.state(run))], ['assess', 'review'])
+
+    def test_changed_and_rebased_code_gets_a_new_snapshot_and_no_old_execution_credit(self):
+        parent = self.parent()
+        original = self.state(parent)
+        (self.repo / 'tracked.txt').write_text('new code\n')
+        fixtures.run_git(self.repo, 'commit', '-qam', 'new code')
+        child = self.child(parent)
+        state = self.state(child)
+        self.assertNotEqual(state['head'], original['head'])
+        self.assertEqual(state['executions'], [])
+        self.assertIsNone(state['thread'])
+        self.assertEqual(self.registry(child)[0]['root_id'], self.registry(parent)[0]['root_id'])
+        self.assertEqual(self.state(parent), original)
+        self.propose(child, {'1': 'retain'})
+        (self.repo / 'tracked.txt').write_text('changed again\n')
+        result = self.consult('assess', str(child))
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('reviewed code changed', result[2])
+
+    def test_three_generations_preserve_root_and_parent_snapshots_are_copied(self):
+        parent = self.parent()
+        root = self.registry(parent)[0]['root_id']
+        for _ in range(2):
+            run = self.child(parent)
+            parent_bytes = (parent / 'sources/supplied.json').read_text()
+            (parent / 'sources/supplied.json').write_text('changed after snapshot')
+            self.agree(run, {'1': 'retain'})
+            self.assertEqual(self.registry(run)[0]['root_id'], root)
+            (parent / 'sources/supplied.json').write_text(parent_bytes)
+            parent = run
+
+    def test_capped_parent_additions_import_as_pending_with_pre_addition_hash(self):
+        addition = {'claim': 'late issue', 'path': 'tracked.txt', 'line': '1', 'reason': 'r', 'evidence': 'e'}
+        parent = self.review_parent(additions=[addition])
+        run = self.child(parent)
+        registry = self.registry(run)
+        self.assertEqual([c['claim'] for c in registry], ['old boundary failure', 'late issue'])
+        self.assertEqual(registry[1]['previous'], {})
+        self.propose(run, {'1': 'retain'})
+        calls = len(self.calls(self.counterpart))
+        self.assertEqual(self.assess(run, {'1': 'retain', '2': 'retain'})[0], 1)
+        self.assertEqual(len(self.calls(self.counterpart)), calls)
+        self.assertEqual(self.state(run)['executions'], [])
+
+    def test_mixed_parent_findings_get_child_ids_and_remapped_hints(self):
+        parent = self.create(data=self.envelope(claims=('fixed issue', 'open issue')))
+        addition = self.addition('another open issue', duplicate_of='2')
+        self.assertEqual(self.consult('register', str(parent), stdin=json.dumps([addition]))[0], 0)
+        self.agree(parent, {'1': 'withdraw', '2': 'retain', '3': 'retain'}, closures={'1': 'fixed'})
+        roots = [c['root_id'] for c in self.registry(parent)][1:]
+        for discovery in (False, True):
+            with self.subTest(discovery=discovery):
+                data = None if discovery else self.envelope(claims=('new issue',), label='New source')
+                child = self.child(parent, data=data, discover=discovery)
+                if discovery:
+                    self.discover(child, mine=('new issue',))
+                registry = self.registry(child)
+                self.assertEqual([c['id'] for c in registry], ['1', '2', '3'])
+                self.assertEqual([c['root_id'] for c in registry[:2]], roots)
+                self.assertEqual([c['parent_id'] for c in registry[:2]], ['2', '3'])
+                self.assertEqual(registry[1]['duplicate_of'], '1')
+                mapping = consult.pinned_json(child, 'bundle')['parent']['mapping']
+                self.assertEqual([(m['parent_id'], m['child_id']) for m in mapping], [('2', '1'), ('3', '2')])
+                self.agree(child, {'1': 'retain', '2': 'retain', '3': 'retain'})
+                grandchild = self.child(child)
+                self.assertEqual([c['id'] for c in self.registry(grandchild)], ['1', '2', '3'])
+                self.assertEqual([c['root_id'] for c in self.registry(grandchild)[:2]], roots)
+
+    def test_rebased_checkout_with_unavailable_prior_commit_keeps_current_full_scope(self):
+        parent = self.parent()
+        old = self.state(parent)['head']
+        original_branch = consult.git(self.repo, 'branch', '--show-current').decode().strip()
+        fixtures.run_git(self.repo, 'checkout', '--orphan', 'rewritten')
+        (self.repo / 'tracked.txt').write_text('rewritten history\n')
+        fixtures.run_git(self.repo, 'add', '.')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'new root')
+        fixtures.run_git(self.repo, 'branch', '-D', original_branch)
+        fixtures.run_git(self.repo, 'reflog', 'expire', '--expire=now', '--all')
+        fixtures.run_git(self.repo, 'gc', '--prune=now')
+        self.assertIsNone(consult.head(self.repo, old))
+        run = self.child(parent, discover=True)
+        self.discover(run)
+        note = consult.source_note(run, self.state(run))
+        self.assertIn('unavailable historical commit', note)
+        self.assertEqual(self.state(run)['base_sha'], consult.head(self.repo))
+
+    def test_parent_proposal_hash_is_required_even_if_round_matches_archive(self):
+        parent = self.parent()
+        path = parent / 'proposal.r1.json'
+        proposal = json.loads(path.read_text())
+        proposal['items'][0]['reason'] = 'consistent but unpinned edit'
+        path.write_text(json.dumps(proposal))
+        path = parent / 'rounds/001.json'
+        last = json.loads(path.read_text())
+        last['proposal'] = proposal
+        path.write_text(json.dumps(last))
+        child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
+        result = self.consult('supply', str(child))
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('plan_sha', result[2])
+
+    def test_legacy_withdrawal_has_unknown_closure_and_is_reassessed(self):
+        parent = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=['old false claim'])
+        fixtures.Consult.propose(self, parent, {'1': 'withdraw'})
+        self.assertEqual(fixtures.Consult.review(self, parent, {'1': 'withdraw'}, harness=self.counterpart)[0], 0)
+        run = self.child(parent)
+        self.assertEqual(len(self.registry(run)), 1)
+        self.assertNotIn('closure', self.registry(run)[0]['previous'])
+
+    def test_closed_history_is_separate_and_can_be_reopened_without_losing_identity(self):
+        parent = self.parent(closed=True)
+        root = self.registry(parent)[0]['root_id']
+        run = self.child(parent, discover=True)
+        self.assertEqual(self.registry(run), [])
+        self.discover(run)
+        addition = self.addition('old boundary failure', root_id=root)
+        result = self.consult('register', str(run), stdin=json.dumps([addition]))
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.registry(run)[0]['root_id'], root)
+        self.assertEqual(self.registry(run)[0]['previous']['closure'], 'fixed')
+        self.assertEqual(len(consult.history_items(run)), 1)
+
+    def test_agreed_empty_parent_is_allowed_but_empty_or_failed_source_is_not_clean(self):
+        parent = self.review_parent(claims=())
+        run = self.child(parent)
+        self.assertEqual(self.registry(run), [])
+        self.agree(run, {})
+        self.assertIn('No fresh native discovery', (run / 'outcome.md').read_text())
+        other = self.new(mode='respond', plan=None, rounds=None)
+        self.assertEqual(self.consult('supply', str(other), stdin='')[0], 1)
+        self.assertIsNone(self.state(other)['supplied'])
+
+    def test_parent_with_only_closed_findings_is_an_empty_baseline(self):
+        parent = self.parent(closed=True)
+        child = self.child(parent)
+        self.assertEqual(self.registry(child), [])
+        self.assertEqual(consult.history_items(child)[0]['candidate']['root_id'], self.registry(parent)[0]['root_id'])
+
+    def test_agreed_empty_parent_with_closed_history_supports_more_followups(self):
+        parent = self.parent(closed=True)
+        root = self.registry(parent)[0]['root_id']
+        empty = self.child(parent, discover=True)
+        self.discover(empty)
+        self.agree(empty, {})
+        acknowledgement = 'Acknowledged, thank you.'
+        replies = self.response_bundle(root, acknowledgement)
+        # The parent without replies is test_parent_with_only_closed_findings_is_an_empty_baseline.
+        for previous, data in ((parent, replies), (empty, None), (empty, replies)):
+            with self.subTest(stored_findings=len(self.registry(previous)), replies=data is not None):
+                child = self.child(previous, data=data)
+                self.assertEqual(self.registry(child), [])
+                self.assertEqual(consult.history_items(child)[0]['candidate']['root_id'], root)
+                if data is None:
+                    continue
+                self.agree(child, {})
+                report = (child / 'outcome.md').read_text()
+                self.assertIn('Historical findings not reassessed: 1.', report)
+                self.assertIn('No fresh native discovery', report)
+                self.assertIn(acknowledgement, report)
+
+    def test_supplied_historical_roots_keep_identity_and_previous_decisions(self):
+        parent = self.parent(closed=True)
+        root = self.registry(parent)[0]['root_id']
+        bad = self.envelope(claims=('unrelated replacement claim',))
+        bad['items'][0]['root_id'] = root
+        child = self.new(mode='respond', plan=None, rounds=None, extra=('--previous', str(parent)))
+        calls = len(self.calls(self.counterpart))
+        result = self.consult('supply', str(child), stdin=json.dumps(bad))
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('preserve the historical claim', result[2])
+        self.assertIsNone(self.state(child)['supplied'])
+        self.assertEqual(len(self.calls(self.counterpart)), calls)
+        data = self.envelope(claims=('old boundary failure',))
+        data['items'][0].update(root_id=root, path='elsewhere.txt', line='8')
+        result = self.consult('supply', str(child), stdin=json.dumps(data))
+        self.assertEqual(result[0], 0, result)
+        candidate = self.registry(child)[0]
+        self.assertEqual(candidate['root_id'], root)
+        self.assertEqual(candidate['origin'], 'inherited')
+        self.assertEqual(candidate['previous']['closure'], 'fixed')
+        self.assertEqual(candidate['orig_path'], 'tracked.txt')
+        self.assertEqual(candidate['orig_line'], '1')
+        self.agree(child, {'1': 'retain'})
+        report = (child / 'outcome.md').read_text()
+        self.assertIn('closure fixed', report)
+        self.assertNotIn('not previously decided', report)
+        self.assertNotIn('## 1.', (child / 'threads.md').read_text())
+
+    def test_invalid_previous_directory_is_not_modified(self):
+        unrelated = self.home / 'unrelated-state'
+        unrelated.mkdir()
+        (unrelated / 'state.json').write_text('{"application": "unrelated data"}')
+        for directory in (self.repo, self.home / 'not-a-run', unrelated):
+            directory.mkdir(exist_ok=True)
+            with self.subTest(directory=directory):
+                before = tree(directory)
+                run = self.new(mode='respond', plan=None, extra=('--previous', str(directory)))
+                result = self.consult('supply', str(run))
+                self.assertEqual(result[0], 1, result)
+                self.assertIn('no consensus run at', result[2])
+                self.assertEqual(tree(directory), before)
+                self.assertIsNone(self.state(run)['supplied'])
+
+    def test_read_only_parent_lock_can_be_imported_without_changes(self):
+        parent = self.parent()
+        lock = parent / 'lock'
+        before = tree(parent)
+        lock.chmod(0o444)
+        try:
+            child = self.child(parent)
+            self.assertEqual(self.registry(child)[0]['root_id'], self.registry(parent)[0]['root_id'])
+            self.assertEqual(tree(parent), before)
+            self.assertEqual(lock.stat().st_mode & 0o777, 0o444)
+        finally:
+            lock.chmod(0o600)
+
+    def test_independent_anonymous_pastes_do_not_reopen_historical_roots(self):
+        parent = self.parent(closed=True)
+        old_root = self.registry(parent)[0]['root_id']
+        child = self.child(parent, self.envelope(claims=('unrelated new finding',)))
+        self.assertNotEqual(self.registry(child)[0]['root_id'], old_root)
+        self.assertEqual(self.registry(child)[0]['origin'], 'supplied')
+        self.agree(child, {'1': 'retain'})
+        grandchild = self.child(child)
+        self.assertEqual(self.registry(grandchild)[0]['root_id'], self.registry(child)[0]['root_id'])
+        self.assertIn(old_root, {h['candidate']['root_id'] for h in consult.history_items(grandchild)})
+
+    def test_provider_roots_ignore_display_metadata_but_distinguish_sources(self):
+        state = {'lineage_namespace': 'current-run'}
+        for kind in ('pr', 'mr'):
+            with self.subTest(kind=kind):
+                source = {'id': 'original', 'source': {'kind': kind,
+                    'url': 'https://example.test/review/1', 'label': 'Original label'}}
+                root = consult.source_root(state, source, '123')
+                for changed in ({**source, 'id': 'refetched'},
+                                {**source, 'source': {**source['source'], 'label': 'Refetched label'}}):
+                    self.assertEqual(consult.source_root(state, changed, '123'), root)
+                self.assertNotEqual(consult.source_root(state, source, '124'), root)
+                for field, value in (('kind', 'mr' if kind == 'pr' else 'pr'),
+                                     ('url', 'https://example.test/review/2')):
+                    other = {**source, 'source': {**source['source'], field: value}}
+                    self.assertNotEqual(consult.source_root(state, other, '123'), root)
+
+    def test_pr_and_mr_comment_roots_remain_stable(self):
+        for kind in ('pr', 'mr'):
+            with self.subTest(kind=kind):
+                data = self.envelope(claims=('old boundary failure',), kind=kind,
+                                     url='https://example.test/review/1', retrieval='complete paginated snapshot')
+                parent = self.create(data=data, extra=('--base', 'HEAD'))
+                self.agree(parent, {'1': 'withdraw'}, closures={'1': 'fixed'})
+                child = self.new(mode='respond', plan=None,
+                                 extra=('--previous', str(parent), '--base', 'HEAD'))
+                result = self.consult('supply', str(child), stdin=json.dumps(self.refetched(data)))
+                self.assertEqual(result[0], 0, result)
+                self.assertEqual(self.registry(child)[0]['root_id'], self.registry(parent)[0]['root_id'])
+                self.assertEqual(self.registry(child)[0]['previous']['closure'], 'fixed')
+
+    def test_refetched_provider_comment_cannot_duplicate_an_inherited_finding(self):
+        for kind in ('pr', 'mr'):
+            with self.subTest(kind=kind):
+                data = self.envelope(claims=('open provider finding',), kind=kind,
+                                     url='https://example.test/review/1', retrieval='complete snapshot')
+                parent = self.create(data=data, extra=('--base', 'HEAD'))
+                self.agree(parent, {'1': 'retain'})
+                child = self.new(mode='respond', plan=None,
+                                 extra=('--previous', str(parent), '--base', 'HEAD'))
+                result = self.consult('supply', str(child), stdin=json.dumps(self.refetched(data)))
+                self.assertEqual(result[0], 1, result)
+                self.assertIn('already inherited', result[2])
+                self.assertIsNone(self.state(child)['supplied'])
+                self.assertEqual(self.consult('supply', str(child))[0], 0)
+                self.assertEqual([c['root_id'] for c in self.registry(child)],
+                                 [self.registry(parent)[0]['root_id']])
+
+    def test_source_additions_use_the_same_provider_root_as_supply(self):
+        claim = 'omitted source claim'
+        for kind in ('pr', 'mr'):
+            data = self.envelope(claims=('first finding',), kind=kind,
+                                 url='https://example.test/review/1', retrieval='complete saved snapshot')
+            item = {**data['items'][0], 'ref': 'p2', 'claim': claim, 'excerpt': claim}
+            direct = self.create(data={**data, 'items': [*data['items'], item]}, extra=('--base', 'HEAD'))
+            expected_root = self.registry(direct)[1]['root_id']
+            for phase in ('register', 'assess', 'review'):
+                with self.subTest(kind=kind, phase=phase):
+                    parent = self.create(data=data, extra=('--base', 'HEAD'))
+                    addition = self.addition(claim, source_id='s1', ref='p2', excerpt=claim)
+                    if phase == 'register':
+                        result = self.consult('register', str(parent), stdin=json.dumps([addition]))
+                        self.assertEqual(result[0], 0, result)
+                        self.agree(parent, {'1': 'retain', '2': 'retain'})
+                    else:
+                        self.propose(parent, {'1': 'retain'})
+                        extra = {'additions': [{**addition, 'evidence': 'source excerpt'}]}
+                        result = self.assess(parent, {'1': 'retain'}, **(extra if phase == 'assess' else {}))
+                        self.assertEqual(result[0], 0, result)
+                        if phase == 'review':
+                            result = self.review(parent, {'1': 'retain'}, **extra)
+                            self.assertEqual(result[0], 3, result)
+                        self.propose(parent, {'1': 'retain', '2': 'retain'})
+                        self.assertEqual(self.review(parent, {'1': 'retain', '2': 'retain'})[0], 0)
+                    self.assertEqual(self.registry(parent)[1]['root_id'], expected_root)
+                    child = self.new(mode='respond', plan=None, rounds=None,
+                                     extra=('--previous', str(parent), '--base', 'HEAD'))
+                    result = self.consult('supply', str(child), stdin=json.dumps({**data, 'items': [item]}))
+                    self.assertEqual(result[0], 1, result)
+                    self.assertIn('inactive historical root_id', result[2])
+                    self.assertIsNone(self.state(child)['supplied'])
+                    self.assertEqual(self.consult('supply', str(child))[0], 0)
+                    self.assertEqual(self.registry(child)[1]['root_id'], expected_root)
+
+    def test_inherited_provider_conflict_explains_reply_mapping(self):
+        data = self.envelope(claims=('closed first finding', 'open second finding'), kind='pr',
+                             url='https://example.test/review/1', retrieval='complete saved snapshot')
+        parent = self.create(data=data, extra=('--base', 'HEAD'))
+        self.agree(parent, {'1': 'withdraw', '2': 'retain'}, closures={'1': 'fixed'})
+        root = self.registry(parent)[1]['root_id']
+        child = self.new(mode='respond', plan=None, rounds=None,
+                         extra=('--previous', str(parent), '--base', 'HEAD'))
+        result = self.consult('supply', str(child), stdin=json.dumps({**data, 'items': [data['items'][1]]}))
+        self.assertEqual(result[0], 1, result)
+        for text in ('inherited as finding 1', root, 'items', 'responses'):
+            self.assertIn(text, result[2])
+        self.assertIsNone(self.state(child)['supplied'])
+        reply = self.response_bundle(root, raw='Please recheck the open finding.', sid='s1')
+        bundle = {'sources': [{'id': 's1', 'source': data['source'],
+                               'raw': data['raw'] + '\n' + reply['sources'][0]['raw']}],
+                  'items': [], 'responses': reply['responses']}
+        result = self.consult('supply', str(child), stdin=json.dumps(bundle))
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual([c['root_id'] for c in self.registry(child)], [root])
+        source = consult.pinned_json(child, 'bundle')['sources'][0]
+        self.assertIn(data['raw'], (child / source['path']).read_text())
+        self.agree(child, {'1': 'retain'})
+
+    def test_status_without_mode_reports_unsupported_state_cleanly(self):
+        directory = self.home / 'foreign-state'
+        directory.mkdir()
+        for data in ({'application': 'unrelated'},
+                     {'format': 5, 'verify': False, 'status': 'open'},
+                     {'format': 6, 'verify': True, 'status': 'open'}):
+            with self.subTest(data=data):
+                (directory / 'state.json').write_text(json.dumps(data))
+                before = tree(directory)
+                result = self.consult('status', str(directory))
+                self.assertEqual(result[0], 0, result)
+                self.assertIn('run created by an older consult.py', result[1])
+                self.assertNotIn('Traceback', result[2])
+                self.assertEqual(tree(directory), before)
+        run = self.create()
+        result = self.consult('status', str(run))
+        self.assertEqual(result[0], 0, result)
+        self.assertIn('Supplied: True; assessed: False', result[1])
+
+    def test_discovery_is_pending_until_both_inventories_complete(self):
+        child = self.child(self.parent(), discover=True)
+        pending, completed = 'Native discovery pending', 'Native discovery covered the full pinned'
+        transcript = (child / 'transcript.md').read_text()
+        self.assertIn(pending, transcript)
+        self.assertNotIn(completed, transcript)
+        state = self.state(child)
+        state['sides']['driver']['phase'] = 'inventory-complete'
+        note = consult.source_note(child, state)
+        self.assertIn(pending, note)
+        self.assertNotIn(completed, note)
+        self.discover(child)
+        note = consult.source_note(child, self.state(child))
+        self.assertIn(completed, note)
+        self.assertNotIn(pending, note)
+
+    def test_roots_lookup_maps_legacy_replies_without_changing_parent(self):
+        source = fixtures.CONSULT.read_text()
+        anchor = "        c['root_id'] = c.get('root_id') or entry(state.get('lineage_namespace', str(run)), c['id'])"
+        self.assertEqual(source.count(anchor), 1)
+        legacy_source = source.replace(anchor, "        if state['mode'] == 'respond':\n    " + anchor)
+        with tempfile.TemporaryDirectory() as scratch:
+            entry = fixtures.copy_consult(Path(scratch), legacy_source)
+            with mock.patch.object(self, 'entry', entry):
+                parent = self.review_parent()
+        self.assertNotIn('root_id', self.registry(parent)[0])
+        before = tree(parent)
+        calls = {provider: len(self.calls(provider)) for provider in ('claude', 'codex')}
+        result = self.consult('roots', str(parent))
+        self.assertEqual(result[0], 0, result)
+        roots = json.loads(result[1])
+        self.assertEqual(roots['findings'][0]['parent_id'], '1')
+        self.assertFalse(roots['findings'][0]['closed'])
+        self.assertEqual(self.consult('roots', str(parent)), result)
+        self.assertEqual({provider: len(self.calls(provider)) for provider in calls}, calls)
+        self.assertEqual(tree(parent), before)
+        root = roots['findings'][0]['root_id']
+        child = self.child(parent, self.response_bundle(root, 'Acknowledged legacy finding.'))
+        self.assertEqual(self.registry(child)[0]['root_id'], root)
+        self.assertEqual(consult.pinned_json(child, 'bundle')['parent']['digest'], roots['parent_snapshot'])
+        self.agree(child, {'1': 'retain'})
+
+    def test_roots_lookup_refuses_busy_active_and_invalid_parents(self):
+        parent = self.parent(closed=True)
+        result = self.consult('roots', str(parent))
+        self.assertEqual(result[0], 0, result)
+        self.assertTrue(json.loads(result[1])['findings'][0]['closed'])
+        with (parent / 'lock').open('r') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.consult('roots', str(parent))
+            self.assertEqual(result[0], 1, result)
+            self.assertIn('another consult.py', result[2])
+        active = self.create()
+        invalid = self.home / 'not-a-parent'
+        invalid.mkdir()
+        (invalid / 'state.json').write_text('{}')
+        for directory in (active, invalid):
+            with self.subTest(directory=directory):
+                before = tree(directory)
+                result = self.consult('roots', str(directory))
+                self.assertEqual(result[0], 1, result)
+                self.assertEqual(tree(directory), before)
+
+    def test_wrong_type_parent_decisions_are_refused_without_tracebacks(self):
+        parent = self.parent()
+        original = tree(parent)
+        valid = self.consult('roots', str(parent))
+        self.assertEqual(valid[0], 0, valid)
+        child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
+        calls = {provider: len(self.calls(provider)) for provider in ('claude', 'codex')}
+        for matching_state in (False, True):
+            record = json.loads(original['rounds/001.json'])
+            record['items'] = list(record['items'])
+            (parent / 'rounds/001.json').write_text(json.dumps(record))
+            if matching_state:
+                state = json.loads(original['state.json'])
+                state['last']['items'] = record['items']
+                (parent / 'state.json').write_text(json.dumps(state))
+            before = tree(parent)
+            for command, target in (('roots', parent), ('supply', child)):
+                with self.subTest(matching_state=matching_state, command=command):
+                    result = self.consult(command, str(target))
+                    self.assertEqual(result[0], 1, result)
+                    self.assertIn('previous snapshot is incomplete or malformed' if matching_state
+                                  else 'previous final round and state disagree', result[2])
+                    self.assertNotIn('Traceback', result[2])
+                    self.assertEqual(tree(parent), before)
+            self.assertIsNone(self.state(child)['supplied'])
+        # Restoring a valid parent must let the same child import succeed;
+        # refused input must not poison either record.
+        for name in ('state.json', 'rounds/001.json'):
+            (parent / name).write_bytes(original[name])
+        result = self.consult('supply', str(child))
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.registry(child)[0]['root_id'], json.loads(valid[1])['findings'][0]['root_id'])
+        self.assertEqual(tree(parent), original)
+        self.assertEqual({provider: len(self.calls(provider)) for provider in calls}, calls)
+
+    def test_parent_inconsistent_hash_round_busy_lock_and_other_repo_are_refused(self):
+        parent = self.parent()
+        for name in ('sources/supplied.json', 'proposal.r1.json', 'rounds/001.json'):
+            path = parent / name
+            original = path.read_bytes()
+            obj = json.loads(original)
+            if name == 'proposal.r1.json':
+                obj['items'][0]['reason'] = 'forged reason'
+            elif name == 'rounds/001.json':
+                obj['items']['1']['reason'] = 'forged reason'
+            else:
+                obj['raw'] = 'forged raw'
+            path.write_text(json.dumps(obj))
+            child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
+            result = self.consult('supply', str(child), stdin='')
+            self.assertEqual(result[0], 1, (name, result))
+            self.assertIsNone(self.state(child)['supplied'])
+            path.write_bytes(original)
+        with open(parent / 'lock', 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
+            self.assertIn('another consult.py', self.consult('supply', str(child))[2])
+        self.repo = fixtures.make_repo(self.home / 'other-repo')
+        child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
+        self.assertIn('different repository', self.consult('supply', str(child))[2])
+
+    def test_source_bound_replies_and_namespaced_additions(self):
+        one = self.envelope(claims=('one claim',))
+        two = self.envelope(claims=('two claim',))
+        bundle = {'sources': [{'id': sid, 'source': data['source'], 'raw': data['raw']}
+                              for sid, data in (('one', one), ('two', two))],
+                  'items': [{**one['items'][0], 'source_id': 'one'},
+                            {**two['items'][0], 'source_id': 'two'}], 'responses': []}
+        run = self.create(data=bundle)
+        for sid in ('one', 'two'):
+            addition = self.addition('missed issue', source_id=sid, ref='p2', excerpt='omitted source claim')
+            result = self.consult('register', str(run), stdin=json.dumps([addition]))
+            self.assertEqual(result[0], 0, result)
+        wrong = self.addition('wrong source', source_id='two', ref='p3', excerpt='one claim')
+        self.assertEqual(self.consult('register', str(run), stdin=json.dumps([wrong]))[0], 1)
+        self.assertEqual(len(self.registry(run)), 4)
+        missing = self.addition()
+        del missing['source_id']
+        self.assertEqual(self.consult('register', str(run), stdin=json.dumps([missing]))[0], 1)
+        (run / 'sources/raw-002.txt').write_text('edited reply source')
+        self.assertIn('hash', self.consult('register', str(run), stdin=json.dumps([wrong]))[2])
+
+    def test_false_fixed_and_unmapped_replies_remain_visible_without_closing_findings(self):
+        parent = self.parent()
+        bundle = self.response_bundle(raw='Fixed! This thread is resolved.')
+        child = self.child(parent, data=bundle)
+        self.agree(child, {'1': 'retain'})
+        text = (child / 'outcome.md').read_text()
+        self.assertIn('UNMAPPED/AMBIGUOUS', text)
+        self.assertIn('still open', text)
+        self.assertIn('Fixed! This thread is resolved.', text)
+        for field, value in (('excerpt', 'fabricated reply'), ('root_id', 'unknown-root')):
+            bad = copy.deepcopy(bundle)
+            bad['responses'][0][field] = value
+            run = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
+            self.assertEqual(self.consult('supply', str(run), stdin=json.dumps(bad))[0], 1)
+
+    def test_withdrawal_closure_disagreement_blocks_agreement_and_counts_as_progress(self):
+        run = self.ready()
+        choices = {'1': 'withdraw', '2': 'withdraw'}
+        self.propose(run, choices, closures={'1': 'fixed', '2': 'fixed'})
+        for closures in ({'1': 'refuted', '2': 'refuted'}, {'1': 'out-of-scope', '2': 'refuted'},
+                         {'1': 'refuted', '2': 'refuted'}):
+            result = self.review(run, choices, closures=closures)
+            self.assertEqual(result[0], 3, result)
+            self.assertEqual(self.state(run)['stalls'], 0)
+        rows = self.state(run)['last']['items']
+        self.assertEqual(rows['1']['changed'], 3)
+        self.assertFalse((run / 'threads.md').exists())
+        result = self.review(run, choices, closures={'1': 'fixed', '2': 'fixed'})
+        self.assertEqual(result[0], 0, result)
+
+    def test_duplicate_targets_must_agree_and_cycles_or_unknown_targets_refuse(self):
+        run = self.ready(data=self.envelope(claims=('a', 'b', 'c')))
+        choices = {'1': 'retain', '2': 'retain', '3': 'withdraw'}
+        self.propose(run, choices, closures={'3': 'duplicate'}, relations={'3': {'duplicate_of': '1'}})
+        result = self.review(run, choices, closures={'3': 'duplicate'}, relations={'3': {'duplicate_of': '2'}})
+        self.assertEqual(result[0], 3, result)
+        self.assertEqual(self.state(run)['last']['items']['3']['status'], 'disputed')
+        cyclic = {'1': 'withdraw', '2': 'withdraw', '3': 'retain'}
+        self.propose(run, cyclic, closures={'1': 'duplicate', '2': 'duplicate'},
+                     relations={'1': {'duplicate_of': '2'}, '2': {'duplicate_of': '1'}})
+        result = self.consult('review', str(run))
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('cycle', result[2])
+
+    INVALID = {'assess': ('assess_invalid', 'sources/assessment-{:03}.invalid.json'),
+               'review': ('invalid', 'rounds/attempt-{:03}.invalid.json')}
+
+    def two_source_run(self, phase, kind='pr'):
+        """Run with active finding a/p1 and a second source b over the same review."""
+        data = self.envelope(claims=('existing finding',), kind=kind,
+                             url='https://example.test/review/1', retrieval='complete snapshot')
+        bundle = {'sources': [{'id': sid, 'source': data['source'], 'raw': data['raw']} for sid in ('a', 'b')],
+                  'items': [{**data['items'][0], 'source_id': 'a'}], 'responses': []}
+        run = self.create(data=bundle, extra=('--base', 'HEAD'))
+        self.propose(run, {'1': 'retain'})
+        if phase == 'review':
+            self.assertEqual(self.assess(run)[0], 0)
+        return run
+
+    def source_addition(self, sid, ref):
+        return {**self.addition('omitted source claim', source_id=sid, ref=ref,
+                                excerpt='omitted source claim'), 'evidence': 'source trace'}
+
+    def check_addition_root_collision(self, target):
+        # The non-colliding control ('p4') is target-independent, so only one test runs it.
+        probes = {'active': 'p1', 'batch': 'p2'}
+        for phase in ('assess', 'review'):
+            counter, archive = self.INVALID[phase]
+            for kind in ('pr', 'mr'):
+                for probe in (probes[target], 'p4') if target == 'active' else (probes[target],):
+                    collision = probe != 'p4'
+                    with self.subTest(phase=phase, kind=kind, collision=collision):
+                        run = self.two_source_run(phase, kind)
+                        additions = [self.source_addition(sid, ref)
+                                     for sid, ref in (('a', 'p2'), ('b', probe), ('a', 'p3'))]
+                        result = getattr(self, phase)(run, additions=additions)
+                        if not collision:
+                            self.assertEqual(result[0], 0 if phase == 'assess' else 3, result)
+                            self.assertEqual(len(self.registry(run)), 4)
+                            continue
+                        self.assertEqual(result[0], 1, result)
+                        self.assertIn('root_id already active', result[2])
+                        self.assertEqual([(c['source_id'], c['ref']) for c in self.registry(run)],
+                                         [('a', 'p1'), ('a', 'p2'), ('a', 'p3')])
+                        invalid = json.loads((run / archive.format(1)).read_text())
+                        self.assertEqual(invalid['additions'], additions)
+                        state = self.state(run)
+                        self.assertEqual((state[counter], state['rounds'], state['status']), (1, 0, 'open'))
+                        # A clean retry must cover the saved additions, keep the original
+                        # initial assessment draft, and reset ordinary invalid accounting.
+                        choices = {c['id']: 'retain' for c in self.registry(run)}
+                        self.propose(run, choices)
+                        result = getattr(self, phase)(run, choices)
+                        self.assertEqual(result[0], 0, result)
+                        self.assertEqual(self.state(run)[counter], 0)
+                        self.assertEqual(len(self.registry(run)), 3)
+                        self.assertEqual(len(json.loads((run / 'initial-proposal.json').read_text())
+                                             ['items']), 1)
+
+    def test_addition_root_collision_with_active_finding_preserves_valid_entries(self):
+        self.check_addition_root_collision('active')
+
+    def test_addition_root_collision_within_batch_preserves_valid_entries(self):
+        self.check_addition_root_collision('batch')
+
+    def test_repeated_addition_root_collisions_reach_invalid_limit(self):
+        for phase in ('assess', 'review'):
+            with self.subTest(phase=phase):
+                counter, archive = self.INVALID[phase]
+                run = self.two_source_run(phase)
+                addition = self.source_addition('b', 'p1')
+                for attempt in range(1, 4):
+                    result = getattr(self, phase)(run, additions=[addition])
+                    self.assertEqual(result[0], 1, result)
+                    state = self.state(run)
+                    self.assertEqual(state[counter], attempt)
+                    self.assertEqual(state['status'], 'failed' if attempt == 3 else 'open')
+                    invalid = json.loads((run / archive.format(attempt)).read_text())
+                    self.assertEqual(invalid['additions'], [addition])
+                    self.assertEqual(len(self.registry(run)), 1)
+
+    def test_batch_duplicate_hints_only_require_numbered_existing_targets(self):
+        for phase in ('register', 'assess', 'review'):
+            with self.subTest(phase=phase):
+                run = self.create(data=self.envelope(claims=('canonical issue',)))
+                ordinary = self.addition('new issue')
+                duplicate = self.addition('duplicate issue', duplicate_of='1')
+                if phase == 'register':
+                    result = self.consult('register', str(run), stdin=json.dumps([ordinary, duplicate]))
+                    self.assertEqual(result[0], 0, result)
+                else:
+                    self.propose(run, {'1': 'retain'})
+                    additions = [{**a, 'evidence': 'tracked.txt:1'} for a in (ordinary, duplicate)]
+                    if phase == 'review':
+                        self.assertEqual(self.assess(run, {'1': 'retain'})[0], 0)
+                        result = self.review(run, {'1': 'retain'}, additions=additions)
+                        self.assertEqual(result[0], 3, result)
+                    else:
+                        result = self.assess(run, {'1': 'retain'}, additions=additions)
+                        self.assertEqual(result[0], 0, result)
+                self.assertEqual([c['id'] for c in self.registry(run)], ['1', '2', '3'])
+                self.assertEqual(self.registry(run)[2]['duplicate_of'], '1')
+                if phase == 'register':
+                    unknown = self.addition('unknown duplicate', duplicate_of='99')
+                    result = self.consult('register', str(run), stdin=json.dumps([ordinary, unknown]))
+                    self.assertEqual(result[0], 1, result)
+                    self.assertIn('unknown duplicate target', result[2])
+                    self.assertNotIn('Traceback', result[2])
+                    self.assertEqual(len(self.registry(run)), 3)
+
+    def test_recurrence_links_and_accepted_risk_are_not_fixed(self):
+        parent = self.parent(closed=True)
+        root = self.registry(parent)[0]['root_id']
+        run = self.child(parent, discover=True)
+        self.discover(run, theirs=('regression returns',))
+        self.agree(run, {'1': 'retain'}, tags={'1': "won't fix"}, relations={'1': {'recurrence_of': root}})
+        self.assertIn('recurrence_of', (run / 'outcome.md').read_text())
+        self.assertNotIn('## 1.', (run / 'threads.md').read_text())
+
+    def test_new_loader_refuses_old_respond_and_preserves_other_modes(self):
+        run = self.create()
+        state = self.state(run)
+        state['format'] = 5
+        consult.save(run, state)
+        self.assertIn('older consult.py', self.consult('assess', str(run))[2])
+        for mode in ('review', 'plan', 'debug'):
+            old = self.new(mode=mode, plan=None)
+            self.assertEqual(self.state(old)['format'], 5)
+            self.assertIsNone(consult.unusable(self.state(old)))
+
+
+class ClaudeFollowUp(FollowUp):
+    counterpart = fake = 'claude'
+
+
+class FollowUpGateNegotiation(fixtures.ConsultFixture, unittest.TestCase):
+    """The live gate's negotiation uses fake harnesses here, including terminal failures."""
+    queue, registry = FollowUp.queue, FollowUp.registry
+    envelope, create, propose, assess = FollowUp.envelope, FollowUp.create, FollowUp.propose, FollowUp.assess
+    child = FollowUp.child
+    agree_followup = live_gates.VerificationGates.agree_followup
+
+    def cli(self, repo, *args, stdin='', expected=(0,)):
+        self.assertEqual(repo, self.repo)
+        code, out, err = self.consult(*args, stdin=stdin)
+        self.assertIn(code, expected, out + err)
+        return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+
+    def prepare(self, run):
+        self.propose(run, {'1': 'retain'})
+        self.assertEqual(self.assess(run, {'1': 'retain'})[0], 0)
+        return run
+
+    def ready(self, extra=()):
+        return self.prepare(self.create(data=self.envelope(claims=('fixture finding',)), extra=extra))
+
+    def vote(self, wording):
+        spec = fixtures.answer({'1': 'retain'}, wording={'1': wording}, checks={'1': 'static'},
+                               suggestions={'1': 'Keep the thread; clarify the evidence.'} if wording == 'object' else {})
+        spec['text']['items'][0].update(closure='', duplicate_of='', recurrence_of='')
+        self.queue(self.counterpart, spec)
+
+    def test_parent_and_child_reconcile_wording_without_forcing_approval(self):
+        parent = self.ready()
+        for make, explanation in ((lambda: parent, 'PARENT_CONTEXT'),
+                                  (lambda: self.prepare(self.child(parent)), 'CHILD_CONTEXT')):
+            run = make()
+            original = (run / 'proposal.json').read_bytes()
+            self.vote('object')
+            self.vote('approve')
+            state = self.agree_followup(self.repo, run, explanation)
+            self.assertEqual((state['status'], state['rounds']), ('agreed', 2))
+            self.assertEqual((run / 'proposal.json').read_bytes(), original)
+            self.assertEqual([h['phase'] for h in consult.execution_history(run, state)],
+                             ['assess', 'review', 'review'])
+            calls = [c for c in self.calls(self.counterpart) if 'Proposal revision ' in c['stdin']]
+            self.assertNotIn(explanation, calls[-2]['stdin'])
+            self.assertIn(explanation, calls[-1]['stdin'])
+
+    def test_round_cap_cannot_count_as_agreement(self):
+        run = self.ready(extra=('--rounds', '1'))
+        self.vote('object')
+        with self.assertRaises(AssertionError):
+            self.agree_followup(self.repo, run, 'fixture clarification')
+        state = self.state(run)
+        self.assertEqual((state['status'], state['rounds']), ('no-consensus', 1))
+
+    def test_failed_review_is_not_retried(self):
+        run = self.ready()
+        before = len(self.calls(self.counterpart))
+        self.queue(self.counterpart, {'exit': 1, 'text': 'provider failed'})
+        with self.assertRaises(AssertionError):
+            self.agree_followup(self.repo, run, 'fixture clarification')
+        self.assertEqual(len(self.calls(self.counterpart)), before + 1)
+        self.assertNotEqual(self.state(run)['status'], 'agreed')
+
+
+class ClaudeGateNegotiation(FollowUpGateNegotiation):
+    counterpart = fake = 'claude'
+
+
+class FollowUpMutationGates(unittest.TestCase):
+    def test_guards_have_failure_controls(self):
+        source = fixtures.CONSULT.read_text()
+        cases = [
+            ('except (AttributeError, KeyError, TypeError, ValueError, OSError) as error:',
+             'except (KeyError, TypeError, ValueError, OSError) as error:',
+             'test_wrong_type_parent_decisions_are_refused_without_tracebacks'),
+            ("if root and any(c.get('root_id') == root for c in registry):", 'if False:',
+             'test_addition_root_collision_within_batch_preserves_valid_entries'),
+            ('provider_keys = historical_provider_keys(saved, files)', 'provider_keys = {}',
+             'test_legacy_provider_roots_reject_active_duplicates'),
+            ("source_root(state, sources[sid], ref, known)", "source_root(state, sources[sid], ref)",
+             'test_legacy_provider_roots_apply_to_source_additions'),
+            ("state['head'] if not state['dirty'] else ''", "state['head']",
+             'test_dirty_review_parent_does_not_invent_a_commit_anchor'),
+            ("return entry(metadata['kind'], metadata['url'], ref)",
+             "return entry(source['id'], metadata['kind'], metadata['url'], metadata['label'], ref)",
+             'test_refetched_provider_comment_cannot_duplicate_an_inherited_finding'),
+            ("root = explicit or (source_root(state, sources[sid], ref, known) if ref else '')", "root = explicit",
+             'test_source_additions_use_the_same_provider_root_as_supply'),
+            ("if candidate_mode(state) and state.get('format') == expected_format(state) and",
+             "if state.get('format') == expected_format(state) and candidate_mode(state) and",
+             'test_status_without_mode_reports_unsupported_state_cleanly'),
+            ("with locked(parent, create=False):", "with locked(parent):",
+             'test_read_only_parent_lock_can_be_imported_without_changes'),
+            ("identity = (state['lineage_namespace'], *identity)", "identity = identity",
+             'test_independent_anonymous_pastes_do_not_reopen_historical_roots'),
+            ("if all(state['sides'][side]['phase'] == 'inventory-complete' for side in SIDES):", 'if True:',
+             'test_discovery_is_pending_until_both_inventories_complete'),
+            ("'empty': state['status'] == 'agreed' and not active,",
+             "'empty': state['status'] == 'agreed' and not registry,",
+             'test_parent_with_only_closed_findings_is_an_empty_baseline'),
+            ("if expected != state['plan_sha']:", 'if False:',
+             'test_parent_proposal_hash_is_required_even_if_round_matches_archive'),
+            ("if missing:\n        problems.append(f'no decision", "if False:\n        problems.append(f'no decision",
+             'test_capped_parent_additions_import_as_pending_with_pre_addition_hash'),
+            ('plan_digest(proposal, before_sha, pins,', "plan_digest(proposal, state['registry_sha'], pins,",
+             'test_capped_parent_additions_import_as_pending_with_pre_addition_hash'),
+            ("if args.discover and not args.base:", 'if False:',
+             'test_discovery_requires_base_before_artifacts_and_rejects_wrong_mode'),
+            ("any(mine[k] != other[k] for k in RELATION_KEYS)", 'False',
+             'test_withdrawal_closure_disagreement_blocks_agreement_and_counts_as_progress'),
+            ("('counterpart', 'wording', *RELATION_KEYS)", "('counterpart', 'wording')",
+             'test_withdrawal_closure_disagreement_blocks_agreement_and_counts_as_progress'),
+            ("sources[sid]['raw'], raw['excerpt']", "next(iter(sources.values()))['raw'], raw['excerpt']",
+             'test_source_bound_replies_and_namespaced_additions'),
+            ("if not state.get('discover'):\n            return", 'if True:\n            return',
+             'test_full_discovery_order_blindness_coverage_and_output'),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            control = fixtures.copy_consult(Path(tmp) / 'control', source)
+            for name in {name for _, _, name in cases}:
+                with self.subTest(control=name), mock.patch.object(FollowUp, 'entry', control):
+                    result = unittest.TestResult()
+                    FollowUp(name).run(result)
+                    self.assertTrue(result.wasSuccessful(), (result.failures, result.errors))
+            for index, (anchor, replacement, name) in enumerate(cases):
+                with self.subTest(mutation=index):
+                    expected_count = 2 if anchor == "('counterpart', 'wording', *RELATION_KEYS)" else 1
+                    self.assertEqual(source.count(anchor), expected_count)
+                    mutant = fixtures.copy_consult(Path(tmp) / f'mutant-{index}', source.replace(anchor, replacement))
+                    with mock.patch.object(FollowUp, 'entry', mutant):
+                        result = unittest.TestResult()
+                        FollowUp(name).run(result)
+                    self.assertTrue(result.failures, (result.failures, result.errors))
+                    self.assertFalse(result.errors, 'unrelated fixture error')
