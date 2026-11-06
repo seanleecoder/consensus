@@ -1,0 +1,89 @@
+# Verification
+
+## Verification-enabled discussions
+
+After both inventories, `--verify` explicitly starts a checking phase in the existing
+counterpart session, superseding the native review's finder/no-verify instructions.
+Respond uses this same contract from its first independent `assess` onward.
+Claude receives Bash plus Read/Grep/Glob; Codex keeps its shell. Each counterpart answer
+must add `check`: `executed`, `static` or `blocked`, for every registered ID, including
+later additions. Inspect runtime/platform support, reachable inputs/callers, changed-code
+causation, intentional behavior and duplicates. Prefer a bounded probe for runtime claims;
+rerun the driver's quoted probe when useful. Static evidence needs source locations and
+a causal trace; executable evidence needs exact commands, cwd/runtime, expected versus
+observed output and exit status. Do not force every issue into a runnable reproduction.
+
+Denials, missing dependencies and command startup failures are `blocked`, never a
+refutation. Name the missing tool, variable or prerequisite when known, distinguishing
+known absence from an undiagnosed failure. Blocked checks can agree only when **both retain**,
+the driver uses a **discuss** thread and the counterpart **approves its wording**. That
+wording must explain the limitation; the script checks the observable combination, not
+the meaning of prose. Blocked withdrawals are incomplete. Withdraw duplicates or out-of-scope
+claims with independent static evidence and `check=static`.
+
+`PYTHONDONTWRITEBYTECODE=1` is set. Use the supplied writable system scratch directory
+outside the repository for fixtures/output. A test needing tree or git writes must use
+a disposable copy or report the restriction; there is no automatic copy service.
+Pass `-B` explicitly to Python, including with `-I`/`-E`, which ignore the environment
+variable and can otherwise write bytecode into the reviewed tree.
+Claude receives only the `HARNESS_ENV` allowlist in
+[`consensus_core/config.py`](../consensus_core/config.py) and protocol settings; Codex
+inherits the driver environment. Missing project variables or toolchain setup can block
+Claude. Do not copy credentials or `BUN_OPTIONS` across to overcome that restriction.
+
+`RUN/executions/NNN/` holds raw NDJSON and a normalized command ledger, hash-pinned in
+state and bound to the frozen source, provider and session. Metadata absent from a native
+event stays absent (Claude success may omit exit status). Bash results and denials are
+correlated by tool_use_id; StructuredOutput is not Bash. Requests, denials and transport
+errors do not count as completed execution; completed nonzero tests do. Background
+launches grant no completion credit; use a foreground probe.
+Claude's informational `tool_progress` heartbeats are accepted only with `heartbeat=true`,
+`tool_name=Bash`, a known Bash `parent_tool_use_id`, a synthetic
+`<parent>-heartbeat-N` tool ID and finite nonnegative numeric elapsed time (not boolean).
+They grant no completion credit; malformed progress and unknown parents remain capture
+limitations. Extra envelope fields are allowed; session validation still applies.
+Claude's native nonzero error wrapper supplies its exit code. Successful stdout beginning
+with `Exit code N` remains ordinary output with missing exit metadata left unset. The reusable
+history includes verified `ask` and `review` turns, including a turn whose final decision
+was invalid. Current commands appear under each answer and in its valid round record;
+`status`, `outcome.md` and later prompts show/link cumulative evidence. Failed attempts'
+raw output is also retained; they never add reusable commands.
+
+An `executed` classification with no recognized completed command in this cumulative
+history is incomplete. This catches claims with no observed execution; a command count
+does **not** attest each candidate's truth or relevance. External runtimes/dependencies
+are not frozen: keep runtime/prerequisite evidence and recheck when they change.
+Unknown capture formats are visibly incomplete and do not supply execution credit;
+malformed/truncated streams fail the turn. Re-run the committed live gate after either
+Claude or Codex updates, before relying on capture:
+
+```bash
+CONSENSUS_VERIFY=1 agent-check -- work/local/venv/bin/python -B -m unittest toolkit.tests.test_consensus_verify_gates -v
+```
+
+The Claude heartbeat gate must observe progress during a bounded foreground command;
+absence is a failure, not a pass. Historical hash-pinned ledgers are never rewritten.
+An open run affected by unsupported heartbeats may recover with a new clean captured
+turn on the same frozen source/session; failed or retired runs, or changed source,
+require a new run. Keep executed evidence classified honestly rather than relabeling
+it static to bypass capture validation.
+
+Shell access permits indirect writes. The tripwire has the scope described below;
+gitignored/external files and escaped process groups remain outside it. Codex's
+read-only setting is not enforced on Termux. Verification does not add containment.
+
+
+## Runtime recovery and bounded checks
+
+Run the documented check via the explicit `agent-check -- COMMAND ARGUMENTS`
+wrapper before treating the known Termux Node/interpreter startup faults as
+irreparable. Preserve exit status, name missing prerequisites and keep scratch
+outside Git. Do not copy credentials or BUN_OPTIONS into a restricted environment.
+A native stage whose launch cannot receive custom guidance or run a check keeps
+that limitation: recover in the subsequent authorized verification phase. Never
+append instructions to Codex --base review or expand Claude native shell access.
+
+Use one bounded discriminating probe for related claims where possible. Reuse
+relevant captured same-run evidence for wording-only rounds, while retaining the
+counterpart's freedom to challenge relevance or rerun. Broaden tests for remaining
+integration uncertainty. A reference is evidence access, not proof of per-ID truth.

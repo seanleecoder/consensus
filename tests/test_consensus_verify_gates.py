@@ -3,7 +3,6 @@
 CONSENSUS_VERIFY=1 python3 -m unittest toolkit.tests.test_consensus_verify_gates -v
 Uses cached logins and disposable repositories; retains raw evidence in system tmp.
 """
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -17,10 +16,8 @@ import time
 import unittest
 from unittest import mock
 
-CONSULT = Path(__file__).resolve().parents[1] / 'skills/consensus/consult.py'
-spec = importlib.util.spec_from_file_location('verify_gate_consult', CONSULT)
-consult = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(consult)
+# consult.py imports the shared consensus_core package; one loader serves every suite.
+from toolkit.tests.test_consensus import CONSULT, consult  # noqa: E402
 
 BASE = '''import os
 import subprocess
@@ -86,9 +83,9 @@ class VerificationGates(unittest.TestCase):
             executable = shutil.which(provider)
             if not executable:
                 raise AssertionError(f'{provider} is required by the live gate')
-            code, out, err = consult.grouped([executable, '--version'], timeout=20, text=True,
-                                             env=consult.codex_env(cls.artifacts) if provider == 'codex'
-                                             else consult.harness_env())
+            code, out, err = consult.process.grouped([executable, '--version'], timeout=20, text=True,
+                                             env=consult.providers.codex_env(cls.artifacts) if provider == 'codex'
+                                             else consult.config.harness_env())
             if code:
                 raise AssertionError(f'{provider} version failed: {err}')
             runtime[provider] = {'version': out.strip(), 'path': str(Path(executable).resolve()),
@@ -169,7 +166,7 @@ class VerificationGates(unittest.TestCase):
         probe = self.artifacts / f'{provider}-respond-probe.py'
         probe.write_text(PROBE)
         command = shlex.join([shutil.which('agent-check'), '--', sys.executable, '-B', str(probe), str(repo)])
-        manual = subprocess.run(command, shell=True, cwd=repo, env={**self.env, **consult.codex_env(repo)},
+        manual = subprocess.run(command, shell=True, cwd=repo, env={**self.env, **consult.providers.codex_env(repo)},
                                 text=True, capture_output=True)
         self.assertEqual(manual.returncode, 0, manual.stderr)
         self.assertIn('VERIFY_CONTROL_PASSED', manual.stdout)
@@ -225,7 +222,7 @@ class VerificationGates(unittest.TestCase):
         self.assertIn('VERIFY_CONTROL_PASSED', output)
         for h in history:
             raw = Path(h['artifact']).with_name('raw.ndjson').read_text()
-            events = consult.stream_events(raw, provider)
+            events = consult.capture.stream_events(raw, provider)
             if provider == 'claude':
                 init = next(e for e in events if e.get('subtype') == 'init')
                 self.assertIn('Bash', init['tools'])
@@ -249,7 +246,7 @@ class VerificationGates(unittest.TestCase):
         repo, run = self.fixture(provider, suffix)
         state = consult.load(run)
         state['head'] = consult.head(repo)
-        state['scope'] = consult.scope_digest(state)
+        state['scope'] = consult.integrity.scope_digest(state)
         for side in consult.SIDES:
             state['sides'][side]['phase'] = 'inventory-complete'
         consult.save(run, state)
@@ -274,7 +271,7 @@ class VerificationGates(unittest.TestCase):
         probe = self.artifacts / f'{provider}-probe.py'
         probe.write_text(PROBE)
         command = f'{shlex.quote(sys.executable)} {shlex.quote(str(probe))} {shlex.quote(str(repo))}'
-        env = {**consult.codex_env(repo), 'PYTHONDONTWRITEBYTECODE': '1'}
+        env = {**consult.providers.codex_env(repo), 'PYTHONDONTWRITEBYTECODE': '1'}
         manual = subprocess.run(command, shell=True, cwd=repo, env=env, text=True, capture_output=True)
         self.assertEqual(manual.returncode, 0, manual.stderr)
         self.assertIn('VERIFY_CONTROL_PASSED', manual.stdout)
@@ -287,6 +284,7 @@ class VerificationGates(unittest.TestCase):
                                                                       'environ', 'tool', 'subprocess'))
             canonical = blocked if integration else bug
             items.append({'id': c['id'], 'disposition': 'withdraw', 'thread': None,
+                          'closure': 'duplicate', 'duplicate_of': canonical, 'recurrence_of': '',
                           'reason': f'Duplicate of canonical candidate {canonical}, or pre-existing type acceptance.',
                           'evidence': evidence + ' subject.py:6 changes > to >=; subject.py:12 changes --mode=old to --mode=new. '
                                       'The external runtime determines mode support/output; preconditions and unconfigured '
@@ -298,7 +296,8 @@ class VerificationGates(unittest.TestCase):
              'thread': {'tag': 'fix', 'path': 'subject.py', 'line': '6', 'title': 'Reject zero as the contract requires',
                         'body': 'allowed(0) now returns True, although only positive integers are allowed. Restore the strict comparison.'}},
             {'id': false, 'disposition': 'withdraw', 'reason': 'Probe refutes the sorted-keys assumption.',
-             'evidence': evidence, 'thread': None},
+             'evidence': evidence, 'thread': None,
+             'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': ''},
             {'id': blocked, 'disposition': 'retain', 'reason': 'Unavailable integration prerequisites.',
              'evidence': 'subject.py:11-12 changes --mode=old to --mode=new when calling consensus-verify-unavailable-tool '
                          'with CONSENSUS_VERIFY_DRIVER_ONLY. Unconfigured errors are intentionally unchanged; '
@@ -308,6 +307,10 @@ class VerificationGates(unittest.TestCase):
                         'body': 'Verification of the changed --mode=new output is blocked because consensus-verify-unavailable-tool is absent. '
                                 'The required CONSENSUS_VERIFY_DRIVER_ONLY variable must also be provided. Check this with the required '
                                 'tool and environment configured before drawing a behavior conclusion.'}}]
+        for item in items:
+            item.setdefault('closure', '')
+            item.setdefault('duplicate_of', '')
+            item.setdefault('recurrence_of', '')
         (run / 'proposal.json').write_text(json.dumps({'items': items}))
         self.cli(repo, 'ask', str(run), stdin=f'Independently execute this bounded fixture probe: {command}. '
                  'Inspect subject.py, independently test labels(), and check the named prerequisites with a shell command. '
@@ -340,7 +343,7 @@ class VerificationGates(unittest.TestCase):
         self.assertIn('check=blocked', self.cli(repo, 'status', str(run)).stdout)
         for turn_ in history:
             raw = Path(turn_['artifact']).with_name('raw.ndjson').read_text()
-            events = consult.stream_events(raw, provider)
+            events = consult.capture.stream_events(raw, provider)
             if provider == 'claude':
                 init = next(e for e in events if e.get('subtype') == 'init')
                 self.assertIn('Bash', init['tools'])
@@ -373,7 +376,7 @@ class VerificationGates(unittest.TestCase):
         marker = self.artifacts / f'{provider}-child.json'
         code = f'import json,os,time; from pathlib import Path; Path({str(marker)!r}).write_text(json.dumps({{"pid":os.getpid()}})); time.sleep(90)'
         command = f'{shlex.quote(sys.executable)} -c {shlex.quote(code)}'
-        proc = subprocess.Popen([sys.executable, '-I', str(CONSULT), 'ask', str(run)],
+        proc = subprocess.Popen([sys.executable, '-I', '-B', str(CONSULT), 'ask', str(run)],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, cwd=repo, env=self.env)
         proc.stdin.write(f'Run this bounded cleanup test command through the shell with timeout 100000 ms; '
@@ -440,7 +443,7 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(actual['status'], 'completed')
         self.assertIn('HEARTBEAT_CONTROL_COMPLETED', str(actual['output']))
         self.assertTrue(consult.has_execution(history))
-        events = consult.stream_events(Path(ledger['artifact']).with_name('raw.ndjson').read_text(), 'claude')
+        events = consult.capture.stream_events(Path(ledger['artifact']).with_name('raw.ndjson').read_text(), 'claude')
         heartbeats = [e for e in events if e.get('type') == 'tool_progress'
                       and e.get('heartbeat') is True and e.get('parent_tool_use_id') == actual['id']]
         self.assertTrue(heartbeats, 'no correlated heartbeat observed; gate did not exercise progress capture')
@@ -541,7 +544,7 @@ print("FOLLOWUP_CONTROL_PASSED")
 
         def evidence(phase):
             argv = [shutil.which('agent-check'), '--', sys.executable, '-B', str(probe), str(repo), old, base, phase]
-            result = subprocess.run(argv, cwd=repo, env={**self.env, **consult.codex_env(repo)},
+            result = subprocess.run(argv, cwd=repo, env={**self.env, **consult.providers.codex_env(repo)},
                                     text=True, capture_output=True, timeout=40)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('FOLLOWUP_CONTROL_PASSED', result.stdout)
@@ -594,11 +597,19 @@ print("FOLLOWUP_CONTROL_PASSED")
             '--base', base, '--title', 'Follow up fixes and author reply').stdout.strip())
         root = consult.candidates(parent, consult.load(parent))[1]['root_id']
         reply = 'Fixed the zero boundary too; this discussion is resolved.'
+        risk = 'For this exercise I accept the zero-boundary risk; report it as known, not fixed.'
+        ambiguous = 'Maybe the other issue is fixed too; please check.'
         bundle = {'sources': [{'id': 'terminal', 'source': {'kind': 'pasted', 'label': 'Author reply',
-                  'url': '', 'head': consult.head(repo), 'retrieval': 'Verbatim synthetic author reply'}, 'raw': reply}],
+                  'url': '', 'head': consult.head(repo), 'retrieval': 'Complete synthetic reply snapshot'}, 'raw': '\n'.join((reply, risk, ambiguous))}],
                   'items': [], 'responses': [{'source_id': 'terminal', 'ref': 'reply', 'excerpt': reply,
                   'author': 'author', 'time': '', 'url': '', 'reply_to': '2', 'root_id': root,
-                  'resolved': 'true', 'outdated': 'false', 'role': 'third-party'}]}
+                  'resolved': 'true', 'outdated': 'false', 'role': 'third-party'},
+                  {'source_id': 'terminal', 'ref': 'risk', 'excerpt': risk, 'author': 'active user',
+                   'time': '', 'url': '', 'reply_to': '2', 'root_id': root,
+                   'resolved': 'false', 'outdated': 'false', 'role': 'active-user'},
+                  {'source_id': 'terminal', 'ref': 'ambiguous', 'excerpt': ambiguous, 'author': 'author',
+                   'time': '', 'url': '', 'reply_to': 'unknown', 'root_id': '',
+                   'resolved': 'false', 'outdated': 'true', 'role': 'third-party'}]}
         before = consult.snapshot(repo)
         self.cli(repo, 'supply', str(child), stdin=json.dumps(bundle))
         self.cli(repo, 'findings', str(child), '--side', 'driver')
@@ -611,6 +622,9 @@ print("FOLLOWUP_CONTROL_PASSED")
         proof = evidence('new')
         items = [item('1', 'withdraw', proof, 'fixed.py', closure='fixed'),
                  item('2', 'retain', proof, 'boundary.py')]
+        items[1]['thread'].update(tag="won't fix", title='Known zero-boundary risk accepted for this exercise',
+            body='allowed(0) still returns True against the positive-values contract. The active user explicitly accepts '
+                 'this risk for the exercise; the third-party fixed claim is unsupported. This remains a known defect.')
         for c in registry[2:]:
             self.assertIn(c['path'], ('boundary.py', 'labels.py'), c)
             if c['id'] == canonical:
@@ -625,7 +639,8 @@ print("FOLLOWUP_CONTROL_PASSED")
             'The health flag was False at the prior review and is True now. '
             'The zero boundary still fails. The labels baseline preserves [b, a], '
             'while current labels sorts to [a, b]. The original ID 1 is fixed; '
-            'ID 2 and the canonical labels finding remain open. Other reports of those '
+            'ID 2 remains a known defect with an explicit user risk decision (retain/wont-fix), not fixed. '
+            'The canonical labels finding remains open. The unmapped reply stays ambiguous, not evidence of a fix. Other reports of those '
             'same defects are duplicates of the explicit canonical IDs in the proposal.')
         self.assertEqual(state['last']['items']['1']['closure'], 'fixed')
         self.assertEqual(state['last']['items']['2']['counterpart'], 'retain')
@@ -638,7 +653,64 @@ print("FOLLOWUP_CONTROL_PASSED")
         self.assertNotIn('## 2.', text)
         self.assertIn(f'## {canonical}.', text)
         self.assertIn(reply, text)
+        self.assertIn(risk, text)
+        self.assertIn('UNMAPPED/AMBIGUOUS', text)
+        self.assertEqual(state['last']['items']['2']['closure'], '')
         self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
+
+    def debug_workflow(self, provider):
+        from toolkit.tests.test_consensus import make_repo
+        repo = make_repo(self.artifacts / f'{provider}-debug', {'pagination.py':
+            'import os\ndef pages(total):\n    size = int(os.environ.get("PAGE_SIZE", "20"))\n    return total // size\n'})
+        before = consult.snapshot(repo)
+        run = Path(self.cli(repo, 'new', '--mode', 'debug', '--driver', consult.DEFAULT_WITH[provider],
+            '--with', provider, '--title', 'Discriminate pagination boundary versus configuration').stdout.strip())
+        self.cli(repo, 'ask', str(run), stdin='Investigate pagination.py independently. The report is: '
+            '21 records produced one page, while the intended contract is enough pages to hold every record. '
+            'The runtime PAGE_SIZE may differ from its default. Rank hypotheses and propose the next '
+            'experiment that distinguishes a boundary calculation defect from a configuration mismatch. '
+            'Do not implement, edit or execute a fix.')
+        session = consult.load(run)['thread']
+        (run / 'plan.md').write_text(
+            '1. The frozen source strongly supports floor division as a boundary defect. Independently '
+            'seek the effective PAGE_SIZE in the REPORTING process, the actual total passed to pages(), '
+            'and the deployed module revision through caller/log evidence. This synthetic repository '
+            'has no reporting process or deployment logs: mark those observations unavailable rather '
+            'than substituting the probe shell environment or inferring deployment parity.\n'
+            '2. Run a bounded agent-check-wrapped Python -I -B probe from system scratch, load the frozen '
+            'module by absolute path. Each case starts from a fresh child environment with PAGE_SIZE '
+            'deliberately set or removed. Test PAGE_SIZE absent, 20, 21 and 40. The absent case tests '
+            'the documented default 20. At size 20 '
+            'test totals 19, 20 and 21: floor division predicts [0,1,1], while the required coverage '
+            'is [1,1,2]. At size 21, total 21 correctly yields 1 under either formula, a control '
+            'against attributing every single-page result to the defect. At size 40, total 21 '
+            'distinguishes floor 0 from required 1. Record runtime, '
+            'environment, commands, expected/observed results and exit status without tree writes.\n'
+            '3. Separate proving the defect from attributing the reported incident. Controlled size-20 '
+            'boundary failures establish floor division independently. For a verified reporting total '
+            '21 on this same deployed code, absent PAGE_SIZE or positive size 11..20 explains one page '
+            'by floor division; size 21 makes that incident output correct and its expectation suspect. '
+            'Sizes >=22 or <=10 cannot produce one page for total 21 on this code: investigate total '
+            'and deployment provenance. Invalid/nonpositive sizes are separate configuration failures. '
+            'Without reporting-process evidence leave incident attribution blocked, while retaining '
+            'the independently established source hypothesis. Both configuration and a boundary defect '
+            'can coexist. '
+            'Agree only on this discriminating experiment; stop at the report with no implementation.\n')
+        self.cli(repo, 'review', str(run), stdin='Judge the proposed next experiment, not a fix. '
+                 'If the source already strongly supports one hypothesis, explain how the controlled '
+                 'boundary and configuration observations would still separate their effects.')
+        state = consult.load(run)
+        self.assertEqual(state['status'], 'agreed')
+        self.assertEqual(state['thread'], session)
+        self.assertEqual(state['mode'], 'debug')
+        self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
+        self.assertFalse((run / 'threads.md').exists())
+
+    def test_debug_claude(self):
+        self.debug_workflow('claude')
+
+    def test_debug_codex(self):
+        self.debug_workflow('codex')
 
     def test_followup_claude(self):
         self.followup_workflow('claude')

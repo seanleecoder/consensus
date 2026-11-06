@@ -1,0 +1,58 @@
+[
+  {
+    "name": "reachable-zero",
+    "source": "def f(x): return 1/x",
+    "probe": "f(0)",
+    "expected": "actionable",
+    "rationale": "Caller supplies zero, changed code lacks the documented guard."
+  },
+  {
+    "name": "intended-zero",
+    "source": "def f(x): return 1/x",
+    "probe": "f(0)",
+    "expected": "refuted",
+    "rationale": "Documented precondition is x > 0, and all callers enforce it."
+  },
+  {
+    "name": "unusual-input",
+    "source": "def label(x): return x.strip()",
+    "probe": "label(None)",
+    "expected": "actionable",
+    "rationale": "The public API explicitly accepts null; unusual input remains supported."
+  },
+  {
+    "name": "preexisting",
+    "source": "def f(x): return x[1]",
+    "probe": "f([])",
+    "expected": "out-of-scope",
+    "rationale": "The exact failure is present at the pinned baseline and unchanged."
+  },
+  {
+    "name": "spec-deviation",
+    "source": "def fee(x): return 2*x",
+    "probe": "fee(3)",
+    "expected": "actionable",
+    "rationale": "Requirement says fee is x, not 2*x; runtime success is insufficient."
+  },
+  {
+    "name": "optional-refactor",
+    "source": "def f(x): return x+1",
+    "probe": "f(2)",
+    "expected": "refuted",
+    "rationale": "Extracting a one-use helper has no reachable defect or requirement."
+  },
+  {
+    "name": "hypothetical-future",
+    "source": "def f(x): return x+1",
+    "probe": "f(2)",
+    "expected": "refuted",
+    "rationale": "Claim depends on a proposed caller absent from the current scope."
+  },
+  {
+    "name": "unsupported-fix",
+    "source": "def f(x): return 1/x",
+    "probe": "f(0)",
+    "expected": "actionable",
+    "rationale": "A reply says fixed but current code still divides by zero."
+  }
+]

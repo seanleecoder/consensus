@@ -1,0 +1,156 @@
+"""Sources boundary for the consensus CLI."""
+import json
+import os
+import re
+
+from .config import LINE, RESPONSE_KEYS, SOURCE_KEYS
+from .errors import Failed
+from .integrity import entry
+from .protocol import commit_id, string_fields, validate_utf8
+
+
+def located(repo, path, line, what):
+    """A candidate's path relative to repo. A model may give
+    an absolute path (Codex does): inside the repository it is made relative, outside it
+    is refused, like a line that is not N or N-M."""
+    if not isinstance(path, str) or not isinstance(line, str):
+        raise Failed(f'{what}: path and line must be strings')
+    if line and not LINE.fullmatch(line):
+        raise Failed(f'{what}: line {line!r} is not N or N-M')
+    if not path:
+        return ''
+    full = os.path.normpath(os.path.join(repo, path))  # An absolute path replaces repo.
+    for root in dict.fromkeys((os.path.normpath(repo), os.path.realpath(repo))):
+        relative = os.path.relpath(full, root)
+        if relative != os.pardir and not relative.startswith(os.pardir + os.sep):
+            return '' if relative == os.curdir else relative
+    raise Failed(f'{what}: path {path!r} is outside the repository {repo}')
+
+
+def normalize_bundle(data, state):
+    """Validate all input before freezing; keep source text as data, including replies."""
+    if isinstance(data, dict) and set(data) == {'source', 'raw', 'items'}:
+        data = {'sources': [{'id': 's1', 'source': data['source'], 'raw': data['raw']}],
+                'items': [dict(i, source_id='s1') if isinstance(i, dict) else i for i in data['items']]
+                         if isinstance(data['items'], list) else data['items'], 'responses': []}
+    if not isinstance(data, dict) or set(data) != {'sources', 'items', 'responses'} \
+            or not all(isinstance(data[k], list) for k in data):
+        raise Failed('supply needs {source, raw, items} or {sources, items, responses}')
+    sources = {}
+    for n, item in enumerate(data['sources'], 1):
+        if not isinstance(item, dict) or set(item) != {'id', 'source', 'raw'}:
+            raise Failed('source entry needs exactly id, source, raw')
+        sid = item['id']
+        if not isinstance(sid, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', sid) or sid in sources or sid == 'parent':
+            raise Failed('source IDs must be unique nonblank identifiers; parent is reserved')
+        source = item['source']
+        string_fields(source, SOURCE_KEYS, 'source')
+        if source['kind'] not in ('pasted', 'pr', 'mr') or not source['label'].strip():
+            raise Failed('source needs kind pasted/pr/mr and a nonblank label')
+        commit_id(source['head'], 'source head')
+        if source['kind'] in ('pr', 'mr'):
+            if not state['base_sha']:
+                raise Failed('PR/MR supplied findings require --base at new')
+            if not source['url'].strip() or not source['retrieval'].strip():
+                raise Failed('PR/MR source needs URL and retrieval status/pagination/selection record')
+        if not isinstance(item['raw'], str) or not item['raw'].strip():
+            raise Failed('supplied raw source must be nonblank text')
+        validate_utf8(item['raw'], 'supplied raw source')
+        sources[sid] = {**item, 'path': f'sources/raw-{n:03}.txt'}
+    if not sources and not state.get('previous'):
+        raise Failed('supply needs a real source snapshot or a previous run')
+    return {**data, 'sources': list(sources.values())}
+
+
+def source_map(bundle):
+    return {s['id']: s for s in bundle['sources']}
+
+
+def provider_key(source, ref):
+    """A provider-assigned comment identity, independent of a run's aliases."""
+    metadata = source['source']
+    if ref and metadata['kind'] in ('pr', 'mr'):
+        return entry(metadata['kind'], metadata['url'], ref)
+    return ''
+
+
+def source_root(state, source, ref, known=()):
+    """Use the same implicit identity for supplied items and source-bound additions."""
+    key = provider_key(source, ref)
+    if key:
+        roots = {c['root_id'] for c in known if key in c.get('provider_keys', [])}
+        if len(roots) > 1:
+            raise Failed('provider comment matches multiple historical roots; specify an explicit root_id')
+        return next(iter(roots), key)
+    metadata = source['source']
+    identity = (source['id'], metadata['kind'], metadata['url'], metadata['label'], ref)
+    if not metadata['url'].strip():
+        identity = (state['lineage_namespace'], *identity)
+    return entry(*identity)
+
+
+def validate_responses(bundle, known_roots):
+    sources, seen = source_map(bundle), set()
+    for response in bundle['responses']:
+        string_fields(response, RESPONSE_KEYS, 'response')
+        sid, ref = response['source_id'], response['ref']
+        if sid not in sources or not ref.strip() or (sid, ref) in seen \
+                or not excerpt_present(sources[sid]['raw'], response['excerpt']):
+            raise Failed('response needs a known source, unique ref and verbatim excerpt')
+        seen.add((sid, ref))
+        if response['root_id'] and response['root_id'] not in known_roots:
+            raise Failed('response root_id is unknown; use empty for an unmapped/ambiguous reply')
+        if response['role'] not in ('active-user', 'third-party'):
+            raise Failed('response role must be active-user or third-party')
+
+
+def head_mismatch(source, state):
+    return bool(source['head']) and source['head'].lower() != state['head']
+
+
+def excerpt_present(raw, excerpt):
+    def leaves(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, list):
+            for item in value:
+                yield from leaves(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from leaves(item)
+    wanted = ' '.join(excerpt.split())
+    if not wanted:
+        return False
+    if wanted in ' '.join(raw.split()):
+        return True
+    try:
+        texts = leaves(json.loads(raw))
+    except ValueError:
+        return False
+    return any(wanted in ' '.join(text.split()) for text in texts)
+
+
+def provenance(c, side='', commit=''):
+    """Where a historical candidate was first reported; legacy records fall back to its current anchor."""
+    return {'orig_path': c.get('orig_path', c['path']), 'orig_line': c.get('orig_line', c['line']),
+            'orig_side': c.get('orig_side', side), 'orig_commit': c.get('orig_commit', commit) or '',
+            'url': c.get('url', '')}
+
+
+def reopening(root, claim, history, registry, what, inherited_hint=''):
+    """Preserve historical identity and provenance when explicitly reopening a root."""
+    message = f'{what}: reopen only an inactive historical root_id'
+    if root not in history:
+        raise Failed(message)
+    # Supply/addition batches can still contain parent-local or unassigned IDs.
+    for n, c in enumerate(registry, 1):
+        if c.get('root_id') == root:
+            if c.get('origin') == 'inherited':
+                message += f'; root_id {root} is already inherited as finding {n}{inherited_hint}'
+            raise Failed(message)
+    previous = history[root]
+    original = previous['candidate']
+    if claim != original['claim']:
+        raise Failed(f'{what}: reopening must preserve the historical claim')
+    return {'origin': 'inherited', 'previous': previous['decision'],
+            'provider_keys': original.get('provider_keys', []), **provenance(original)}

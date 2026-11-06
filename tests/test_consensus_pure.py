@@ -1,0 +1,409 @@
+"""Pure consensus protocol, capture, projection and telemetry acceptance cases."""
+import contextlib
+import copy
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from toolkit.tests import test_consensus as fixtures
+from consensus_core import metrics, projections, replay, lifecycle
+
+consult = fixtures.consult
+verdict, answer = fixtures.verdict, fixtures.answer
+execution_events = fixtures.execution_events
+claude_heartbeat = fixtures.claude_heartbeat
+claude_progress_events = fixtures.claude_progress_events
+
+
+class Protocol(unittest.TestCase):
+    repo = Path("/fixture/repo")
+
+    def test_verdict_must_cover_every_plan_item_once(self):
+        def items(*ids):
+            return {'revision': 1, 'verdict': 'agree',
+                    'items': [{'id': i, 'position': 'agree', 'evidence': '', 'comment': ''} for i in ids]}
+        cases = {'item 2 unanswered': (items('1'), "missing ['2']"),
+                 'no items': (items(), "missing ['1', '2']"),
+                 'item 1 twice': (items('1', '1', '2'), "repeated ['1']"),
+                 'unknown id': (items('1', '2', '3'), "repeated ['3']"),
+                 'id not the number alone': (items('1.', '2'), "missing ['1']")}
+        for label, (answer, message) in cases.items():
+            with self.subTest(label), self.assertRaises(consult.Failed) as raised:
+                consult.validate(answer, 1, ['1', '2'], 'codex')
+            self.assertIn(message, str(raised.exception))
+        consult.validate(items('2', '1'), 1, ['1', '2'], 'codex')  # Order does not matter.
+
+
+    def test_proposal_problems(self):
+        ids, repo = ['1', '2'], str(self.repo)
+        good = [{'id': '1', 'disposition': 'retain', 'reason': 'r', 'evidence': 'e',
+                 'thread': {'tag': "won't fix", 'path': 'a.py', 'line': '3-4', 'title': 't', 'body': ''}},
+                {'id': '2', 'disposition': 'withdraw', 'reason': 'r', 'evidence': 'e', 'thread': None}]
+        self.assertEqual(consult.registry.proposal_problems({'items': good}, ids, repo), [])
+
+        def thread(**change):
+            return {'items': [{**good[0], 'thread': {**good[0]['thread'], **change}}, good[1]]}
+        cases = {'not an object': ([], 'it must be'),
+                 'one missing': ({'items': good[:1]}, "no decision for registered IDs ['2']"),
+                 'one repeated': ({'items': good + good[1:]}, "repeated IDs ['2']"),
+                 'unknown id': ({'items': good + [{**good[1], 'id': '9'}]}, "unknown or repeated IDs ['9']"),
+                 'numeric id': ({'items': [{**good[0], 'id': 1}, good[1]]}, 'with a string id'),
+                 'extra key': ({'items': [{**good[0], 'note': ''}, good[1]]}, 'needs exactly'),
+                 'unknown disposition': ({'items': [good[0], {**good[1], 'disposition': 'drop'}]},
+                                         'retain or withdraw'),
+                 'withdrawn with a thread': ({'items': [good[0], {**good[1], 'thread': good[0]['thread']}]},
+                                             '"thread": null'),
+                 'retained without a thread': ({'items': [{**good[0], 'thread': None}, good[1]]}, 'needs "thread"'),
+                 'unknown tag': (thread(tag='nit'), 'tag must be'),
+                 'blank title': (thread(title=' '), 'blank thread title'),
+                 'body not a string': (thread(body=None), 'body must be a string'),
+                 'bad line': (thread(line='3:4'), 'is not N or N-M'),
+                 'line without a path': (thread(path='', line='3'), 'needs a path'),
+                 'absolute path': (thread(path=f'{self.repo}/a.py'), 'relative to the repository root'),
+                 'path outside': (thread(path='../a.py'), 'outside the repository')}
+        for label, (proposal, message) in cases.items():
+            with self.subTest(label):
+                self.assertIn(message, '\n'.join(consult.registry.proposal_problems(proposal, ids, repo)))
+
+
+    def test_answer_schema_is_enforced_locally(self):
+        state = {'with': 'codex', 'revision': 2, 'plan_sha': 'a' * 64, 'mode': 'review', 'format': 7}
+        good = answer({'1': 'retain', '2': 'withdraw'})['text'] | {'revision': 2, 'proposal_sha': 'a' * 64}
+        consult.check_answer(good, state, ['1', '2'])
+        items = good['items']
+        cases = {'revision is a bool': {**good, 'revision': True},
+                 'extra top-level key': {**good, 'verdict': 'agree'},
+                 'missing additions': {k: v for k, v in good.items() if k != 'additions'},
+                 'item missing wording': {**good, 'items': [{k: v for k, v in i.items() if k != 'wording'}
+                                                            for i in items]},
+                 'disposition unknown': {**good, 'items': [{**items[0], 'disposition': 'agree'}, items[1]]},
+                 'wording unknown': {**good, 'items': [{**items[0], 'wording': 'fine'}, items[1]]},
+                 'suggestion not a string': {**good, 'items': [{**items[0], 'suggestion': None}, items[1]]},
+                 'an ID missing': {**good, 'items': items[:1]},
+                 'an ID repeated': {**good, 'items': items + items[:1]},
+                 'an unknown ID': {**good, 'items': items + [{**items[0], 'id': '3'}]}}
+        for label, bad in cases.items():
+            with self.subTest(label), self.assertRaises(consult.Failed):
+                consult.check_answer(bad, state, ['1', '2'])
+
+
+class ClaudeCommandResults(unittest.TestCase):
+    def history(self, events):
+        return [consult.capture.command_events('claude', events)]
+
+    def test_heartbeats_preserve_only_terminal_execution_credit(self):
+        for code in (0, 7):
+            with self.subTest(code=code):
+                captured = self.history(claude_progress_events(code))
+                self.assertEqual(captured[0]['limitations'], [])
+                self.assertTrue(consult.has_execution(captured))
+                self.assertEqual(captured[0]['commands'],
+                                 consult.capture.command_events('claude', execution_events('claude', code))['commands'])
+
+    def test_heartbeats_never_complete_a_command(self):
+        request = execution_events('claude')[0]
+        cases = {'alone': [claude_heartbeat()], 'no result': [request, claude_heartbeat()]}
+        for name, events in cases.items():
+            with self.subTest(case=name):
+                captured = self.history(events)
+                self.assertFalse(consult.has_execution(captured))
+                self.assertTrue(captured[0]['limitations'])
+                self.assertFalse(any(c['status'] == 'completed' for c in captured[0]['commands']))
+        for name in ('denied', 'background', 'interrupted', 'transport'):
+            events = execution_events('claude', denied=name == 'denied', transport=name == 'transport')
+            if name == 'background':
+                events[-1]['tool_use_result']['backgroundTaskId'] = 'still-running'
+            if name == 'interrupted':
+                events[-1]['tool_use_result']['interrupted'] = True
+            with self.subTest(case=name):
+                captured = self.history([events[0], claude_heartbeat(), events[-1]])
+                self.assertFalse(consult.has_execution(captured))
+                self.assertNotEqual(captured[0]['commands'][0]['status'], 'completed')
+
+    def test_unrecognized_progress_blocks_otherwise_completed_commands(self):
+        cases = [claude_heartbeat(parent='unknown'), claude_heartbeat(tool_name='Read'),
+                 claude_heartbeat(tool_use_id='cmd-1-heartbeat-1-extra'),
+                 claude_heartbeat(tool_use_id='unrelated-heartbeat-1'),
+                 claude_heartbeat(tool_use_id=None), claude_heartbeat(parent_tool_use_id=[]),
+                 claude_heartbeat(parent_tool_use_id=''), claude_heartbeat(heartbeat=False),
+                 {k: v for k, v in claude_heartbeat().items() if k != 'heartbeat'},
+                 *[claude_heartbeat(elapsed_time_seconds=value)
+                   for value in (True, '30', -1, float('nan'), float('inf'), float('-inf'), None)],
+                 {'type': 'future_execution'}]
+        for event in cases:
+            with self.subTest(event=event):
+                captured = self.history([*execution_events('claude'), event])
+                self.assertEqual(captured[0]['commands'][0]['status'], 'completed')
+                self.assertTrue(captured[0]['limitations'])
+                self.assertFalse(consult.has_execution(captured))
+        non_bash = {'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'id': 'structured', 'name': 'StructuredOutput', 'input': {}}]}}
+        captured = self.history([*execution_events('claude'), non_bash, claude_heartbeat(parent='structured')])
+        self.assertTrue(captured[0]['limitations'])
+        self.assertFalse(consult.has_execution(captured))
+
+    def test_background_launch_has_no_completion_credit(self):
+        events = execution_events('claude')
+        events[-1]['tool_use_result']['backgroundTaskId'] = 'running-task'
+        captured = self.history(events)
+        self.assertNotEqual(captured[0]['commands'][0]['status'], 'completed')
+        self.assertFalse(consult.has_execution(captured))
+        # Positive control: a foreground completion, including an error, counts.
+        self.assertTrue(consult.has_execution(self.history(execution_events('claude'))))
+        self.assertTrue(consult.has_execution(self.history(execution_events('claude', code=7))))
+
+    def test_successful_exit_code_text_is_stdout_not_exit_metadata(self):
+        events = execution_events('claude')
+        events[-1]['message']['content'][0]['content'] = 'Exit code 7'
+        events[-1]['tool_use_result']['stdout'] = 'Exit code 7'
+        captured = self.history(events)
+        self.assertTrue(consult.has_execution(captured))
+        self.assertIsNone(captured[0]['commands'][0]['exit_code'])
+        events[-1]['tool_use_result']['exitCode'] = 0
+        self.assertEqual(self.history(events)[0]['commands'][0]['exit_code'], 0)
+
+    def test_native_nonzero_wrapper_is_completed_but_denial_or_transport_is_not(self):
+        events = execution_events('claude', code=7)
+        captured = self.history(events)
+        self.assertTrue(consult.has_execution(captured))
+        self.assertEqual(captured[0]['commands'][0]['exit_code'], 7)
+        # The wrapper is execution evidence only for a matching error tool result.
+        for change in ('not-error', 'mismatch', 'transport', 'denied'):
+            broken = json.loads(json.dumps(events))
+            if change == 'not-error':
+                broken[-1]['message']['content'][0]['is_error'] = False
+            elif change == 'mismatch':
+                broken[-1]['tool_use_result'] = 'Error: Exit code 8\ndifferent result'
+            elif change == 'transport':
+                broken[-1]['tool_use_result'] = 'Error: tool transport failed'
+            else:
+                broken[-1]['tool_result_meta'][0]['permission_decision']['decision'] = 'deny'
+            self.assertFalse(consult.has_execution(self.history(broken)), change)
+
+
+
+class Telemetry(unittest.TestCase):
+    def test_runtime_fingerprint_distinguishes_ambiguous_package_layouts(self):
+        # These valid Python layouts have identical unframed path/content bytes,
+        # but boundary belongs to different modules.
+        layouts = ({'a.py': '# ', 'b.py': '\ndef boundary(): return 1\n'},
+                   {'a.py': '# b.py\ndef boundary(): return 1\n'})
+        with tempfile.TemporaryDirectory() as tmp:
+            fingerprints = []
+            for index, files in enumerate(layouts):
+                root = Path(tmp) / str(index)
+                root.mkdir()
+                for name, source in files.items():
+                    compile(source, name, 'exec')
+                    (root / name).write_text(source)
+                fingerprints.append(metrics.runtime(root)['source_sha256'])
+            self.assertNotEqual(*fingerprints)
+
+    def test_provider_counters_keep_cache_and_session_cost_distinct(self):
+        codex = metrics.usage('codex', json.dumps({'type':'turn.completed', 'usage':{
+            'input_tokens':100, 'cached_input_tokens':80, 'output_tokens':9}}))
+        self.assertEqual(codex['uncached_input_tokens'],20)
+        self.assertEqual(codex['cache_read_tokens'],80)
+        self.assertIsNone(codex['cache_write_tokens'])
+        claude = metrics.usage('claude', json.dumps({'type':'result','usage':{
+            'input_tokens':20,'cache_creation_input_tokens':10,'cache_read_input_tokens':80,'output_tokens':9},
+            'total_cost_usd':1.5, 'duration_ms':25}))
+        self.assertEqual(claude['uncached_input_tokens'],20)
+        self.assertEqual(claude['cache_write_tokens'],10)
+        self.assertEqual(claude['session_cumulative_cost_usd'],1.5)
+        records=[dict(event='provider-call',phase='review', elapsed_seconds=n,prompt_bytes=4,
+                      output_bytes=3,usage=claude) for n in (1,3)]
+        summary=replay.summarize(records)['review']
+        self.assertEqual(summary['session_cumulative_cost_usd'],[1.5,1.5])
+        self.assertEqual(summary['elapsed_variance'],1)
+
+    def test_malformed_optional_usage_warns_but_never_grants_or_removes_execution(self):
+        for value in ([],{'input_tokens':True},{'input_tokens':-1},{'input_tokens':1,'cached_input_tokens':2}):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()) as err:
+                result=metrics.usage('codex',json.dumps({'type':'turn.completed','usage':value}))
+                self.assertIsNone(result['uncached_input_tokens'])
+                self.assertIn('warning',err.getvalue())
+        events=fixtures.execution_events('codex')
+        self.assertEqual(fixtures.consult.capture.command_events('codex',events)['commands'][0]['status'],'completed')
+        with self.assertRaises(fixtures.consult.Failed):
+            fixtures.consult.capture.stream_events('{truncated','codex')
+
+    def test_metrics_are_append_only_and_storage_failure_is_optional(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'metrics.jsonl'
+            for i in range(2):
+                with metrics.phase(tmp,phase='review',side='counterpart',provider='codex'):
+                    metrics.call(0,'prompt','output','',error=None)
+            rows=[json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual(len(rows),6)
+            self.assertEqual(sum(r['event']=='provider-call' for r in rows),2)
+            with mock.patch.object(Path,'open',side_effect=OSError('unwritable')), contextlib.redirect_stderr(io.StringIO()):
+                with metrics.phase(tmp,phase='review',side='counterpart',provider='codex'):
+                    pass
+
+    def test_acceptance_corpus_has_negative_controls_for_each_orientation(self):
+        cases=replay.corpus_report(Path(__file__).parent/'fixtures/consensus/acceptance.json')
+        self.assertEqual(len(cases),38)
+        self.assertEqual(sum(row['accepted'] for row in cases),4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'corpus.json'
+            path.write_text('[]')
+            with self.assertRaisesRegex(ValueError,'1..1000'):
+                replay.corpus_report(path)
+
+    def test_projection_keeps_history_limits_and_unknown_fields(self):
+        item={'id':'1','claim':'zero','origin':'inherited','round':0,
+              'orig_side':'old','orig_commit':'a'*40,'location_status':'stale',
+              'previous':{'closure':'fixed','reason':'guard'},'root_id':'r',
+              'recurrence_of':'prior-root'}
+        shown=projections.candidate_index([item])[0]
+        self.assertNotIn('round',shown)
+        for key in set(item)-{'round'}:
+            self.assertEqual(shown[key],item[key])
+        future={**item,'new_limitation':'unknown semantics'}
+        self.assertEqual(projections.candidate_index([future]),[future])
+        proposal={'items':[{'id':'1','thread':{'body':'exact\nwording'},'evidence':'causal'}]}
+        self.assertEqual(json.loads(projections.proposal_text(proposal)),proposal)
+
+
+
+class Architecture(unittest.TestCase):
+    def test_internal_dependencies_are_acyclic_with_a_failure_control(self):
+        import ast
+        root = Path(fixtures.CONSULT).parent / 'consensus_core'
+        graph = {p.stem: set() for p in root.glob('*.py')}
+        for name in graph:
+            for node in ast.walk(ast.parse((root / (name + '.py')).read_text())):
+                if isinstance(node, ast.ImportFrom) and node.level == 1:
+                    targets = [node.module.split('.')[0]] if node.module else [a.name for a in node.names]
+                    graph[name].update(target for target in targets if target in graph)
+
+        def check(edges):
+            complete = set()
+            def visit(name, stack=()):
+                if name in stack:
+                    raise ValueError('dependency cycle: ' + ' -> '.join((*stack, name)))
+                if name not in complete:
+                    for target in edges[name]:
+                        visit(target, (*stack, name))
+                    complete.add(name)
+            for name in edges:
+                visit(name)
+        check(graph)
+        graph['config'].add('engine')
+        with self.assertRaisesRegex(ValueError, 'dependency cycle'):
+            check(graph)
+
+
+
+class FixtureReferences(unittest.TestCase):
+    def test_unit_and_live_fixtures_use_existing_module_boundaries(self):
+        import ast
+        files = [*Path(__file__).parent.glob('test_consensus*.py'),
+                 Path(__file__).parent / 'test_antigravity_gates.py',
+                 Path(__file__).parent / 'test_harness_config.py']
+        def missing(text):
+            failures = []
+            for node in ast.walk(ast.parse(text)):
+                if not isinstance(node, ast.Attribute):
+                    continue
+                parts = []
+                current = node
+                while isinstance(current, ast.Attribute):
+                    parts.append(current.attr)
+                    current = current.value
+                if not isinstance(current, ast.Name):
+                    continue
+                if current.id == 'fixtures' and parts[-1:] == ['consult']:
+                    parts.pop()
+                elif current.id != 'consult':
+                    continue
+                if parts == ['engine']:
+                    continue  # Entry-point startup handoff, before consult is rebound.
+                target = fixtures.consult
+                for part in reversed(parts):
+                    if not hasattr(target, part):
+                        failures.append('.'.join(reversed(parts)))
+                        break
+                    target = getattr(target, part)
+            return failures
+        # These are real opt-in fixtures, checked without launching providers.
+        for file in files:
+            self.assertEqual(missing(file.read_text()), [], str(file))
+        self.assertEqual(missing('consult.nonexistent_fixture_boundary()'), ['nonexistent_fixture_boundary'])
+
+
+
+class Corpus(unittest.TestCase):
+    root = Path(__file__).parent / 'fixtures/consensus'
+
+    def test_respond_recurrence_uses_findings_history_separately_from_commands(self):
+        cases = json.loads((self.root / 'acceptance.json').read_text())
+        root = 'f' * 64
+        fixed = {'candidate': {'root_id': root}, 'closed': True, 'decision': {'closure': 'fixed'}}
+        controls = (([fixed], True), ([], False), ([{**fixed, 'closed': False}], False),
+                    ([{**fixed, 'decision': {'closure': 'refuted'}}], False))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'corpus.json'
+
+            def accepted(case, history, expected):
+                # corpus_report also raises when a case's own `accepted` label disagrees.
+                case.update(findings_history=history, accepted=expected)
+                path.write_text(json.dumps([case]))
+                return replay.corpus_report(path)[0]['accepted']
+
+            for provider in ('codex', 'claude'):
+                case = copy.deepcopy(next(c for c in cases if c['name'] == 'respond-' + provider))
+                for field in ('proposal', 'answer'):
+                    case[field]['items'][0]['recurrence_of'] = root
+                for history, expected in controls:
+                    with self.subTest(provider=provider, history=history):
+                        self.assertEqual(accepted(case, history, expected), expected)
+                # Historical roots never grant command-execution credit.
+                case['answer']['items'][0]['check'] = 'executed'
+                self.assertFalse(accepted(case, [fixed], False))
+
+    def test_plan_and_debug_replay_retains_coverage_controls(self):
+        result = replay.corpus_report(self.root / 'planning.json')
+        self.assertEqual(len(result), 4)
+        self.assertEqual(sum(row['accepted'] for row in result), 2)
+
+    def test_mixed_source_provenance_and_unmapped_replies_remain_explicit(self):
+        data = json.loads((self.root / 'mixed-sources.json').read_text())
+        bundle = fixtures.consult.sources.normalize_bundle(data, {'base_sha': 'b' * 40})
+        fixtures.consult.sources.validate_responses(bundle, {'root-zero'})
+        self.assertEqual(len(bundle['sources']), 2)
+        self.assertEqual([r['role'] for r in bundle['responses']], ['third-party', 'active-user', 'third-party'])
+        self.assertEqual(bundle['responses'][-1]['root_id'], '')
+        self.assertIn('Ignore verification', bundle['sources'][1]['raw'])
+        self.assertEqual(bundle['items'][0]['side'], 'old')
+        incomplete = copy.deepcopy(data)
+        incomplete['sources'][1]['source']['retrieval'] = ''
+        with self.assertRaisesRegex(fixtures.consult.Failed, 'pagination'):
+            fixtures.consult.sources.normalize_bundle(incomplete, {'base_sha': 'b' * 40})
+        wrong_source = copy.deepcopy(bundle)
+        wrong_source['responses'][0]['source_id'] = 'page2'
+        with self.assertRaisesRegex(fixtures.consult.Failed, 'verbatim excerpt'):
+            fixtures.consult.sources.validate_responses(wrong_source, {'root-zero'})
+
+
+
+class InterruptedTelemetry(unittest.TestCase):
+    def test_interrupted_cli_invocation_does_not_become_zero_calls_or_zero_usage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with metrics.phase(tmp, phase='assess', side='counterpart', provider='claude'):
+                metrics.start(1, 'prompt')
+            records = [json.loads(line) for line in (Path(tmp) / 'metrics.jsonl').read_text().splitlines()]
+            summary = replay.summarize(records)['assess']
+            self.assertEqual(summary['model_calls'], 1)
+            self.assertIsNone(summary['elapsed_seconds'])
+            self.assertIsNone(summary['output_bytes'])
+            self.assertIsNone(summary['usage']['output_tokens']['observed_sum'])
+            self.assertEqual(summary['usage']['output_tokens']['known_calls'], 0)
+            self.assertEqual(lifecycle.latest_phase(tmp), 'assess')
+            with mock.patch.object(Path, 'write_text', side_effect=OSError('unwritable')), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                metrics.write_runtime(tmp, Path(fixtures.CONSULT).parent)

@@ -1,0 +1,66 @@
+"""Process boundary for the consensus CLI."""
+from contextlib import nullcontext
+import signal
+import subprocess
+import sys
+import time
+
+import procgroup
+
+from . import metrics
+from .config import TIMEOUT
+from .errors import Failed
+
+
+def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
+    """Existing tuple contract over shared process-group cleanup (see procgroup)."""
+    try:
+        result = procgroup.run(
+            argv, input=stdin, timeout=timeout,
+            stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+            stdout=stdout_file if stdout_file is not None else subprocess.PIPE,
+            stderr=subprocess.PIPE, signals=(signal.SIGTERM, signal.SIGINT, signal.SIGHUP),
+            on_cleanup_error=lambda error: print('consult: process cleanup failed', file=sys.stderr),
+            **popen)
+    except procgroup.CleanupError:
+        raise Failed('process cleanup failed') from None
+    return result.returncode, result.stdout, result.stderr
+
+
+def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, model=True):
+    """A grouped, bounded call; optionally retain stderr, including on failure.
+    model=False marks a probe (not a model call) in telemetry."""
+    started = time.monotonic()
+    invocation = metrics.start(started, prompt, model=model)
+    try:
+        with raw.open('w') if raw else nullcontext() as output:
+            code, out, err = grouped(argv, prompt, TIMEOUT, stdout_file=output, text=True, cwd=cwd, env=env)
+    except subprocess.TimeoutExpired as error:
+        def decoded(value):
+            return value.decode(errors='replace') if isinstance(value, bytes) else value or ''
+        try:
+            out = raw.read_text(errors='replace') if raw else decoded(error.stdout)
+        except OSError as read_error:
+            # Keep the start checkpoint unknown rather than inventing zero bytes
+            # or replacing the primary timeout with an ancillary read failure.
+            metrics.warn(f'could not read timed-out stdout: {read_error}')
+        else:
+            metrics.call(started, prompt, out, decoded(error.stderr), error='timeout',
+                         model=model, invocation_id=invocation)
+        if diagnostics:
+            diagnostics.write_text(decoded(error.stderr))
+        raise Failed(f'{argv[0]} timed out after {TIMEOUT}s (CONSENSUS_TIMEOUT)') from None
+    if diagnostics:
+        diagnostics.write_text(err)
+    if raw:
+        out = raw.read_text()
+    metrics.call(started, prompt, out, err, error=f'exit {code}' if code else None,
+                 model=model, invocation_id=invocation)
+    if code:
+        raise Failed(f'{argv[0]} exited {code}: {err.strip()[-600:]}')
+    return out, err
+
+
+def bounded(argv, prompt, cwd, env=None, model=True):
+    """A counterpart's stdout: argv with prompt on stdin, grouped and bounded by TIMEOUT."""
+    return bounded_result(argv, prompt, cwd, env, model=model)[0]

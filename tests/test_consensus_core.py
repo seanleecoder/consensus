@@ -1,0 +1,422 @@
+"""Subprocess consensus lifecycle, closure, capture and mutation contracts."""
+import copy
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from toolkit.tests import test_consensus as fixtures
+from toolkit.tests import test_consensus_pure as pure_fixtures
+
+# Import after the supported entry point establishes isolated package paths.
+from consensus_core import projections
+
+
+class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
+    def test_lock_state_inspection_error_is_a_normal_failure(self):
+        # Older Python versions can raise here instead of returning False.
+        with mock.patch.object(Path, 'is_file', side_effect=PermissionError('unreadable state')):
+            with self.assertRaisesRegex(fixtures.consult.Failed, 'cannot inspect consensus run'):
+                with fixtures.consult.locked(self.home / 'inaccessible', create=False):
+                    self.fail('an inaccessible run must never be locked')
+
+    def test_runtime_fingerprint_covers_shared_helpers_and_guidance(self):
+        implementation = self.home / 'implementation'
+        self.entry = fixtures.copy_consult(implementation, fixtures.read_consult_sources())
+
+        def runtime():
+            return json.loads((self.new(plan=None) / 'runtime.json').read_text())
+
+        original = runtime()['source_sha256']
+        for relative in ('lib/check_env.py', 'lib/harness_config.py', 'lib/procgroup.py',
+                         'check-guidance.md.in'):
+            with self.subTest(source=relative):
+                path = implementation / 'toolkit' / relative
+                before = path.read_bytes()
+                try:
+                    path.write_bytes(before + b'\n# fingerprint probe\n')
+                    changed = runtime()
+                    self.assertNotEqual(changed['source_sha256'], original)
+                    self.assertEqual(changed['shared_sources_sha256'][relative],
+                                     fixtures.consult.sha256(path))
+                finally:
+                    path.write_bytes(before)
+        self.assertEqual(runtime()['source_sha256'], original)
+
+        # A different installation path alone must not change the fingerprint.
+        self.entry = fixtures.copy_consult(self.home / 'relocated', fixtures.read_consult_sources())
+        self.assertEqual(runtime()['source_sha256'], original)
+
+    def test_replay_names_missing_lock_without_creating_it(self):
+        run = self.new(plan=None)
+        (run / 'lock').unlink()
+        result = self.replay_refused(run, 'missing consensus lock')
+        self.assertNotIn('no consensus run', result.stderr)
+        self.assertFalse((run / 'lock').exists())
+        # Only the disposable control is repaired; replay itself must never do it.
+        (run / 'lock').touch()
+        before = fixtures.tree(run)
+        result = self.replay(run)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)[0]['mode'], 'plan')
+        self.assertEqual(before, fixtures.tree(run))
+
+    def test_replay_rejects_non_object_state_without_a_traceback_or_writes(self):
+        run = self.new(plan=None)
+        state = run / 'state.json'
+        for value in ([], 'state', 0, True, None):
+            with self.subTest(value=value):
+                state.write_text(json.dumps(value))
+                self.replay_refused(run, 'run state is not an object')
+
+    def test_replay_keeps_json_and_failure_diagnostics_on_separate_streams(self):
+        # Success keeping stderr empty is covered for every mode by the replay-before-any-command test.
+        self.replay_refused(self.home / 'missing-run', 'no consensus run')
+
+    def test_new_run_can_be_replayed_before_any_other_command(self):
+        for mode in ('plan', 'debug', 'review', 'respond'):
+            with self.subTest(mode=mode):
+                run = self.new(mode=mode, plan=None)
+                self.assertTrue((run / 'lock').is_file())
+                before = fixtures.tree(run)
+
+                def replay_is_read_only():
+                    result = self.replay(run)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stderr, '')
+                    self.assertEqual(json.loads(result.stdout)[0]['status'], 'open')
+                    self.assertEqual(before, fixtures.tree(run))
+                replay_is_read_only()
+                self.assertEqual(self.consult('status', str(run))[0], 0)
+                replay_is_read_only()
+
+    def test_relocated_run_resumes_without_rewriting_pinned_ledgers(self):
+        for provider in ('codex', 'claude'):
+            with self.subTest(provider=provider):
+                self.script('codex')
+                self.script('claude')
+                run = fixtures.Consult.collect(self, provider, theirs=['zero'])
+                self.queue(provider, {'text': 'first', 'events': fixtures.execution_events(provider)})
+                self.assertEqual(self.consult('ask', str(run), stdin='probe')[0], 0)
+                ledger = Path('executions/001/commands.json')
+                before = (run / ledger).read_bytes()
+                pin = self.state(run)['executions'][0]
+                self.assertEqual(Path(json.loads(before)['artifact']), run / ledger)
+                restored = self.home / 'restored' / run.name
+                restored.parent.mkdir(exist_ok=True)
+                run.rename(restored)
+                self.queue(provider, {'text': 'second', 'events': fixtures.execution_events(provider)})
+                result = self.consult('ask', str(restored), stdin='probe')
+                self.assertEqual(result[0], 0, result)
+                self.assertEqual((restored / ledger).read_bytes(), before)
+                self.assertEqual(self.state(restored)['executions'][0], pin)
+                self.assertEqual(len(self.state(restored)['executions']), 2)
+
+    def test_legacy_relative_ledger_survives_upgrade_without_rewriting(self):
+        run = fixtures.Consult.collect(self, theirs=['zero'])
+        self.queue(self.fake, {'text': 'first', 'events': fixtures.execution_events(self.fake)})
+        self.assertEqual(self.consult('ask', str(run), stdin='probe')[0], 0)
+        ledger = run / 'executions/001/commands.json'
+        # Encode this disposable fixture as the previous binary did. Real pinned
+        # archives must never be rewritten to accommodate the new reader.
+        data = json.loads(ledger.read_text())
+        self.assertTrue(Path(data['artifact']).is_absolute())
+        data['artifact'] = os.path.relpath(ledger, self.repo)
+        ledger.write_text(json.dumps(data))
+        state = self.state(run)
+        state['executions'][0]['sha'] = fixtures.consult.sha256(ledger)
+        fixtures.consult.save(run, state)
+        before = ledger.read_bytes()
+        self.queue(self.fake, {'text': 'second', 'events': fixtures.execution_events(self.fake)})
+        other = self.home / 'nested/other'
+        other.mkdir(parents=True)
+        result = subprocess.run([sys.executable, '-I', '-B', str(self.entry), 'ask', str(run)],
+                                input='probe', cwd=other, env=self.env, text=True,
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(ledger.read_bytes(), before)
+        self.assertEqual(len(self.state(run)['executions']), 2)
+
+    def test_replay_refuses_busy_registry_write_without_modifying_run(self):
+        run = fixtures.Consult.collect(self, theirs=['zero'])
+        replay = lambda: self.replay(run)
+        self.assertEqual(replay().returncode, 0)
+        with fixtures.consult.locked(run):
+            state = self.state(run)
+            state['status'] = 'in-progress'
+            fixtures.consult.save(run, state)
+            fixtures.consult.append(run, state, fixtures.Consult.registry(self, run),
+                                    [{'claim': 'new', 'path': 'tracked.txt', 'line': '1'}])
+            result = self.replay_refused(run, 'another consult.py is running')
+            self.assertNotIn('registry was changed', result.stderr)
+            state['status'] = 'open'
+            fixtures.consult.save(run, state)
+        self.assertEqual(replay().returncode, 0)
+        (run / 'lock').unlink()
+        self.assertEqual(replay().returncode, 1)
+        self.assertFalse((run / 'lock').exists())
+
+    def test_ask_does_not_inherit_review_retry_label(self):
+        run = fixtures.Consult.collect(self, theirs=['zero'])
+        fixtures.Consult.propose(self, run, {'1': 'retain'})
+        for _ in range(2):
+            self.queue(self.fake, {'text': 'invalid answer'})
+            self.assertEqual(self.consult('review', str(run))[0], 1)
+        self.assertEqual(self.state(run)['invalid'], 2)
+        self.queue(self.fake, {'text': 'ordinary answer'})
+        self.assertEqual(self.consult('ask', str(run), stdin='new question')[0], 0)
+        records = [json.loads(line) for line in (run / 'metrics.jsonl').read_text().splitlines()]
+        calls = [r for r in records if r['event'] == 'provider-call']
+        reviews = [r for r in calls if r['phase'] == 'review']
+        self.assertIsNone(reviews[0]['retry_cause'])
+        self.assertEqual(reviews[1]['retry_cause'], 'invalid-answer')
+        self.assertIsNone(calls[-1]['retry_cause'])
+
+    def test_live_run_contention_precedes_interruption_diagnostics(self):
+        run = self.new()
+        with fixtures.consult.locked(run):
+            for status in ('open', 'in-progress'):
+                state = self.state(run)
+                state['status'] = status
+                fixtures.consult.save(run, state)
+                before = {p.name: p.read_bytes() for p in run.iterdir() if p.is_file()}
+                result = self.consult('ask', str(run), stdin='question')
+                self.assertEqual(result[0], 1, result)
+                self.assertIn('another consult.py is running', result[2])
+                self.assertEqual(before, {p.name: p.read_bytes() for p in run.iterdir() if p.is_file()})
+        # An abandoned in-progress run still needs the interruption warning.
+        result = self.consult('ask', str(run), stdin='question')
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('repository is unverified', result[2])
+        self.assertEqual(self.calls(self.fake), [])
+
+    def test_relative_run_capture_survives_a_different_cwd(self):
+        run = fixtures.Consult.collect(self, theirs=['zero'])
+        relative = os.path.relpath(run, self.repo)
+        self.queue(self.fake, {'text': 'first', 'events': fixtures.execution_events(self.fake)})
+        result = self.consult('ask', relative, stdin='probe')
+        self.assertEqual(result[0], 0, result)
+        first = run / 'executions/001/commands.json'
+        before = first.read_bytes()
+        self.queue(self.fake, {'text': 'second', 'events': fixtures.execution_events(self.fake)})
+        other = self.home / 'nested/other'
+        other.mkdir(parents=True)
+        result = subprocess.run([sys.executable, '-I', '-B', str(self.entry), 'ask', str(run)],
+                                input='probe', cwd=other, env=self.env, text=True,
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(first.read_bytes(), before)
+        self.assertEqual(len(self.state(run)['executions']), 2)
+
+    def test_completed_legacy_status_is_read_only_and_does_not_request_restart(self):
+        run = fixtures.Consult.collect(self, theirs=['zero'])
+        for format_ in (5, 6):
+            for status in ('agreed', 'no-consensus', 'stalled'):
+                with self.subTest(format=format_, status=status):
+                    state = self.state(run)
+                    state.update(format=format_, status=status)
+                    fixtures.consult.save(run, state)
+                    before = fixtures.tree(run)
+                    for flags in ((), ('--details',)):
+                        result = self.consult('status', str(run), *flags)
+                        self.assertEqual(result[0], 0, result)
+                        self.assertIn('Registered: 1', result[1])
+                        self.assertIn(str(run / 'outcome.md'), result[1])
+                        self.assertNotIn('start a new', result[1])
+                    self.assertEqual(before, fixtures.tree(run))
+        state.update(status='open')
+        fixtures.consult.save(run, state)
+        self.assertIn('older consult.py', self.consult('status', str(run))[1])
+
+    def test_zero_exit_native_parse_failure_keeps_verbatim_output(self):
+        run = self.new()
+        marker = 'UNRECOGNIZED_NATIVE_FAILURE_CONTROL'
+        self.script(self.fake, {'text': 'unusable answer', 'complete': False, 'raw': marker})
+        result = self.consult('ask', str(run), stdin='question')
+        self.assertEqual(result[0], 1, result)
+        failures = [json.loads(line) for line in (run / 'failures.jsonl').read_text().splitlines()]
+        self.assertTrue(any(marker in row.get('stdout', '') for row in failures))
+
+    def test_missing_active_state_preserves_the_primary_failure_without_repair(self):
+        run = self.new()
+        original = fixtures.consult.Failed('original provider timeout')
+        with self.assertRaises(fixtures.consult.Failed) as caught:
+            with fixtures.consult.active_run(run):
+                (run / 'state.json').unlink()
+                raise original
+        self.assertIs(caught.exception, original)
+        self.assertFalse((run / 'state.json').exists())
+        failure = json.loads((run / 'failures.jsonl').read_text().splitlines()[-1])
+        self.assertEqual(failure['message'], 'original provider timeout')
+        listed = self.consult('list')
+        self.assertEqual(listed[0], 0, listed)
+        self.assertIn('original provider timeout', listed[1])
+        self.assertFalse((run / 'state.json').exists())
+
+    def test_failures_are_retained_and_list_is_read_only(self):
+        run=self.new()
+        self.script(self.fake,{'text':'unused','exit':8,'stderr':'provider failure'})
+        code,out,err=self.consult('ask',str(run),stdin='question')
+        self.assertEqual(code,1)
+        failures=[json.loads(line) for line in (run/'failures.jsonl').read_text().splitlines()]
+        self.assertTrue(any(r['event']=='command-failure' for r in failures))
+        self.assertIn('exited 8',failures[-1]['message'])
+        before={str(p.relative_to(run)):p.read_bytes() for p in run.rglob('*') if p.is_file()}
+        result=self.consult('list')
+        self.assertEqual(result[0],0,result)
+        self.assertIn('exited 8',result[1])
+        after={str(p.relative_to(run)):p.read_bytes() for p in run.rglob('*') if p.is_file()}
+        self.assertEqual(before,after)
+        self.assertEqual(self.state(run)['status'],'open')
+
+    def test_unvalidated_and_completed_runs_never_gain_diagnostics(self):
+        run=self.new()
+        original=self.state(run)
+        for update in ({'status':'agreed'},{'status':'in-progress'},{'format':-1},
+                       {'repo':None},{'max_rounds':True},{'execution_attempts':'0'},
+                       {'with':'unknown'},{'driver':original['with']},{'repo':'.'}):
+            state={**original,**update};fixtures.consult.save(run,state)
+            before={p.name:p.read_bytes() for p in run.iterdir() if p.is_file()}
+            self.assertEqual(self.consult('ask',str(run),stdin='question')[0],1)
+            self.assertEqual(before,{p.name:p.read_bytes() for p in run.iterdir() if p.is_file()})
+        self.assertEqual(self.calls(self.fake),[])
+
+    def test_manifest_rejects_wrong_run_hash_and_source(self):
+        run=fixtures.Consult.collect(self,theirs=['zero'])
+        fixtures.Consult.propose(self,run,{'1':'retain'})
+        self.queue(self.fake,{'text':'probe','events':fixtures.execution_events(self.fake)})
+        self.assertEqual(self.consult('ask',str(run),stdin='probe')[0],0)
+        state=self.state(run);history=fixtures.consult.execution_history(run,state)
+        manifest=projections.execution_manifest(run,state,history)
+        self.assertIn('tool_id',manifest)
+        self.assertNotIn('"output":',manifest)
+        for artifact in ('/wrong/run/commands.json',
+                         '/wrong/another-run/executions/001/commands.json',
+                         f'/wrong/{run.name}/executions/999/commands.json',
+                         f'/wrong/{run.name}/executions/001/other.json'):
+            changed=copy.deepcopy(history);changed[0]['artifact']=artifact
+            with self.subTest(artifact=artifact),self.assertRaises(fixtures.consult.Failed):
+                projections.execution_manifest(run,state,changed)
+        # Hash, scope and session are checked once, by the history the manifest is built from.
+        for key,value in (('sha','bad'),('raw_sha','bad')):
+            changed=copy.deepcopy(state);changed['executions'][0][key]=value
+            with self.subTest(key=key),self.assertRaises(fixtures.consult.Failed):
+                fixtures.consult.execution_history(run,changed)
+        for fault in ('none', 'raw-hash', 'missing-raw', 'wrong-turn'):
+            clone = self.home / ('replay-' + fault)
+            shutil.copytree(run, clone)
+            raw = clone / 'executions/001/raw.ndjson'
+            ledger = clone / 'executions/001/commands.json'
+            if fault == 'raw-hash':
+                self.assertTrue(raw.read_bytes())
+                raw.write_bytes(raw.read_bytes() + b'changed')
+            elif fault == 'missing-raw':
+                raw.unlink()
+            elif fault == 'wrong-turn':
+                data = json.loads(ledger.read_text())
+                self.assertEqual(data['turn'], 1)
+                data['turn'] = 99
+                ledger.write_text(json.dumps(data))
+                copied_state = self.state(clone)
+                copied_state['executions'][0]['sha'] = fixtures.consult.sha256(ledger)
+                fixtures.consult.save(clone, copied_state)
+            if fault != 'none':
+                self.replay_refused(clone, 'execution ledger 1')
+                continue
+            before = fixtures.tree(clone)
+            result = self.replay(clone)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(before, fixtures.tree(clone))
+
+    queue=fixtures.Consult.queue
+    review_run=fixtures.Verification.review_run
+
+
+class OrdinaryClosures(fixtures.ConsultFixture, unittest.TestCase):
+    queue, collect, review_run, propose, review, registry = (
+        fixtures.Consult.queue, fixtures.Consult.collect, fixtures.Consult.review_run,
+        fixtures.Consult.propose, fixtures.Consult.review, fixtures.Consult.registry)
+
+    def test_closure_disagreement_requires_explicit_agreement_and_imports_closed_history(self):
+        run = self.collect(theirs=['old zero defect', 'still open'])
+        choices = {'1': 'withdraw', '2': 'retain'}
+        self.propose(run, choices, **{'1': {'closure': 'fixed'}})
+        self.assertEqual(self.review(run, choices)[0], 3)  # Counterpart says refuted.
+        self.assertEqual(self.state(run)['last']['items']['1']['status'], 'disputed')
+        self.assertEqual(self.review(run, choices, closures={'1': 'fixed'})[0], 0)
+        self.assertEqual(self.state(run)['last']['items']['1']['changed'], 2)
+        before = fixtures.tree(run)
+        child = self.new(mode='respond', plan=None, extra=('--previous', str(run)))
+        self.assertEqual(self.consult('supply', str(child))[0], 0)
+        self.assertEqual([c['claim'] for c in self.registry(child)], ['still open'])
+        history = fixtures.consult.history_items(child)
+        self.assertTrue(next(h for h in history if h['candidate']['claim'] == 'old zero defect')['closed'])
+        self.assertEqual(before, fixtures.tree(run))
+
+    def test_duplicate_cycles_and_old_inflight_format_fail_before_provider_calls(self):
+        run = self.collect(theirs=['a', 'b'])
+        self.propose(run, {'1': 'withdraw', '2': 'withdraw'}, **{
+            '1': {'closure': 'duplicate', 'duplicate_of': '2'},
+            '2': {'closure': 'duplicate', 'duplicate_of': '1'}})
+        count = len(self.calls(self.counterpart))
+        result = self.consult('review', str(run))
+        self.assertEqual(result[0], 1)
+        self.assertIn('duplicate cycle', result[2])
+        self.assertEqual(len(self.calls(self.counterpart)), count)
+        state = self.state(run); state['format'] = 5; fixtures.consult.save(run, state)
+        before = fixtures.tree(run)
+        result = self.consult('review', str(run))
+        self.assertEqual(result[0], 1)
+        self.assertIn('older consult.py', result[2])
+        self.assertEqual(before, fixtures.tree(run))
+        self.assertEqual(len(self.calls(self.counterpart)), count)
+
+
+class DiagnosticMutation(unittest.TestCase):
+    def test_missing_failure_record_is_detected_with_a_passing_control(self):
+        source = fixtures.read_consult_sources()
+        anchor = "metrics.append(run, 'failures.jsonl', {"
+        mutated = fixtures.mutate_source(source, anchor, "metrics.append(run, 'lost-failures.jsonl', {")
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, code, passing in (('control', source, True), ('mutant', mutated, False)):
+                entry = fixtures.copy_consult(Path(tmp) / label, code)
+                result = unittest.TestResult()
+                with mock.patch.object(Lifecycle, 'entry', entry):
+                    Lifecycle('test_failures_are_retained_and_list_is_read_only').run(result)
+                self.assertEqual(result.errors, [], result.errors)
+                self.assertEqual(result.wasSuccessful(), passing, result.failures)
+
+
+class NativeCorpus(fixtures.ConsultFixture, unittest.TestCase):
+    queue, collect, review_run = fixtures.Consult.queue, fixtures.Consult.collect, fixtures.Verification.review_run
+
+    def test_terminal_results_and_optional_usage_are_independent(self):
+        cases = json.loads((pure_fixtures.Corpus.root / 'execution-streams.json').read_text())
+        for case in cases:
+            provider = case['provider']
+            with self.subTest(case=case['name']):
+                run = self.collect(provider, mine=['zero defect'])
+                response = {'text': 'probe complete', 'events': case['events']}
+                if not case['terminal']:
+                    response.update({'complete': False} if provider == 'codex' else {'raw': ''})
+                if case['malformed_usage']:
+                    response.update({'usage': []} if provider == 'codex' else {'result': {'usage': []}})
+                self.queue(provider, response)
+                result = self.consult('ask', str(run), stdin='Run the bounded probe independently.')
+                self.assertEqual(result[0], 0 if case['accepted'] else 1, result)
+                state = self.state(run)
+                if case['accepted']:
+                    self.assertTrue(fixtures.consult.has_execution(fixtures.consult.execution_history(run, state)))
+                    if case['malformed_usage']:
+                        calls = [json.loads(line) for line in (run / 'metrics.jsonl').read_text().splitlines()]
+                        actual = [row for row in calls if row['event'] == 'provider-call'][-1]
+                        self.assertIsNone(actual['usage']['uncached_input_tokens'])
+                        self.assertIn('telemetry warning', result[2])
+                else:
+                    self.assertEqual(state['executions'], [])
+                    self.assertTrue((run / 'executions/001/raw.ndjson').is_file())

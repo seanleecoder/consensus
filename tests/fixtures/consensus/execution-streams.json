@@ -1,0 +1,245 @@
+[
+  {
+    "name": "claude-complete",
+    "provider": "claude",
+    "events": [
+      {
+        "type": "assistant",
+        "message": {
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "cmd-1",
+              "name": "Bash",
+              "input": {
+                "command": "python3 probe.py"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "message": {
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "cmd-1",
+              "is_error": false,
+              "content": "bug reproduced\ncontrol passed"
+            }
+          ]
+        },
+        "tool_use_result": {
+          "stdout": "bug reproduced\ncontrol passed",
+          "stderr": "",
+          "interrupted": false
+        },
+        "tool_result_meta": [
+          {
+            "id": "cmd-1",
+            "permission_decision": {
+              "decision": "accept"
+            }
+          }
+        ]
+      }
+    ],
+    "terminal": true,
+    "malformed_usage": false,
+    "accepted": true
+  },
+  {
+    "name": "claude-interrupted",
+    "provider": "claude",
+    "events": [
+      {
+        "type": "assistant",
+        "message": {
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "cmd-1",
+              "name": "Bash",
+              "input": {
+                "command": "python3 probe.py"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "message": {
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "cmd-1",
+              "is_error": false,
+              "content": "bug reproduced\ncontrol passed"
+            }
+          ]
+        },
+        "tool_use_result": {
+          "stdout": "bug reproduced\ncontrol passed",
+          "stderr": "",
+          "interrupted": false
+        },
+        "tool_result_meta": [
+          {
+            "id": "cmd-1",
+            "permission_decision": {
+              "decision": "accept"
+            }
+          }
+        ]
+      }
+    ],
+    "terminal": false,
+    "malformed_usage": false,
+    "accepted": false
+  },
+  {
+    "name": "claude-malformed-usage",
+    "provider": "claude",
+    "events": [
+      {
+        "type": "assistant",
+        "message": {
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "cmd-1",
+              "name": "Bash",
+              "input": {
+                "command": "python3 probe.py"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "user",
+        "message": {
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "cmd-1",
+              "is_error": false,
+              "content": "bug reproduced\ncontrol passed"
+            }
+          ]
+        },
+        "tool_use_result": {
+          "stdout": "bug reproduced\ncontrol passed",
+          "stderr": "",
+          "interrupted": false
+        },
+        "tool_result_meta": [
+          {
+            "id": "cmd-1",
+            "permission_decision": {
+              "decision": "accept"
+            }
+          }
+        ]
+      }
+    ],
+    "terminal": true,
+    "malformed_usage": true,
+    "accepted": true
+  },
+  {
+    "name": "codex-complete",
+    "provider": "codex",
+    "events": [
+      {
+        "type": "item.started",
+        "item": {
+          "id": "cmd-1",
+          "type": "command_execution",
+          "command": "python3 probe.py",
+          "aggregated_output": "bug reproduced\ncontrol passed",
+          "exit_code": null,
+          "status": "in_progress"
+        }
+      },
+      {
+        "type": "item.completed",
+        "item": {
+          "id": "cmd-1",
+          "type": "command_execution",
+          "command": "python3 probe.py",
+          "aggregated_output": "bug reproduced\ncontrol passed",
+          "exit_code": 0,
+          "status": "completed"
+        }
+      }
+    ],
+    "terminal": true,
+    "malformed_usage": false,
+    "accepted": true
+  },
+  {
+    "name": "codex-interrupted",
+    "provider": "codex",
+    "events": [
+      {
+        "type": "item.started",
+        "item": {
+          "id": "cmd-1",
+          "type": "command_execution",
+          "command": "python3 probe.py",
+          "aggregated_output": "bug reproduced\ncontrol passed",
+          "exit_code": null,
+          "status": "in_progress"
+        }
+      },
+      {
+        "type": "item.completed",
+        "item": {
+          "id": "cmd-1",
+          "type": "command_execution",
+          "command": "python3 probe.py",
+          "aggregated_output": "bug reproduced\ncontrol passed",
+          "exit_code": 0,
+          "status": "completed"
+        }
+      }
+    ],
+    "terminal": false,
+    "malformed_usage": false,
+    "accepted": false
+  },
+  {
+    "name": "codex-malformed-usage",
+    "provider": "codex",
+    "events": [
+      {
+        "type": "item.started",
+        "item": {
+          "id": "cmd-1",
+          "type": "command_execution",
+          "command": "python3 probe.py",
+          "aggregated_output": "bug reproduced\ncontrol passed",
+          "exit_code": null,
+          "status": "in_progress"
+        }
+      },
+      {
+        "type": "item.completed",
+        "item": {
+          "id": "cmd-1",
+          "type": "command_execution",
+          "command": "python3 probe.py",
+          "aggregated_output": "bug reproduced\ncontrol passed",
+          "exit_code": 0,
+          "status": "completed"
+        }
+      }
+    ],
+    "terminal": true,
+    "malformed_usage": true,
+    "accepted": true
+  }
+]

@@ -1,0 +1,2222 @@
+[
+  {
+    "name": "review-codex",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": true
+  },
+  {
+    "name": "review-codex-missing-id",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-wrong-revision",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 2,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-blocked-withdrawal",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "check": "blocked",
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": true
+  },
+  {
+    "name": "review-claude-missing-id",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-wrong-revision",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 2,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-blocked-withdrawal",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "check": "blocked",
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-codex",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": true
+  },
+  {
+    "name": "respond-codex-missing-id",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-codex-wrong-revision",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 2,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-codex-blocked-withdrawal",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "blocked"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-claude",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": true
+  },
+  {
+    "name": "respond-claude-missing-id",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-claude-wrong-revision",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 2,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-claude-blocked-withdrawal",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "blocked"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-invalid-closure",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "NOT_A_CLOSURE",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "NOT_A_CLOSURE",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-retain-closure",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "fixed",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "fixed",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-duplicate-cycle",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1",
+      "2"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      },
+      {
+        "id": "2"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "duplicate",
+          "duplicate_of": "2",
+          "recurrence_of": ""
+        },
+        {
+          "id": "2",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "duplicate",
+          "duplicate_of": "1",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "duplicate",
+          "duplicate_of": "2",
+          "recurrence_of": ""
+        },
+        {
+          "id": "2",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "duplicate",
+          "duplicate_of": "1",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-invalid-closure",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "NOT_A_CLOSURE",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "NOT_A_CLOSURE",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-retain-closure",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "fixed",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "fixed",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-duplicate-cycle",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1",
+      "2"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      },
+      {
+        "id": "2"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "duplicate",
+          "duplicate_of": "2",
+          "recurrence_of": ""
+        },
+        {
+          "id": "2",
+          "disposition": "withdraw",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": null,
+          "closure": "duplicate",
+          "duplicate_of": "1",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "duplicate",
+          "duplicate_of": "2",
+          "recurrence_of": ""
+        },
+        {
+          "id": "2",
+          "disposition": "withdraw",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "duplicate",
+          "duplicate_of": "1",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-valid-addition",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": [
+        {
+          "claim": "new boundary issue",
+          "path": "boundary.py",
+          "line": "2",
+          "reason": "reachable input",
+          "evidence": "boundary.py:2"
+        }
+      ]
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-malformed-addition",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": [
+        {
+          "claim": "missing required fields"
+        }
+      ]
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-blank-proposal-reason",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-invalid-proposal-closure",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "fixed",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-valid-addition",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": [
+        {
+          "claim": "new boundary issue",
+          "path": "boundary.py",
+          "line": "2",
+          "reason": "reachable input",
+          "evidence": "boundary.py:2"
+        }
+      ]
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-malformed-addition",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": [
+        {
+          "claim": "missing required fields"
+        }
+      ]
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-blank-proposal-reason",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-invalid-proposal-closure",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "fixed",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-codex-valid-addition",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": [
+        {
+          "claim": "new boundary issue",
+          "path": "boundary.py",
+          "line": "2",
+          "reason": "reachable input",
+          "evidence": "boundary.py:2",
+          "source_id": "",
+          "ref": "",
+          "excerpt": "",
+          "root_id": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-codex-malformed-addition",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": [
+        {
+          "claim": "missing required fields"
+        }
+      ]
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-codex-blank-proposal-reason",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-codex-invalid-proposal-closure",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "fixed",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-claude-valid-addition",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": [
+        {
+          "claim": "new boundary issue",
+          "path": "boundary.py",
+          "line": "2",
+          "reason": "reachable input",
+          "evidence": "boundary.py:2",
+          "source_id": "",
+          "ref": "",
+          "excerpt": "",
+          "root_id": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-claude-malformed-addition",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": [
+        {
+          "claim": "missing required fields"
+        }
+      ]
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-claude-blank-proposal-reason",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-claude-invalid-proposal-closure",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "reachable boundary call",
+          "evidence": "boundary.py:2 input zero",
+          "thread": {
+            "tag": "fix",
+            "path": "boundary.py",
+            "line": "2",
+            "title": "Handle zero",
+            "body": "A reachable zero input divides by zero."
+          },
+          "closure": "fixed",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "confirmed reachable zero",
+          "evidence": "boundary.py:2 1 / value",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  }
+]

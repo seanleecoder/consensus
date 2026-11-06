@@ -1,0 +1,224 @@
+"""Protocol boundary for the consensus CLI."""
+from collections import Counter
+
+from .config import (
+    ANSWER, ANSWER_KEYS, ASSESS_KEYS, CANDIDATE_MODES, CHECKS, CLOSURES, COMMIT_ID, DISPOSITIONS,
+    ITEM, ITEM_KEYS, POSITIONS, RELATION_KEYS, RESPOND_VERIFY_KEYS, REVIEW_FORMAT, VERDICT,
+    VERIFY_KEYS, WORDING,
+)
+from .errors import Failed
+
+
+def plan_ids(plan):
+    ids = ITEM.findall(plan)
+    if not ids:
+        raise Failed('plan.md has no numbered items (`1. ...` at the start of a line)')
+    repeated = sorted(i for i, n in Counter(ids).items() if n > 1)
+    if repeated:
+        raise Failed(f'plan.md numbers an item twice: {repeated}')
+    return ids
+
+
+def coverage(given, ids):
+    """(missing, unknown or repeated): the IDs given, against ids, each expected once."""
+    counts = Counter(given)
+    return [i for i in ids if i not in counts], sorted(i for i, n in counts.items() if i not in ids or n > 1)
+
+
+def validate(verdict, revision, ids, counterpart):
+    """The verdict exactly as VERDICT declares it, for this revision, covering every plan item once."""
+    def bad(why):
+        return Failed(f'{counterpart} returned an invalid verdict ({why})')
+    if not isinstance(verdict, dict) or set(verdict) != set(VERDICT['required']):
+        raise bad('top-level keys')
+    if type(verdict['revision']) is not int:
+        raise bad('revision is not an integer')
+    if verdict['revision'] != revision:
+        raise Failed(f'{counterpart} answered revision {verdict["revision"]}, not {revision}')
+    if verdict['verdict'] not in VERDICT['properties']['verdict']['enum']:
+        raise bad('verdict')
+    if not isinstance(verdict['items'], list):
+        raise bad('items is not a list')
+    for item in verdict['items']:
+        if not isinstance(item, dict) or set(item) != ITEM_KEYS:
+            raise bad('item keys')
+        if not all(isinstance(item[k], str) for k in ITEM_KEYS - {'position'}) or item['position'] not in POSITIONS:
+            raise bad(f'item {item.get("id")!r} fields')
+    missing, extra = coverage((i['id'] for i in verdict['items'] if i['position'] != 'add'), ids)
+    if missing or extra:
+        raise Failed(f'{counterpart} did not answer each plan item exactly once: missing {missing}, '
+                     f'unknown or repeated {extra}')
+
+
+def agreed(verdict):
+    return verdict['verdict'] == 'agree' and all(i['position'] == 'agree' for i in verdict['items'])
+
+
+def candidate_mode(state):
+    return state.get('mode') in CANDIDATE_MODES
+
+
+def by_root(history):
+    return {h['candidate']['root_id']: h for h in history}
+
+
+def validate_utf8(text, what):
+    try:
+        text.encode('utf-8')
+    except UnicodeEncodeError:
+        raise Failed(f'{what}: needs valid UTF-8 text (no unpaired surrogates)') from None
+
+
+def string_fields(raw, keys, what):
+    if not isinstance(raw, dict) or set(raw) != set(keys) or not all(isinstance(raw[k], str) for k in keys):
+        raise Failed(f'{what}: needs exactly the string fields {sorted(keys)}')
+    for key in keys:
+        validate_utf8(raw[key], f'{what} {key}')
+
+
+def commit_id(value, what):
+    if value and not COMMIT_ID.fullmatch(value):
+        raise Failed(f'{what}: commit must be a full literal object ID or empty')
+
+
+def fixed_history(item):
+    return bool(item and item['closed'] and item['decision'].get('closure') == 'fixed')
+
+
+def resolution_problems(items, registry, history):
+    problems, links = [], {}
+    ids = {c['id'] for c in registry}
+    past = by_root(history)
+    for item in items:
+        if not all(isinstance(item.get(k), str) for k in RELATION_KEYS):
+            problems.append('closure and relationship targets must be strings')
+            continue
+        id_, closure, target, recurrence = (item[k] for k in ('id', *RELATION_KEYS))
+        if (item['disposition'] == 'withdraw' and closure not in CLOSURES) \
+                or (item['disposition'] == 'retain' and closure != ''):
+            problems.append(f'ID {id_}: withdraw needs a closure; retain needs empty closure')
+        if (closure == 'duplicate') != bool(target) or target and (target not in ids or target == id_):
+            problems.append(f'ID {id_}: duplicate closure needs another active duplicate_of ID, otherwise empty')
+        if recurrence and not fixed_history(past.get(recurrence)):
+            problems.append(f'ID {id_}: recurrence_of must name a known fixed historical root')
+        links[id_] = target
+    for id_ in links:
+        visited, current = set(), id_
+        while current in links and links[current]:
+            if current in visited:
+                problems.append(f'ID {id_}: duplicate cycle')
+                break
+            visited.add(current)
+            current = links[current]
+    return problems
+
+
+def structured_decisions(state):
+    return state.get('mode') == 'respond' or (state.get('mode') == 'review'
+                                            and state.get('format') == REVIEW_FORMAT)
+
+
+def check_review_answer(answer, state, ids, registry, history):
+    """Every acceptance check a candidate round makes on the answer itself; the replay corpus shares it."""
+    check_answer(answer, state, ids)
+    if structured_decisions(state):
+        problems = resolution_problems(answer['items'], registry, history)
+        if problems:
+            raise Failed('invalid closure/relationships: ' + '; '.join(problems))
+
+
+def check_answer(answer, state, ids):
+    """The answer exactly as ANSWER declares it, for this revision, deciding every
+    registered ID once; its additions are checked one by one in additions()."""
+    counterpart = state['with']
+
+    def bad(why):
+        return Failed(f'{counterpart} returned an invalid answer ({why})')
+    if not isinstance(answer, dict) or set(answer) != set(ANSWER['required']):
+        raise bad('not JSON with exactly the keys ' + ', '.join(ANSWER['required']))
+    if type(answer['revision']) is not int or not isinstance(answer['proposal_sha'], str):
+        raise bad('revision or proposal_sha type')
+    if (answer['revision'], answer['proposal_sha']) != (state['revision'], state['plan_sha']):
+        raise bad(f'it answered revision {answer["revision"]} ({answer["proposal_sha"][:12]}), not '
+                  f'{state["revision"]} ({state["plan_sha"][:12]})')
+    if not isinstance(answer['items'], list) or not isinstance(answer['additions'], list):
+        raise bad('items or additions is not a list')
+    keys = RESPOND_VERIFY_KEYS if state.get('mode') == 'respond' else \
+        VERIFY_KEYS if state.get('verify') else ANSWER_KEYS
+    if structured_decisions(state) and state.get('mode') != 'respond':
+        keys = (*keys, *RELATION_KEYS)
+    for item in answer['items']:
+        if not isinstance(item, dict) or set(item) != set(keys) \
+                or not all(isinstance(item[k], str) for k in keys):
+            raise bad('item keys or types')
+        if item['disposition'] not in DISPOSITIONS or item['wording'] not in WORDING:
+            raise bad(f'item {item["id"]!r}: disposition or wording')
+        if state.get('verify') and item['check'] not in CHECKS:
+            raise bad(f'item {item["id"]!r}: check must be executed, static or blocked')
+    missing, extra = coverage((i['id'] for i in answer['items']), ids)
+    if missing or extra:
+        raise bad(f'not every registered ID exactly once: missing {missing}, unknown or repeated {extra}')
+
+
+def judge(proposal, answer, verify=False, observed=False):
+    """{id: decisions and status} for one valid answer. Incomplete: the counterpart left a
+    reason or evidence blank. Disputed: the dispositions differ. Wording: both retain and
+    the counterpart objects to the thread's text."""
+    theirs = {i['id']: i for i in answer['items']}
+    rows = {}
+    for mine in decisions(proposal):
+        other = theirs[mine['id']]
+        if not (other['reason'].strip() and other['evidence'].strip()):
+            status = 'incomplete'
+        elif other['disposition'] != mine['disposition']:
+            status = 'disputed'
+        elif mine['disposition'] == 'retain' and other['wording'] != 'approve':
+            status = 'wording'
+        else:
+            status = 'agreed'
+        responding = 'closure' in mine
+        if responding and status == 'agreed' and any(mine[k] != other[k] for k in RELATION_KEYS):
+            status = 'disputed'
+        limitation = ''
+        if verify:
+            if other['check'] == 'executed' and not observed:
+                limitation = 'executed claimed without recognized completed command in cumulative history'
+            if other['check'] == 'blocked' and not (
+                    mine['disposition'] == other['disposition'] == 'retain'
+                    and mine['thread']['tag'] == 'discuss' and other['wording'] == 'approve'):
+                limitation = 'blocked check requires both retain, a discuss thread and approved limitation wording'
+            if limitation:
+                status = 'incomplete'
+        rows[mine['id']] = {'driver': mine['disposition'], 'driver_reason': mine['reason'],
+                            'driver_evidence': mine['evidence'], 'counterpart': other['disposition'],
+                            'reason': other['reason'], 'evidence': other['evidence'], 'wording': other['wording'],
+                            'suggestion': other['suggestion'], 'status': status}
+        if verify:
+            rows[mine['id']].update(check=other['check'], limitation=limitation)
+        if responding:
+            rows[mine['id']].update({k: other[k] for k in RELATION_KEYS})
+            rows[mine['id']].update({'driver_' + k: mine[k] for k in RELATION_KEYS})
+    return rows
+
+
+def validate_assessment(answer, ids):
+    if not isinstance(answer, dict) or set(answer) != {'items', 'additions'} \
+            or not isinstance(answer['items'], list) or not isinstance(answer['additions'], list):
+        raise Failed('invalid assessment: expected items and additions lists')
+    for item in answer['items']:
+        string_fields(item, ASSESS_KEYS, 'assessment item')
+        if item['disposition'] not in DISPOSITIONS or item['check'] not in CHECKS \
+                or not item['reason'].strip() or not item['evidence'].strip():
+            raise Failed('invalid assessment: disposition, check, reason or evidence')
+    missing, extra = coverage((i['id'] for i in answer['items']), ids)
+    if missing or extra:
+        raise Failed(f'invalid assessment: missing {missing}, unknown or repeated {extra}')
+
+
+def decisions(proposal):
+    return sorted(proposal['items'], key=lambda i: int(i['id']))
+
+
+def last_items(state):
+    """{id: both sides' decisions} as of the last valid round."""
+    return state['last']['items'] if state['last'] else {}

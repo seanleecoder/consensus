@@ -1,0 +1,102 @@
+[
+  {
+    "name": "plan-complete",
+    "state": {
+      "mode": "plan",
+      "with": "claude",
+      "revision": 1
+    },
+    "plan": "1. Inspect current callers and requirements.\n2. Implement with bounded checks.\n",
+    "answer": {
+      "revision": 1,
+      "verdict": "agree",
+      "items": [
+        {
+          "id": "1",
+          "position": "agree",
+          "evidence": "e1",
+          "comment": "c1"
+        },
+        {
+          "id": "2",
+          "position": "agree",
+          "evidence": "e2",
+          "comment": "c2"
+        }
+      ]
+    },
+    "accepted": true
+  },
+  {
+    "name": "plan-missing-id",
+    "state": {
+      "mode": "plan",
+      "with": "claude",
+      "revision": 1
+    },
+    "plan": "1. Inspect current callers and requirements.\n2. Implement with bounded checks.\n",
+    "answer": {
+      "revision": 1,
+      "verdict": "agree",
+      "items": [
+        {
+          "id": "1",
+          "position": "agree",
+          "evidence": "e1",
+          "comment": "c1"
+        }
+      ]
+    },
+    "accepted": false
+  },
+  {
+    "name": "debug-complete",
+    "state": {
+      "mode": "debug",
+      "with": "claude",
+      "revision": 1
+    },
+    "plan": "1. Inspect current callers and requirements.\n2. Vary the input boundary with environment held fixed; use the result to distinguish hypotheses.\n",
+    "answer": {
+      "revision": 1,
+      "verdict": "agree",
+      "items": [
+        {
+          "id": "1",
+          "position": "agree",
+          "evidence": "e1",
+          "comment": "c1"
+        },
+        {
+          "id": "2",
+          "position": "agree",
+          "evidence": "e2",
+          "comment": "c2"
+        }
+      ]
+    },
+    "accepted": true
+  },
+  {
+    "name": "debug-missing-id",
+    "state": {
+      "mode": "debug",
+      "with": "claude",
+      "revision": 1
+    },
+    "plan": "1. Inspect current callers and requirements.\n2. Vary the input boundary with environment held fixed; use the result to distinguish hypotheses.\n",
+    "answer": {
+      "revision": 1,
+      "verdict": "agree",
+      "items": [
+        {
+          "id": "1",
+          "position": "agree",
+          "evidence": "e1",
+          "comment": "c1"
+        }
+      ]
+    },
+    "accepted": false
+  }
+]

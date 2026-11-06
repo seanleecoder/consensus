@@ -1,6 +1,5 @@
 """Supplied-finding validation against fake harnesses and real git; no provider network."""
 import copy
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -71,6 +70,71 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         result = self.assess(run)
         self.assertEqual(result[0], 0, result)
         return run
+
+    def test_replay_accepts_completed_format_five_without_rewriting_or_weakening_pins(self):
+        run = self.ready()
+        result = self.review(run)
+        self.assertEqual(result[0], 0, result)
+        state = self.state(run)
+        self.assertEqual(state['status'], 'agreed')
+        # Encode this disposable fixture as the first respond release did.
+        # Original retained archives and their pinned artifacts stay untouched.
+        state['format'] = 5
+        consult.save(run, state)
+        before = fixtures.tree(run)
+        result = self.replay(run)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, '')
+        report = json.loads(result.stdout)[0]
+        self.assertEqual((report['status'], report['candidates'], report['ledgers']), ('agreed', 2, 2))
+        self.assertEqual(before, fixtures.tree(run))
+
+        for status, format_ in (('open', 5), ('in-progress', 5), ('agreed', 4)):
+            with self.subTest(status=status, format=format_):
+                consult.save(run, {**state, 'status': status, 'format': format_})
+                self.replay_refused(run, 'unsupported run format')
+
+        consult.save(run, state)
+        raw = run / 'executions/001/raw.ndjson'
+        raw.write_bytes(raw.read_bytes() + b'\ncorrupted')
+        self.replay_refused(run, 'execution ledger 1')
+
+    def test_legacy_status_details_uses_original_source_without_rewriting(self):
+        run = self.create()
+
+        def status(*extra):
+            before = fixtures.tree(run)
+            result = self.consult('status', str(run), *extra)
+            self.assertEqual(before, fixtures.tree(run))
+            return result
+
+        code, text, err = status()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f'{run}/sources/bundle.json', text)
+        state = self.state(run)
+        # Pre-bundle respond archives pinned the original envelope directly.
+        data = self.envelope(label='Legacy source', url='https://example.test/review/1')
+        supplied = run / 'sources/supplied.json'
+        supplied.write_text(json.dumps(data))
+        state['supplied']['sha'] = consult.sha256(supplied)
+        state.update(format=5, status='agreed', artifacts={})
+        (run / 'sources/bundle.json').unlink()
+        (run / 'sources/history.json').unlink()
+        consult.save(run, state)
+
+        code, text, err = status()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f'{run}/sources/supplied.json', text)
+        self.assertNotIn(f'{run}/sources/bundle.json', text)
+
+        code, text, err = status('--details')
+        self.assertEqual(code, 0, err)
+        for wanted in ('Legacy source', 'https://example.test/review/1', 'p1', 'tracked.txt:1',
+                       'Legacy archive: recorded results'):
+            self.assertIn(wanted, text)
+        self.assertNotIn('start a new', text)
+        supplied.write_text(supplied.read_text() + ' ')
+        self.assertIn('does not match its hash', status('--details')[1])
 
     def test_workflow_is_candidate_only_and_does_not_repost_supplied_findings(self):
         before = consult.snapshot(self.repo)
@@ -374,7 +438,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         # A hard interruption before the initial snapshot leaves a durable unverified marker.
         run = self.create(supplied=False)
         with mock.patch.object(consult, 'read_message', return_value=json.dumps(self.envelope())), \
-                mock.patch.object(consult, 'snapshot', side_effect=KeyboardInterrupt):
+                mock.patch.object(consult.registry, 'snapshot', side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 consult.cmd_supply(SimpleNamespace(run=str(run)))
         self.assertEqual(self.state(run)['status'], 'in-progress')
@@ -459,7 +523,9 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         history = consult.execution_history(run, self.state(run))
         self.assertTrue(consult.has_execution(history))
         self.assertEqual(history[-1]['commands'], [])
-        self.assertIn('python3 probe.py', self.calls(self.counterpart)[-1]['stdin'])
+        self.assertIn('Observed counterpart command manifest', self.calls(self.counterpart)[-1]['stdin'])
+        self.assertIn(str(run / 'executions/002/commands.json'), self.calls(self.counterpart)[-1]['stdin'])
+        self.assertIn('python3 probe.py', (run / 'executions/002/commands.json').read_text())
 
     def test_blocked_withdrawal_is_incomplete_and_discuss_can_agree(self):
         run = self.ready()
@@ -539,7 +605,7 @@ class ClaudeRespond(Respond):
 
 class RespondMutationGates(unittest.TestCase):
     def test_weakened_protocols_fail_their_behavior_controls(self):
-        source = fixtures.CONSULT.read_text()
+        source = fixtures.read_consult_sources()
         cases = [
             ("or not excerpt_present(text, raw['excerpt'])", 'or False',
              'test_supply_rejects_missing_or_fabricated_input_without_launching_a_harness'),
@@ -547,8 +613,8 @@ class RespondMutationGates(unittest.TestCase):
              'test_source_registry_initial_and_assessment_tampering_refuse_work'),
             ("if not state['initial']:\n                path", 'if True:\n                path',
              'test_assess_pins_once_requires_complete_draft_and_caps_invalid_answers'),
-            ('source=source_note(run, state), candidates=json.dumps(registry, indent=1)',
-             'source=source_note(run, state) + json.dumps(proposal), candidates=json.dumps(registry, indent=1)',
+            ('source=source_note(run, state), candidates=json.dumps(projections.candidate_index(registry), indent=1)',
+             'source=source_note(run, state) + json.dumps(proposal), candidates=json.dumps(projections.candidate_index(registry), indent=1)',
              'test_workflow_is_candidate_only_and_does_not_repost_supplied_findings'),
             ("in_scope(state)\n        yield", 'pass\n        yield',
              'test_freeze_at_supply_refuses_changed_source_before_registry_mutation'),
@@ -564,8 +630,8 @@ class RespondMutationGates(unittest.TestCase):
                     self.assertTrue(result.wasSuccessful(), (result.failures, result.errors))
             for anchor, replacement, test in cases:
                 with self.subTest(gate=anchor):
-                    self.assertEqual(source.count(anchor), 1)
-                    mutated = fixtures.copy_consult(Path(tmp) / 'mutant', source.replace(anchor, replacement))
+                    self.assertEqual(fixtures.source_count(source, anchor), 1)
+                    mutated = fixtures.copy_consult(Path(tmp) / 'mutant', fixtures.mutate_source(source, anchor, replacement))
                     with mock.patch.object(Respond, 'entry', mutated):
                         result = unittest.TestResult()
                         Respond(test).run(result)
@@ -578,11 +644,16 @@ class RespondMutationGates(unittest.TestCase):
         with self.assertRaisesRegex(consult.Failed, 'assessment first'):
             consult.collected(state)
         with tempfile.TemporaryDirectory() as tmp:
-            source = fixtures.CONSULT.read_text()
+            source = fixtures.read_consult_sources()
             anchor = "if not assessing and not state['assessment']:"
-            self.assertEqual(source.count(anchor), 1)
-            path = fixtures.copy_consult(Path(tmp), source.replace(anchor, 'if False:'))
-            spec = importlib.util.spec_from_file_location('respond_mutated', path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            module.collected(state)  # The known-bad mutant wrongly allows readiness.
+            self.assertEqual(fixtures.source_count(source, anchor), 1)
+            path = fixtures.copy_consult(Path(tmp), fixtures.mutate_source(source, anchor, 'if False:'))
+            # A new process imports the mutated package rather than Python's cached canonical modules.
+            import subprocess
+            import sys
+            code = ("import importlib.util; "
+                    f"s=importlib.util.spec_from_file_location('mutant',{str(path)!r}); "
+                    "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                    f"m.engine.collected({state!r})")
+            result = subprocess.run([sys.executable, '-I', '-B', '-c', code], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)

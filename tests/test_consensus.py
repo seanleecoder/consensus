@@ -30,17 +30,56 @@ CONSULT = REPO / 'toolkit/skills/consensus/consult.py'
 spec = importlib.util.spec_from_file_location('consult', CONSULT)
 consult = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(consult)
-QUIET = {**os.environ, **consult.QUIET_GIT}  # What consult.py gives every git it starts.
+consult = consult.engine
+QUIET = {**os.environ, **consult.config.QUIET_GIT}  # What consult.py gives every git it starts.
+
+
+def load_consult(entry):
+    """Load a copied package under a unique test namespace, avoiding canonical import caches."""
+    import importlib
+    package = 'fixture_consensus_' + str(next(load_consult.counter))
+    root = Path(entry).parent / 'consensus_core'
+    spec = importlib.util.spec_from_file_location(package, root / '__init__.py',
+                                                 submodule_search_locations=[str(root)])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[package] = module
+    spec.loader.exec_module(module)
+    return importlib.import_module(package + '.engine')
+
+
+load_consult.counter = itertools.count()
+
+
+def read_consult_sources(entry=CONSULT):
+    """Read the entrypoint and package used by this actual subprocess fixture."""
+    entry = Path(entry)
+    return {'consult.py': entry.read_text(), **{
+        str(p.relative_to(entry.parent)): p.read_text()
+        for p in (entry.parent / 'consensus_core').glob('*.py')}}
+
+
+def source_count(sources, anchor):
+    return sum(text.count(anchor) for text in sources.values())
+
+
+def mutate_source(sources, anchor, replacement, count=1):
+    actual = source_count(sources, anchor)
+    if actual != count:
+        raise AssertionError(f'mutation anchor expected {count} times, found {actual}: {anchor!r}')
+    return {name: text.replace(anchor, replacement) for name, text in sources.items()}
 
 
 def copy_consult(root, source):
-    """A disposable entry point keeps its canonical layout and support files."""
+    """Copy the whole package, including mutations of the production-owning module."""
     target = root / 'toolkit/skills/consensus/consult.py'
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(source)
+    for name, text in source.items():
+        path = target.parent / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
     shutil.copytree(REPO / 'toolkit/lib', root / 'toolkit/lib', dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copy2(REPO / 'toolkit/check-guidance.md.in', root / 'toolkit/check-guidance.md.in')
+    shutil.copy2(REPO / 'toolkit/consensus-replay.py', root / 'toolkit/consensus-replay.py')
     return target
 
 # Plays back $HOME/fake/<name>.json, one response per call, and logs each call.
@@ -108,7 +147,10 @@ elif name == 'codex':
     for event in spec.get('events', []):
         print(json.dumps(event))
     if spec.get('complete', True):
-        print(json.dumps({'type': 'turn.completed'}))
+        terminal = {'type': 'turn.completed'}
+        if 'usage' in spec:
+            terminal['usage'] = spec['usage']
+        print(json.dumps(terminal))
     Path(argv[argv.index('-o') + 1]).write_text(text)
     if 'raw' in spec:
         print(spec['raw'])
@@ -152,14 +194,24 @@ def listing(found):
     return {'clean': not candidates, 'candidates': candidates}
 
 
-def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, checks=None, **text):
+def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, checks=None, structured=True, closures=None, relations=None, **text):
     """A review-mode answer: {id: disposition}; the fake fills in the revision it was sent.
     With checks ({id: check}), a verify-mode answer."""
     items = [{'id': id_, 'disposition': disposition, 'reason': '' if id_ in blank else f'r{id_}',
               'evidence': ' ' if id_ in blank else f'e{id_}', 'wording': (wording or {}).get(id_, 'approve'),
               'suggestion': (suggestions or {}).get(id_, ''), **({'check': checks[id_]} if checks else {})}
              for id_, disposition in decisions.items()]
+    if structured:
+        for item in items:
+            item.update(closure=(closures or {}).get(item['id'], 'refuted' if item['disposition'] == 'withdraw' else ''),
+                        duplicate_of='', recurrence_of='')
+            item.update((relations or {}).get(item['id'], {}))
     return {'answer': True, 'text': {'items': items, 'additions': list(additions), **text}}
+
+
+def tree(directory):
+    """Every file's bytes under directory, keyed by relative path."""
+    return {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob('*') if p.is_file()}
 
 
 def run_git(repo, *args):
@@ -206,9 +258,25 @@ class ConsultFixture:
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def consult(self, *args, stdin='', env=None):
-        result = subprocess.run([sys.executable, '-I', str(self.entry), *args], input=stdin, capture_output=True,
+        result = subprocess.run([sys.executable, '-I', '-B', str(self.entry), *args], input=stdin, capture_output=True,
                                 text=True, cwd=self.repo, env=env or self.env)
         return result.returncode, result.stdout, result.stderr
+
+    def replay(self, *runs):
+        runs = [arg for run in runs for arg in ('--run', str(run))]
+        return subprocess.run([sys.executable, '-I', '-B', str(self.entry.parents[2] / 'consensus-replay.py'), *runs],
+                              cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30)
+
+    def replay_refused(self, run, message):
+        """Replay exits 1 with its diagnostic only on stderr and leaves the run byte-identical."""
+        before = tree(run) if run.exists() else None
+        result = self.replay(run)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertIn('replay failed: ', result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(before, tree(run) if run.exists() else None)
+        return result
 
     def new(self, counterpart=None, rounds=3, plan='1. do a\n2. do b\n', mode='plan', extra=(), driver=None):
         """A new run; rounds None takes the mode's default, plan None writes no plan.md."""
@@ -254,7 +322,7 @@ sys.argv[0] = 'codex'
         command.symlink_to(launcher)
 
     def turn(self, session=None, prompt='question', schema=None):
-        return consult.codex_turn(None, {'repo': str(self.repo), 'base_sha': 'a' * 40},
+        return consult.providers.codex_turn(None, {'repo': str(self.repo), 'base_sha': 'a' * 40},
                                   session, prompt, schema, None)
 
     def test_launch_filters_every_recognized_bundle_and_nothing_else(self):
@@ -294,7 +362,7 @@ sys.argv[0] = 'codex'
                     self.assertEqual(dict(os.environ), before)
                 call = self.calls('codex')[-1]
                 self.assertEqual(call['env'].get('LD_LIBRARY_PATH'), expected)
-                self.assertLessEqual(consult.QUIET_GIT.items(), call['env'].items())
+                self.assertLessEqual(consult.config.QUIET_GIT.items(), call['env'].items())
                 self.assertEqual(call['env']['BUN_OPTIONS'], self.env['BUN_OPTIONS'])
 
     def test_every_codex_launch_uses_the_filtered_environment(self):
@@ -343,7 +411,7 @@ sys.argv[0] = 'codex'
             env = {**self.env, 'PATH': search_path, 'LD_LIBRARY_PATH': inherited}
             with mock.patch.dict(os.environ, env, clear=True):
                 before = dict(os.environ)
-                result = consult.codex_env(self.repo)['LD_LIBRARY_PATH']
+                result = consult.providers.codex_env(self.repo)['LD_LIBRARY_PATH']
                 self.assertEqual(dict(os.environ), before)
             return result
 
@@ -354,7 +422,7 @@ sys.argv[0] = 'codex'
 
     def test_without_filtering_the_launcher_fails(self):
         with mock.patch.dict(os.environ, {**self.env, 'LD_LIBRARY_PATH': str(self.private)}, clear=True), \
-                mock.patch.object(consult, 'codex_env', side_effect=lambda cwd: {**os.environ, **consult.QUIET_GIT}):
+                mock.patch.object(consult.providers, 'codex_env', side_effect=lambda cwd: {**os.environ, **consult.config.QUIET_GIT}):
             with self.assertRaisesRegex(consult.Failed, 'private libc\\+\\+ collision'):
                 self.turn()
         self.assertEqual(self.calls('codex'), [])  # Failure precedes the harness itself.
@@ -394,7 +462,7 @@ class Guards:
         target = self.repo / 'tracked.txt'
         self.script(self.fake, {'text': verdict(), 'sleep': 20,
                                  'background': {'delay': 1, 'target': str(target)}})
-        proc = subprocess.Popen([sys.executable, '-I', str(self.entry), 'review', str(run)], stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen([sys.executable, '-I', '-B', str(self.entry), 'review', str(run)], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.repo, env=self.env)
         started, deadline = self.home / 'fake/bg-started', time.time() + 10
         while not started.exists() and time.time() < deadline:  # The child exists to be killed.
@@ -443,20 +511,6 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
                 self.assertIn('CONSENSUS: objections', out)
                 self.assertFalse((run / 'outcome.md').exists())
 
-    def test_verdict_must_cover_every_plan_item_once(self):
-        def items(*ids):
-            return {'revision': 1, 'verdict': 'agree',
-                    'items': [{'id': i, 'position': 'agree', 'evidence': '', 'comment': ''} for i in ids]}
-        cases = {'item 2 unanswered': (items('1'), "missing ['2']"),
-                 'no items': (items(), "missing ['1', '2']"),
-                 'item 1 twice': (items('1', '1', '2'), "repeated ['1']"),
-                 'unknown id': (items('1', '2', '3'), "repeated ['3']"),
-                 'id not the number alone': (items('1.', '2'), "missing ['1']")}
-        for label, (answer, message) in cases.items():
-            with self.subTest(label), self.assertRaises(consult.Failed) as raised:
-                consult.validate(answer, 1, ['1', '2'], 'codex')
-            self.assertIn(message, str(raised.exception))
-        consult.validate(items('2', '1'), 1, ['1', '2'], 'codex')  # Order does not matter.
 
     def test_verdict_schema_is_enforced_locally(self):
         good = verdict()
@@ -653,7 +707,7 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
                 if write:
                     spec['ready_write'] = str(self.repo / 'tracked.txt')
                 self.script('codex', spec)
-                proc = subprocess.Popen([sys.executable, '-I', str(CONSULT), 'review', str(run)],
+                proc = subprocess.Popen([sys.executable, '-I', '-B', str(CONSULT), 'review', str(run)],
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL, cwd=self.repo, env=self.env)
                 ready, deadline = self.home / 'fake/ready', time.time() + 15
@@ -707,7 +761,7 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         for call in (first, second):
             argv = call['argv']
             self.assertIn('sandbox_mode="read-only"', argv)
-            self.assertLessEqual(consult.QUIET_GIT.items(), call['env'].items())
+            self.assertLessEqual(consult.config.QUIET_GIT.items(), call['env'].items())
             for flag in ('--ignore-user-config', '--ignore-rules'):
                 self.assertIn(flag, argv)
             disabled = {argv[i + 1] for i, a in enumerate(argv) if a == '--disable'}
@@ -732,7 +786,7 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
             self.assertEqual(json.loads(argv[argv.index('--mcp-config') + 1]), {'mcpServers': {}})
             self.assertIn('--strict-mcp-config', argv)
             self.assertEqual(call['env'].get('ENABLE_CLAUDEAI_MCP_SERVERS'), 'false')
-            self.assertLessEqual(consult.QUIET_GIT.items(), call['env'].items())
+            self.assertLessEqual(consult.config.QUIET_GIT.items(), call['env'].items())
             self.assertNotIn('BUN_OPTIONS', call['env'])
             self.assertEqual(argv[argv.index('--add-dir') + 1], str(run / 'context'))
             self.assertIn(str(run / 'context'), call['stdin'])
@@ -859,12 +913,18 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
             items.append({'id': id_, 'disposition': disposition, 'reason': f'because {id_}',
                           'evidence': f'tracked.txt:{id_}', 'thread': thread if disposition == 'retain' else None,
                           **overrides.get(id_, {})})
+        if self.state(run)['format'] == consult.REVIEW_FORMAT:
+            for item in items:
+                item.setdefault('closure', 'refuted' if item['disposition'] == 'withdraw' else '')
+                item.setdefault('duplicate_of', '')
+                item.setdefault('recurrence_of', '')
         (run / 'proposal.json').write_text(json.dumps({'items': items}))
 
     def review(self, run, decisions, wording=None, blank=(), additions=(), harness='codex', note='',
                suggestions=None, **text):
         """One review call whose counterpart answers {id: disposition} for the revision sent."""
-        self.queue(harness, answer(decisions, wording, blank, additions, suggestions, **text))
+        self.queue(harness, answer(decisions, wording, blank, additions, suggestions,
+                                   structured=self.state(run)['format'] == consult.REVIEW_FORMAT, **text))
         return self.consult('review', str(run), stdin=note)
 
     def registry(self, run):
@@ -1183,56 +1243,6 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
                          ['not json 1', 'not json 2', 'not json 3'])
         self.assertEqual(self.review(run, {'1': 'retain'})[0], 1)  # Failed for good.
 
-    def test_proposal_problems(self):
-        ids, repo = ['1', '2'], str(self.repo)
-        good = [{'id': '1', 'disposition': 'retain', 'reason': 'r', 'evidence': 'e',
-                 'thread': {'tag': "won't fix", 'path': 'a.py', 'line': '3-4', 'title': 't', 'body': ''}},
-                {'id': '2', 'disposition': 'withdraw', 'reason': 'r', 'evidence': 'e', 'thread': None}]
-        self.assertEqual(consult.proposal_problems({'items': good}, ids, repo), [])
-
-        def thread(**change):
-            return {'items': [{**good[0], 'thread': {**good[0]['thread'], **change}}, good[1]]}
-        cases = {'not an object': ([], 'it must be'),
-                 'one missing': ({'items': good[:1]}, "no decision for registered IDs ['2']"),
-                 'one repeated': ({'items': good + good[1:]}, "repeated IDs ['2']"),
-                 'unknown id': ({'items': good + [{**good[1], 'id': '9'}]}, "unknown or repeated IDs ['9']"),
-                 'numeric id': ({'items': [{**good[0], 'id': 1}, good[1]]}, 'with a string id'),
-                 'extra key': ({'items': [{**good[0], 'note': ''}, good[1]]}, 'needs exactly'),
-                 'unknown disposition': ({'items': [good[0], {**good[1], 'disposition': 'drop'}]},
-                                         'retain or withdraw'),
-                 'withdrawn with a thread': ({'items': [good[0], {**good[1], 'thread': good[0]['thread']}]},
-                                             '"thread": null'),
-                 'retained without a thread': ({'items': [{**good[0], 'thread': None}, good[1]]}, 'needs "thread"'),
-                 'unknown tag': (thread(tag='nit'), 'tag must be'),
-                 'blank title': (thread(title=' '), 'blank thread title'),
-                 'body not a string': (thread(body=None), 'body must be a string'),
-                 'bad line': (thread(line='3:4'), 'is not N or N-M'),
-                 'line without a path': (thread(path='', line='3'), 'needs a path'),
-                 'absolute path': (thread(path=f'{self.repo}/a.py'), 'relative to the repository root'),
-                 'path outside': (thread(path='../a.py'), 'outside the repository')}
-        for label, (proposal, message) in cases.items():
-            with self.subTest(label):
-                self.assertIn(message, '\n'.join(consult.proposal_problems(proposal, ids, repo)))
-
-    def test_answer_schema_is_enforced_locally(self):
-        state = {'with': 'codex', 'revision': 2, 'plan_sha': 'a' * 64}
-        good = answer({'1': 'retain', '2': 'withdraw'})['text'] | {'revision': 2, 'proposal_sha': 'a' * 64}
-        consult.check_answer(good, state, ['1', '2'])
-        items = good['items']
-        cases = {'revision is a bool': {**good, 'revision': True},
-                 'extra top-level key': {**good, 'verdict': 'agree'},
-                 'missing additions': {k: v for k, v in good.items() if k != 'additions'},
-                 'item missing wording': {**good, 'items': [{k: v for k, v in i.items() if k != 'wording'}
-                                                            for i in items]},
-                 'disposition unknown': {**good, 'items': [{**items[0], 'disposition': 'agree'}, items[1]]},
-                 'wording unknown': {**good, 'items': [{**items[0], 'wording': 'fine'}, items[1]]},
-                 'suggestion not a string': {**good, 'items': [{**items[0], 'suggestion': None}, items[1]]},
-                 'an ID missing': {**good, 'items': items[:1]},
-                 'an ID repeated': {**good, 'items': items + items[:1]},
-                 'an unknown ID': {**good, 'items': items + [{**items[0], 'id': '3'}]}}
-        for label, bad in cases.items():
-            with self.subTest(label), self.assertRaises(consult.Failed):
-                consult.check_answer(bad, state, ['1', '2'])
 
     def test_end_to_end_both_sides_move(self):
         # Driver clean, counterpart 1-7. The driver gives way on 5, the counterpart on 2 and 7.
@@ -1450,7 +1460,7 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         target = self.repo / 'tracked.txt'
         self.script('claude', {'text': 'raw', 'thread': 'd-1'},
                     {'text': listing([]), 'sleep': 20, 'background': {'delay': 1, 'target': str(target)}})
-        proc = subprocess.Popen([sys.executable, '-I', str(CONSULT), 'findings', str(run), '--side', 'driver'],
+        proc = subprocess.Popen([sys.executable, '-I', '-B', str(CONSULT), 'findings', str(run), '--side', 'driver'],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 cwd=self.repo, env=self.env)
         started, deadline = self.home / 'fake/bg-started', time.time() + 15
@@ -1628,100 +1638,6 @@ def claude_progress_events(code=0):
             {'type': 'system', 'subtype': 'task_notification'}]
 
 
-class ClaudeCommandResults(unittest.TestCase):
-    def history(self, events):
-        return [consult.command_events('claude', events)]
-
-    def test_heartbeats_preserve_only_terminal_execution_credit(self):
-        for code in (0, 7):
-            with self.subTest(code=code):
-                captured = self.history(claude_progress_events(code))
-                self.assertEqual(captured[0]['limitations'], [])
-                self.assertTrue(consult.has_execution(captured))
-                self.assertEqual(captured[0]['commands'],
-                                 consult.command_events('claude', execution_events('claude', code))['commands'])
-
-    def test_heartbeats_never_complete_a_command(self):
-        request = execution_events('claude')[0]
-        cases = {'alone': [claude_heartbeat()], 'no result': [request, claude_heartbeat()]}
-        for name, events in cases.items():
-            with self.subTest(case=name):
-                captured = self.history(events)
-                self.assertFalse(consult.has_execution(captured))
-                self.assertTrue(captured[0]['limitations'])
-                self.assertFalse(any(c['status'] == 'completed' for c in captured[0]['commands']))
-        for name in ('denied', 'background', 'interrupted', 'transport'):
-            events = execution_events('claude', denied=name == 'denied', transport=name == 'transport')
-            if name == 'background':
-                events[-1]['tool_use_result']['backgroundTaskId'] = 'still-running'
-            if name == 'interrupted':
-                events[-1]['tool_use_result']['interrupted'] = True
-            with self.subTest(case=name):
-                captured = self.history([events[0], claude_heartbeat(), events[-1]])
-                self.assertFalse(consult.has_execution(captured))
-                self.assertNotEqual(captured[0]['commands'][0]['status'], 'completed')
-
-    def test_unrecognized_progress_blocks_otherwise_completed_commands(self):
-        cases = [claude_heartbeat(parent='unknown'), claude_heartbeat(tool_name='Read'),
-                 claude_heartbeat(tool_use_id='cmd-1-heartbeat-1-extra'),
-                 claude_heartbeat(tool_use_id='unrelated-heartbeat-1'),
-                 claude_heartbeat(tool_use_id=None), claude_heartbeat(parent_tool_use_id=[]),
-                 claude_heartbeat(parent_tool_use_id=''), claude_heartbeat(heartbeat=False),
-                 {k: v for k, v in claude_heartbeat().items() if k != 'heartbeat'},
-                 *[claude_heartbeat(elapsed_time_seconds=value)
-                   for value in (True, '30', -1, float('nan'), float('inf'), float('-inf'), None)],
-                 {'type': 'future_execution'}]
-        for event in cases:
-            with self.subTest(event=event):
-                captured = self.history([*execution_events('claude'), event])
-                self.assertEqual(captured[0]['commands'][0]['status'], 'completed')
-                self.assertTrue(captured[0]['limitations'])
-                self.assertFalse(consult.has_execution(captured))
-        non_bash = {'type': 'assistant', 'message': {'content': [
-            {'type': 'tool_use', 'id': 'structured', 'name': 'StructuredOutput', 'input': {}}]}}
-        captured = self.history([*execution_events('claude'), non_bash, claude_heartbeat(parent='structured')])
-        self.assertTrue(captured[0]['limitations'])
-        self.assertFalse(consult.has_execution(captured))
-
-    def test_background_launch_has_no_completion_credit(self):
-        events = execution_events('claude')
-        events[-1]['tool_use_result']['backgroundTaskId'] = 'running-task'
-        captured = self.history(events)
-        self.assertNotEqual(captured[0]['commands'][0]['status'], 'completed')
-        self.assertFalse(consult.has_execution(captured))
-        # Positive control: a foreground completion, including an error, counts.
-        self.assertTrue(consult.has_execution(self.history(execution_events('claude'))))
-        self.assertTrue(consult.has_execution(self.history(execution_events('claude', code=7))))
-
-    def test_successful_exit_code_text_is_stdout_not_exit_metadata(self):
-        events = execution_events('claude')
-        events[-1]['message']['content'][0]['content'] = 'Exit code 7'
-        events[-1]['tool_use_result']['stdout'] = 'Exit code 7'
-        captured = self.history(events)
-        self.assertTrue(consult.has_execution(captured))
-        self.assertIsNone(captured[0]['commands'][0]['exit_code'])
-        events[-1]['tool_use_result']['exitCode'] = 0
-        self.assertEqual(self.history(events)[0]['commands'][0]['exit_code'], 0)
-
-    def test_native_nonzero_wrapper_is_completed_but_denial_or_transport_is_not(self):
-        events = execution_events('claude', code=7)
-        captured = self.history(events)
-        self.assertTrue(consult.has_execution(captured))
-        self.assertEqual(captured[0]['commands'][0]['exit_code'], 7)
-        # The wrapper is execution evidence only for a matching error tool result.
-        for change in ('not-error', 'mismatch', 'transport', 'denied'):
-            broken = json.loads(json.dumps(events))
-            if change == 'not-error':
-                broken[-1]['message']['content'][0]['is_error'] = False
-            elif change == 'mismatch':
-                broken[-1]['tool_use_result'] = 'Error: Exit code 8\ndifferent result'
-            elif change == 'transport':
-                broken[-1]['tool_use_result'] = 'Error: tool transport failed'
-            else:
-                broken[-1]['tool_result_meta'][0]['permission_decision']['decision'] = 'deny'
-            self.assertFalse(consult.has_execution(self.history(broken)), change)
-
-
 class Verification(ConsultFixture, unittest.TestCase):
     queue, collect, propose, registry = Consult.queue, Consult.collect, Consult.propose, Consult.registry
 
@@ -1764,9 +1680,9 @@ class Verification(ConsultFixture, unittest.TestCase):
                     self.assertNotIn('driver raw review', native['stdin'])
                     if name == 'claude':
                         self.assertEqual(native['argv'][native['argv'].index('--allowedTools') + 1],
-                                         consult.CLAUDE_REVIEW_ALLOWED)
+                                         consult.config.CLAUDE_REVIEW_ALLOWED)
                         self.assertEqual(inventory_['argv'][inventory_['argv'].index('--tools') + 1],
-                                         consult.CLAUDE_TOOLS)
+                                         consult.config.CLAUDE_TOOLS)
                 self.propose(run, {'1': 'retain'})
                 code, out, err = self.verify(run, events=execution_events(provider))
                 self.assertEqual(code, 0, err)
@@ -1780,7 +1696,7 @@ class Verification(ConsultFixture, unittest.TestCase):
                 with mock.patch.object(consult.check_env, 'TOOLKIT', toolkit):
                     self.assertIn(consult.check_env.guidance().strip(), call['stdin'])
                 if provider == 'claude':
-                    self.assertEqual(call['argv'][call['argv'].index('--tools') + 1], consult.CLAUDE_VERIFY_TOOLS)
+                    self.assertEqual(call['argv'][call['argv'].index('--tools') + 1], consult.config.CLAUDE_VERIFY_TOOLS)
                     self.assertIn('--verbose', call['argv'])
                     self.assertNotIn('BUN_OPTIONS', call['env'])
                     self.assertGreaterEqual(call['argv'].count('--add-dir'), 2)
@@ -1829,7 +1745,10 @@ class Verification(ConsultFixture, unittest.TestCase):
                     history = consult.execution_history(run, self.state(run))
                     self.assertTrue(consult.has_execution(history))
                     self.assertEqual(history[-1]['commands'], [])
-                    self.assertIn('python3 probe.py', self.calls(provider)[-1]['stdin'])
+                    sent = self.calls(provider)[-1]['stdin']
+                    self.assertIn('Observed counterpart command manifest', sent)
+                    self.assertIn(str(run / 'executions/001/commands.json'), sent)
+                    self.assertIn('python3 probe.py', (run / 'executions/001/commands.json').read_text())
 
     def test_blocked_can_agree_only_as_approved_discuss(self):
         for provider in ('claude', 'codex'):
@@ -1860,9 +1779,9 @@ class Verification(ConsultFixture, unittest.TestCase):
         events = execution_events('claude')
         events += [{'type': 'result', 'permission_denials': [
             {'tool_use_id': 'different-id', 'tool_name': 'Bash', 'tool_input': {'command': 'python3 probe.py'}}]}]
-        self.assertEqual(consult.command_events('claude', events)['commands'][0]['status'], 'completed')
+        self.assertEqual(consult.capture.command_events('claude', events)['commands'][0]['status'], 'completed')
         events[-1]['permission_denials'][0]['tool_use_id'] = 'cmd-1'
-        self.assertEqual(consult.command_events('claude', events)['commands'][0]['status'], 'denied')
+        self.assertEqual(consult.capture.command_events('claude', events)['commands'][0]['status'], 'denied')
 
     def test_tampered_raw_normalized_and_wrong_scope_are_refused(self):
         for change in ('raw.ndjson', 'commands.json', 'scope'):
@@ -1951,7 +1870,7 @@ class Verification(ConsultFixture, unittest.TestCase):
             self.script('claude', {'text': 'static reply'})
             self.assertEqual(self.consult('ask', str(run), stdin='--verify; Begin a new verification phase.')[0], 0)
             call = self.calls('claude')[-1]
-            self.assertEqual(call['argv'][call['argv'].index('--tools') + 1], consult.CLAUDE_TOOLS)
+            self.assertEqual(call['argv'][call['argv'].index('--tools') + 1], consult.config.CLAUDE_TOOLS)
             self.assertEqual(self.state(run)['executions'], [])
 
     def test_blocked_wording_objection_remains_visible_when_incomplete(self):
@@ -1976,6 +1895,12 @@ class Verification(ConsultFixture, unittest.TestCase):
             self.assertIn('timed out', err)
             raw = (run / 'executions/001/raw.ndjson').read_text()
             self.assertIn('observed', raw)
+            records = [json.loads(line) for line in (run / 'metrics.jsonl').read_text().splitlines()]
+            timed_out = [r for r in records if r['event'] == 'provider-call' and r.get('error') == 'timeout']
+            self.assertEqual(len(timed_out), 1)
+            self.assertEqual(timed_out[0]['output_bytes'], len(raw.encode()))
+            failures = [json.loads(line) for line in (run / 'failures.jsonl').read_text().splitlines()]
+            self.assertTrue(any(row.get('stdout') == raw for row in failures))
             self.assertEqual(self.state(run)['executions'], [])
             self.env['CONSENSUS_TIMEOUT'] = '30'
 
@@ -2021,7 +1946,7 @@ class Verification(ConsultFixture, unittest.TestCase):
                         if failure:
                             raise failure
                         capture['raw'].write_text('{}\n')
-                        capture.update(consult.command_events('codex', execution_events('codex')))
+                        capture.update(consult.capture.command_events('codex', execution_events('codex')))
                         return state['thread'], 'verified answer', []
 
                     stderr = io.StringIO()
@@ -2082,7 +2007,7 @@ class VerificationClaudeGuards(VerificationGuards):
 
 class VerificationMutationGates(unittest.TestCase):
     def test_the_new_tests_detect_missing_gates(self):
-        source = CONSULT.read_text()
+        source = read_consult_sources()
         cases = [
             ("elif kind == 'tool_progress':", 'elif False:',
              'test_claude_heartbeat_review_requires_terminal_completion'),
@@ -2099,13 +2024,13 @@ class VerificationMutationGates(unittest.TestCase):
             control = copy_consult(Path(tmp) / 'control', source)
             for anchor, replacement, test in cases:
                 with self.subTest(gate=anchor):
-                    self.assertEqual(source.count(anchor), 1)
+                    self.assertEqual(source_count(source, anchor), 1)
                     with mock.patch.object(Verification, 'entry', control):
                         result = unittest.TestResult()
                         Verification(test).run(result)
                     self.assertTrue(result.wasSuccessful(),
                                     f'unmodified fixture failed {test}: {result.failures} {result.errors}')
-                    mutated = copy_consult(Path(tmp), source.replace(anchor, replacement))
+                    mutated = copy_consult(Path(tmp), mutate_source(source, anchor, replacement))
                     with mock.patch.object(Verification, 'entry', mutated):
                         result = unittest.TestResult()
                         Verification(test).run(result)
@@ -2123,11 +2048,11 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        source = CONSULT.read_text()
-        anchor = f"AGY_SHA256 = '{consult.AGY_SHA256}'"
-        self.assertEqual(source.count(anchor), 1)
+        source = read_consult_sources()
+        anchor = f"AGY_SHA256 = '{consult.config.AGY_SHA256}'"
+        self.assertEqual(source_count(source, anchor), 1)
         digest = hashlib.sha256((self.home / 'bin/agy').read_bytes()).hexdigest()
-        self.entry = copy_consult(self.home, source.replace(anchor, f"AGY_SHA256 = '{digest}'"))
+        self.entry = copy_consult(self.home, mutate_source(source, anchor, f"AGY_SHA256 = '{digest}'"))
 
     def test_plan_and_debug_from_both_drivers_resume_and_agree(self):
         for mode, driver in itertools.product(('plan', 'debug'), ('claude', 'codex')):
@@ -2161,10 +2086,10 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         self.assertIn(str(self.repo), json.loads(call['stdin'])['message']['content'])
         self.assertTrue((run / 'context/base.diff').exists())
         self.assertEqual(Path(call['cwd']), run / 'antigravity/workspace')
-        self.assertEqual((Path(call['cwd']) / '.agents/agents' / f'{consult.AGY_AGENT_NAME}.md').read_text(), consult.AGY_AGENT)
+        self.assertEqual((Path(call['cwd']) / '.agents/agents' / f'{consult.config.AGY_AGENT_NAME}.md').read_text(), consult.config.AGY_AGENT)
         self.assertEqual(argv[argv.index('--input-format') + 1], 'stream-json')
         self.assertEqual(argv[argv.index('--output-format') + 1], 'stream-json')
-        self.assertEqual(json.loads(argv[argv.index('--json-schema') + 1]), consult.AGY_TEXT)
+        self.assertEqual(json.loads(argv[argv.index('--json-schema') + 1]), consult.config.AGY_TEXT)
         self.assertIn('--print-timeout=0', argv)
         self.assertIn('--disable-slash-commands', argv)
         for forbidden in ('--continue', '-c', '--dangerously-skip-permissions', '--add-dir'):
@@ -2177,7 +2102,7 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
             self.assertNotIn(forbidden, env)
         self.assertEqual(env['AGY_CLI_DISABLE_AUTO_UPDATE'], 'true')
         self.assertEqual(env['AGENT_NOTIFY'], '0')
-        for key, value in consult.QUIET_GIT.items():
+        for key, value in consult.config.QUIET_GIT.items():
             self.assertEqual(env[key], value)
         self.assertIn('successful diagnostic', (run / 'antigravity/stderr.txt').read_text())
 
@@ -2284,7 +2209,7 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         run = self.new()
         self.script('agy', {'text': 'view'}, {'text': verdict()})
         self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
-        (run / 'antigravity/workspace/.agents/agents' / f'{consult.AGY_AGENT_NAME}.md').unlink()
+        (run / 'antigravity/workspace/.agents/agents' / f'{consult.config.AGY_AGENT_NAME}.md').unlink()
         self.assertEqual(self.consult('review', str(run))[0], 1)
         self.assertEqual(len(self.calls('agy')), 1)
 
@@ -2294,10 +2219,10 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         runtime = {'path': 'unused-agy'}
         state = {'mode': 'plan', 'driver': 'codex', 'antigravity_runtime': runtime}
         original = consult.Failed('git init failed')
-        with mock.patch.object(consult, 'antigravity_runtime', return_value=runtime) as check, \
-                mock.patch.object(consult, 'git', side_effect=original):
+        with mock.patch.object(consult.providers, 'antigravity_runtime', return_value=runtime) as check, \
+                mock.patch.object(consult.providers, 'git', side_effect=original):
             with self.assertRaises(consult.Failed) as raised:
-                consult.antigravity_turn(run, state, None, 'question', None, None)
+                consult.providers.antigravity_turn(run, state, None, 'question', None, None)
         self.assertIs(raised.exception, original)
         self.assertEqual(check.call_count, 1, 'a failed setup started another runtime check')
 
@@ -2310,20 +2235,20 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
             with self.subTest(error=type(original).__name__, message=str(original)):
                 run = self.home / f'native-error-{index}'
                 run.mkdir()
-                with mock.patch.object(consult, 'antigravity_runtime',
+                with mock.patch.object(consult.providers, 'antigravity_runtime',
                                        side_effect=[runtime, consult.Failed('secondary runtime failure')]) as check, \
-                        mock.patch.object(consult, 'antigravity_workspace',
+                        mock.patch.object(consult.providers, 'antigravity_workspace',
                                           side_effect=[self.home, consult.Failed('secondary workspace failure')]) as workspace, \
-                        mock.patch.object(consult, 'bounded_result', side_effect=original):
+                        mock.patch.object(consult.providers, 'bounded_result', side_effect=original):
                     with self.assertRaises(type(original)) as raised:
-                        consult.antigravity_turn(run, state, None, 'question', None, None)
+                        consult.providers.antigravity_turn(run, state, None, 'question', None, None)
                 self.assertIs(raised.exception, original)
                 self.assertEqual(check.call_count, 1, 'a failed call started another runtime check')
                 workspace.assert_called_once_with(run)
 
     def test_successful_call_with_changed_controlled_agent_is_refused(self):
         run = self.new()
-        agent = run / 'antigravity/workspace/.agents/agents' / f'{consult.AGY_AGENT_NAME}.md'
+        agent = run / 'antigravity/workspace/.agents/agents' / f'{consult.config.AGY_AGENT_NAME}.md'
         self.script('agy', {'text': verdict(), 'write': str(agent)})
         code, _, err = self.consult('review', str(run))
         self.assertEqual(code, 1)
@@ -2332,7 +2257,7 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
 
     def test_unsupported_state_cannot_call_native_review(self):
         with self.assertRaisesRegex(consult.Failed, 'native review is unverified'):
-            consult.antigravity_turn(self.home, {'mode': 'review', 'driver': 'codex'}, None, None, None, None)
+            consult.providers.antigravity_turn(self.home, {'mode': 'review', 'driver': 'codex'}, None, None, None, None)
 
 class TempRoot:
     def setUp(self):
@@ -2472,8 +2397,8 @@ class Snapshot(TempRoot, unittest.TestCase):
     def test_fields_are_delimited(self):
         # Paths and symlink targets are variable-length: 'ab'+'c' must not hash as 'a'+'bc'.
         def digest(*fields):
-            d = consult.hashlib.sha256()
-            consult.record(d, *fields)
+            d = hashlib.sha256()
+            consult.integrity.record(d, *fields)
             return d.hexdigest()
         self.assertNotEqual(digest('ab', 'c'), digest('a', 'bc'))
         self.assertNotEqual(digest(b'x', 'symlink'), digest(b'xsym', 'link'))
@@ -2573,7 +2498,7 @@ class Snapshot(TempRoot, unittest.TestCase):
     def test_git_that_cannot_start_is_a_failure(self):
         repo = self.repo()
         gone = FileNotFoundError(2, 'No such file or directory', 'git')
-        with mock.patch.object(consult.subprocess, 'Popen', side_effect=gone), \
+        with mock.patch.object(consult.process.subprocess, 'Popen', side_effect=gone), \
                 self.assertRaisesRegex(consult.Failed, 'cannot read git: No such file'):
             consult.snapshot(str(repo))
 
@@ -2596,7 +2521,7 @@ class Scope(TempRoot, unittest.TestCase):
         return repo
 
     def digest(self, repo, base=None):
-        return consult.scope_digest({'repo': str(repo), 'base_sha': base})
+        return consult.integrity.scope_digest({'repo': str(repo), 'base_sha': base})
 
     def test_every_change_to_the_reviewed_code_moves_it(self):
         def write(name, data):
@@ -2698,7 +2623,7 @@ class CodexCapture(unittest.TestCase):
         control = self.capture(['codex', 'exec', '-c', 'sandbox_mode="read-only"', '--json', '-o', os.devnull, '-'])
         for marker in self.MARKERS:
             self.assertIn(marker, control, 'positive control lost its marker: re-derive MARKERS')
-        flagged = self.capture(consult.codex_argv(None, os.devnull, None))
+        flagged = self.capture(consult.providers.codex_argv(None, os.devnull, None))
         for marker in self.MARKERS:
             self.assertNotIn(marker, flagged)
 

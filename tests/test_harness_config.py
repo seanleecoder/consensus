@@ -23,7 +23,7 @@ def load(name, path):
     return module
 
 
-consult = load('configuration_consult', TOOLKIT / 'skills/consensus/consult.py')
+from toolkit.tests.test_consensus import consult  # noqa: E402
 notify = load('configuration_notify', TOOLKIT / 'notify/agent-notify.py')
 
 
@@ -69,9 +69,9 @@ class Defaults(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for prompt in (None, 'discussion'):
                 with self.subTest(prompt=prompt), \
-                        mock.patch.object(consult, 'write_context', return_value='context\n'), \
-                        mock.patch.object(consult, 'bounded_result', return_value=(result, '')) as call:
-                    consult.claude_turn(directory, {'repo': directory}, 'existing', prompt, None, None)
+                        mock.patch.object(consult.providers, 'write_context', return_value='context\n'), \
+                        mock.patch.object(consult.providers, 'bounded_result', return_value=(result, '')) as call:
+                    consult.providers.claude_turn(directory, {'repo': directory}, 'existing', prompt, None, None)
                     argv, sent, cwd, env = call.call_args.args[:4]
                     self.assertIn('--no-chrome', argv)
                     self.assertEqual(argv[argv.index('--permission-mode') + 1], 'dontAsk')
@@ -85,17 +85,17 @@ class Defaults(unittest.TestCase):
                     self.assertEqual(cwd, directory)
 
     def test_antigravity_keeps_the_neutral_environment(self):
-        env = consult.antigravity_env()
+        env = consult.providers.antigravity_env()
         self.assertNotIn('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', env)
         self.assertEqual(env['AGY_CLI_DISABLE_AUTO_UPDATE'], 'true')
         self.assertEqual(env['AGENT_NOTIFY'], '0')
-        for key, value in consult.QUIET_GIT.items():
+        for key, value in consult.config.QUIET_GIT.items():
             self.assertEqual(env[key], value)
 
     def test_cleanup_error_mapping_and_repository_check(self):
         with mock.patch.object(procgroup, 'run', side_effect=procgroup.CleanupError()), \
                 self.assertRaisesRegex(consult.Failed, '^process cleanup failed$'):
-            consult.grouped(['unused'])
+            consult.process.grouped(['unused'])
         with mock.patch.object(procgroup, 'run', side_effect=procgroup.CleanupError()):
             self.assertFalse(notify.bounded(['unused']))
 
@@ -169,14 +169,16 @@ class PolicyMutation(unittest.TestCase):
                     self.assertTrue(result.failures, 'acceptance check passed without remembered context')
 
     def test_project_settings_guard_rejects_a_user_only_consensus(self):
-        source = (TOOLKIT / 'skills/consensus/consult.py').read_text()
+        from toolkit.tests.test_consensus import read_consult_sources, source_count, mutate_source
+        source = read_consult_sources()
         anchor = "*harness_config.CLAUDE_FLAGS,\n            '--tools', tools"
-        self.assertEqual(source.count(anchor), 1)
+        self.assertEqual(source_count(source, anchor), 1)
         from toolkit.tests.test_consensus import copy_consult
         with tempfile.TemporaryDirectory() as directory:
-            path = copy_consult(Path(directory), source.replace(
-                anchor, "*harness_config.CLAUDE_FLAGS, '--setting-sources', 'user',\n            '--tools', tools", 1))
-            mutated = load('user_only_consult', path)
+            path = copy_consult(Path(directory), mutate_source(source,
+                anchor, "*harness_config.CLAUDE_FLAGS, '--setting-sources', 'user',\n            '--tools', tools"))
+            from toolkit.tests.test_consensus import load_consult
+            mutated = load_consult(path)
             with mock.patch.dict(globals(), consult=mutated):
                 result = unittest.TestResult()
                 Defaults('test_consensus_keeps_project_settings_and_persistent_native_review').run(result)
@@ -192,7 +194,7 @@ class ClaudePlanLive(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='claude-plan-smoke-') as directory:
             root = Path(directory)
             repo = make_repo(root / 'repo')
-            env = {**consult.codex_env(repo), 'XDG_STATE_HOME': str(root / 'state'),
+            env = {**consult.providers.codex_env(repo), 'XDG_STATE_HOME': str(root / 'state'),
                    'CONSENSUS_TIMEOUT': '180'}
 
             def cli(*args, message=''):

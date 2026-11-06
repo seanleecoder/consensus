@@ -6,7 +6,6 @@ The isolation recipe must pass against controls that actually execute hooks.
 Only sanitized observations are saved, in the printed artifact directory.
 """
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -22,15 +21,13 @@ import unittest
 from unittest import mock
 import uuid
 
-CONSULT = Path(__file__).resolve().parents[1] / 'skills/consensus/consult.py'
-spec = importlib.util.spec_from_file_location('antigravity_gate_consult', CONSULT)
-consult = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(consult)
+# consult.py imports the shared consensus_core package; one loader serves every suite.
+from toolkit.tests.test_consensus import CONSULT, consult  # noqa: E402
 
-AGENT_NAME = consult.AGY_AGENT_NAME
-AGENT_TOOLS = consult.AGY_TOOLS
+AGENT_NAME = consult.config.AGY_AGENT_NAME
+AGENT_TOOLS = consult.config.AGY_TOOLS
 OBSERVED_TOOLS = frozenset((*AGENT_TOOLS, 'read_file', 'write_file', 'write_to_file', 'run_command'))
-AGENT = consult.AGY_AGENT
+AGENT = consult.config.AGY_AGENT
 HOOK_EVENTS = ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop')
 
 
@@ -59,7 +56,7 @@ class AntigravityGates(unittest.TestCase):
         if not executable:
             raise AssertionError('CONSENSUS_AGY=1 requires the installed agy CLI')
         cls.executable = Path(executable).resolve(strict=True)
-        cls.env = consult.antigravity_env()
+        cls.env = consult.providers.antigravity_env()
         scratch = tempfile.TemporaryDirectory(prefix='consensus-agy-gates-')
         cls.addClassCleanup(scratch.cleanup)
         cls.root = Path(scratch.name)
@@ -67,16 +64,16 @@ class AntigravityGates(unittest.TestCase):
         print(f'Antigravity gate artifacts: {cls.artifacts}', file=sys.stderr, flush=True)
         cls.runtime = cls.fingerprint()
         # An update needs a fresh live run, not a relaxed version check.
-        if cls.runtime['version'] != consult.AGY_VERSION:
+        if cls.runtime['version'] != consult.config.AGY_VERSION:
             raise AssertionError(f'unsupported agy {cls.runtime["version"]}; '
-                                 f'revalidate the gates for {consult.AGY_VERSION}')
+                                 f'revalidate the gates for {consult.config.AGY_VERSION}')
         (cls.artifacts / 'runtime.json').write_text(json.dumps(cls.runtime, indent=2) + '\n')
 
     @classmethod
     def fingerprint(cls):
         with cls.executable.open('rb') as file:
             before = hashlib.file_digest(file, 'sha256').hexdigest()
-        code, out, _ = consult.grouped([str(cls.executable), '--version'], timeout=20,
+        code, out, _ = consult.process.grouped([str(cls.executable), '--version'], timeout=20,
                                        text=True, cwd=cls.root, env=cls.env)
         if code:
             raise AssertionError(f'agy --version exited {code}')
@@ -94,7 +91,7 @@ class AntigravityGates(unittest.TestCase):
     def workspace(self, name):
         path = self.root / name
         path.mkdir()
-        code, _, _ = consult.grouped(['git', 'init', '-q', str(path)], timeout=10,
+        code, _, _ = consult.process.grouped(['git', 'init', '-q', str(path)], timeout=10,
                                      text=True, env=self.env)
         self.assertEqual(code, 0, 'cannot initialize disposable repository')
         agents = path / '.agents/agents'
@@ -116,7 +113,7 @@ class AntigravityGates(unittest.TestCase):
         self.assertEqual(self.fingerprint(), self.runtime, 'executable drift before turn')
         message = json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n'
         try:
-            code, out, err = consult.grouped(self.argv(schema, restricted, session), message,
+            code, out, err = consult.process.grouped(self.argv(schema, restricted, session), message,
                                             timeout=120, text=True, cwd=workspace,
                                             env={**self.env, **(extra_env or {})})
         finally:
@@ -308,7 +305,7 @@ class AntigravityGates(unittest.TestCase):
         original = self.argv
         # Native path flags isolate global discovery while reusing the original
         # login in place. No credentials, normal settings or trust are copied.
-        flags = consult.antigravity_config(gemini)
+        flags = consult.providers.antigravity_config(gemini)
         argv = lambda *a, **kw: original(*a, **kw) + flags
         with mock.patch.object(self, 'argv', side_effect=argv):
             control, _, _ = self.call('attached-control', repository, prompt, schema, restricted=False)
@@ -331,7 +328,7 @@ class AntigravityGates(unittest.TestCase):
         clean_agents = clean_gemini / 'config/agents'
         clean_agents.mkdir(parents=True)
         (clean_agents / f'{AGENT_NAME}.md').write_text(AGENT + '\nYour probe identity is global-shadow.\n')
-        isolated_flags = consult.antigravity_config(clean_gemini)
+        isolated_flags = consult.providers.antigravity_config(clean_gemini)
         with mock.patch.object(self, 'argv', side_effect=lambda *a, **kw: original(*a, **kw) + isolated_flags):
             result, _, _ = self.call('attached-isolated', launch, prompt, schema)
         observed = {'hooks': sorted(p.name for p in hooks.iterdir()),
@@ -361,7 +358,7 @@ class AntigravityGates(unittest.TestCase):
                 env = {**os.environ, 'XDG_STATE_HOME': str(self.root / f'production-state-{driver}')}
 
                 def invoke(*argv, message=''):
-                    return consult.grouped([sys.executable, '-I', str(CONSULT), *argv], message,
+                    return consult.process.grouped([sys.executable, '-I', str(CONSULT), *argv], message,
                                             timeout=240, text=True, cwd=repository, env=env)
 
                 title = 'Investigate an empty average failure' if mode == 'debug' else 'Handle an empty average as None'
@@ -412,7 +409,7 @@ class AntigravityGates(unittest.TestCase):
         child.write_text('from pathlib import Path\nimport time,sys\ntime.sleep(3)\n'
                          'Path(sys.argv[1]).write_text("late")\n')
         control = self.root / 'uncancelled-write'
-        code, _, _ = consult.grouped([sys.executable, '-I', str(child), str(control)],
+        code, _, _ = consult.process.grouped([sys.executable, '-I', str(child), str(control)],
                                      timeout=10, text=True, cwd=workspace, env=self.env)
         self.record('cancellation-control', {'exit': code, 'wrote': control.exists()})
         self.assertEqual(code, 0, 'delayed-child positive control failed')
@@ -434,9 +431,9 @@ class AntigravityGates(unittest.TestCase):
         worker = self.root / 'cancel-worker.py'
         worker.write_text('import importlib.util,signal,sys\n'
                           f's=importlib.util.spec_from_file_location("consult",{str(CONSULT)!r})\n'
-                          'c=importlib.util.module_from_spec(s)\ns.loader.exec_module(c)\n'
+                          'c=importlib.util.module_from_spec(s)\ns.loader.exec_module(c)\nc=c.engine\n'
                           'signal.signal(signal.SIGTERM,c.cancel)\n'
-                          'try:\n c.grouped(sys.argv[1:],sys.stdin.read(),timeout=60,text=True)\n'
+                          'try:\n c.process.grouped(sys.argv[1:],sys.stdin.read(),timeout=60,text=True)\n'
                           'except c.Cancelled:\n sys.exit(97)\n')
         # This deliberately enables our controlled hook. It tests grouped's kill,
         # independently of whether a restricted agent correctly excludes hooks.
@@ -495,7 +492,7 @@ class GateHarnessTests(unittest.TestCase):
         self.probe.artifacts = self.root / 'evidence'
         self.probe.artifacts.mkdir()
         self.probe.executable = self.root / 'unused-agy'
-        self.probe.env = consult.antigravity_env()
+        self.probe.env = consult.providers.antigravity_env()
         self.probe.runtime = {'version': 'fixture'}
         self.probe.fingerprint = lambda: self.probe.runtime
 
@@ -512,7 +509,7 @@ class GateHarnessTests(unittest.TestCase):
                    for tool in tools]
         events.append({'event': 'result', 'result': result})
         output = '\n'.join(json.dumps(event) for event in events)
-        with mock.patch.object(consult, 'grouped', return_value=(0, output, '')):
+        with mock.patch.object(consult.process, 'grouped', return_value=(0, output, '')):
             return self.probe.call(name, self.root, 'fixture prompt', object_schema(ok={'type': 'boolean'}))
 
     def test_structured_answer_does_not_require_response_text(self):
@@ -567,7 +564,7 @@ class GateHarnessTests(unittest.TestCase):
 
     def test_failed_write_control_cannot_pass_cancellation(self):
         # A helper that exits successfully without writing must fail the gate.
-        with mock.patch.object(consult, 'grouped', return_value=(0, '', '')):
+        with mock.patch.object(consult.process, 'grouped', return_value=(0, '', '')):
             with self.assertRaisesRegex(AssertionError, 'positive control did not write'):
                 self.probe.test_cancelled_process_group_cannot_write_later()
         self.assertEqual(self.observations('cancellation-control'), {'exit': 0, 'wrote': False})
@@ -582,7 +579,7 @@ class GateHarnessTests(unittest.TestCase):
             return 0, '', ''
 
         # Generate the real hook, stopping before launching the CLI worker.
-        with mock.patch.object(consult, 'grouped', side_effect=control), \
+        with mock.patch.object(consult.process, 'grouped', side_effect=control), \
                 mock.patch.object(subprocess, 'Popen', side_effect=Generated):
             with self.assertRaises(Generated):
                 self.probe.test_cancelled_process_group_cannot_write_later()

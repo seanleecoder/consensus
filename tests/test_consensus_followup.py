@@ -13,10 +13,7 @@ from toolkit.tests import test_consensus_respond as respond_fixtures
 from toolkit.tests import test_consensus_verify_gates as live_gates
 
 consult = fixtures.consult
-
-
-def tree(directory):
-    return {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+tree = fixtures.tree
 
 
 class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
@@ -80,9 +77,9 @@ class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
 
     def legacy_provider_parent(self, kind, closed=False, intermediate=False):
         """Old provider hashes and archives without the new provider-key metadata."""
-        source = self.entry.read_text()
-        anchor = "if __name__ == '__main__':"
-        self.assertEqual(source.count(anchor), 1)
+        source = fixtures.read_consult_sources(self.entry)
+        anchor = "def main(argv=None):\n    parser = argparse.ArgumentParser(description=__doc__.split('\\n')[0])"
+        self.assertEqual(fixtures.source_count(source, anchor), 1)
         shim = '''
 def source_root(state, source, ref, known=()):
     metadata = source['source']
@@ -97,8 +94,14 @@ def append(run, state, registry, entries):
         item.pop('provider_keys', None)
     return _current_append(run, state, registry, entries)
 
+# Patch the modules that own these lookups after extraction too. Otherwise the
+# legacy generator would accidentally gain modern ancestry metadata.
+registry.source_root = source_root
+registry.historical_provider_keys = historical_provider_keys
+registry.append = append
+
 '''
-        legacy = fixtures.copy_consult(self.home / 'legacy', source.replace(anchor, shim + anchor))
+        legacy = fixtures.copy_consult(self.home / 'legacy', fixtures.mutate_source(source, anchor, shim + anchor))
         data = self.envelope(claims=('old provider finding',), kind=kind,
                              url='https://example.test/review/1', retrieval='complete snapshot')
         with mock.patch.object(self, 'entry', legacy):
@@ -109,6 +112,9 @@ def append(run, state, registry, entries):
                        closures={'1': 'fixed'} if closed else None)
             if intermediate:
                 parent = self.child(parent)
+                self.assertTrue(consult.registry.history_items(parent))
+                for item in consult.registry.history_items(parent):
+                    self.assertNotIn('provider_keys', item['candidate'])
                 self.agree(parent, {} if closed else {'1': 'retain'})
         return parent, data, root
 
@@ -358,9 +364,21 @@ def append(run, state, registry, entries):
         self.assertIn('plan_sha', result[2])
 
     def test_legacy_withdrawal_has_unknown_closure_and_is_reassessed(self):
-        parent = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=['old false claim'])
-        fixtures.Consult.propose(self, parent, {'1': 'withdraw'})
-        self.assertEqual(fixtures.Consult.review(self, parent, {'1': 'withdraw'}, harness=self.counterpart)[0], 0)
+        source = fixtures.read_consult_sources()
+        source = fixtures.mutate_source(source, 'REVIEW_FORMAT = 7', 'REVIEW_FORMAT = 5')
+        anchor = ("return state.get('mode') == 'respond' or (state.get('mode') == 'review'\n"
+                  "                                            and state.get('format') == REVIEW_FORMAT)")
+        source = fixtures.mutate_source(source, anchor, "return state.get('mode') == 'respond'")
+        # The historical counterpart schema did not carry relationship fields either.
+        source = fixtures.mutate_source(source,
+            "schema = RESPOND_ANSWER if responding else REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER",
+            "schema = RESPOND_ANSWER if responding else config.VERIFY_ANSWER if state['verify'] else config.ANSWER")
+        entry = fixtures.copy_consult(self.home / 'legacy-review', source)
+        with mock.patch.object(self, 'entry', entry):
+            parent = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=['old false claim'])
+            fixtures.Consult.propose(self, parent, {'1': 'withdraw'})
+            result = fixtures.Consult.review(self, parent, {'1': 'withdraw'}, harness=self.counterpart)
+            self.assertEqual(result[0], 0, result)
         run = self.child(parent)
         self.assertEqual(len(self.registry(run)), 1)
         self.assertNotIn('closure', self.registry(run)[0]['previous'])
@@ -455,7 +473,8 @@ def append(run, state, registry, entries):
                 run = self.new(mode='respond', plan=None, extra=('--previous', str(directory)))
                 result = self.consult('supply', str(run))
                 self.assertEqual(result[0], 1, result)
-                self.assertIn('no consensus run at', result[2])
+                message = 'missing consensus lock' if directory == unrelated else 'no consensus run at'
+                self.assertIn(message, result[2])
                 self.assertEqual(tree(directory), before)
                 self.assertIsNone(self.state(run)['supplied'])
 
@@ -626,10 +645,10 @@ def append(run, state, registry, entries):
         self.assertNotIn(pending, note)
 
     def test_roots_lookup_maps_legacy_replies_without_changing_parent(self):
-        source = fixtures.CONSULT.read_text()
+        source = fixtures.read_consult_sources()
         anchor = "        c['root_id'] = c.get('root_id') or entry(state.get('lineage_namespace', str(run)), c['id'])"
-        self.assertEqual(source.count(anchor), 1)
-        legacy_source = source.replace(anchor, "        if state['mode'] == 'respond':\n    " + anchor)
+        self.assertEqual(fixtures.source_count(source, anchor), 1)
+        legacy_source = fixtures.mutate_source(source, anchor, "        if state['mode'] == 'respond':\n    " + anchor)
         with tempfile.TemporaryDirectory() as scratch:
             entry = fixtures.copy_consult(Path(scratch), legacy_source)
             with mock.patch.object(self, 'entry', entry):
@@ -921,7 +940,7 @@ def append(run, state, registry, entries):
         self.assertIn('older consult.py', self.consult('assess', str(run))[2])
         for mode in ('review', 'plan', 'debug'):
             old = self.new(mode=mode, plan=None)
-            self.assertEqual(self.state(old)['format'], 5)
+            self.assertEqual(self.state(old)['format'], 7 if mode == 'review' else 5)
             self.assertIsNone(consult.unusable(self.state(old)))
 
 
@@ -997,7 +1016,7 @@ class ClaudeGateNegotiation(FollowUpGateNegotiation):
 
 class FollowUpMutationGates(unittest.TestCase):
     def test_guards_have_failure_controls(self):
-        source = fixtures.CONSULT.read_text()
+        source = fixtures.read_consult_sources()
         cases = [
             ('except (AttributeError, KeyError, TypeError, ValueError, OSError) as error:',
              'except (KeyError, TypeError, ValueError, OSError) as error:',
@@ -1015,8 +1034,8 @@ class FollowUpMutationGates(unittest.TestCase):
              'test_refetched_provider_comment_cannot_duplicate_an_inherited_finding'),
             ("root = explicit or (source_root(state, sources[sid], ref, known) if ref else '')", "root = explicit",
              'test_source_additions_use_the_same_provider_root_as_supply'),
-            ("if candidate_mode(state) and state.get('format') == expected_format(state) and",
-             "if state.get('format') == expected_format(state) and candidate_mode(state) and",
+            ("if candidate_mode(state) and readiness.readable(state) and",
+             "if readiness.readable(state) and candidate_mode(state) and",
              'test_status_without_mode_reports_unsupported_state_cleanly'),
             ("with locked(parent, create=False):", "with locked(parent):",
              'test_read_only_parent_lock_can_be_imported_without_changes'),
@@ -1053,9 +1072,8 @@ class FollowUpMutationGates(unittest.TestCase):
                     self.assertTrue(result.wasSuccessful(), (result.failures, result.errors))
             for index, (anchor, replacement, name) in enumerate(cases):
                 with self.subTest(mutation=index):
-                    expected_count = 2 if anchor == "('counterpart', 'wording', *RELATION_KEYS)" else 1
-                    self.assertEqual(source.count(anchor), expected_count)
-                    mutant = fixtures.copy_consult(Path(tmp) / f'mutant-{index}', source.replace(anchor, replacement))
+                    self.assertEqual(fixtures.source_count(source, anchor), 1)
+                    mutant = fixtures.copy_consult(Path(tmp) / f'mutant-{index}', fixtures.mutate_source(source, anchor, replacement))
                     with mock.patch.object(FollowUp, 'entry', mutant):
                         result = unittest.TestResult()
                         FollowUp(name).run(result)
