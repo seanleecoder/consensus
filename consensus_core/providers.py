@@ -97,7 +97,7 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
             '--settings', json.dumps(harness_config.claude_settings())]
     argv += ['--resume', session] if session else []
     argv += ['--json-schema', json.dumps(schema)] if schema else []
-    env = harness_env(harness_config.claude_env, ENABLE_CLAUDEAI_MCP_SERVERS='false',
+    env = harness_env(harness_config.claude_env, cwd=state['repo'], ENABLE_CLAUDEAI_MCP_SERVERS='false',
                       **({'PYTHONDONTWRITEBYTECODE': '1'} if capture is not None else {}))
     out, _ = bounded_result(argv, prompt, state['repo'], env,
                             raw=capture['raw'] if capture is not None else None)

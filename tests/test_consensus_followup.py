@@ -1014,68 +1014,59 @@ class ClaudeGateNegotiation(FollowUpGateNegotiation):
     counterpart = fake = 'claude'
 
 
+# Each guard's mutation must make its named behavior test fail (assertion, not a fixture error).
+FOLLOWUP_MUTATIONS = [
+        ('except (AttributeError, KeyError, TypeError, ValueError, OSError) as error:',
+         'except (KeyError, TypeError, ValueError, OSError) as error:',
+         'test_wrong_type_parent_decisions_are_refused_without_tracebacks'),
+        ("if root and any(c.get('root_id') == root for c in registry):", 'if False:',
+         'test_addition_root_collision_within_batch_preserves_valid_entries'),
+        ('provider_keys = historical_provider_keys(saved, files)', 'provider_keys = {}',
+         'test_legacy_provider_roots_reject_active_duplicates'),
+        ("source_root(state, sources[sid], ref, known)", "source_root(state, sources[sid], ref)",
+         'test_legacy_provider_roots_apply_to_source_additions'),
+        ("state['head'] if not state['dirty'] else ''", "state['head']",
+         'test_dirty_review_parent_does_not_invent_a_commit_anchor'),
+        ("return entry(metadata['kind'], metadata['url'], ref)",
+         "return entry(source['id'], metadata['kind'], metadata['url'], metadata['label'], ref)",
+         'test_refetched_provider_comment_cannot_duplicate_an_inherited_finding'),
+        ("root = explicit or (source_root(state, sources[sid], ref, known) if ref else '')", "root = explicit",
+         'test_source_additions_use_the_same_provider_root_as_supply'),
+        ("if candidate_mode(state) and readiness.readable(state) and",
+         "if readiness.readable(state) and candidate_mode(state) and",
+         'test_status_without_mode_reports_unsupported_state_cleanly'),
+        ("with locked(parent, create=False):", "with locked(parent):",
+         'test_read_only_parent_lock_can_be_imported_without_changes'),
+        ("identity = (state['lineage_namespace'], *identity)", "identity = identity",
+         'test_independent_anonymous_pastes_do_not_reopen_historical_roots'),
+        ("if all(state['sides'][side]['phase'] == 'inventory-complete' for side in SIDES):", 'if True:',
+         'test_discovery_is_pending_until_both_inventories_complete'),
+        ("'empty': state['status'] == 'agreed' and not active,",
+         "'empty': state['status'] == 'agreed' and not registry,",
+         'test_parent_with_only_closed_findings_is_an_empty_baseline'),
+        ("if expected != state['plan_sha']:", 'if False:',
+         'test_parent_proposal_hash_is_required_even_if_round_matches_archive'),
+        ("if missing:\n        problems.append(f'no decision", "if False:\n        problems.append(f'no decision",
+         'test_capped_parent_additions_import_as_pending_with_pre_addition_hash'),
+        ('plan_digest(proposal, before_sha, pins,', "plan_digest(proposal, state['registry_sha'], pins,",
+         'test_capped_parent_additions_import_as_pending_with_pre_addition_hash'),
+        ("if args.discover and not args.base:", 'if False:',
+         'test_discovery_requires_base_before_artifacts_and_rejects_wrong_mode'),
+        ("any(mine[k] != other[k] for k in RELATION_KEYS)", 'False',
+         'test_withdrawal_closure_disagreement_blocks_agreement_and_counts_as_progress'),
+        ("('counterpart', 'wording', *RELATION_KEYS)", "('counterpart', 'wording')",
+         'test_withdrawal_closure_disagreement_blocks_agreement_and_counts_as_progress'),
+        ("sources[sid]['raw'], raw['excerpt']", "next(iter(sources.values()))['raw'], raw['excerpt']",
+         'test_source_bound_replies_and_namespaced_additions'),
+        ("if not state.get('discover'):\n            return", 'if True:\n            return',
+         'test_full_discovery_order_blindness_coverage_and_output'),
+]
+
+
 class FollowUpMutationGates(unittest.TestCase):
-    def test_guards_have_failure_controls(self):
-        source = fixtures.read_consult_sources()
-        cases = [
-            ('except (AttributeError, KeyError, TypeError, ValueError, OSError) as error:',
-             'except (KeyError, TypeError, ValueError, OSError) as error:',
-             'test_wrong_type_parent_decisions_are_refused_without_tracebacks'),
-            ("if root and any(c.get('root_id') == root for c in registry):", 'if False:',
-             'test_addition_root_collision_within_batch_preserves_valid_entries'),
-            ('provider_keys = historical_provider_keys(saved, files)', 'provider_keys = {}',
-             'test_legacy_provider_roots_reject_active_duplicates'),
-            ("source_root(state, sources[sid], ref, known)", "source_root(state, sources[sid], ref)",
-             'test_legacy_provider_roots_apply_to_source_additions'),
-            ("state['head'] if not state['dirty'] else ''", "state['head']",
-             'test_dirty_review_parent_does_not_invent_a_commit_anchor'),
-            ("return entry(metadata['kind'], metadata['url'], ref)",
-             "return entry(source['id'], metadata['kind'], metadata['url'], metadata['label'], ref)",
-             'test_refetched_provider_comment_cannot_duplicate_an_inherited_finding'),
-            ("root = explicit or (source_root(state, sources[sid], ref, known) if ref else '')", "root = explicit",
-             'test_source_additions_use_the_same_provider_root_as_supply'),
-            ("if candidate_mode(state) and readiness.readable(state) and",
-             "if readiness.readable(state) and candidate_mode(state) and",
-             'test_status_without_mode_reports_unsupported_state_cleanly'),
-            ("with locked(parent, create=False):", "with locked(parent):",
-             'test_read_only_parent_lock_can_be_imported_without_changes'),
-            ("identity = (state['lineage_namespace'], *identity)", "identity = identity",
-             'test_independent_anonymous_pastes_do_not_reopen_historical_roots'),
-            ("if all(state['sides'][side]['phase'] == 'inventory-complete' for side in SIDES):", 'if True:',
-             'test_discovery_is_pending_until_both_inventories_complete'),
-            ("'empty': state['status'] == 'agreed' and not active,",
-             "'empty': state['status'] == 'agreed' and not registry,",
-             'test_parent_with_only_closed_findings_is_an_empty_baseline'),
-            ("if expected != state['plan_sha']:", 'if False:',
-             'test_parent_proposal_hash_is_required_even_if_round_matches_archive'),
-            ("if missing:\n        problems.append(f'no decision", "if False:\n        problems.append(f'no decision",
-             'test_capped_parent_additions_import_as_pending_with_pre_addition_hash'),
-            ('plan_digest(proposal, before_sha, pins,', "plan_digest(proposal, state['registry_sha'], pins,",
-             'test_capped_parent_additions_import_as_pending_with_pre_addition_hash'),
-            ("if args.discover and not args.base:", 'if False:',
-             'test_discovery_requires_base_before_artifacts_and_rejects_wrong_mode'),
-            ("any(mine[k] != other[k] for k in RELATION_KEYS)", 'False',
-             'test_withdrawal_closure_disagreement_blocks_agreement_and_counts_as_progress'),
-            ("('counterpart', 'wording', *RELATION_KEYS)", "('counterpart', 'wording')",
-             'test_withdrawal_closure_disagreement_blocks_agreement_and_counts_as_progress'),
-            ("sources[sid]['raw'], raw['excerpt']", "next(iter(sources.values()))['raw'], raw['excerpt']",
-             'test_source_bound_replies_and_namespaced_additions'),
-            ("if not state.get('discover'):\n            return", 'if True:\n            return',
-             'test_full_discovery_order_blindness_coverage_and_output'),
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            control = fixtures.copy_consult(Path(tmp) / 'control', source)
-            for name in {name for _, _, name in cases}:
-                with self.subTest(control=name), mock.patch.object(FollowUp, 'entry', control):
-                    result = unittest.TestResult()
-                    FollowUp(name).run(result)
-                    self.assertTrue(result.wasSuccessful(), (result.failures, result.errors))
-            for index, (anchor, replacement, name) in enumerate(cases):
-                with self.subTest(mutation=index):
-                    self.assertEqual(fixtures.source_count(source, anchor), 1)
-                    mutant = fixtures.copy_consult(Path(tmp) / f'mutant-{index}', fixtures.mutate_source(source, anchor, replacement))
-                    with mock.patch.object(FollowUp, 'entry', mutant):
-                        result = unittest.TestResult()
-                        FollowUp(name).run(result)
-                    self.assertTrue(result.failures, (result.failures, result.errors))
-                    self.assertFalse(result.errors, 'unrelated fixture error')
+    def test_every_case_names_an_existing_follow_up_test(self):
+        for _, _, name in FOLLOWUP_MUTATIONS:
+            self.assertTrue(callable(getattr(FollowUp, name, None)), name)
+
+
+fixtures.mutation_gates(FollowUpMutationGates, FollowUp, FOLLOWUP_MUTATIONS)

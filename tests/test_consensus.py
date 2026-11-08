@@ -5,6 +5,7 @@ Agreement must be unreachable from every failure: each case that ends anywhere b
 Every snapshot escape below was first reproduced by a Codex counterpart reviewing
 this skill; each subtest edits the repository one way the snapshot once missed.
 """
+import contextlib
 import hashlib
 import http.server
 import importlib.util
@@ -67,6 +68,42 @@ def mutate_source(sources, anchor, replacement, count=1):
     if actual != count:
         raise AssertionError(f'mutation anchor expected {count} times, found {actual}: {anchor!r}')
     return {name: text.replace(anchor, replacement) for name, text in sources.items()}
+
+
+def mutation_gates(gate, target, cases):
+    """Add one control test per distinct target test and one test per mutation case to `gate`.
+
+    Each runs `target(name)` against its own copy of the consult package: a control copy must
+    pass, a mutant copy must fail with assertion failures and no unrelated errors. Every
+    generated test is independent, so `gate` opts into per-method scheduling
+    (check_parallel_split); a failing control fails the suite, whatever order units run in.
+    """
+    gate.check_parallel_split = True
+
+    def run_against(sources, name):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(target, 'entry', copy_consult(Path(tmp) / 'consult', sources)):
+                result = unittest.TestResult()
+                target(name).run(result)
+        return result
+
+    def control(self, name):
+        result = run_against(read_consult_sources(), name)
+        self.assertTrue(result.wasSuccessful(), (result.failures, result.errors))
+
+    def mutant(self, anchor, replacement, name):
+        source = read_consult_sources()
+        self.assertEqual(source_count(source, anchor), 1)
+        result = run_against(mutate_source(source, anchor, replacement), name)
+        self.assertTrue(result.failures, (result.failures, result.errors))
+        self.assertFalse(result.errors, 'unrelated fixture error')
+
+    for name in dict.fromkeys(name for _, _, name in cases):
+        setattr(gate, f'test_control_{name.removeprefix("test_")}', lambda self, name=name: control(self, name))
+    for index, case in enumerate(cases):
+        setattr(gate, f'test_mutant_{index:02d}_{case[2].removeprefix("test_")}',
+                lambda self, case=case: mutant(self, *case))
+    return gate
 
 
 def copy_consult(root, source):
@@ -294,8 +331,8 @@ class ConsultFixture:
         return json.loads((run / 'state.json').read_text())
 
 
-class CodexEnvironment(ConsultFixture, unittest.TestCase):
-    """A Termux-shaped launcher that fails before Codex if its libc++ is inherited."""
+class CodexBundle:
+    """A Termux-shaped Codex package whose launcher fails if its private libc++ is inherited."""
 
     def setUp(self):
         super().setUp()
@@ -320,6 +357,10 @@ sys.argv[0] = 'codex'
         command = self.home / 'bin/codex'
         command.unlink()
         command.symlink_to(launcher)
+
+
+class CodexEnvironment(CodexBundle, ConsultFixture, unittest.TestCase):
+    """A Termux-shaped launcher that fails before Codex if its libc++ is inherited."""
 
     def turn(self, session=None, prompt='question', schema=None):
         return consult.providers.codex_turn(None, {'repo': str(self.repo), 'base_sha': 'a' * 40},
@@ -426,6 +467,68 @@ sys.argv[0] = 'codex'
             with self.assertRaisesRegex(consult.Failed, 'private libc\\+\\+ collision'):
                 self.turn()
         self.assertEqual(self.calls('codex'), [])  # Failure precedes the harness itself.
+
+
+class ClaudeEnvironment(CodexBundle, ConsultFixture, unittest.TestCase):
+    """A Codex driver's private libc++ must not reach Claude, whose Bash children run Node."""
+
+    def turns(self):
+        """Every Claude turn kind, from a process cwd other than the repository (the child's cwd)."""
+        run = self.home / 'run'
+        run.mkdir(exist_ok=True)
+        state = {'repo': str(self.repo), 'base_sha': 'a' * 40, 'mode': 'review'}
+        capture = {'raw': self.home / 'raw.jsonl', 'scratch': self.home / 'scratch'}
+        capture['scratch'].mkdir(exist_ok=True)
+        self.script('claude', {'text': 'native'}, {'text': 'first'}, {'text': verdict(), 'thread': 's-1'},
+                    {'text': 'captured', 'events': execution_events('claude')})
+        turn = consult.providers.claude_turn
+        with contextlib.chdir(self.home):
+            turn(run, state, None, None, None, None)  # Native /code-review.
+            turn(run, state, None, 'question', None, None)  # Ordinary first turn.
+            turn(run, state, 's-1', 'review', consult.VERDICT, None)  # Resumed with a schema.
+            turn(run, state, 's-1', 'verify', None, None, capture=capture)  # Captured verification.
+        return self.calls('claude')
+
+    def test_every_claude_turn_drops_the_codex_bundle_and_keeps_other_paths(self):
+        relative = os.path.relpath(self.private, self.repo)  # Only right against the child's cwd.
+        inherited = f'/other:{relative}::{self.private}/.:/more'
+        with mock.patch.dict(os.environ, {**self.env, 'LD_LIBRARY_PATH': inherited}, clear=True):
+            before = dict(os.environ)
+            calls = self.turns()
+            self.assertEqual(dict(os.environ), before)
+        self.assertEqual(len(calls), 4)
+        self.assertIn('--resume', calls[2]['argv'])
+        self.assertIn('stream-json', calls[3]['argv'])
+        for call in calls:
+            self.assertEqual(call['env'].get('LD_LIBRARY_PATH'), '/other::/more')
+            self.assertEqual(call['cwd'], str(self.repo))
+            self.assertNotIn('BUN_OPTIONS', call['env'])
+            self.assertLessEqual(consult.config.QUIET_GIT.items(), call['env'].items())
+
+    def test_unset_and_unrelated_library_paths_are_unchanged(self):
+        for inherited in (None, '/other:/more'):
+            with self.subTest(inherited=inherited):
+                env = {key: value for key, value in self.env.items() if key != 'LD_LIBRARY_PATH'}
+                if inherited is not None:
+                    env['LD_LIBRARY_PATH'] = inherited
+                with mock.patch.dict(os.environ, env, clear=True):
+                    calls = self.turns()
+                for call in calls[-4:]:
+                    self.assertEqual(call['env'].get('LD_LIBRARY_PATH'), inherited)
+
+    def test_without_filtering_node_in_claudes_shell_collides(self):
+        """Negative control: the bundle-shaped launcher stands in for Node in Claude's Bash."""
+        def node(env):
+            return subprocess.run([str(self.private / 'codex.js')], env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=30)
+
+        with mock.patch.dict(os.environ, {**self.env, 'LD_LIBRARY_PATH': str(self.private)}, clear=True):
+            filtered = self.turns()[-1]['env']
+            with mock.patch.object(consult.check_env, 'without_codex_libraries', lambda env, cwd: env):
+                bypassed = self.turns()[-1]['env']
+        self.assertIn('private libc++ collision', node(bypassed).stderr)
+        self.script('codex', {'text': 'ran'})
+        self.assertNotIn('private libc++ collision', node(filtered).stderr)
 
 
 class Guards:
