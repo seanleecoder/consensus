@@ -6,7 +6,6 @@ import re
 import shutil
 import tempfile
 
-import check_env
 import harness_config
 
 from . import discovery
@@ -39,9 +38,9 @@ def codex_review_argv(base_sha, last):
     return ['codex', 'exec', 'review', *(['--base', base_sha] if base_sha else ['--uncommitted']), *codex_flags(last)]
 
 
-def codex_env(cwd):
-    """A child environment for the Codex launcher; the parent's is never changed."""
-    return check_env.codex_launch_env({**os.environ, **QUIET_GIT}, cwd)
+def codex_env():
+    """A child environment for Codex; the parent's is never changed."""
+    return {**os.environ, **QUIET_GIT}
 
 
 def codex_turn(run, state, session, prompt, schema, scope, capture=None):
@@ -54,7 +53,7 @@ def codex_turn(run, state, session, prompt, schema, scope, capture=None):
             argv = codex_review_argv(scope.split('...')[0] if scope else state['base_sha'], last)
         else:
             argv = codex_argv(session, last, schema and schema_path)
-        env = codex_env(state['repo'])
+        env = codex_env()
         if capture is not None:
             env['PYTHONDONTWRITEBYTECODE'] = '1'
         out, _ = bounded_result(argv, prompt or '', state['repo'], env,
@@ -100,7 +99,7 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
             '--settings', json.dumps(harness_config.claude_settings())]
     argv += ['--resume', session] if session else []
     argv += ['--json-schema', json.dumps(schema)] if schema else []
-    env = harness_env(harness_config.claude_env, cwd=state['repo'], ENABLE_CLAUDEAI_MCP_SERVERS='false',
+    env = harness_env(harness_config.claude_env, ENABLE_CLAUDEAI_MCP_SERVERS='false',
                       **({'PYTHONDONTWRITEBYTECODE': '1'} if capture is not None else {}))
     out, _ = bounded_result(argv, prompt, state['repo'], env,
                             raw=capture['raw'] if capture is not None else None)

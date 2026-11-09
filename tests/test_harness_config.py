@@ -1,5 +1,4 @@
 """Shared defaults plus the intentional consensus/notifier policy boundaries."""
-import contextlib
 import importlib.util
 import json
 import os
@@ -15,17 +14,6 @@ TOOLKIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLKIT / 'lib'))
 import harness_config as config  # noqa: E402
 import procgroup  # noqa: E402
-
-
-def codex_bundle(root):
-    """The installed Termux Codex package shape that check_env recognizes; returns its bin."""
-    private = root / 'lib/node_modules/@mmmbuto/codex-cli-termux/bin'
-    private.mkdir(parents=True)
-    (private.parent / 'package.json').write_text(json.dumps(
-        {'name': '@mmmbuto/codex-cli-termux', 'bin': {'codex': 'bin/codex.js'}}))
-    for name in ('codex.js', 'codex.bin', 'libc++_shared.so'):
-        (private / name).touch()
-    return private
 
 
 def load(name, path):
@@ -48,40 +36,12 @@ class Defaults(unittest.TestCase):
             self.assertEqual(config.base_env(), {key: key for key in config.ENV_ALLOWLIST})
             self.assertEqual(config.base_env('SLACK_TOKEN', 'UNSET'),
                              {**{key: key for key in config.ENV_ALLOWLIST}, 'SLACK_TOKEN': 'secret'})
-            env = config.claude_env(cwd=os.getcwd(), ENABLE_CLAUDEAI_MCP_SERVERS='false')
+            env = config.claude_env(ENABLE_CLAUDEAI_MCP_SERVERS='false')
         self.assertEqual(set(env), {*config.ENV_ALLOWLIST, 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
                                     'ENABLE_CLAUDEAI_MCP_SERVERS'})
         self.assertEqual(env['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'], '1')
         self.assertEqual(env['ENABLE_CLAUDEAI_MCP_SERVERS'], 'false')
         self.assertNotIn('CLAUDE_CODE_SKIP_PROMPT_HISTORY', env)
-
-    def test_claude_env_drops_codex_bundles_relative_to_the_child_cwd(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            private = codex_bundle(root)
-            child, parent = root / 'child', root / 'parent/deeper'  # Different depths.
-            child.mkdir()
-            parent.mkdir(parents=True)
-            relative = os.path.relpath(private, child)  # Names the bundle only from the child's cwd.
-            cases = {
-                'absolute bundle and others': (f'/other:{private}:/more', '/other:/more'),
-                'relative to child': (f'{relative}:/other', '/other'),
-                'only the bundle': (str(private), None),
-                'unrelated only': ('/other', '/other'),
-                'unset': (None, None),
-            }
-            for label, (inherited, expected) in cases.items():
-                with self.subTest(label):
-                    env = {key: value for key, value in os.environ.items() if key != 'LD_LIBRARY_PATH'}
-                    if inherited is not None:
-                        env['LD_LIBRARY_PATH'] = inherited
-                    with mock.patch.dict(os.environ, env, clear=True):
-                        # Control: the unfiltered allowlist really carries the bundle.
-                        self.assertEqual(config.base_env().get('LD_LIBRARY_PATH'), inherited)
-                        with contextlib.chdir(parent):
-                            self.assertEqual(config.claude_env(cwd=child).get('LD_LIBRARY_PATH'), expected)
-                            if label == 'relative to child':  # Resolved against the parent, it is unrelated.
-                                self.assertEqual(config.claude_env(cwd=parent)['LD_LIBRARY_PATH'], inherited)
 
     def test_settings_are_fresh_and_preserve_explicit_permissions(self):
         settings = config.claude_settings(permissions={'deny': ['write']})
@@ -234,7 +194,7 @@ class ClaudePlanLive(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='claude-plan-smoke-') as directory:
             root = Path(directory)
             repo = make_repo(root / 'repo')
-            env = {**consult.providers.codex_env(repo), 'XDG_STATE_HOME': str(root / 'state'),
+            env = {**consult.providers.codex_env(), 'XDG_STATE_HOME': str(root / 'state'),
                    'CONSENSUS_TIMEOUT': '180'}
 
             def cli(*args, message=''):

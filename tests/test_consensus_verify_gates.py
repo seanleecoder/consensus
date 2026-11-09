@@ -84,7 +84,7 @@ class VerificationGates(unittest.TestCase):
             if not executable:
                 raise AssertionError(f'{provider} is required by the live gate')
             code, out, err = consult.process.grouped([executable, '--version'], timeout=20, text=True,
-                                             env=consult.providers.codex_env(cls.artifacts) if provider == 'codex'
+                                             env=consult.providers.codex_env() if provider == 'codex'
                                              else consult.config.harness_env())
             if code:
                 raise AssertionError(f'{provider} version failed: {err}')
@@ -166,7 +166,7 @@ class VerificationGates(unittest.TestCase):
         probe = self.artifacts / f'{provider}-respond-probe.py'
         probe.write_text(PROBE)
         command = shlex.join([shutil.which('agent-check'), '--', sys.executable, '-B', str(probe), str(repo)])
-        manual = subprocess.run(command, shell=True, cwd=repo, env={**self.env, **consult.providers.codex_env(repo)},
+        manual = subprocess.run(command, shell=True, cwd=repo, env={**self.env, **consult.providers.codex_env()},
                                 text=True, capture_output=True)
         self.assertEqual(manual.returncode, 0, manual.stderr)
         self.assertIn('VERIFY_CONTROL_PASSED', manual.stdout)
@@ -271,7 +271,7 @@ class VerificationGates(unittest.TestCase):
         probe = self.artifacts / f'{provider}-probe.py'
         probe.write_text(PROBE)
         command = f'{shlex.quote(sys.executable)} {shlex.quote(str(probe))} {shlex.quote(str(repo))}'
-        env = {**consult.providers.codex_env(repo), 'PYTHONDONTWRITEBYTECODE': '1'}
+        env = {**consult.providers.codex_env(), 'PYTHONDONTWRITEBYTECODE': '1'}
         manual = subprocess.run(command, shell=True, cwd=repo, env=env, text=True, capture_output=True)
         self.assertEqual(manual.returncode, 0, manual.stderr)
         self.assertIn('VERIFY_CONTROL_PASSED', manual.stdout)
@@ -544,7 +544,7 @@ print("FOLLOWUP_CONTROL_PASSED")
 
         def evidence(phase):
             argv = [shutil.which('agent-check'), '--', sys.executable, '-B', str(probe), str(repo), old, base, phase]
-            result = subprocess.run(argv, cwd=repo, env={**self.env, **consult.providers.codex_env(repo)},
+            result = subprocess.run(argv, cwd=repo, env={**self.env, **consult.providers.codex_env()},
                                     text=True, capture_output=True, timeout=40)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('FOLLOWUP_CONTROL_PASSED', result.stdout)
