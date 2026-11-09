@@ -16,7 +16,7 @@ import check_env
 # capture, config, integrity, process, providers, registry and sources are also reached
 # through this module by tests and fixtures.
 from . import (
-    capture, config, integrity, metrics, process, projections, providers, readiness, registry, sources,
+    capture, config, discovery, integrity, metrics, process, projections, providers, readiness, registry, sources,
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
@@ -102,6 +102,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         if not head(repo, state['base_sha']):
             raise Failed(f'the pinned base {state["base_sha"]} ({state["base"]}) is no longer in {repo}')
         scope = f'{state["base_sha"]}...{state["head"]}'
+        if prompt is None and state['mode'] == 'respond':  # Follow-up discovery may be narrowed.
+            scope = discovery.native_scope(run, state)
         if prompt is not None:
             prompt = SCOPE.format(base=state['base'], base_sha=state['base_sha'], head_sha=state['head'],
                                   fixed=FIXED[state['mode']]) + prompt
@@ -206,6 +208,7 @@ def cmd_new(args):
         if args.mode == 'respond':
             state.update(supplied=None, initial=None, assessment=None, assess_attempts=0, assess_invalid=0,
                          discover=args.discover, previous=str(Path(args.previous).resolve()) if args.previous else None,
+                         discovery_scope=(args.discovery_scope or 'auto') if args.discover else None,
                          artifacts={}, lineage_namespace=entry(str(run)))
         if args.mode == 'review' or args.discover:
             state['sides'] = {'driver': {'phase': 'not-started', 'session': None, 'briefed': False,
@@ -383,6 +386,13 @@ def cmd_supply(args):
                     pin_artifact(run, state, bundle['parent']['files'][name], raw)
             bundle['sources'] = [{k: v for k, v in source.items() if k != 'raw'} for source in bundle['sources']]
             pin_artifact(run, state, 'history', dumps({'items': history}))
+            if state['discover']:
+                selected = discovery.select(run, state, parent)
+                pin_artifact(run, state, 'discovery', dumps(selected))
+                metrics.append(run, 'metrics.jsonl', {
+                    'event': 'discovery-scope', 'effective': selected['effective'], 'reason': selected['reason'],
+                    'delta_stat': selected['delta_stat'], 'full_stat': selected['full_stat'],
+                    'observed_at': dt.datetime.now(dt.timezone.utc).isoformat()})
             pin_artifact(run, state, 'bundle', dumps(bundle))
             for item in entries:
                 item['location_status'] = location_status(state, item)
@@ -391,7 +401,10 @@ def cmd_supply(args):
         log(run, 'driver supplies findings', source_note(run, state) + '\n' + listed(added))
         next_step = 'Collect both findings inventories, then investigate and assess.' if state['discover'] else \
                     'Investigate every ID, write proposal.json, then assess RUN </dev/null.'
-        print(f'Supplied {len(added)} finding(s); local HEAD {state["head"]}.\n{next_step}')
+        selected = discovery.manifest(run, state)
+        scope_line = (f'Fresh discovery: {selected["effective"]} {discovery.target(selected)} '
+                      f'({selected["reason"]}).\n' if selected else '')
+        print(f'Supplied {len(added)} finding(s); local HEAD {state["head"]}.\n{scope_line}{next_step}')
         return OK
 
 
@@ -787,6 +800,9 @@ def main(argv=None):
     new.add_argument('--verify', action='store_true', help='review: capture verification; respond always verifies')
     new.add_argument('--previous', metavar='RUN', help='respond: import a completed review/respond parent at supply')
     new.add_argument('--discover', action='store_true', help='respond: both native reviews before assessment; requires --base')
+    new.add_argument('--discovery-scope', choices=discovery.REQUESTED,
+                     help='with --discover: auto (default) narrows native discovery to the commits since a '
+                          'completed linear previous review when safe; full always reviews base...HEAD')
     for verb in ('findings', 'supply', 'assess', 'register', 'ask', 'review', 'status', 'roots'):
         sub.add_parser(verb).add_argument('run')
     sub.choices['status'].add_argument('--details', action='store_true')
@@ -803,6 +819,8 @@ def main(argv=None):
                 parser.error('--previous and --discover are supported only in respond mode')
             if args.discover and not args.base:
                 parser.error('--discover requires --base to include committed changes')
+            if args.discovery_scope and not args.discover:
+                parser.error('--discovery-scope applies only with --discover')
             if args.verify and args.mode not in CANDIDATE_MODES:
                 parser.error('--verify is supported only in review or respond mode')
             if args.mode == 'respond':

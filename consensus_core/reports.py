@@ -4,6 +4,7 @@ import json
 import textwrap
 
 from .capture import execution_history, execution_note
+from . import discovery
 from .config import PINNED, RELATION_KEYS
 from .protocol import decisions, last_items
 from .readiness import pre_bundle_archive
@@ -52,9 +53,8 @@ def validation_index(run, state, registry):
              'Existing findings were already raised; this section contains no new-thread paste blocks.',
              lineage_note(run, state)]
     if state['discover']:
-        lines.append(f'Fresh native discovery: full {state["base_sha"]}...{state["head"]}, '
-                     'with native working-tree coverage; both inventories required. '
-                     'Independent by session/prompt, not filesystem containment.')
+        lines.append('Fresh native discovery: ' + discovery.describe(run, state)
+                     + ' Both inventories required. Independent by session/prompt, not filesystem containment.')
     else:
         lines.append('No fresh native discovery: candidate validation only, no regression all-clear.')
     for s in bundle['sources']:

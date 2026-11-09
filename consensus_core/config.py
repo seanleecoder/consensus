@@ -18,10 +18,12 @@ FORMAT = 5
 
 REVIEW_FORMAT = 7  # Explicit structured closure decisions in new ordinary reviews.
 
-RESPOND_FORMAT = 6  # Older binaries must reject the new closure/source protocol.
+# 6 added the closure/source protocol; 8 pins the follow-up discovery scope (7 is review's).
+RESPOND_FORMAT = 8  # Older binaries must reject a run whose native scope they would misread.
 
-# Completed review/respond records stay readable: 5 predates both bumps above.
-ARCHIVE_FORMATS = (5, RESPOND_FORMAT, REVIEW_FORMAT)
+# Completed review/respond records stay readable: 5 predates all bumps above; 6 is the
+# respond format before pinned discovery scope, whose discovery was always the full branch.
+ARCHIVE_FORMATS = (5, 6, REVIEW_FORMAT, RESPOND_FORMAT)
 
 ROUNDS = {'review': 6, 'respond': 6, 'plan': 3, 'debug': 3}  # Default --rounds.
 
@@ -143,7 +145,8 @@ COMMIT_ID = re.compile(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})')
 PINNED = {'driver': 'sources/driver-review.md', 'counterpart': 'sources/counterpart-review.md',
           'supplied': 'sources/supplied.json', 'raw': 'sources/supplied.raw',
           'initial': 'initial-proposal.json', 'assessment': 'sources/counterpart-assessment.json',
-          'bundle': 'sources/bundle.json', 'history': 'sources/history.json'}
+          'bundle': 'sources/bundle.json', 'history': 'sources/history.json',
+          'discovery': 'sources/discovery.json'}
 
 PROPOSAL_KEYS = {'id', 'disposition', 'reason', 'evidence', 'thread'}
 
@@ -227,6 +230,8 @@ directly for anything else.
 """
 
 CLAUDE_BASE = ', and base.diff: the committed changes in scope (`git diff {range}`)'
+
+CLAUDE_DELTA = ', and delta.diff: the committed changes since the previous review (`git diff {range}`)'
 
 SCOPE = """Scope: the changes from {base} ({base_sha:.12}) to HEAD ({head_sha:.12}):
 `git diff {base_sha}...{head_sha}`. {fixed}

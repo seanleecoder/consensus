@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import os
 
+from . import discovery
 from .capture import execution_history
 from .config import (
     ACTIVE_ROOT, ADDITION_KEYS, CANDIDATE_KEYS, CLOSURES, DISPOSITIONS, INVENTORY, LINE,
@@ -198,8 +199,11 @@ def lineage_note(run, state):
     if not parent:
         return ''
     available = bool(parent['head'] and head(state['repo'], parent['head']))
+    selected = discovery.manifest(run, state)
+    role = ('also the native discovery scope' if selected and selected['effective'] == 'delta'
+            else 'not native discovery scope')
     return (f'Parent snapshot {parent["digest"]}; prior HEAD {parent["head"]}; prior scope {parent["scope"]}.\n'
-            f'{parent["limitation"]}\nSupporting delta (not native discovery scope): '
+            f'{parent["limitation"]}\nChanges since the previous review ({role}): '
             + (f'git diff {parent["head"]}..{state["head"]}; ancestry/rebase must be checked separately.\n'
                if available else 'unavailable historical commit; judge current code and state the limit.\n'))
 
@@ -220,11 +224,15 @@ def source_note(run, state):
               + json.dumps(bundle['responses'], indent=1)]
     if state.get('discover'):
         if all(state['sides'][side]['phase'] == 'inventory-complete' for side in SIDES):
-            parts.append('Native discovery covered the full pinned current base...HEAD scope. '
-                         'Audit both raw reports against registered inventories:\n' + '\n'.join(
+            parts.append(discovery.describe(run, state) + ' '
+                         + discovery.interaction_note(run, state)
+                         + '\nAudit both raw reports against registered inventories:\n' + '\n'.join(
                              str(Path(run) / PINNED[side]) for side in SIDES))
         else:
-            parts.append('Native discovery pending: both native reviews and inventories must complete.')
+            selected = discovery.manifest(run, state)
+            parts.append('Native discovery pending: both native reviews and inventories must complete.'
+                         + (f' Selected target: {selected["effective"]} {discovery.target(selected)}.'
+                            if selected else ''))
     return '\n'.join(parts)
 
 

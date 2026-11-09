@@ -9,8 +9,8 @@ Both agents must agree on closure/relationships as well as disposition and wordi
 Blocked withdrawals remain incomplete. Accepted risk stays retain/won't fix.
 
 This changes persisted proposal/decision schemas, so ordinary reviews use format 7.
-Plan/debug remain format 5 and respond remains format 6. In-flight old ordinary
-reviews are refused before any provider call. Completed format-5/6/7 archives
+Plan/debug remain format 5 and respond uses format 8. In-flight old ordinary
+reviews are refused before any provider call. Completed format-5/6/7/8 archives
 remain readable and importable as recorded history without rewriting them.
 Legacy withdrawals lack structured closure and remain conservatively active.
 A new format-7 closed finding imports as closed history into a respond child;

@@ -1,0 +1,185 @@
+"""Which commits a follow-up's two native discovery reviews target.
+
+A follow-up (respond --discover --previous) may narrow fresh native discovery to the
+committed changes since the previous review, but only when the earlier branch content
+was provably covered by that review and the history between them is linear. Every
+other case falls back to the full current branch with a recorded reason. The choice is
+made once, inside supply's frozen bracket, and pinned as sources/discovery.json; native
+turns, prompts and reports read only that validated manifest. Assessment of inherited
+findings is unaffected: it always judges the full current code.
+"""
+import json
+from pathlib import Path
+
+from .config import NO_FILTERS, PINNED, RESPOND_FORMAT, SIDES
+from .errors import Failed
+from .integrity import git, head
+
+POLICY = 1
+REQUESTED = ('auto', 'full')
+EFFECTIVE = ('delta', 'full')
+KEYS = {'policy', 'requested', 'effective', 'start', 'end', 'base', 'base_sha', 'merge_base',
+        'parent_snapshot', 'parent_run', 'parent_head', 'reason', 'chain', 'delta_stat', 'full_stat'}
+CHAIN_KEYS = {'run', 'range', 'scope'}
+
+
+def target(data):
+    """The manifest's native range."""
+    return f'{data["start"]}...{data["end"]}'
+
+
+def merge_bases(repo, a, b):
+    """Every best common ancestor of a and b; empty when they share none."""
+    return git(repo, 'merge-base', '--all', a, b, quiet=True).decode().split()
+
+
+def shortstat(repo, rng):
+    return git(repo, 'diff', '--shortstat', *NO_FILTERS, rng).decode().strip() or 'no changes'
+
+
+def parent_chain(parent):
+    """The ranges the parent's discovery covered, oldest first, from its pinned record."""
+    state, files = parent['saved']['state'], parent['files']
+    recorded = files.get(PINNED['discovery'])
+    if recorded is not None:
+        manifest = json.loads(recorded)
+        validate_shape(manifest)
+        return manifest['chain']
+    # Reviews and earlier respond formats only ever ran full-branch discovery.
+    return [{'run': parent['path'], 'range': f'{state["base_sha"]}...{state["head"]}', 'scope': 'full'}]
+
+
+def ineligible(state, parent):
+    """Why narrowing is unsafe, or None. Unexpected Git failures raise instead."""
+    repo, current = state['repo'], state['head']
+    if state['discovery_scope'] == 'full':
+        return '--discovery-scope full was requested'
+    if not parent:
+        return 'no previous run'
+    previous = parent['saved']['state']
+    if previous['mode'] == 'respond' and not previous.get('discover'):
+        return 'the previous run validated findings without fresh discovery'
+    if any(previous.get('sides', {}).get(side, {}).get('phase') != 'inventory-complete' for side in SIDES):
+        return "the previous run's discovery did not complete both inventories"
+    if previous.get('dirty') is not False:
+        return 'the previous run reviewed uncommitted changes (or did not record whether it did)'
+    if state['dirty']:
+        return 'the current checkout has uncommitted changes'
+    old_base, old_head = previous.get('base_sha'), previous.get('head')
+    if not old_base or not old_head:
+        return 'the previous run had no pinned branch base'
+    if not head(repo, old_base) or not head(repo, old_head):
+        return "the previous run's commits are unavailable locally"
+    if merge_bases(repo, old_head, current) != [old_head]:
+        return 'the previous HEAD is not an ancestor of the current HEAD (rebased or rewritten)'
+    before, now = merge_bases(repo, old_base, old_head), merge_bases(repo, state['base_sha'], current)
+    if len(before) != 1 or len(now) != 1:
+        return 'the branch merge base is ambiguous'
+    if before != now:
+        return 'the branch merge base changed since the previous review'
+    if git(repo, 'rev-list', '--merges', f'{old_head}..{current}').strip():
+        return 'merge commits were added since the previous review'
+    return None
+
+
+def select(run, state, parent):
+    """The manifest for this run. Call inside supply's bracket, after HEAD/dirty are frozen."""
+    repo, current, base_sha = state['repo'], state['head'], state['base_sha']
+    reason = ineligible(state, parent)
+    old_head = parent['saved']['state']['head'] if parent else ''
+    delta = reason is None
+    start = old_head if delta else base_sha
+    own = {'run': str(run), 'range': f'{start}...{current}', 'scope': 'delta' if delta else 'full'}
+    bases = merge_bases(repo, base_sha, current)
+    return {'policy': POLICY, 'requested': state['discovery_scope'], 'effective': own['scope'],
+            'start': start, 'end': current, 'base': state['base'], 'base_sha': base_sha,
+            'merge_base': bases[0] if len(bases) == 1 else '',
+            'parent_snapshot': parent['digest'] if parent else '', 'parent_run': parent['path'] if parent else '',
+            'parent_head': old_head or '',
+            'reason': 'linear follow-up of a completed, clean, discovery-covered review' if delta else reason,
+            'chain': (parent_chain(parent) if delta else []) + [own],
+            'delta_stat': shortstat(repo, f'{old_head}..{current}') if old_head and head(repo, old_head) else '',
+            'full_stat': shortstat(repo, f'{base_sha}...{current}')}
+
+
+def validate_shape(manifest):
+    if not isinstance(manifest, dict) or set(manifest) != KEYS:
+        raise Failed('discovery manifest is malformed; start a new run with `new`')
+    if manifest['policy'] != POLICY or manifest['requested'] not in REQUESTED \
+            or manifest['effective'] not in EFFECTIVE:
+        raise Failed('discovery manifest has an unsupported policy or scope; start a new run with `new`')
+    chain = manifest['chain']
+    if not isinstance(chain, list) or not chain or any(
+            not isinstance(c, dict) or set(c) != CHAIN_KEYS or c['scope'] not in EFFECTIVE for c in chain):
+        raise Failed('discovery manifest has a malformed coverage chain; start a new run with `new`')
+    if chain[0]['scope'] != 'full':
+        raise Failed('discovery coverage chain does not start at a full-branch review')
+
+
+def manifest(run, state):
+    """The pinned manifest, checked against the frozen run. None when discovery is off, before
+    supply, or for a format-6 archive, whose discovery was always the full branch."""
+    if not state.get('discover'):
+        return None
+    path = Path(run) / PINNED['discovery']
+    if 'discovery' not in state.get('artifacts', {}):
+        if state.get('format') == RESPOND_FORMAT and state.get('supplied'):
+            raise Failed('discovery scope was not pinned at supply; nothing was sent. Start a new run with `new`')
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise Failed(f'discovery manifest unreadable: {error}') from None
+    validate_shape(data)
+    expected_start = data['parent_head'] if data['effective'] == 'delta' else state['base_sha']
+    if (data['requested'] != state.get('discovery_scope') or data['end'] != state['head']
+            or data['base_sha'] != state['base_sha'] or not data['start'] or data['start'] != expected_start
+            or data['chain'][-1]['range'] != target(data)
+            or data['chain'][-1]['scope'] != data['effective']):
+        raise Failed('discovery manifest disagrees with the frozen run; nothing was sent. Start a new run with `new`')
+    return data
+
+
+def native_scope(run, state):
+    """The range both native reviews receive."""
+    data = manifest(run, state)
+    if not data:
+        raise Failed('discovery scope is not pinned; supply first')
+    return target(data)
+
+
+def delta_range(run, state):
+    """The narrowed range for prompted context, or None when discovery is full or off."""
+    data = manifest(run, state)
+    return target(data) if data and data['effective'] == 'delta' else None
+
+
+def describe(run, state):
+    """One paragraph for prompts and reports: what fresh discovery targeted and what it did not."""
+    data = manifest(run, state)
+    if not data:  # Format 6: always the full branch.
+        return (f'Native discovery covered the full pinned current base...HEAD scope '
+                f'{state["base_sha"]}...{state["head"]}, with native working-tree coverage.')
+    if data['effective'] == 'full':
+        return (f'Native discovery covered the full pinned current base...HEAD scope '
+                f'{target(data)} ({data["full_stat"]}); full selected because '
+                f'{data["reason"]}.')
+    earlier = '; '.join(f'{c["scope"]} {c["range"]} (run {c["run"] or "unknown"})' for c in data['chain'][:-1])
+    return (f'Native discovery targeted {target(data)} ({data["delta_stat"]}), the committed '
+            f'changes since the previous review, not the full branch ({data["full_stat"]}). Earlier branch code '
+            f'remained available for interaction checks but was not freshly reviewed in full; earlier ranges '
+            f'were covered by: {earlier}. Active inherited findings are reassessed separately against the full '
+            f'current code.')
+
+
+INTERACTION = ('Because fresh discovery was narrowed, check how the changes since the previous review affect '
+               'their callers, consumers, shared contracts and earlier branch code ({full}). Add a new finding '
+               '(empty source_id/ref/excerpt) when a defect outside the changed files is caused or exposed by '
+               'those changes.')
+
+
+def interaction_note(run, state):
+    data = manifest(run, state)
+    if not data or data['effective'] != 'delta':
+        return ''
+    return INTERACTION.format(full=f'git diff {data["base_sha"]}...{data["end"]}')

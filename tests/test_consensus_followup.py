@@ -944,6 +944,221 @@ registry.append = append
             self.assertIsNone(consult.unusable(self.state(old)))
 
 
+    # Narrowed follow-up discovery. The parent is an agreed review against a pinned base.
+    def commit(self, name, text='change\n'):
+        (self.repo / name).write_text(text)
+        fixtures.run_git(self.repo, 'add', name)
+        fixtures.run_git(self.repo, 'commit', '-qm', name)
+        return consult.head(self.repo)
+
+    def branch_parent(self, base='HEAD~1', dirty=False):
+        self.commit('earlier.txt', 'earlier branch work\n')
+        if dirty:
+            (self.repo / 'tracked.txt').write_text('uncommitted while reviewed\n')
+        run = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=('old boundary failure',),
+                                       rounds=1, base=base)
+        fixtures.Consult.propose(self, run, {'1': 'retain'})
+        result = fixtures.Consult.review(self, run, {'1': 'retain'}, harness=self.counterpart)
+        self.assertEqual(result[0], 0, result)
+        if dirty:
+            fixtures.run_git(self.repo, 'checkout', '--', 'tracked.txt')
+        return run
+
+    def followup(self, parent, base, scope=None, expect=0):
+        extra = ('--previous', str(parent), '--discover', '--base', base,
+                 *(('--discovery-scope', scope) if scope else ()))
+        run = self.new(mode='respond', plan=None, rounds=None, extra=extra)
+        result = self.consult('supply', str(run))
+        self.assertEqual(result[0], expect, result)
+        return run
+
+    def selected(self, run):
+        return consult.discovery.manifest(run, self.state(run))
+
+    def native_calls(self, provider):
+        return [c for c in self.calls(provider)
+                if c['argv'][:2] == ['exec', 'review'] or c['stdin'].startswith('/code-review')]
+
+    def test_linear_followup_narrows_both_native_reviews(self):
+        base = consult.head(self.repo)
+        parent = self.branch_parent(base)
+        old_head = self.state(parent)['head']
+        new_head = self.commit('new.txt', 'latest fix\n')
+        run = self.followup(parent, base)
+        selected = self.selected(run)
+        self.assertEqual((selected['effective'], selected['start'], selected['end']), ('delta', old_head, new_head))
+        self.assertEqual([c['scope'] for c in selected['chain']], ['full', 'delta'])
+        self.assertEqual(selected['chain'][0]['range'], f'{base}...{old_head}')
+        self.assertIn('1 file changed', selected['delta_stat'])
+        self.assertIn('2 files changed', selected['full_stat'])
+        before = {p: len(self.native_calls(p)) for p in ('codex', 'claude')}
+        self.discover(run, theirs=('fresh delta issue',))
+        for provider in ('codex', 'claude'):
+            calls = self.native_calls(provider)
+            self.assertEqual(len(calls), before[provider] + 1)
+            native = calls[-1]
+            if provider == 'codex':
+                self.assertEqual(native['argv'][native['argv'].index('--base') + 1], old_head)
+            else:
+                self.assertIn(f'/code-review {old_head}...{new_head}', native['stdin'])
+            self.assertNotIn('old boundary failure', native['stdin'])
+        note = consult.source_note(run, self.state(run))
+        self.assertIn(f'Native discovery targeted {old_head}...{new_head}', note)
+        self.assertIn('not freshly reviewed in full', note)
+        self.assertIn('callers, consumers, shared contracts', note)
+        self.assertIn('also the native discovery scope', note)
+        self.assertNotIn('covered the full pinned', note)
+        choices = {'1': 'retain', '2': 'retain'}
+        self.propose(run, choices)
+        self.assertEqual(self.assess(run, choices)[0], 0)
+        assess = [c for c in self.calls(self.counterpart) if 'Independently assess' in c['stdin']][-1]
+        self.assertIn('callers, consumers, shared contracts', assess['stdin'])
+        self.assertIn(f'{base}...{new_head}', assess['stdin'])  # Assessment keeps the full branch.
+        if self.counterpart == 'claude':
+            delta = (run / 'context' / 'delta.diff').read_text()
+            self.assertIn('new.txt', delta)
+            self.assertNotIn('earlier.txt', delta)
+            self.assertIn('earlier.txt', (run / 'context' / 'base.diff').read_text())
+        result = self.review(run, choices)
+        self.assertEqual(result[0], 0, result)
+        self.assertIn('Native discovery targeted', (run / 'outcome.md').read_text()
+                      + consult.validation_index(run, self.state(run), self.registry(run)))
+        # A third generation extends the recorded coverage chain.
+        latest = self.commit('third.txt')
+        grandchild = self.followup(run, base)
+        selected = self.selected(grandchild)
+        self.assertEqual((selected['effective'], selected['start'], selected['end']), ('delta', new_head, latest))
+        self.assertEqual([c['scope'] for c in selected['chain']], ['full', 'delta', 'delta'])
+
+    def test_unsafe_followups_fall_back_to_full_discovery_with_a_reason(self):
+        base = consult.head(self.repo)
+        cases = {
+            'requested': ('--discovery-scope full was requested', lambda: self.commit('new.txt'), 'full'),
+            'candidate-only': ('without fresh discovery', None, None),
+            'dirty-child': ('current checkout has uncommitted changes',
+                            lambda: (self.repo / 'tracked.txt').write_text('dirty now\n'), None),
+            'rebased': ('not an ancestor', lambda: (
+                fixtures.run_git(self.repo, 'reset', '-q', '--hard', base), self.commit('rewritten.txt')), None),
+            'side-merge': ('merge commits were added', self.side_merge, None),
+            'upstream-merge': ('merge base changed', lambda: self.upstream_merge(base), None),
+        }
+        for name, (reason, change, scope) in cases.items():
+            with self.subTest(case=name):
+                fixtures.run_git(self.repo, 'checkout', '-q', '-B', f'case-{name}', base)
+                if change is None:
+                    self.commit('earlier.txt', 'candidate-only parent\n')
+                    parent = self.parent()
+                else:
+                    parent = self.branch_parent(base)
+                    change()
+                child_base = 'upstream' if name == 'upstream-merge' else base
+                run = self.followup(parent, child_base, scope=scope)
+                selected = self.selected(run)
+                self.assertEqual(selected['effective'], 'full', selected)
+                self.assertIn(reason, selected['reason'])
+                self.assertEqual(selected['start'], self.state(run)['base_sha'])
+                self.assertEqual([c['scope'] for c in selected['chain']], ['full'])
+                self.assertIn('covered the full pinned', consult.discovery.describe(run, self.state(run)))
+                fixtures.run_git(self.repo, 'checkout', '-q', '--', '.')
+
+    def side_merge(self):
+        fixtures.run_git(self.repo, 'checkout', '-q', '-b', 'side-work')
+        self.commit('side.txt')
+        fixtures.run_git(self.repo, 'checkout', '-q', '-')
+        self.commit('mainline.txt')
+        fixtures.run_git(self.repo, 'merge', '-q', '--no-ff', '--no-edit', 'side-work')
+        fixtures.run_git(self.repo, 'branch', '-q', '-D', 'side-work')
+
+    def upstream_merge(self, base):
+        feature = consult.git(self.repo, 'branch', '--show-current').decode().strip()
+        fixtures.run_git(self.repo, 'checkout', '-q', '-B', 'upstream', base)
+        self.commit('upstream.txt')
+        fixtures.run_git(self.repo, 'checkout', '-q', feature)
+        fixtures.run_git(self.repo, 'merge', '-q', '--no-edit', 'upstream')
+
+    def test_moved_upstream_ref_with_the_same_merge_base_still_narrows(self):
+        base = consult.head(self.repo)
+        fixtures.run_git(self.repo, 'branch', 'upstream', base)
+        parent = self.branch_parent('upstream')
+        feature = consult.git(self.repo, 'branch', '--show-current').decode().strip()
+        fixtures.run_git(self.repo, 'checkout', '-q', 'upstream')
+        self.commit('upstream.txt')
+        fixtures.run_git(self.repo, 'checkout', '-q', feature)
+        self.commit('new.txt')
+        run = self.followup(parent, 'upstream')
+        self.assertNotEqual(self.state(run)['base_sha'], self.state(parent)['base_sha'])
+        self.assertEqual(self.selected(run)['effective'], 'delta', self.selected(run))
+        self.assertEqual(self.selected(run)['merge_base'], base)
+
+    def test_dirty_parent_falls_back_even_when_the_child_is_clean(self):
+        base = consult.head(self.repo)
+        parent = self.branch_parent(base, dirty=True)
+        self.assertTrue(self.state(parent)['dirty'])
+        self.commit('new.txt')
+        run = self.followup(parent, base)
+        self.assertEqual(self.selected(run)['effective'], 'full')
+        self.assertIn('previous run reviewed uncommitted changes', self.selected(run)['reason'])
+
+    def test_empty_delta_still_runs_both_native_reviews_and_says_so(self):
+        base = consult.head(self.repo)
+        parent = self.branch_parent(base)
+        run = self.followup(parent, base)
+        selected = self.selected(run)
+        self.assertEqual((selected['effective'], selected['start']), ('delta', selected['end']))
+        self.assertIn('no changes', selected['delta_stat'])
+        self.discover(run)
+        self.assertIn('(no changes)', consult.source_note(run, self.state(run)))
+
+    def test_tampered_or_missing_scope_manifest_is_refused_before_any_provider_call(self):
+        base = consult.head(self.repo)
+        parent = self.branch_parent(base)
+        self.commit('new.txt')
+        for damage in ('rewrite', 'unpin'):
+            with self.subTest(damage=damage):
+                run = self.followup(parent, base)
+                calls = {p: len(self.calls(p)) for p in ('codex', 'claude')}
+                state = self.state(run)
+                if damage == 'rewrite':
+                    path = run / 'sources/discovery.json'
+                    data = json.loads(path.read_text())
+                    data['start'] = base
+                    path.write_text(json.dumps(data))
+                    expected = 'does not match its hash'
+                else:
+                    del state['artifacts']['discovery']
+                    consult.save(run, state)
+                    expected = 'discovery scope was not pinned'
+                result = self.consult('findings', str(run), '--side', 'driver')
+                self.assertEqual(result[0], 1, result)
+                self.assertIn(expected, result[2])
+                self.assertEqual({p: len(self.calls(p)) for p in ('codex', 'claude')}, calls)
+
+    def test_manifest_must_agree_with_the_frozen_run(self):
+        base = consult.head(self.repo)
+        parent = self.branch_parent(base)
+        self.commit('new.txt')
+        for field, value in (('start', base), ('requested', 'full'), ('end', base), ('policy', 99)):
+            with self.subTest(field=field):
+                # Re-pin the edited bytes: the pin check alone must not be what refuses it.
+                run = self.followup(parent, base)
+                state = self.state(run)
+                path = run / 'sources/discovery.json'
+                path.write_text(json.dumps({**json.loads(path.read_text()), field: value}))
+                state['artifacts']['discovery'] = consult.sha256(path)
+                consult.save(run, state)
+                calls = {p: len(self.calls(p)) for p in ('codex', 'claude')}
+                result = self.consult('findings', str(run), '--side', 'driver')
+                self.assertEqual(result[0], 1, result)
+                self.assertRegex(result[2], 'disagrees with the frozen run|unsupported policy')
+                self.assertEqual({p: len(self.calls(p)) for p in ('codex', 'claude')}, calls)
+
+    def test_discovery_scope_needs_discover(self):
+        result = self.consult('new', '--title', 'T', '--driver', 'codex', '--mode', 'respond',
+                              '--discovery-scope', 'full')
+        self.assertEqual(result[0], 2, result)
+        self.assertFalse((self.home / 'state').exists())
+
+
 class ClaudeFollowUp(FollowUp):
     counterpart = fake = 'claude'
 
@@ -1060,6 +1275,29 @@ FOLLOWUP_MUTATIONS = [
          'test_source_bound_replies_and_namespaced_additions'),
         ("if not state.get('discover'):\n            return", 'if True:\n            return',
          'test_full_discovery_order_blindness_coverage_and_output'),
+        # Narrowed discovery: each eligibility guard and both native routes.
+        ("if merge_bases(repo, old_head, current) != [old_head]:", 'if False:',
+         'test_unsafe_followups_fall_back_to_full_discovery_with_a_reason'),
+        ("if before != now:", 'if False:', 'test_unsafe_followups_fall_back_to_full_discovery_with_a_reason'),
+        ("if git(repo, 'rev-list', '--merges', f'{old_head}..{current}').strip():", 'if False:',
+         'test_unsafe_followups_fall_back_to_full_discovery_with_a_reason'),
+        ("if state['dirty']:\n        return", "if False:\n        return",
+         'test_unsafe_followups_fall_back_to_full_discovery_with_a_reason'),
+        ("if previous['mode'] == 'respond' and not previous.get('discover'):", 'if False:',
+         'test_unsafe_followups_fall_back_to_full_discovery_with_a_reason'),
+        ("if previous.get('dirty') is not False:", 'if False:',
+         'test_dirty_parent_falls_back_even_when_the_child_is_clean'),
+        ("if len(before) != 1 or len(now) != 1:\n        return 'the branch merge base is ambiguous'\n    if before != now:",
+         "if len(before) != 1 or len(now) != 1:\n        return 'the branch merge base is ambiguous'\n    if old_base != state['base_sha']:",
+         'test_moved_upstream_ref_with_the_same_merge_base_still_narrows'),
+        ("scope = discovery.native_scope(run, state)", 'pass',
+         'test_linear_followup_narrows_both_native_reviews'),
+        ("codex_review_argv(scope.split('...')[0] if scope else state['base_sha'], last)",
+         "codex_review_argv(state['base_sha'], last)", 'test_linear_followup_narrows_both_native_reviews'),
+        ("            raise Failed('discovery scope was not pinned at supply;", "            return None\n            raise Failed('",
+         'test_tampered_or_missing_scope_manifest_is_refused_before_any_provider_call'),
+        ("if (data['requested'] != state.get('discovery_scope') or data['end'] != state['head']",
+         "if (data['end'] != state['head']", 'test_manifest_must_agree_with_the_frozen_run'),
 ]
 
 

@@ -21,7 +21,7 @@ needs a new agreement or the user's direction.
 | Fresh code only | `review`; [review](references/review.md) |
 | Existing threads/replies plus new regressions, even without a local parent | `respond --discover --base REF`; [respond](references/respond.md), [follow-up](references/follow-up.md) |
 | Supplied findings/fixes only | Candidate-only `respond`; [respond](references/respond.md) |
-| Follow up a completed local review | `respond --previous RUN`, add discovery for regressions; [follow-up](references/follow-up.md) |
+| Follow up a completed local review | `respond --previous RUN`, add discovery for regressions (narrowed to the changes since RUN when safe); [follow-up](references/follow-up.md) |
 | Implementation plan or next debugging experiment | `plan` or `debug`; [plan/debug](references/plan-debug.md) |
 
 Do not register external threads into an ordinary fresh review: respond preserves
@@ -58,7 +58,7 @@ use `RUN/proposal.json`; the script renders plan.md. Registry, sources, answers,
 transcript and final outcome remain saved. Agreed reviews add `threads.md`.
 `--rounds` defaults to six for review/respond, three otherwise.
 New ordinary reviews use format 7 with explicit closure/relationship fields;
-read [ordinary closures](references/ordinary-closures.md). Respond stays at format 6,
+read [ordinary closures](references/ordinary-closures.md). Respond uses format 8,
 plan/debug at 5. Old in-flight ordinary reviews require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID. Pass `--driver claude|codex`

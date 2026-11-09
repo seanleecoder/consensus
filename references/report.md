@@ -14,7 +14,8 @@ the user, concisely:
   - **respond** — the per-candidate decisions with source refs, original anchor limits,
     judged local HEAD and any review-head mismatch, blocked checks and changed initial
     driver decisions. For follow-ups include previous/current resolution, stable root IDs,
-    parent provenance limits, discovery scope, replies considered/unmapped and unchecked
+    parent provenance limits, discovery scope (delta or full, the fallback reason and the
+    earlier runs covering the rest), replies considered/unmapped and unchecked
     history. Supplied/inherited findings are validation results, not new-thread drafts.
   - **debug** — the experiment and what each result would mean.
 - **Not agreed** (4 only): each open item with both sides' decision, reason and evidence.

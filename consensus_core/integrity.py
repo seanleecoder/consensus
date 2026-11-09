@@ -4,7 +4,7 @@ import json
 import os
 import stat
 
-from .config import CLAUDE_BASE, CLAUDE_CONTEXT, NO_FILTERS, QUIET_GIT
+from .config import CLAUDE_BASE, CLAUDE_CONTEXT, CLAUDE_DELTA, NO_FILTERS, QUIET_GIT
 from .errors import Failed
 from .process import grouped
 from .storage import record
@@ -128,13 +128,18 @@ def changes(before, after):
                   for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
-def write_context(repo, directory, scope=None, shell='You have no shell.'):
+def write_context(repo, directory, scope=None, shell='You have no shell.', delta=None):
     """A counterpart's view of git state, as files, and the preamble: a shell-free one has
     no shell to ask. With a scope range, also the committed changes in it, which a branch
-    review needs and an uncommitted diff lacks."""
+    review needs and an uncommitted diff lacks. With a follow-up's narrowed discovery
+    range, also delta.diff: the changes since the previous review."""
     directory.mkdir(exist_ok=True)
     if scope:
         (directory / 'base.diff').write_bytes(git(repo, 'diff', scope, *NO_FILTERS))
+    if delta:
+        (directory / 'delta.diff').write_bytes(git(repo, 'diff', delta, *NO_FILTERS))
+    else:
+        (directory / 'delta.diff').unlink(missing_ok=True)
     status = git(repo, 'status', '--untracked-files=all')
     if head(repo):
         diff = git(repo, 'diff', 'HEAD', *NO_FILTERS)
@@ -145,7 +150,8 @@ def write_context(repo, directory, scope=None, shell='You have no shell.'):
     for name, data in (('status.txt', status), ('diff.txt', diff), ('log.txt', log)):
         (directory / name).write_bytes(data)
     return CLAUDE_CONTEXT.format(shell=shell, context=directory,
-                                 base=CLAUDE_BASE.format(range=scope) if scope else '')
+                                 base=(CLAUDE_BASE.format(range=scope) if scope else '')
+                                 + (CLAUDE_DELTA.format(range=delta) if delta else ''))
 
 
 def dirty(repo):

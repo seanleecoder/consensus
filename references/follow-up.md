@@ -33,15 +33,46 @@ can be imported from read-only archives. Missing locks and invalid parents are
 refused without changing their directories.
 
 Discovery requires an explicit valid `--base`, pinned at new. Both native reviews
-use the complete current `base...HEAD` scope and their existing working-tree
-coverage. They receive no previous claims, decisions or replies. Review both raw
-reports against their inventories; register omissions after both inventories.
-The supporting `prior-HEAD..current-HEAD` comparison appears only in later
-assessment/discussion/report context, never in either native prompt. Do not
-substitute a delta-only review. A rebased or unavailable prior commit is a visible
-limitation; it need not prevent judging the current full scope.
-The supply log reports discovery as pending. Coverage is reported only after both
-native reviews and their inventories have completed.
+receive the same range and no previous claims, decisions or replies. Review both
+raw reports against their inventories; register omissions after both inventories.
+
+### Discovery scope
+
+`--discovery-scope auto` (the default with `--discover`) narrows both native
+reviews to `prior-HEAD...HEAD`, the commits since the previous review, when the
+earlier branch content was demonstrably covered and the history is linear. It is
+decided once at supply and pinned as `sources/discovery.json`. Narrowing needs all of:
+
+- a completed parent that ran discovery: an ordinary review, or a respond run with
+  `--discover`, with both inventories complete;
+- clean parent and current checkouts (no uncommitted changes in either);
+- parent HEAD and both pinned bases available locally, and parent HEAD an ancestor
+  of the current HEAD;
+- one unambiguous branch merge base, unchanged since the parent (a moved upstream
+  ref that was not merged in stays eligible);
+- no merge commits since the parent's HEAD.
+
+Otherwise both reviews get the full current `base...HEAD`, with the reason recorded:
+a rebase or rewrite, a changed or ambiguous merge base, merges, uncommitted changes,
+unavailable commits, a candidate-only parent or no parent. A broken parent import or
+an unexpected Git failure is still an error, never a silent widening.
+`--discovery-scope full` always reviews the full branch; use it when the earlier
+review's coverage is in doubt or before a final sign-off. An empty delta still
+runs both native reviews and is reported as empty.
+
+Narrowed discovery moves the interaction check to investigation and assessment:
+both must examine callers, consumers, shared contracts and earlier branch code the
+new changes affect, and may add findings outside the changed files that those
+changes cause or expose. Assessment and discussion keep the full branch range;
+Claude's prompted turns also get `delta.diff`. Inherited findings are always
+reassessed against the full current code, whatever discovery targeted.
+
+The manifest records the coverage chain back to the full-branch review. Reports
+say what discovery targeted and which earlier runs covered the rest; a narrowed run
+is never reported as a fresh full-branch all-clear. An old defect unrelated to the
+recent changes is not re-sought; that is the accepted cost of narrowing.
+The supply log reports the selected scope and discovery as pending. Coverage is
+reported only after both native reviews and their inventories have completed.
 
 The active driver has seen the user's history. Headless sessions are blind by
 prompt, not filesystem isolation: Codex can read the run's artifacts, while
@@ -225,15 +256,17 @@ identities and discovery scope. Accepted risk, duplication or out-of-scope is no
 findings are validation results; only new findings produce approved new-thread
 blocks. No replies or remote resolutions are drafted by this change.
 
-New respond runs use format 6. Old binaries refuse them, and the new loader refuses
-old in-flight respond runs before calling a provider. Completed older reports can
-be imported as recorded history. Review/plan/debug retain format 5.
+New respond runs use format 8 (pinned discovery scope; 6 added closures, 7 is
+ordinary review's). Old binaries refuse them, and the new loader refuses old
+in-flight respond runs before calling a provider. Completed format-5/6 respond
+reports can be imported as recorded history; their discovery counts as full.
+Ordinary reviews use format 7; plan/debug retain format 5.
 
 Example request:
 
 ```text
 Use consensus with Claude to follow up RUN after these commits and author replies.
 Recheck every earlier open finding and independently look for new regressions
-against origin/main. Report fixed, still open, limited and disputed results with
+in the changes since that review (full branch against origin/main when unsafe). Report fixed, still open, limited and disputed results with
 evidence. Stop at the report; do not implement or post anything.
 ```

@@ -9,6 +9,7 @@ import tempfile
 import check_env
 import harness_config
 
+from . import discovery
 from .capture import command_events, lenient_events, stream_events
 from .config import (
     AGY_AGENT, AGY_AGENT_NAME, AGY_SHA256, AGY_TEXT, AGY_VERSION, CLAUDE_REVIEW_ALLOWED,
@@ -49,7 +50,8 @@ def codex_turn(run, state, session, prompt, schema, scope, capture=None):
         if schema:
             schema_path.write_text(json.dumps(schema))
         if prompt is None:
-            argv = codex_review_argv(state['base_sha'], last)
+            # The native range's start: a follow-up's narrowed start, else the pinned base.
+            argv = codex_review_argv(scope.split('...')[0] if scope else state['base_sha'], last)
         else:
             argv = codex_argv(session, last, schema and schema_path)
         env = codex_env(state['repo'])
@@ -82,14 +84,15 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
         context = Path(run) / 'context'
         tools = allowed = CLAUDE_VERIFY_TOOLS if capture is not None else CLAUDE_TOOLS
         extra = ['--add-dir', str(context)]
+        delta = discovery.delta_range(run, state)  # None outside respond --discover.
         if capture is not None:
             prompt = write_context(state['repo'], context, scope,
-                                   'You have Bash for this verification discussion.') + prompt
+                                   'You have Bash for this verification discussion.', delta=delta) + prompt
             extra += ['--add-dir', str(capture['scratch']), '--add-dir', str(Path(run) / 'executions')]
             if state['mode'] == 'respond':
                 extra += ['--add-dir', str(Path(run) / 'sources')]
         else:
-            prompt = write_context(state['repo'], context, scope) + prompt
+            prompt = write_context(state['repo'], context, scope, delta=delta) + prompt
     argv = ['claude', '-p', '--output-format', 'stream-json' if capture is not None else 'json',
             *(['--verbose'] if capture is not None else []), *harness_config.CLAUDE_FLAGS,
             '--tools', tools, '--allowedTools', allowed, '--disallowedTools', 'mcp__*',

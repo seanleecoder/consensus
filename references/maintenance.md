@@ -132,5 +132,7 @@ After matched measurements establish remaining cost, separately design and test:
   remains unsuccessful. Retain raw diagnostics; do not label it static or adopt
   a partial answer. Targeted repair needs a separately validated protocol.
 
-No experiment is enabled by default. No quality reduction, delta-only discovery,
-skipped independence, looser snapshots or lower round cap is an efficiency fix.
+No experiment is enabled by default. No quality reduction, unconditional delta-only
+discovery, skipped independence, looser snapshots or lower round cap is an efficiency
+fix. Follow-up discovery narrows only under the pinned eligibility rules in
+[follow-up](follow-up.md#discovery-scope), with a recorded fallback and `full` override.
