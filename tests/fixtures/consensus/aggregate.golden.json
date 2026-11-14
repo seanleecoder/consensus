@@ -1,0 +1,112 @@
+{
+ "runs_read": 2,
+ "runs_refused": [
+  {
+   "run": "open",
+   "reason": "not a completed run (status open, format 7)"
+  },
+  {
+   "run": "unlocked",
+   "reason": "missing consensus lock at <unlocked>/lock; read-only access requires an existing lock"
+  },
+  {
+   "run": "busy",
+   "reason": "another consult.py is running <busy>"
+  }
+ ],
+ "runs_excluded": [
+  {
+   "run": "plan",
+   "mode": "plan"
+  }
+ ],
+ "candidates": [
+  {
+   "run": "agreed",
+   "mode": "review",
+   "run_status": "agreed",
+   "id": "1",
+   "origin": "counterpart-review",
+   "path": "tracked.txt",
+   "line": "1",
+   "driver": "retain",
+   "counterpart": "retain",
+   "status": "agreed",
+   "closure": "",
+   "driver_closure": "",
+   "duplicate_of": "",
+   "recurrence_of": "",
+   "check": null,
+   "changed_round": 1
+  },
+  {
+   "run": "agreed",
+   "mode": "review",
+   "run_status": "agreed",
+   "id": "2",
+   "origin": "counterpart-review",
+   "path": "tracked.txt",
+   "line": "1",
+   "driver": "withdraw",
+   "counterpart": "withdraw",
+   "status": "agreed",
+   "closure": "refuted",
+   "driver_closure": "refuted",
+   "duplicate_of": "",
+   "recurrence_of": "",
+   "check": null,
+   "changed_round": 1
+  },
+  {
+   "run": "disputed",
+   "mode": "review",
+   "run_status": "no-consensus",
+   "id": "1",
+   "origin": "counterpart-review",
+   "path": "tracked.txt",
+   "line": "1",
+   "driver": "withdraw",
+   "counterpart": "retain",
+   "status": "disputed",
+   "closure": "",
+   "driver_closure": "refuted",
+   "duplicate_of": "",
+   "recurrence_of": "",
+   "check": null,
+   "changed_round": 1
+  }
+ ],
+ "timing": [
+  {
+   "run": "agreed",
+   "mode": "review",
+   "candidates": 2,
+   "assess_calls": 0,
+   "assess_seconds": "known",
+   "judging_calls": 1,
+   "judging_seconds": "known",
+   "native_review_calls": 2,
+   "native_review_seconds": "known",
+   "inventory_calls": 2,
+   "inventory_seconds": "known",
+   "telemetry": "complete",
+   "limitations": []
+  },
+  {
+   "run": "disputed",
+   "mode": "review",
+   "candidates": 1,
+   "assess_calls": 0,
+   "assess_seconds": "known",
+   "judging_calls": 1,
+   "judging_seconds": "known",
+   "native_review_calls": 2,
+   "native_review_seconds": "known",
+   "inventory_calls": 2,
+   "inventory_seconds": "known",
+   "telemetry": "complete",
+   "limitations": []
+  }
+ ],
+ "quality": "not inferred from historical agreement"
+}

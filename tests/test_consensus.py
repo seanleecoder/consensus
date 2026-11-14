@@ -299,9 +299,13 @@ class ConsultFixture:
         return result.returncode, result.stdout, result.stderr
 
     def replay(self, *runs):
-        runs = [arg for run in runs for arg in ('--run', str(run))]
-        return subprocess.run([sys.executable, '-I', '-B', str(self.entry.parents[2] / 'consensus-replay.py'), *runs],
-                              cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30)
+        return self.run_entry('consensus-replay.py', *runs)
+
+    def run_entry(self, script, *runs, cwd=None, timeout=30):
+        """Run a read-only toolkit entry script isolated, one --run per run."""
+        args = [arg for run in runs for arg in ('--run', str(run))]
+        return subprocess.run([sys.executable, '-I', '-B', str(self.entry.parents[2] / script), *args],
+                              cwd=cwd or self.repo, env=self.env, text=True, capture_output=True, timeout=timeout)
 
     def replay_refused(self, run, message):
         """Replay exits 1 with its diagnostic only on stderr and leaves the run byte-identical."""

@@ -58,6 +58,31 @@ Respond corpus cases may provide `findings_history` in the same item shape as
 findings; `history` remains command-execution evidence and cannot be replaced by
 findings when granting executed credit. Omitted `findings_history` means `[]`.
 
+Aggregate outcomes across retained review and respond runs with:
+
+```sh
+agent-check -- python3 -I -B toolkit/consensus-aggregate.py --root ~/.local/state/agent-config/consensus
+```
+
+It validates each run exactly as replay does, under the same read-only lock, and
+emits one row per candidate (both sides' last decision, agreement status,
+closure, check class) and one timing row per run (calls and phase seconds for
+assess, judging, native review and inventory, against candidate count). Every row
+identifies its input run by absolute path, including refusals and exclusions;
+if absolute identification fails, the refusal uses the original input path. Plan and
+debug runs are listed as excluded. Every run it cannot read (busy, missing lock,
+unsupported format, not completed, changed pins) is listed with its reason and
+counted on stderr; it exits 1 only when no run was read. Timing absent from a
+run's telemetry is `null` and labelled `unknown` or `partial`, never zero. Absent
+phases remain unknown even when other phases have usable measurements, except
+those independently disabled by the run state: review mode cannot run assess,
+and respond with explicit `discover=false` cannot run native review or inventory.
+Disabled phases are zero and do not affect completeness. Missing legacy discovery
+metadata does not establish that discovery was disabled. Missing all applicable
+timings still means `unknown`. Its
+golden output is `toolkit/tests/fixtures/consensus/aggregate.golden.json`;
+regenerate it with `UPDATE_GOLDEN=1` only for an intended format change.
+
 Replay accepts supported completed review/respond archives, including legacy
 format-5 respond records, through the shared completed-archive eligibility rule.
 Unsupported in-flight formats remain refused, and all registry/source/execution
