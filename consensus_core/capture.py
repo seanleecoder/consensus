@@ -10,10 +10,17 @@ from .errors import Failed
 from .storage import sha256
 
 
+def ndjson_lines(out):
+    """Split NDJSON on newline only. str.splitlines() also breaks on U+2028,
+    U+2029 and NEL, which may appear literally inside valid JSON strings.
+    Its other separators (CR, VT, FF, U+001C-U+001E) must be escaped there."""
+    return out.split('\n')
+
+
 def lenient_events(out):
     """The parsable JSON objects in out, skipping prose lines. Never an execution-stream validator."""
     events = []
-    for line in out.splitlines():
+    for line in ndjson_lines(out):
         try:
             event = json.loads(line)
         except ValueError:
@@ -25,7 +32,7 @@ def lenient_events(out):
 
 def stream_events(out, provider):
     try:
-        events = [json.loads(line) for line in out.splitlines() if line.strip()]
+        events = [json.loads(line) for line in ndjson_lines(out) if line.strip()]
     except ValueError:
         raise Failed(f'{provider} printed malformed or truncated NDJSON') from None
     if not events or not all(isinstance(e, dict) for e in events):

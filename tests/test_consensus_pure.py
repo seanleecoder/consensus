@@ -231,6 +231,23 @@ class Telemetry(unittest.TestCase):
         with self.assertRaises(fixtures.consult.Failed):
             fixtures.consult.capture.stream_events('{truncated','codex')
 
+    def test_ndjson_keeps_raw_unicode_line_separators_inside_strings(self):
+        # U+2028, U+2029 and NEL stay literal inside valid JSON strings; only a newline
+        # ends an NDJSON record.
+        output='x\u2028y\u2029z\x85end'
+        sent=[{'type':'thread.started'},*execution_events('codex'),{'type':'turn.completed'}]
+        for event in sent[1:3]:
+            event['item']['aggregated_output']=output
+        raw='\n'.join(json.dumps(event,ensure_ascii=False) for event in sent)+'\n'
+        for char in '\u2028\u2029\x85':
+            self.assertIn(char,raw)
+        self.assertGreater(len(raw.splitlines()),len(sent))  # The old split would have broken records.
+        events=fixtures.consult.capture.stream_events(raw,'codex')
+        self.assertEqual(events,sent)
+        self.assertEqual(fixtures.consult.capture.lenient_events(raw),sent)
+        commands=fixtures.consult.capture.command_events('codex',events)['commands']
+        self.assertEqual(commands[0]['output'],output)
+
     def test_metrics_are_append_only_and_storage_failure_is_optional(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'metrics.jsonl'
