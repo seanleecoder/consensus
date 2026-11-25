@@ -40,7 +40,9 @@ def candidate_rows(name, state, registry):
 
 def timing_row(name, state, report):
     phases = report['phases'] or {}
-    row = {'run': name, 'mode': state['mode'], 'candidates': report['candidates']}
+    # Chain position is None for records from before chain budgets (formats 5-8).
+    row = {'run': name, 'mode': state['mode'], 'candidates': report['candidates'],
+           'chain_depth': state.get('chain_depth'), 'discovery_runs': state.get('discovery_runs')}
     # Engine guards establish disabled phases independently of telemetry.
     inapplicable = {'assess'} if state['mode'] == 'review' else set()
     if state['mode'] == 'respond' and state.get('discover') is False:

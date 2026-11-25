@@ -2,7 +2,20 @@
 
 Use respond mode for previous findings and human responses. Add `--discover
 --base REF` when the question includes new regressions. Candidate-only respond
-checks supplied claims; it cannot give a fresh-review all-clear.
+checks supplied claims. `CHECKED SCOPE CLEAR` reports agreement with no open
+blockers when there is no confirmed discovery for the current branch range.
+A linked candidate-only pass can reach `READY TO MERGE` by verifying the remaining
+fixes after compatible discovery. The most recent pinned based discovery must
+have reviewed a clean checkout. Its tip must be an ancestor of the current HEAD
+with the same unique merge base and no intervening merges. A dirty current
+checkout qualifies readiness with the requirement to publish the reviewed edits.
+
+A follow-up chain is bounded: at most 3 runs, at most 2 with fresh discovery. The
+second discovery run re-reviews the full branch (preferably from the other harness)
+and may retain blockers the first review missed, but not new hardening of fix code.
+The third run is candidate-only by design. It can use the first run's pinned base
+for comparable growth statistics without extending the check's scope. Read
+[merge verdict](merge-verdict.md) for the budget and the verdict that ends the chain.
 
 ## Run and scope
 
@@ -38,7 +51,10 @@ raw reports against their inventories; register omissions after both inventories
 
 ### Discovery scope
 
-`--discovery-scope auto` (the default with `--discover`) narrows both native
+`--discovery-scope full` (the default with `--discover`) reviews the full current
+`base...HEAD`. In the V1 measurement, fresh full reviews found blockers in the
+original change that the first review missed, while delta reviews mostly found
+issues in fix code. `--discovery-scope auto` (opt-in) narrows both native
 reviews to `prior-HEAD...HEAD`, the commits since the previous review, when the
 earlier branch content was demonstrably covered and the history is linear. It is
 decided once at supply and pinned as `sources/discovery.json`. Narrowing needs all of:
@@ -56,9 +72,9 @@ Otherwise both reviews get the full current `base...HEAD`, with the reason recor
 a rebase or rewrite, a changed or ambiguous merge base, merges, uncommitted changes,
 unavailable commits, a candidate-only parent or no parent. A broken parent import or
 an unexpected Git failure is still an error, never a silent widening.
-`--discovery-scope full` always reviews the full branch; use it when the earlier
-review's coverage is in doubt or before a final sign-off. An empty delta still
-runs both native reviews and is reported as empty.
+With `auto`, an empty delta still runs both native reviews and is reported as
+empty. A delta follow-up and a candidate-only follow-up use the stricter follow-up
+bar: only broken fixes and blocking regressions are retained.
 
 Narrowed discovery moves the interaction check to investigation and assessment:
 both must examine callers, consumers, shared contracts and earlier branch code the
@@ -216,10 +232,12 @@ the same fields. Example withdrawal:
  "evidence":"Exact before/after probe or causal old/new source trace.","thread":null}
 ```
 
-- Withdraw: closure is `fixed`, `refuted`, `duplicate` or `out-of-scope`.
+- Withdraw: closure is `fixed`, `refuted`, `duplicate`, `out-of-scope` or
+  `non-blocking` (valid, below the [merge-blocking bar](merge-verdict.md)).
 - Retain: closure is empty. Fix means still open, including a partial fix with its
-  remaining defect stated; discuss means limited/uncertain/blocked; won't fix means
-  accepted rationale or risk, never fixed.
+  remaining defect stated. Discuss means limited, uncertain or blocked. A `won't fix`
+  thread requires a `risk_acceptance` citation to an explicit pinned active-user
+  decision for the same finding. See [respond](respond.md#independently-assess-then-agree).
 - Only a duplicate withdrawal uses `duplicate_of`, a current active ID. Targets
   must exist, be non-self and form no cycles; do not erase the canonical issue.
 - `recurrence_of` is empty or a historical root with a known agreed fixed closure.
@@ -256,17 +274,22 @@ identities and discovery scope. Accepted risk, duplication or out-of-scope is no
 findings are validation results; only new findings produce approved new-thread
 blocks. No replies or remote resolutions are drafted by this change.
 
-New respond runs use format 8 (pinned discovery scope; 6 added closures, 7 is
-ordinary review's). Old binaries refuse them, and the new loader refuses old
-in-flight respond runs before calling a provider. Completed format-5/6 respond
-reports can be imported as recorded history; their discovery counts as full.
-Ordinary reviews use format 7; plan/debug retain format 5.
+New respond runs use format 10 (non-blocking closure, merge verdict and chain
+budget; 8 pinned discovery scope, 6 added closures). Old binaries refuse them, and
+the new loader refuses old in-flight respond runs before calling a provider.
+Completed format-5 to 10 respond reports can be imported as recorded history; format-5/6
+discovery counts as full, and their chain position is counted from pinned parents.
+Direct import closes a format 9/10 `won't fix` finding only when the agreed
+proposal cites a pinned user decision. Unproven tags stay active. Accepted risk
+remains reopenable history.
+Ordinary reviews use format 9; plan/debug retain format 5.
 
 Example request:
 
 ```text
 Use consensus with Claude to follow up RUN after these commits and author replies.
-Recheck every earlier open finding and independently look for new regressions
-in the changes since that review (full branch against origin/main when unsafe). Report fixed, still open, limited and disputed results with
+Recheck every earlier open finding and independently re-review the full branch
+against origin/main for missed blockers and regressions. Report the merge verdict,
+then fixed, still open, non-blocking, limited and disputed results with
 evidence. Stop at the report; do not implement or post anything.
 ```

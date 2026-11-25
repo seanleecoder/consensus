@@ -41,10 +41,13 @@
    `withdraw` with a reason and evidence instead of leaving a candidate out: `review`
    refuses a proposal that misses, repeats or invents an ID, or has a blank reason or
    evidence, before anything is sent. A duplicate is withdrawn, naming the ID that stays.
-   New ordinary reviews use [format 7 closures](ordinary-closures.md): both agents
-   must also agree on fixed/refuted/duplicate/out-of-scope and relationship targets.
-   A retained candidate's `thread` is what may be posted: `tag` is `fix`, `discuss` or
-   `won't fix`; `path` is repo-relative and `line` is `N` or `N-M` on the **new** side
+   New ordinary reviews use [format 9 closures](ordinary-closures.md): both agents
+   must also agree on fixed/refuted/duplicate/out-of-scope/non-blocking and relationship
+   targets. Judge each against the [merge-blocking bar](merge-verdict.md): a valid
+   finding that does not block the merge is withdrawn as non-blocking.
+   A retained candidate's `thread` is what may be posted. Use `fix` or `discuss` in
+   ordinary review. Record a user's later risk acceptance in `respond` with a
+   pinned reply. `path` is repo-relative and `line` is `N` or `N-M` on the **new** side
    of the diff, both optional; `title` and `body` go **verbatim** into `threads.md`, for
    the merge request's author: nothing about the driver, the counterpart or the rounds.
    Arguments for the counterpart go in `reason` and `evidence`. A review that may become
@@ -75,8 +78,8 @@ code changed"). Start a new run then. A `git fetch` does not count.
 When a review run is agreed, `consult.py` writes `RUN/threads.md` from the agreed
 proposal. It has one block per retained `fix` or `discuss` candidate: the location as
 heading, then the title and body verbatim, ready to paste on that line of the merge
-request's diff. A thread without a location is a general comment. Retained `won't fix`
-items are listed last, not to be posted; withdrawn ones are absent. With nothing to
+request's diff. A thread without a location is a general comment. Withdrawn items
+are omitted. With nothing to
 post it says "No findings to post." The header names the reviewed commit and vouches
 for its line numbers only when that is true. It warns instead when the run had no
 `--base`, or when the reviewed tree had uncommitted or untracked changes, which every

@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from toolkit.tests import test_consensus as fixtures
-from consensus_core import metrics, projections, replay, lifecycle
+from consensus_core import metrics, projections, replay, reports, lifecycle
 
 consult = fixtures.consult
 verdict, answer = fixtures.verdict, fixtures.answer
@@ -68,6 +68,78 @@ class Protocol(unittest.TestCase):
             with self.subTest(label):
                 self.assertIn(message, '\n'.join(consult.registry.proposal_problems(proposal, ids, repo)))
 
+
+    def test_merge_verdict_precedence(self):
+        def proposal(*tags):
+            return {'items': [{'id': str(n), 'disposition': 'retain' if tag else 'withdraw',
+                               'thread': {'tag': tag, 'title': f'title {n}'} if tag else None}
+                              for n, tag in enumerate(tags, 1)]}
+        verdict = reports.merge_verdict
+        open_ = {'status': 'no-consensus', 'chain_depth': 1,
+                 'last': {'items': {'1': {'status': 'disputed'}, '2': {'status': 'agreed'}}}}
+        registry = [{'id': '1'}, {'id': '2'}, {'id': '3'}]
+        self.assertEqual(verdict(open_, registry, proposal(None, None)),
+                         ('UNRESOLVED', 'UNRESOLVED — USER DECIDES', ['1', '3']))
+        for depth in (1, 3, None):
+            with self.subTest(depth=depth):  # Ready at any depth; accepted risk and withdrawals never block.
+                state = {'status': 'agreed', 'chain_depth': depth, 'branch_discovery': True, 'dirty': False}
+                self.assertEqual(verdict(state, registry, proposal("won't fix", None))[:2], ('READY', 'READY TO MERGE'))
+                state['branch_discovery'] = False
+                self.assertEqual(verdict(state, registry, proposal("won't fix", None))[:2],
+                                 ('SCOPED', 'CHECKED SCOPE CLEAR'))
+        self.assertEqual(verdict({'status': 'agreed', 'chain_depth': 3}, registry, proposal('fix', 'discuss')),
+                         ('CHAIN', 'CHAIN LIMIT — USER DECIDES', ['1', '2']))
+        self.assertEqual(verdict({'status': 'agreed', 'chain_depth': 1}, registry, proposal("won't fix", 'discuss')),
+                         ('FIX', 'FIX BLOCKERS (1), budget left 2 run(s)', ['2']))
+
+    def test_next_line_follows_the_discovery_budget_and_recommends_a_swap(self):
+        proposal = {'items': [{'id': '1', 'disposition': 'retain', 'thread': {'tag': 'fix', 'title': 'bug'}}]}
+        registry = [{'id': '1', 'path': 'a.py', 'line': '1', 'claim': 'bug'}]
+        def next_line(**state):
+            state = {'status': 'agreed', 'last': {'items': {}}, **state}
+            return reports.verdict_section(state, registry, proposal)[1].split('Next: ')[1].split('\n')[0]
+        for driver, other in (('claude', 'codex'), ('codex', 'claude')):
+            with self.subTest(driver=driver):
+                line = next_line(chain_depth=1, discovery_runs=1, driver=driver, **{'with': other})
+                self.assertIn('Then run a full-branch follow-up', line)
+                self.assertIn(f'for example {other} driving with {driver} as counterpart', line)
+                self.assertIn('no new gates or hardening beyond it', line)
+        bare = next_line(chain_depth=1, discovery_runs=1)  # Synthetic states may lack harness fields.
+        self.assertIn('preferably from the other harness:', bare)
+        limit = next_line(chain_depth=2, discovery_runs=2, driver='claude', **{'with': 'codex'})
+        self.assertIn('Then run a candidate-only follow-up', limit)
+        self.assertIn('no new gates or hardening beyond it', limit)
+        self.assertNotIn('full-branch', limit)
+        self.assertIn('user decides: merge as is', next_line(chain_depth=3, discovery_runs=1))
+        self.assertIn('Merge. No follow-up', reports.verdict_section(
+            {'status': 'agreed', 'branch_discovery': True, 'dirty': False, 'last': {'items': {}}}, [],
+            {'items': []})[1])
+        self.assertIn('no confirmed branch-wide discovery', reports.verdict_section(
+            {'status': 'agreed', 'discovery_runs': 1, 'last': None}, [], {'items': []})[1])
+
+    def test_blocker_summary_uses_the_agreed_location(self):
+        registry = [{'id': '1', 'path': 'old.py', 'line': '10', 'claim': 'inherited issue'}]
+        thread = {'tag': 'fix', 'title': 'Agree on the failure', 'path': 'new.py', 'line': '42'}
+        proposal = {'items': [{'id': '1', 'disposition': 'retain', 'thread': thread}]}
+        state = {'status': 'agreed', 'last': None}
+        _, section = reports.verdict_section(state, registry, proposal)
+        self.assertIn('`new.py:42` [fix] Agree on the failure', section)
+        self.assertNotIn('old.py', section)
+        thread.update(path='', line='')
+        self.assertIn('- **1** [fix]', reports.verdict_section(state, registry, proposal)[1])
+        self.assertNotIn('old.py', reports.verdict_section(state, registry, proposal)[1])
+        state['status'] = 'no-consensus'
+        self.assertIn('`old.py:10` [pending]', reports.verdict_section(state, registry, {'items': []})[1])
+
+    def test_non_blocking_closure_is_new_format_only(self):
+        item = {'id': '1', 'disposition': 'withdraw', 'closure': 'non-blocking', 'duplicate_of': '',
+                'recurrence_of': ''}
+        for state, accepted in (({'mode': 'review', 'format': 9}, True), ({'mode': 'review', 'format': 7}, False),
+                                ({'mode': 'respond', 'format': 10}, True), ({'mode': 'respond', 'format': 8}, False),
+                                ({'mode': 'respond'}, False)):
+            with self.subTest(state=state):
+                problems = consult.resolution_problems([item], [{'id': '1'}], [], consult.closures_for(state))
+                self.assertEqual(not problems, accepted, problems)
 
     def test_answer_schema_is_enforced_locally(self):
         state = {'with': 'codex', 'revision': 2, 'plan_sha': 'a' * 64, 'mode': 'review', 'format': 7}
@@ -263,8 +335,16 @@ class Telemetry(unittest.TestCase):
 
     def test_acceptance_corpus_has_negative_controls_for_each_orientation(self):
         cases=replay.corpus_report(Path(__file__).parent/'fixtures/consensus/acceptance.json')
-        self.assertEqual(len(cases),38)
-        self.assertEqual(sum(row['accepted'] for row in cases),4)
+        self.assertEqual(len(cases),50)
+        self.assertEqual(sum(row['accepted'] for row in cases),8)
+        # non-blocking closes a candidate only in the formats that know it, and only by agreement.
+        by_name={row['name']:row['accepted'] for row in cases}
+        for provider in ('codex','claude'):
+            self.assertTrue(by_name[f'review-{provider}-non-blocking'])
+            self.assertTrue(by_name[f'respond-{provider}-non-blocking'])
+            for control in ('review-{}-non-blocking-format-7','respond-{}-non-blocking-format-8',
+                            'review-{}-non-blocking-disputed-retain','review-{}-non-blocking-disputed-closure'):
+                self.assertFalse(by_name[control.format(provider)])
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'corpus.json'
             path.write_text('[]')
@@ -356,6 +436,30 @@ class FixtureReferences(unittest.TestCase):
 
 class Corpus(unittest.TestCase):
     root = Path(__file__).parent / 'fixtures/consensus'
+
+    def test_risk_acceptance_in_replay_uses_the_same_response_check(self):
+        cases = json.loads((self.root / 'acceptance.json').read_text())
+        case = next(c for c in cases if c['name'] == 'respond-codex-non-blocking')
+        root = 'f' * 64
+        case['registry'][0]['root_id'] = root
+        decision = case['proposal']['items'][0]
+        decision.update(disposition='retain', closure='', thread={
+            'tag': "won't fix", 'path': 'boundary.py', 'line': '2', 'title': 'Accepted risk', 'body': ''})
+        case['answer']['items'][0].update(disposition='retain', closure='')
+        response = {'source_id': 'terminal', 'ref': 'approval', 'excerpt': 'I accept this risk.',
+                    'root_id': root, 'role': 'active-user'}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'corpus.json'
+            path.write_text(json.dumps([case]))  # Historical case without the new validation input.
+            self.assertTrue(replay.corpus_report(path)[0]['accepted'])
+            for citation, role, expected in ((False, 'active-user', False), (True, 'third-party', False),
+                                             (True, 'active-user', True)):
+                with self.subTest(citation=citation, role=role):
+                    if citation:
+                        decision['risk_acceptance'] = {'source_id': 'terminal', 'ref': 'approval'}
+                    case.update(responses=[{**response, 'role': role}], accepted=expected)
+                    path.write_text(json.dumps([case]))
+                    self.assertEqual(replay.corpus_report(path)[0]['accepted'], expected)
 
     def test_respond_recurrence_uses_findings_history_separately_from_commands(self):
         cases = json.loads((self.root / 'acceptance.json').read_text())

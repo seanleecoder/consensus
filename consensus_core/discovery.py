@@ -1,7 +1,9 @@
 """Which commits a follow-up's two native discovery reviews target.
 
-A follow-up (respond --discover --previous) may narrow fresh native discovery to the
-committed changes since the previous review, but only when the earlier branch content
+A follow-up (respond --discover --previous) reviews the full current branch by default:
+a chain's second discovery run must also catch what the first review missed (V1 in
+references/merge-verdict.md). With --discovery-scope auto it may instead narrow fresh native
+discovery to the committed changes since the previous review, but only when the earlier branch content
 was provably covered by that review and the history between them is linear. Every
 other case falls back to the full current branch with a recorded reason. The choice is
 made once, inside supply's frozen bracket, and pinned as sources/discovery.json; native
@@ -11,9 +13,10 @@ findings is unaffected: it always judges the full current code.
 import json
 from pathlib import Path
 
-from .config import NO_FILTERS, PINNED, RESPOND_FORMAT, SIDES
+from .config import NO_FILTERS, PINNED, SIDES
 from .errors import Failed
 from .integrity import git, head
+from .protocol import since
 
 POLICY = 1
 REQUESTED = ('auto', 'full')
@@ -33,8 +36,72 @@ def merge_bases(repo, a, b):
     return git(repo, 'merge-base', '--all', a, b, quiet=True).decode().split()
 
 
+def comparison_base(repo, base, tip):
+    """A locally available, unambiguous merge base for optional growth statistics."""
+    if base and tip and head(repo, base) and head(repo, tip):
+        bases = merge_bases(repo, base, tip)
+        if len(bases) == 1:
+            return bases[0]
+    return None
+
+
+def ran_discovery(state):
+    """Whether the run counts as a discovery run: every review, and respond with --discover."""
+    return state.get('mode') == 'review' or bool(state.get('discover'))
+
+
+def based_discovery(state):
+    """Whether this run completed both native inventories for a pinned branch range."""
+    sides = state.get('sides', {})
+    return bool(state.get('base_sha') and state.get('head') and ran_discovery(state)
+                and all(sides.get(side, {}).get('phase') == 'inventory-complete' for side in SIDES))
+
+
+def inherited_branch_discovery(repo, anchor, current_head, current_base):
+    """A committed discovery range can cover a linear fix on the same branch base."""
+    if not anchor or anchor['dirty'] is not False or not current_head:
+        return False
+    old_base = anchor['base_sha']
+    return linear_continuation(repo, old_base, anchor['head'], current_base or old_base, current_head) is None
+
+
+def linear_continuation(repo, old_base, old_head, base, current):
+    """Why current is not a linear continuation of a committed review of old_base...old_head
+    on the same unique merge base, or None."""
+    if not old_base or not old_head:
+        return 'the previous run had no pinned branch base'
+    if not head(repo, old_base) or not head(repo, old_head):
+        return "the previous run's commits are unavailable locally"
+    if not head(repo, base):
+        return 'the current branch base is unavailable locally'
+    if merge_bases(repo, old_head, current) != [old_head]:
+        return 'the previous HEAD is not an ancestor of the current HEAD (rebased or rewritten)'
+    before, now = merge_bases(repo, old_base, old_head), merge_bases(repo, base, current)
+    if len(before) != 1 or len(now) != 1:
+        return 'the branch merge base is ambiguous'
+    if before != now:
+        return 'the branch merge base changed since the previous review'
+    if git(repo, 'rev-list', '--merges', f'{old_head}..{current}').strip():
+        return 'merge commits were added since the previous review'
+    return None
+
+
 def shortstat(repo, rng):
     return git(repo, 'diff', '--shortstat', *NO_FILTERS, rng).decode().strip() or 'no changes'
+
+
+def numstat(repo, rng):
+    """{files, insertions, deletions} of a range; a binary file counts as a file with no lines."""
+    files = insertions = deletions = 0
+    # Git quotes path-internal tabs and LF. Unicode line separators can still appear literally.
+    for line in git(repo, 'diff', '--numstat', *NO_FILTERS, rng).split(b'\n'):
+        if not line:
+            continue
+        added, removed, _ = line.split(b'\t', 2)
+        files += 1
+        insertions += int(added) if added.isdigit() else 0
+        deletions += int(removed) if removed.isdigit() else 0
+    return {'files': files, 'insertions': insertions, 'deletions': deletions}
 
 
 def parent_chain(parent):
@@ -53,7 +120,7 @@ def ineligible(state, parent):
     """Why narrowing is unsafe, or None. Unexpected Git failures raise instead."""
     repo, current = state['repo'], state['head']
     if state['discovery_scope'] == 'full':
-        return '--discovery-scope full was requested'
+        return 'full discovery selected (pass --discovery-scope auto to narrow)'
     if not parent:
         return 'no previous run'
     previous = parent['saved']['state']
@@ -65,21 +132,7 @@ def ineligible(state, parent):
         return 'the previous run reviewed uncommitted changes (or did not record whether it did)'
     if state['dirty']:
         return 'the current checkout has uncommitted changes'
-    old_base, old_head = previous.get('base_sha'), previous.get('head')
-    if not old_base or not old_head:
-        return 'the previous run had no pinned branch base'
-    if not head(repo, old_base) or not head(repo, old_head):
-        return "the previous run's commits are unavailable locally"
-    if merge_bases(repo, old_head, current) != [old_head]:
-        return 'the previous HEAD is not an ancestor of the current HEAD (rebased or rewritten)'
-    before, now = merge_bases(repo, old_base, old_head), merge_bases(repo, state['base_sha'], current)
-    if len(before) != 1 or len(now) != 1:
-        return 'the branch merge base is ambiguous'
-    if before != now:
-        return 'the branch merge base changed since the previous review'
-    if git(repo, 'rev-list', '--merges', f'{old_head}..{current}').strip():
-        return 'merge commits were added since the previous review'
-    return None
+    return linear_continuation(repo, previous.get('base_sha'), previous.get('head'), state['base_sha'], current)
 
 
 def select(run, state, parent):
@@ -123,7 +176,7 @@ def manifest(run, state):
         return None
     path = Path(run) / PINNED['discovery']
     if 'discovery' not in state.get('artifacts', {}):
-        if state.get('format') == RESPOND_FORMAT and state.get('supplied'):
+        if since(state, 'pinned_scope') and state.get('supplied'):
             raise Failed('discovery scope was not pinned at supply; nothing was sent. Start a new run with `new`')
         return None
     try:
@@ -175,7 +228,7 @@ def describe(run, state):
 INTERACTION = ('Because fresh discovery was narrowed, check how the changes since the previous review affect '
                'their callers, consumers, shared contracts and earlier branch code ({full}). Add a new finding '
                '(empty source_id/ref/excerpt) when a defect outside the changed files is caused or exposed by '
-               'those changes.')
+               'those changes and meets the merge-blocking bar.')
 
 
 def interaction_note(run, state):

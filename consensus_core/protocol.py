@@ -3,8 +3,8 @@ from collections import Counter
 
 from .config import (
     ANSWER, ANSWER_KEYS, ASSESS_KEYS, CANDIDATE_MODES, CHECKS, CLOSURES, COMMIT_ID, DISPOSITIONS,
-    ITEM, ITEM_KEYS, POSITIONS, RELATION_KEYS, RESPOND_VERIFY_KEYS, REVIEW_FORMAT, VERDICT,
-    VERIFY_KEYS, WORDING,
+    FEATURE_FORMATS, ITEM, ITEM_KEYS, LEGACY_CLOSURES, POSITIONS, RELATION_KEYS, RESPOND_VERIFY_KEYS,
+    VERDICT, VERIFY_KEYS, WORDING,
 )
 from .errors import Failed
 
@@ -85,7 +85,23 @@ def fixed_history(item):
     return bool(item and item['closed'] and item['decision'].get('closure') == 'fixed')
 
 
-def resolution_problems(items, registry, history):
+def since(state, feature):
+    """Whether the record's mode and format have a feature of FEATURE_FORMATS."""
+    first = FEATURE_FORMATS[feature].get(state.get('mode'))
+    return first is not None and state.get('format', 0) >= first
+
+
+def merge_policy(state):
+    """Whether the record uses the merge-verdict closure and accepted-risk policy."""
+    return since(state, 'merge')
+
+
+def closures_for(state):
+    """Archives before non-blocking keep the legacy set of withdrawal closures."""
+    return CLOSURES if merge_policy(state) else LEGACY_CLOSURES
+
+
+def resolution_problems(items, registry, history, closures=CLOSURES):
     problems, links = [], {}
     ids = {c['id'] for c in registry}
     past = by_root(history)
@@ -94,7 +110,7 @@ def resolution_problems(items, registry, history):
             problems.append('closure and relationship targets must be strings')
             continue
         id_, closure, target, recurrence = (item[k] for k in ('id', *RELATION_KEYS))
-        if (item['disposition'] == 'withdraw' and closure not in CLOSURES) \
+        if (item['disposition'] == 'withdraw' and closure not in closures) \
                 or (item['disposition'] == 'retain' and closure != ''):
             problems.append(f'ID {id_}: withdraw needs a closure; retain needs empty closure')
         if (closure == 'duplicate') != bool(target) or target and (target not in ids or target == id_):
@@ -114,15 +130,14 @@ def resolution_problems(items, registry, history):
 
 
 def structured_decisions(state):
-    return state.get('mode') == 'respond' or (state.get('mode') == 'review'
-                                            and state.get('format') == REVIEW_FORMAT)
+    return since(state, 'structured')
 
 
 def check_review_answer(answer, state, ids, registry, history):
     """Every acceptance check a candidate round makes on the answer itself; the replay corpus shares it."""
     check_answer(answer, state, ids)
     if structured_decisions(state):
-        problems = resolution_problems(answer['items'], registry, history)
+        problems = resolution_problems(answer['items'], registry, history, closures_for(state))
         if problems:
             raise Failed('invalid closure/relationships: ' + '; '.join(problems))
 

@@ -139,7 +139,8 @@ def corpus_report(path):
                 # these validators normalize anchors without reading target code.
                 findings_history = case.get('findings_history', []) if case['state']['mode'] == 'respond' else []
                 problems = proposal_check(case['proposal'], case['ids'], str(Path(path).resolve().parent),
-                                          case['state'], case['registry'], findings_history)
+                                          case['state'], case['registry'], findings_history,
+                                          responses=case.get('responses'))
                 if problems:
                     raise Failed('; '.join(problems))
                 check_review_answer(case['answer'], case['state'], case['ids'], case['registry'], findings_history)

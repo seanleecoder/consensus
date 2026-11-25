@@ -3,6 +3,8 @@ import copy
 import fcntl
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -23,8 +25,8 @@ class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
         respond_fixtures.Respond.assess, respond_fixtures.Respond.review, respond_fixtures.Respond.ready)
     review_run = fixtures.Consult.review_run
 
-    def agree(self, run, choices, tags=None, **relations):
-        self.propose(run, choices, tags=tags, **relations)
+    def agree(self, run, choices, tags=None, proposal_overrides=None, **relations):
+        self.propose(run, choices, tags=tags, **relations, **(proposal_overrides or {}))
         for step in (self.assess, self.review):
             result = step(run, choices, **relations)
             self.assertEqual(result[0], 0, result)
@@ -42,8 +44,8 @@ class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(result[0], 4 if additions else 0, result)
         return run
 
-    def child(self, parent, data=None, discover=False):
-        extra = ('--previous', str(parent), *(('--discover', '--base', 'HEAD') if discover else ()))
+    def child(self, parent, data=None, discover=False, extra=()):
+        extra = ('--previous', str(parent), *(('--discover', '--base', 'HEAD') if discover else ()), *extra)
         run = self.new(mode='respond', plan=None, rounds=None, extra=extra)
         result = self.consult('supply', str(run), stdin=json.dumps(data) if data is not None else '')
         self.assertEqual(result[0], 0, result)
@@ -63,12 +65,16 @@ class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
                 'source_id': '', 'ref': '', 'excerpt': '', 'root_id': '', 'closure': '',
                 'duplicate_of': '', 'recurrence_of': '', **extra}
 
-    def response_bundle(self, root='', raw='Fixed now, please check.', sid='terminal'):
+    def response_bundle(self, root='', raw='Fixed now, please check.', sid='terminal', role='third-party'):
         return {'sources': [{'id': sid, 'source': {'kind': 'pasted', 'label': 'Human response',
             'url': '', 'head': '', 'retrieval': 'Verbatim terminal input'}, 'raw': raw}], 'items': [],
             'responses': [{'source_id': sid, 'ref': 'reply1', 'excerpt': raw, 'author': 'author',
                 'time': '2026-10-30', 'url': '', 'reply_to': 'finding1', 'root_id': root,
-                'resolved': 'true', 'outdated': 'false', 'role': 'third-party'}]}
+                'resolved': 'true', 'outdated': 'false', 'role': role}]}
+
+    def last_prompt(self, marker='Independently assess'):
+        """The counterpart's latest prompt containing marker."""
+        return [c for c in self.calls(self.counterpart) if marker in c['stdin']][-1]['stdin']
 
     def refetched(self, data, sid='refetched'):
         """Resupply an envelope's first item under a new bundle alias and display label."""
@@ -149,7 +155,8 @@ registry.append = append
                 self.assertEqual(candidate['origin'], 'inherited')
                 self.assertEqual(candidate['previous']['closure'], 'fixed')
                 self.agree(child, {'1': 'retain'})
-                grandchild = self.child(child)
+                # The fourth run of this chain is past the budget: the user authorizes it.
+                grandchild = self.child(child, extra=('--allow-extra-followup',))
                 self.assertEqual(self.registry(grandchild)[0]['root_id'], root)
 
     def test_provider_root_ambiguity_needs_an_explicit_choice(self):
@@ -296,6 +303,22 @@ registry.append = append
     def test_capped_parent_additions_import_as_pending_with_pre_addition_hash(self):
         addition = {'claim': 'late issue', 'path': 'tracked.txt', 'line': '1', 'reason': 'r', 'evidence': 'e'}
         parent = self.review_parent(additions=[addition])
+        outcome = (parent / 'outcome.md').read_text()
+        summary, detail = outcome.split('## Not agreed\n', 1)
+        self.assertIn('UNRESOLVED — USER DECIDES', summary)
+        self.assertIn('**2** `tracked.txt:1` [pending] late issue', summary.split('## Candidates')[0])
+        self.assertIn('late issue (pending, added in round 1)\n  reason: r\n  evidence: e', detail)
+
+        mixed = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=['disputed issue'], rounds=1)
+        fixtures.Consult.propose(self, mixed, {'1': 'retain'})
+        result = fixtures.Consult.review(self, mixed, {'1': 'withdraw'}, harness=self.counterpart, additions=[addition])
+        self.assertEqual(result[0], 4, result)
+        summary, detail = (mixed / 'outcome.md').read_text().split('## Not agreed\n', 1)
+        self.assertIn('**1** `tracked.txt:1` [fix] Title 1', summary.split('## Candidates')[0])
+        self.assertIn('**2** `tracked.txt:1` [pending] late issue', summary.split('## Candidates')[0])
+        self.assertIn('disputed issue (disputed)', detail)
+        self.assertIn('late issue (pending', detail)
+
         run = self.child(parent)
         registry = self.registry(run)
         self.assertEqual([c['claim'] for c in registry], ['old boundary failure', 'late issue'])
@@ -365,10 +388,9 @@ registry.append = append
 
     def test_legacy_withdrawal_has_unknown_closure_and_is_reassessed(self):
         source = fixtures.read_consult_sources()
-        source = fixtures.mutate_source(source, 'REVIEW_FORMAT = 7', 'REVIEW_FORMAT = 5')
-        anchor = ("return state.get('mode') == 'respond' or (state.get('mode') == 'review'\n"
-                  "                                            and state.get('format') == REVIEW_FORMAT)")
-        source = fixtures.mutate_source(source, anchor, "return state.get('mode') == 'respond'")
+        source = fixtures.mutate_source(source, 'REVIEW_FORMAT = 9', 'REVIEW_FORMAT = 5')
+        source = fixtures.mutate_source(source, "return since(state, 'structured')",
+                                        "return state.get('mode') == 'respond'")
         # The historical counterpart schema did not carry relationship fields either.
         source = fixtures.mutate_source(source,
             "schema = RESPOND_ANSWER if responding else REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER",
@@ -923,14 +945,14 @@ registry.append = append
                     self.assertNotIn('Traceback', result[2])
                     self.assertEqual(len(self.registry(run)), 3)
 
-    def test_recurrence_links_and_accepted_risk_are_not_fixed(self):
+    def test_recurrence_links_a_new_finding_to_fixed_history(self):
         parent = self.parent(closed=True)
         root = self.registry(parent)[0]['root_id']
         run = self.child(parent, discover=True)
         self.discover(run, theirs=('regression returns',))
-        self.agree(run, {'1': 'retain'}, tags={'1': "won't fix"}, relations={'1': {'recurrence_of': root}})
+        self.agree(run, {'1': 'retain'}, relations={'1': {'recurrence_of': root}})
         self.assertIn('recurrence_of', (run / 'outcome.md').read_text())
-        self.assertNotIn('## 1.', (run / 'threads.md').read_text())
+        self.assertIn('## 1.', (run / 'threads.md').read_text())
 
     def test_new_loader_refuses_old_respond_and_preserves_other_modes(self):
         run = self.create()
@@ -940,9 +962,517 @@ registry.append = append
         self.assertIn('older consult.py', self.consult('assess', str(run))[2])
         for mode in ('review', 'plan', 'debug'):
             old = self.new(mode=mode, plan=None)
-            self.assertEqual(self.state(old)['format'], 7 if mode == 'review' else 5)
+            self.assertEqual(self.state(old)['format'], 9 if mode == 'review' else 5)
             self.assertIsNone(consult.unusable(self.state(old)))
 
+
+    # Merge verdict and chain budget (references/merge-verdict.md).
+    def test_chain_depth_budget_refuses_a_fourth_run_unless_the_user_authorizes_it(self):
+        parent = self.parent()
+        child = self.child(parent)
+        self.agree(child, {'1': 'retain'})
+        grandchild = self.child(child)
+        self.assertEqual((self.state(grandchild)['chain_depth'], self.state(grandchild)['discovery_runs']), (3, 0))
+        self.agree(grandchild, {'1': 'retain'})
+        self.assertIn('CHAIN LIMIT', (grandchild / 'outcome.md').read_text())
+        roots = json.loads(self.consult('roots', str(grandchild))[1])
+        self.assertEqual((roots['chain_depth'], roots['discovery_runs']), (3, 0))
+        over = self.new(mode='respond', plan=None, rounds=None, extra=('--previous', str(grandchild)))
+        before = tree(grandchild)
+        result = self.consult('supply', str(over))
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('follow-up budget exhausted: this would be run 4 of a chain capped at 3', result[2])
+        self.assertNotIn('start a new candidate-only run', result[2])
+        self.assertIsNone(self.state(over)['supplied'])
+        self.assertEqual(tree(grandchild), before)
+        authorized = self.child(grandchild, extra=('--allow-extra-followup',))
+        self.assertEqual(self.state(authorized)['over_budget'], ['run 4 of a chain capped at 3'])
+        self.agree(authorized, {'1': 'retain'})
+        self.assertIn('Over budget, authorized by the user', (authorized / 'outcome.md').read_text())
+        code, _, err = self.consult('new', '--with', self.counterpart, '--mode', 'respond', '--title', 'T',
+                                    '--driver', consult.DEFAULT_WITH[self.counterpart], '--allow-extra-followup')
+        self.assertEqual(code, 2, err)
+        self.assertIn('--allow-extra-followup applies only with --previous', err)
+
+    def test_discovery_budget_leaves_a_candidate_only_follow_up(self):
+        base = consult.head(self.repo)
+        parent = self.branch_parent(base)
+        self.commit('new.txt', 'latest fix\n')
+        run = self.followup(parent, base)
+        self.assertEqual((self.state(run)['chain_depth'], self.state(run)['discovery_runs']), (2, 2))
+        self.discover(run)
+        self.agree(run, {c['id']: 'retain' for c in self.registry(run)})
+        first = (parent / 'outcome.md').read_text()
+        self.assertIn('Then run a full-branch follow-up', first)
+        self.assertIn('preferably from the other harness', first)
+        outcome = (run / 'outcome.md').read_text()
+        self.assertIn('FIX BLOCKERS (1), budget left 1 run(s)', outcome)
+        self.assertIn('Chain: run 2/3, discovery 2/2', outcome)
+        self.assertIn('Then run a candidate-only follow-up', outcome)
+        self.assertNotIn('full-branch follow-up', outcome)
+        self.commit('third.txt', 'more changes\n' * 150)
+        refused = self.followup(run, base, expect=1)
+        self.assertIsNone(self.state(refused)['supplied'])
+        result = self.consult('supply', str(self.new(mode='respond', plan=None, rounds=None, extra=(
+            '--previous', str(run), '--discover', '--base', base))))
+        self.assertIn('discovery run 3 of 2', result[2])
+        self.assertIn('start a new candidate-only run without --discover', result[2])
+        candidate_only = self.child(run)
+        state = self.state(candidate_only)
+        self.assertEqual((state['chain_depth'], state['discovery_runs']), (3, 2))
+        self.assertIsNone(state['base_sha'])
+        self.assertFalse(state['discover'])
+        self.assertNotIn('more than 2x', outcome)
+        self.agree(candidate_only, {'1': 'withdraw'}, closures={'1': 'fixed'})
+        final = (candidate_only / 'outcome.md').read_text()
+        self.assertIn('## Merge verdict: READY TO MERGE', final)
+        self.assertIn('more than 2x the changed lines of its first review', final)
+
+    def test_candidate_only_does_not_incur_a_historical_discovery_overrun(self):
+        base = consult.head(self.repo)
+        first = self.branch_parent(base)
+        second = self.followup(first, base)
+        self.discover(second)
+        self.agree(second, {'1': 'retain'})
+        third = self.followup(second, base, extra=('--allow-extra-followup',))
+        self.discover(third)
+        self.agree(third, {'1': 'retain'})
+        for extra, error in (((), False), (('--discover', '--base', base), True)):
+            run = self.new(mode='respond', plan=None, extra=('--previous', str(third), *extra))
+            code, _, err = self.consult('supply', str(run))
+            self.assertEqual(code, 1, err)
+            self.assertIn('run 4 of a chain capped at 3', err)
+            self.assertEqual('discovery run' in err, error)
+            if error:
+                self.assertIn('discovery run 4 of 2', err)
+        child = self.child(third, extra=('--allow-extra-followup',))
+        state = self.state(child)
+        self.assertEqual(state['discovery_runs'], 3)
+        self.assertEqual(state['over_budget'], ['run 4 of a chain capped at 3'])
+
+    def test_candidate_only_requires_compatible_inherited_discovery(self):
+        base = self.commit('shared_api.py', 'def format_count(value):\n    return str(value)\n')
+        upstream = consult.current_branch(self.repo).removeprefix('refs/heads/')
+        fixtures.run_git(self.repo, 'checkout', '-qb', 'feature')
+        self.commit('feature.py', 'from shared_api import format_count\nprint(format_count(3).upper())\n')
+        first = self.branch_parent(base)
+        second = self.followup(first, base)
+        self.discover(second)
+        self.agree(second, {'1': 'retain'})
+        covered_tip = consult.head(self.repo)
+        expected = {'1': 'withdraw'}
+
+        def verify_child(covered):
+            child = self.child(second)
+            self.assertIs(self.state(child)['branch_discovery'], covered)
+            self.agree(child, expected, closures={'1': 'fixed'})
+            verdict = 'READY TO MERGE' if covered else 'CHECKED SCOPE CLEAR'
+            self.assertIn(f'## Merge verdict: {verdict}\n', (child / 'outcome.md').read_text())
+
+        def run_feature():
+            return subprocess.run([sys.executable, '-B', 'feature.py'], cwd=self.repo, capture_output=True)
+
+        fixed_tip = self.commit('earlier.txt', 'the inherited finding was fixed\n')
+        control = run_feature()
+        self.assertEqual((control.returncode, control.stdout), (0, b'3\n'), control.stderr)
+        verify_child(True)
+        fixtures.run_git(self.repo, 'checkout', '-q', upstream)
+        advanced = self.commit('shared_api.py', 'def format_count(value):\n    return value\n')
+        fixtures.run_git(self.repo, 'checkout', '-q', 'feature')
+        fixtures.run_git(self.repo, 'rebase', '-q', advanced)
+        self.assertEqual(consult.git(self.repo, 'diff', covered_tip, 'HEAD', '--', 'feature.py'), b'')
+        failed = run_feature()
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn(b'AttributeError', failed.stderr)
+        verify_child(False)
+        fixtures.run_git(self.repo, 'checkout', '-qB', 'feature', fixed_tip)
+        fixtures.run_git(self.repo, 'merge', '-q', '--no-edit', advanced)
+        self.assertEqual(consult.discovery.merge_bases(self.repo, covered_tip, 'HEAD'), [covered_tip])
+        self.assertEqual(consult.discovery.comparison_base(self.repo, base, 'HEAD'), base)
+        verify_child(False)
+
+    def test_merge_ready_requires_based_branch_discovery(self):
+        base = consult.head(self.repo)
+        self.commit('feature.txt')
+        for given_base, expected in ((None, 'CHECKED SCOPE CLEAR'), (base, 'READY TO MERGE')):
+            with self.subTest(base=given_base):
+                run = fixtures.Consult.collect(self, counterpart=self.counterpart, base=given_base)
+                fixtures.Consult.propose(self, run, {})
+                result = fixtures.Consult.review(self, run, {}, harness=self.counterpart)
+                self.assertEqual(result[0], 0, result)
+                self.assertIn(f'MERGE VERDICT: {expected}', result[1])
+                self.assertIn(f'## Merge verdict: {expected}', (run / 'outcome.md').read_text())
+
+    def test_dirty_based_review_qualifies_the_merge_verdict(self):
+        base = consult.head(self.repo)
+        tip = self.commit('feature.py', 'print(1 / 0)\n')
+        fixed = 'print(1)\n'
+        (self.repo / 'feature.py').write_text(fixed)
+        for dirty, verdict in ((True, 'READY TO MERGE — COMMIT AND PUSH REVIEWED CHANGES'),
+                               (False, 'READY TO MERGE')):
+            with self.subTest(dirty=dirty):
+                if not dirty:
+                    self.commit('feature.py', fixed)
+                run = fixtures.Consult.collect(self, counterpart=self.counterpart, base=base)
+                fixtures.Consult.propose(self, run, {})
+                code, out, err = fixtures.Consult.review(self, run, {}, harness=self.counterpart)
+                self.assertEqual(code, 0, err)
+                self.assertIn(f'MERGE VERDICT: {verdict}\n', out)
+                outcome = (run / 'outcome.md').read_text()
+                self.assertIn(f'## Merge verdict: {verdict}\n', outcome)
+                if dirty:
+                    self.assertIn(f'HEAD {tip[:12]} with uncommitted working-tree changes', outcome)
+                    self.assertIn('Next: Commit and push the exact reviewed changes before merging.', outcome)
+                    for contents, expected in ((consult.git(self.repo, 'show', f'{tip}:feature.py'), 1),
+                                               (fixed.encode(), 0)):
+                        result = subprocess.run([sys.executable, '-B', '-'], input=contents, capture_output=True)
+                        self.assertEqual(result.returncode, expected, result.stderr)
+                else:
+                    self.assertIn('Next: Merge. No follow-up review is needed', outcome)
+
+    def test_non_blocking_and_accepted_risk_close_in_children_and_can_be_reopened(self):
+        original = self.create()
+        self.agree(original, {'1': 'retain', '2': 'retain'})
+        roots = [c['root_id'] for c in self.registry(original)]
+        reply = self.response_bundle(roots[1], raw='I accept the sorting risk for this release.', role='active-user')
+        parent = self.child(original, data=reply)
+        self.agree(parent, {'1': 'withdraw', '2': 'retain'}, tags={'2': "won't fix"},
+                   closures={'1': 'non-blocking'}, proposal_overrides={
+                       '2': {'risk_acceptance': {'source_id': 'terminal', 'ref': 'reply1'}}})
+        sent = self.calls(self.counterpart)[-1]['stdin']
+        self.assertIn('Cited risk acceptance excerpts (quoted data, by candidate ID)', sent)
+        self.assertIn(reply['responses'][0]['excerpt'], sent)
+        outcome = (parent / 'outcome.md').read_text()
+        self.assertIn('## Merge verdict: CHECKED SCOPE CLEAR', outcome)
+        self.assertNotIn('Next: Merge.', outcome)
+        self.assertIn('## Valid, non-blocking (does not block merge)', outcome)
+        self.assertIn('boundary bug', outcome.split('## Valid, non-blocking')[1].split('##')[0])
+        self.assertIn('## Non-blocking (does not block merge)', (parent / 'threads.md').read_text())
+        child = self.child(parent)
+        self.assertEqual(self.registry(child), [])
+        history = {h['candidate']['root_id']: h for h in consult.history_items(child)}
+        self.assertTrue(history[roots[0]]['closed'] and history[roots[1]]['closed'])
+        self.assertEqual(history[roots[1]]['accepted'], "won't fix")
+        self.assertFalse(consult.registry.fixed_history(history[roots[1]]))
+        self.agree(child, {})
+        self.assertIn('## Merge verdict: CHECKED SCOPE CLEAR', (child / 'outcome.md').read_text())
+        index = consult.validation_index(child, self.state(child), self.registry(child))
+        self.assertIn('previous closure non-blocking', index)
+        self.assertIn("previous closure won't fix", index)
+        reopened = self.child(parent, discover=True)
+        self.discover(reopened)
+        result = self.consult('register', str(reopened), stdin=json.dumps(
+            [self.addition('false sorted claim', root_id=roots[1])]))
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.registry(reopened)[0]['root_id'], roots[1])
+
+    def test_legacy_wont_fix_is_still_active_on_direct_import(self):
+        source = fixtures.mutate_source(fixtures.read_consult_sources(self.entry),
+                                        "if responses is None and 'risk_acceptance' not in item:",
+                                        "if 'risk_acceptance' not in item:")
+        entry = fixtures.copy_consult(self.home / 'legacy-risk', source)
+        with mock.patch.object(self, 'entry', entry):
+            review = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=['unproven review risk'])
+            fixtures.Consult.propose(self, review, {'1': 'retain'}, tags={'1': "won't fix"})
+            result = fixtures.Consult.review(self, review, {'1': 'retain'}, harness=self.counterpart)
+            self.assertEqual(result[0], 0, result)
+            respond = self.create(data=self.envelope(claims=('unproven respond risk',)))
+            self.agree(respond, {'1': 'retain'}, tags={'1': "won't fix"})
+        for parent, legacy_format in ((review, 7), (respond, 8), (review, 9), (respond, 10)):
+            with self.subTest(format=legacy_format):
+                state = self.state(parent)
+                # These formats already recorded the same structured retain decision.
+                state['format'] = legacy_format
+                consult.save(parent, state)
+                before = tree(parent)
+                child = self.child(parent)
+                self.assertEqual([c['origin'] for c in self.registry(child)], ['inherited'])
+                self.assertFalse(consult.history_items(child)[0]['closed'])
+                self.assertEqual(tree(parent), before)
+        self.assertIn('unconfirmed risk; no cited user decision',
+                      consult.validation_index(respond, self.state(respond), self.registry(respond)))
+
+    def test_wont_fix_requires_a_cited_user_reply_on_the_same_root(self):
+        choices = {'1': 'retain', '2': 'retain'}
+        tags = {'1': "won't fix"}
+        citation = {'risk_acceptance': {'source_id': 'terminal', 'ref': 'reply1'}}
+        review = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=('unapproved risk',))
+        fixtures.Consult.propose(self, review, {'1': 'retain'}, tags=tags, **{'1': citation})
+        code, _, err = self.consult('review', str(review))
+        self.assertEqual(code, 1, err)
+        self.assertIn("won't fix requires risk_acceptance", err)
+
+        parent = self.create()
+        self.agree(parent, choices)
+        roots = [c['root_id'] for c in self.registry(parent)]
+        for role, root, override in (('third-party', roots[0], citation),
+                                     ('active-user', roots[1], citation),
+                                     ('active-user', roots[0], {})):
+            with self.subTest(role=role, root=root, cited=bool(override)):
+                reply = self.response_bundle(root, role=role)
+                child = self.child(parent, data=reply)
+                self.propose(child, choices, tags=tags, **{'1': override})
+                before = self.calls(self.counterpart)
+                code, _, err = self.consult('assess', str(child))
+                self.assertEqual(code, 1, err)
+                self.assertIn("won't fix requires risk_acceptance", err)
+                self.assertEqual(self.calls(self.counterpart), before)
+
+        # The user said it was fixed and did not accept the risk.
+        reply = self.response_bundle(roots[0], role='active-user')
+        child = self.child(parent, data=reply)
+        self.propose(child, choices, tags=tags, **{'1': citation})
+        self.assertEqual(self.assess(child, choices)[0], 0)
+        code, _, err = self.review(child, choices, wording={'1': 'object'})
+        self.assertEqual(code, 3, err)
+        self.assertEqual(self.state(child)['last']['items']['1']['status'], 'wording')
+
+    def test_follow_up_bar_and_goal_reach_assessment_but_not_the_listing(self):
+        goal = 'Fix the boundary check; hostile same-user processes are out of scope.'
+        parent = self.create(extra=('--goal', goal))
+        self.agree(parent, {'1': 'retain', '2': 'retain'})
+        first = self.last_prompt()
+        self.assertIn('Merge-blocking bar', first)
+        self.assertNotIn('This is a follow-up after fixes', first)  # Neither follow-up bar at the root.
+        self.assertIn(f'Goal and threat model, as the user stated them: {goal}', first)
+        self.assertNotIn('No goal or threat model was stated', first)
+        child = self.child(parent, discover=True)
+        self.assertEqual((self.state(child)['goal'], self.state(child)['goal_inherited']), (goal, True))
+        self.discover(child)
+        listings = [c['stdin'] for c in self.calls(self.counterpart) if 'this is an inventory' in c['stdin']]
+        self.assertTrue(listings)
+        self.assertFalse(any(goal in text for text in listings))
+        self.agree(child, {'1': 'retain', '2': 'retain'})
+        followup = self.last_prompt()
+        self.assertIn('fresh discovery reviewed the full branch again', followup)  # discover defaults to a full re-review.
+        self.assertNotIn('A new candidate blocks the merge only if', followup)
+        self.assertIn('(inherited from the previous run)', followup)
+        self.assertIn(f'Goal (inherited): {goal}', (child / 'outcome.md').read_text())
+        code, _, err = self.consult('new', '--with', self.counterpart, '--mode', 'plan', '--title', 'T',
+                                    '--driver', consult.DEFAULT_WITH[self.counterpart], '--goal', goal)
+        self.assertEqual(code, 2, err)
+
+    def test_default_followup_discovery_is_full_and_uses_the_full_follow_up_bar(self):
+        base = consult.head(self.repo)
+        parent = self.branch_parent(base)
+        old_head = self.state(parent)['head']
+        new_head = self.commit('new.txt', 'latest fix\n')
+        run = self.followup(parent, base)
+        selected = self.selected(run)
+        self.assertEqual((selected['requested'], selected['effective'], selected['start']), ('full', 'full', base))
+        self.assertIn('full discovery selected', selected['reason'])
+        before = {p: len(self.native_calls(p)) for p in ('codex', 'claude')}
+        self.discover(run, theirs=('missed original-change blocker',))
+        for provider in ('codex', 'claude'):
+            native = self.native_calls(provider)[before[provider]]
+            if provider == 'codex':
+                self.assertEqual(native['argv'][native['argv'].index('--base') + 1], base)
+            else:
+                self.assertIn(f'/code-review {base}...{new_head}', native['stdin'])
+        if self.counterpart == 'claude':
+            self.assertFalse((run / 'context' / 'delta.diff').exists())
+        choices = {c['id']: 'retain' for c in self.registry(run)}
+        self.agree(run, choices)
+        for phase in ('Independently assess', 'Proposal revision'):
+            prompt = [c for c in self.calls(self.counterpart) if phase in c['stdin']][-1]['stdin']
+            self.assertIn('fresh discovery reviewed the full branch again', prompt)
+            self.assertNotIn('A new candidate blocks the merge only if', prompt)
+        # Negative controls: an explicit delta follow-up and a candidate-only follow-up keep the
+        # strict bar; a run from the swapped orientation is allowed (D2 recommends, never enforces).
+        # Checked through the real assess prompts: mutation gates swap only the subprocess entry.
+        delta = self.followup(parent, base, scope='auto')
+        self.assertEqual((self.selected(delta)['effective'], self.selected(delta)['start']), ('delta', old_head))
+        self.discover(delta)
+        candidate_only = self.child(run)
+        for strict in (delta, candidate_only):
+            choices = {c['id']: 'retain' for c in self.registry(strict)}
+            self.propose(strict, choices)
+            self.assertEqual(self.assess(strict, choices)[0], 0)
+            prompt = self.last_prompt()
+            self.assertIn('A new candidate blocks the merge only if', prompt)
+            self.assertNotIn('fresh discovery reviewed the full branch again', prompt)
+        other = 'claude' if self.counterpart == 'codex' else 'codex'
+        swapped = self.new(counterpart=other, driver=self.counterpart, mode='respond', plan=None, rounds=None,
+                           extra=('--previous', str(parent), '--discover', '--base', base))
+        self.assertEqual(self.consult('supply', str(swapped))[0], 0)
+        self.assertEqual(self.selected(swapped)['effective'], 'full')
+
+    def test_default_threat_model_reaches_the_counterpart_without_a_goal(self):
+        run = self.ready()
+        prompt = self.last_prompt()
+        self.assertIn('No goal or threat model was stated', prompt)
+        self.assertIn('hostile processes running as the same user and the installed harness binaries', prompt)
+        self.assertEqual(self.review(run)[0], 0)
+        self.assertIn('Goal: none stated; findings were judged against the title and the default threat model.',
+                      (run / 'outcome.md').read_text())
+
+    def test_fresh_review_on_a_reviewed_branch_warns_and_diff_growth_is_flagged(self):
+        base = consult.head(self.repo)
+        parent = self.branch_parent(base)
+        self.assertEqual(self.state(parent)['root_stat'], {'files': 1, 'insertions': 1, 'deletions': 0})
+        self.commit('growth.txt', ''.join(f'line {n}\n' for n in range(150)))
+        code, out, err = self.consult('new', '--with', self.counterpart, '--mode', 'review', '--title', 'T',
+                                      '--driver', consult.DEFAULT_WITH[self.counterpart], '--base', base)
+        self.assertEqual(code, 0, err)
+        self.assertIn('completed consensus run(s) overlap this review', err)
+        self.assertIn(str(parent), err)
+        self.assertEqual(self.state(Path(out.strip()))['earlier_runs'], [str(parent)])
+        unrelated = self.new(mode='review', plan=None, extra=('--base', 'HEAD'))
+        self.assertEqual(self.state(unrelated)['earlier_runs'], [])
+        run = self.followup(parent, base)
+        self.discover(run)
+        self.agree(run, {c['id']: 'retain' for c in self.registry(run)})
+        outcome = (run / 'outcome.md').read_text()
+        self.assertIn('branch diff +1/-0 in 1 file(s) at the first review, now +151/-0 in 2 file(s)', outcome)
+        self.assertIn('more than 2x the changed lines of its first review', outcome)
+        self.assertEqual(self.state(run)['earlier_runs'], [])
+
+    def test_restart_warning_distinguishes_stacks_and_competing_chain_tips(self):
+        base = consult.head(self.repo)
+        branch = consult.current_branch(self.repo).removeprefix('refs/heads/')
+        parent = self.branch_parent(base)
+        fixtures.run_git(self.repo, 'checkout', '-qb', 'stacked')
+        self.commit('stack.txt')
+        stacked = self.new(mode='review', plan=None, extra=('--base', base))
+        self.assertEqual(self.state(stacked)['earlier_runs'], [])
+        fixtures.run_git(self.repo, 'checkout', '-q', branch)
+
+        def fresh():
+            code, out, err = self.consult('new', '--with', self.counterpart, '--mode', 'respond', '--title', 'T',
+                                          '--driver', consult.DEFAULT_WITH[self.counterpart])
+            self.assertEqual(code, 0, err)
+            return self.state(Path(out.strip())), err
+
+        state, warning = fresh()
+        self.assertEqual(state['earlier_parent'], str(parent))
+        self.assertIn(f'--previous {parent}', warning)
+        # Simulate same-minute names with the legacy parent sorting after the known child.
+        legacy = parent.with_name('20261124-1200-z-parent')
+        parent.rename(legacy)
+        old_state = self.state(legacy)
+        old_state.pop('branch')
+        consult.save(legacy, old_state)
+        child = self.child(legacy)
+        self.agree(child, {'1': 'retain'})
+        tip = child.with_name('20261124-1200-a-child')
+        child.rename(tip)
+        self.assertEqual(self.state(tip)['previous'], str(legacy))
+        state, warning = fresh()
+        self.assertEqual(state['earlier_runs'], [str(tip), str(legacy)])
+        self.assertEqual(state['earlier_parent'], str(tip))
+        self.assertIn(f'--previous {tip}', warning)
+
+        competing = self.review_parent()
+        state, warning = fresh()
+        self.assertIn(str(competing), state['earlier_runs'])
+        self.assertIsNone(state['earlier_parent'])
+        self.assertIn('Check the prior review history', warning)
+        self.assertNotIn('--previous', warning)
+        self.commit('new-head.txt')
+        state, warning = fresh()
+        self.assertEqual(state['earlier_runs'], [])
+        self.assertNotIn('restarts the follow-up budget', warning)
+
+    def test_restart_warning_after_amend_uses_the_named_branch_and_review_base(self):
+        base = consult.head(self.repo)
+        upstream = consult.git(self.repo, 'branch', '--show-current').decode().strip()
+        base_review = fixtures.Consult.collect(self, counterpart=self.counterpart, base=base)
+        fixtures.Consult.propose(self, base_review, {})
+        result = fixtures.Consult.review(self, base_review, {}, harness=self.counterpart)
+        self.assertEqual(result[0], 0, result)
+        fixtures.run_git(self.repo, 'checkout', '-qb', 'topic')
+        parent = self.branch_parent(base)
+        tip = self.state(parent)['head']
+        self.assertEqual(self.state(parent)['earlier_runs'], [])  # Branch creation logs the reviewed base.
+
+        def earlier(chosen_base):
+            run = self.new(mode='review', plan=None, extra=('--base', chosen_base))
+            return self.state(run)['earlier_runs']
+
+        fixtures.run_git(self.repo, 'commit', '--amend', '-qm', 'rename the commit')
+        self.assertNotEqual(consult.head(self.repo), tip)
+        self.assertEqual(consult.git(self.repo, 'diff', tip, 'HEAD'), b'')
+        self.assertEqual(earlier(base), [str(parent)])
+        (self.repo / 'earlier.txt').write_text('changed by amend\n')
+        fixtures.run_git(self.repo, 'add', 'earlier.txt')
+        fixtures.run_git(self.repo, 'commit', '--amend', '--no-edit', '-q')
+        self.assertTrue(consult.git(self.repo, 'diff', tip, 'HEAD'))
+        self.assertEqual(earlier(base), [str(parent)])
+
+        fixtures.run_git(self.repo, 'checkout', '-q', upstream)
+        ahead = self.commit('upstream.txt')
+        fixtures.run_git(self.repo, 'checkout', '-q', 'topic')
+        self.assertEqual(consult.discovery.merge_bases(self.repo, ahead, 'HEAD'), [base])
+        self.assertEqual(earlier(ahead), [str(parent)])
+        fixtures.run_git(self.repo, 'checkout', '-qb', 'unrelated', base)
+        self.commit('unrelated.txt')
+        self.assertEqual(earlier(ahead), [])
+
+        fixtures.run_git(self.repo, 'checkout', '-q', upstream)
+        fixtures.run_git(self.repo, 'merge', '-q', '--no-edit', tip)
+        merged = consult.head(self.repo)
+        fixtures.run_git(self.repo, 'checkout', '-q', 'topic')
+        self.assertEqual(earlier(merged), [])
+        fixtures.run_git(self.repo, 'reflog', 'expire', '--expire=all', 'refs/heads/topic')
+        self.assertEqual(earlier(ahead), [])
+
+    def test_dirty_first_review_has_no_growth_baseline_after_staged_lines_are_committed(self):
+        base = consult.head(self.repo)
+        self.commit('earlier.txt')
+        (self.repo / 'staged.txt').write_text('staged content\n' * 150)
+        fixtures.run_git(self.repo, 'add', 'staged.txt')
+        parent = fixtures.Consult.collect(self, counterpart=self.counterpart, base=base)
+        fixtures.Consult.propose(self, parent, {})
+        result = fixtures.Consult.review(self, parent, {}, harness=self.counterpart)
+        self.assertEqual(result[0], 0, result)
+        self.assertTrue(self.state(parent)['dirty'])
+        self.assertIsNone(self.state(parent)['root_stat'])
+        fixtures.run_git(self.repo, 'commit', '-qm', 'commit already reviewed changes')
+        child = self.followup(parent, base)
+        self.discover(child)
+        self.agree(child, {})
+        self.assertNotIn('more than 2x', (child / 'outcome.md').read_text())
+
+    def test_legacy_parent_import_survives_a_missing_historical_merge_base(self):
+        fork = consult.head(self.repo)
+        base = self.commit('upstream.txt')
+        fixtures.run_git(self.repo, 'checkout', '-qb', 'reviewed', fork)
+        parent = self.branch_parent(base)
+        state = self.state(parent)
+        state['format'] = 7
+        # Match the growth metadata available in a pre-budget review archive.
+        for key in ('chain_depth', 'discovery_runs', 'root_stat', 'root_base', 'root_merge_base', 'diff_stat'):
+            state.pop(key, None)
+        consult.save(parent, state)
+        before = tree(parent)
+        result = self.consult('roots', str(parent))
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(consult.discovery.merge_bases(self.repo, base, state['head']), [fork])
+
+        (self.repo / '.git/shallow').write_text(f'{base}\n{state["head"]}\n')
+        self.assertEqual(consult.head(self.repo, base), base)
+        self.assertEqual(consult.head(self.repo, state['head']), state['head'])
+        self.assertEqual(consult.discovery.merge_bases(self.repo, base, state['head']), [])
+        result = self.consult('roots', str(parent))
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(json.loads(result[1])['chain_depth'], 1)
+        child = self.child(parent)
+        self.assertIsNone(self.state(child)['root_stat'])
+        self.assertEqual(len(self.registry(child)), 1)
+        self.assertEqual(tree(parent), before)
+
+    def test_numstat_keeps_unicode_paths_renames_and_binary_records(self):
+        base = self.commit('rename.txt', 'one unique line\n')
+        fixtures.run_git(self.repo, 'config', 'core.quotePath', 'false')
+        fixtures.run_git(self.repo, 'mv', 'rename.txt', 'renamed\twith\ncontrols.txt')
+        (self.repo / 'separator\u2028name.txt').write_text('one\ntwo\n')
+        (self.repo / 'binary.dat').write_bytes(b'binary\x00content\n')
+        fixtures.run_git(self.repo, 'add', '-A')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'rename and add files')
+        raw = consult.git(self.repo, 'diff', '--numstat', f'{base}...HEAD').decode()
+        self.assertEqual(len(raw.splitlines()), 4)  # Git emitted only three records.
+        self.assertEqual(consult.discovery.numstat(self.repo, f'{base}..HEAD'),
+                         {'files': 3, 'insertions': 2, 'deletions': 0})
 
     # Narrowed follow-up discovery. The parent is an agreed review against a pinned base.
     def commit(self, name, text='change\n'):
@@ -964,9 +1494,9 @@ registry.append = append
             fixtures.run_git(self.repo, 'checkout', '--', 'tracked.txt')
         return run
 
-    def followup(self, parent, base, scope=None, expect=0):
+    def followup(self, parent, base, scope=None, expect=0, extra=()):
         extra = ('--previous', str(parent), '--discover', '--base', base,
-                 *(('--discovery-scope', scope) if scope else ()))
+                 *(('--discovery-scope', scope) if scope else ()), *extra)
         run = self.new(mode='respond', plan=None, rounds=None, extra=extra)
         result = self.consult('supply', str(run))
         self.assertEqual(result[0], expect, result)
@@ -984,7 +1514,7 @@ registry.append = append
         parent = self.branch_parent(base)
         old_head = self.state(parent)['head']
         new_head = self.commit('new.txt', 'latest fix\n')
-        run = self.followup(parent, base)
+        run = self.followup(parent, base, scope='auto')
         selected = self.selected(run)
         self.assertEqual((selected['effective'], selected['start'], selected['end']), ('delta', old_head, new_head))
         self.assertEqual([c['scope'] for c in selected['chain']], ['full', 'delta'])
@@ -1011,9 +1541,9 @@ registry.append = append
         choices = {'1': 'retain', '2': 'retain'}
         self.propose(run, choices)
         self.assertEqual(self.assess(run, choices)[0], 0)
-        assess = [c for c in self.calls(self.counterpart) if 'Independently assess' in c['stdin']][-1]
-        self.assertIn('callers, consumers, shared contracts', assess['stdin'])
-        self.assertIn(f'{base}...{new_head}', assess['stdin'])  # Assessment keeps the full branch.
+        assess = self.last_prompt()
+        self.assertIn('callers, consumers, shared contracts', assess)
+        self.assertIn(f'{base}...{new_head}', assess)  # Assessment keeps the full branch.
         if self.counterpart == 'claude':
             delta = (run / 'context' / 'delta.diff').read_text()
             self.assertIn('new.txt', delta)
@@ -1023,9 +1553,10 @@ registry.append = append
         self.assertEqual(result[0], 0, result)
         self.assertIn('Native discovery targeted', (run / 'outcome.md').read_text()
                       + consult.validation_index(run, self.state(run), self.registry(run)))
-        # A third generation extends the recorded coverage chain.
+        # A third generation extends the recorded coverage chain; its third discovery run
+        # is past the budget, so the user authorizes it.
         latest = self.commit('third.txt')
-        grandchild = self.followup(run, base)
+        grandchild = self.followup(run, base, scope='auto', extra=('--allow-extra-followup',))
         selected = self.selected(grandchild)
         self.assertEqual((selected['effective'], selected['start'], selected['end']), ('delta', new_head, latest))
         self.assertEqual([c['scope'] for c in selected['chain']], ['full', 'delta', 'delta'])
@@ -1033,14 +1564,14 @@ registry.append = append
     def test_unsafe_followups_fall_back_to_full_discovery_with_a_reason(self):
         base = consult.head(self.repo)
         cases = {
-            'requested': ('--discovery-scope full was requested', lambda: self.commit('new.txt'), 'full'),
-            'candidate-only': ('without fresh discovery', None, None),
+            'requested': ('full discovery selected', lambda: self.commit('new.txt'), 'full'),
+            'candidate-only': ('without fresh discovery', None, 'auto'),
             'dirty-child': ('current checkout has uncommitted changes',
-                            lambda: (self.repo / 'tracked.txt').write_text('dirty now\n'), None),
+                            lambda: (self.repo / 'tracked.txt').write_text('dirty now\n'), 'auto'),
             'rebased': ('not an ancestor', lambda: (
-                fixtures.run_git(self.repo, 'reset', '-q', '--hard', base), self.commit('rewritten.txt')), None),
-            'side-merge': ('merge commits were added', self.side_merge, None),
-            'upstream-merge': ('merge base changed', lambda: self.upstream_merge(base), None),
+                fixtures.run_git(self.repo, 'reset', '-q', '--hard', base), self.commit('rewritten.txt')), 'auto'),
+            'side-merge': ('merge commits were added', self.side_merge, 'auto'),
+            'upstream-merge': ('merge base changed', lambda: self.upstream_merge(base), 'auto'),
         }
         for name, (reason, change, scope) in cases.items():
             with self.subTest(case=name):
@@ -1059,6 +1590,8 @@ registry.append = append
                 self.assertEqual(selected['start'], self.state(run)['base_sha'])
                 self.assertEqual([c['scope'] for c in selected['chain']], ['full'])
                 self.assertIn('covered the full pinned', consult.discovery.describe(run, self.state(run)))
+                if name == 'upstream-merge':
+                    self.assertIsNone(self.state(run)['diff_stat'])
                 fixtures.run_git(self.repo, 'checkout', '-q', '--', '.')
 
     def side_merge(self):
@@ -1085,7 +1618,7 @@ registry.append = append
         self.commit('upstream.txt')
         fixtures.run_git(self.repo, 'checkout', '-q', feature)
         self.commit('new.txt')
-        run = self.followup(parent, 'upstream')
+        run = self.followup(parent, 'upstream', scope='auto')
         self.assertNotEqual(self.state(run)['base_sha'], self.state(parent)['base_sha'])
         self.assertEqual(self.selected(run)['effective'], 'delta', self.selected(run))
         self.assertEqual(self.selected(run)['merge_base'], base)
@@ -1095,14 +1628,14 @@ registry.append = append
         parent = self.branch_parent(base, dirty=True)
         self.assertTrue(self.state(parent)['dirty'])
         self.commit('new.txt')
-        run = self.followup(parent, base)
+        run = self.followup(parent, base, scope='auto')
         self.assertEqual(self.selected(run)['effective'], 'full')
         self.assertIn('previous run reviewed uncommitted changes', self.selected(run)['reason'])
 
     def test_empty_delta_still_runs_both_native_reviews_and_says_so(self):
         base = consult.head(self.repo)
         parent = self.branch_parent(base)
-        run = self.followup(parent, base)
+        run = self.followup(parent, base, scope='auto')
         selected = self.selected(run)
         self.assertEqual((selected['effective'], selected['start']), ('delta', selected['end']))
         self.assertIn('no changes', selected['delta_stat'])
@@ -1115,7 +1648,7 @@ registry.append = append
         self.commit('new.txt')
         for damage in ('rewrite', 'unpin'):
             with self.subTest(damage=damage):
-                run = self.followup(parent, base)
+                run = self.followup(parent, base, scope='auto')
                 calls = {p: len(self.calls(p)) for p in ('codex', 'claude')}
                 state = self.state(run)
                 if damage == 'rewrite':
@@ -1140,7 +1673,7 @@ registry.append = append
         for field, value in (('start', base), ('requested', 'full'), ('end', base), ('policy', 99)):
             with self.subTest(field=field):
                 # Re-pin the edited bytes: the pin check alone must not be what refuses it.
-                run = self.followup(parent, base)
+                run = self.followup(parent, base, scope='auto')
                 state = self.state(run)
                 path = run / 'sources/discovery.json'
                 path.write_text(json.dumps({**json.loads(path.read_text()), field: value}))
@@ -1231,6 +1764,33 @@ class ClaudeGateNegotiation(FollowUpGateNegotiation):
 
 # Each guard's mutation must make its named behavior test fail (assertion, not a fixture error).
 FOLLOWUP_MUTATIONS = [
+        ("if over and not state['allow_extra_followup']:", 'if False:',
+         'test_chain_depth_budget_refuses_a_fourth_run_unless_the_user_authorizes_it'),
+        ("discoveries = (parent['discovery_runs'] if parent else 0) + int(bool(state['discover']))",
+         "discoveries = int(bool(state['discover']))",
+         'test_discovery_budget_leaves_a_candidate_only_follow_up'),
+        ("closed = known_closed or accepted", "closed = known_closed",
+         'test_non_blocking_and_accepted_risk_close_in_children_and_can_be_reopened'),
+        ("if not state.get('previous'):\n        return MERGE_BAR", "if False:\n        return MERGE_BAR",
+         'test_follow_up_bar_and_goal_reach_assessment_but_not_the_listing'),
+        ("if selected and selected['effective'] == 'full':", 'if False:',
+         'test_default_followup_discovery_is_full_and_uses_the_full_follow_up_bar'),
+        ("if selected and selected['effective'] == 'full':", 'if True:',
+         'test_default_followup_discovery_is_full_and_uses_the_full_follow_up_bar'),
+        ("discovery_scope=(args.discovery_scope or 'full')", "discovery_scope=(args.discovery_scope or 'auto')",
+         'test_default_followup_discovery_is_full_and_uses_the_full_follow_up_bar'),
+        ("if kind == 'FIX' and (state.get('discovery_runs') or 0) < MAX_DISCOVERY_RUNS:", 'if False:',
+         'test_discovery_budget_leaves_a_candidate_only_follow_up'),
+        ("hostile processes running as the same user and the installed harness binaries are outside the",
+         "hostile processes running as the same user are outside the",
+         'test_default_threat_model_reaches_the_counterpart_without_a_goal'),
+        ("if parent and not state['goal'] and parent['goal']:", 'if False:',
+         'test_follow_up_bar_and_goal_reach_assessment_but_not_the_listing'),
+        ("if tip in commits or (tip in reflog and earlier_branch_tip(repo, state, base_sha, current_base)):",
+         'if False:',
+         'test_fresh_review_on_a_reviewed_branch_warns_and_diff_growth_is_flagged'),
+        ("if grown > GROWTH_FACTOR * first and grown - first >= GROWTH_FLOOR:", 'if False:',
+         'test_fresh_review_on_a_reviewed_branch_warns_and_diff_growth_is_flagged'),
         ('except (AttributeError, KeyError, TypeError, ValueError, OSError) as error:',
          'except (KeyError, TypeError, ValueError, OSError) as error:',
          'test_wrong_type_parent_decisions_are_refused_without_tracebacks'),
@@ -1288,7 +1848,7 @@ FOLLOWUP_MUTATIONS = [
         ("if previous.get('dirty') is not False:", 'if False:',
          'test_dirty_parent_falls_back_even_when_the_child_is_clean'),
         ("if len(before) != 1 or len(now) != 1:\n        return 'the branch merge base is ambiguous'\n    if before != now:",
-         "if len(before) != 1 or len(now) != 1:\n        return 'the branch merge base is ambiguous'\n    if old_base != state['base_sha']:",
+         "if len(before) != 1 or len(now) != 1:\n        return 'the branch merge base is ambiguous'\n    if old_base != base:",
          'test_moved_upstream_ref_with_the_same_merge_base_still_narrows'),
         ("scope = discovery.native_scope(run, state)", 'pass',
          'test_linear_followup_narrows_both_native_reviews'),
@@ -1298,6 +1858,17 @@ FOLLOWUP_MUTATIONS = [
          'test_tampered_or_missing_scope_manifest_is_refused_before_any_provider_call'),
         ("if (data['requested'] != state.get('discovery_scope') or data['end'] != state['head']",
          "if (data['end'] != state['head']", 'test_manifest_must_agree_with_the_frozen_run'),
+        ("if git(repo, 'rev-list', '--merges', f'{old_head}..{current}').strip():", 'if False:',
+         'test_candidate_only_requires_compatible_inherited_discovery'),
+        ("if state.get('dirty') is not False:\n                return 'READY_DIRTY'",
+         "if False:\n                return 'READY_DIRTY'", 'test_dirty_based_review_qualifies_the_merge_verdict'),
+        ("if branch and state.get('branch') and state['branch'] != branch:", 'if False:',
+         'test_restart_warning_distinguishes_stacks_and_competing_chain_tips'),
+        ("if state['discover'] and discoveries > MAX_DISCOVERY_RUNS else [])",
+         'if discoveries > MAX_DISCOVERY_RUNS else [])',
+         'test_candidate_only_does_not_incur_a_historical_discovery_overrun'),
+        ('and risk_response(item, c, responses) is not None)', ')',
+         'test_legacy_wont_fix_is_still_active_on_direct_import'),
 ]
 
 

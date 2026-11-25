@@ -3,7 +3,7 @@
  "runs_refused": [
   {
    "run": "open",
-   "reason": "not a completed run (status open, format 7)"
+   "reason": "not a completed run (status open, format 9)"
   },
   {
    "run": "unlocked",
@@ -81,6 +81,8 @@
    "run": "agreed",
    "mode": "review",
    "candidates": 2,
+   "chain_depth": 1,
+   "discovery_runs": 1,
    "assess_calls": 0,
    "assess_seconds": "known",
    "judging_calls": 1,
@@ -96,6 +98,8 @@
    "run": "disputed",
    "mode": "review",
    "candidates": 1,
+   "chain_depth": 1,
+   "discovery_runs": 1,
    "assess_calls": 0,
    "assess_seconds": "known",
    "judging_calls": 1,

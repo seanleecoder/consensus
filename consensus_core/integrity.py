@@ -25,6 +25,10 @@ def head(repo, rev='HEAD'):
     return git(repo, 'rev-parse', '-q', '--verify', f'{rev}^{{commit}}', quiet=True).strip().decode() or None
 
 
+def current_branch(repo):
+    return git(repo, 'symbolic-ref', '--quiet', 'HEAD', quiet=True).decode().strip() or None
+
+
 def entry(*fields):
     digest = hashlib.sha256()
     record(digest, *fields)
@@ -73,6 +77,25 @@ def walk(repo, scope):
     return manifest
 
 
+def repository_entries(repo):
+    paths = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard')
+    return (os.fsdecode(path) for path in paths.split(b'\0') if path)
+
+
+def repository_files(repo):
+    """Repo-relative files, including files in initialized submodules."""
+    staged = git(repo, 'ls-files', '--stage', '-z')
+    submodules = {os.fsdecode(entry.split(b'\t', 1)[1]) for entry in staged.split(b'\0')
+                  if entry.startswith(b'160000 ')}
+    for name in dict.fromkeys(repository_entries(repo)):
+        path = os.path.join(repo, name.rstrip('/'))
+        if not os.path.isdir(path) or os.path.islink(path):
+            yield name
+        elif name in submodules and os.path.lexists(os.path.join(path, '.git')):
+            for child in repository_files(path):
+                yield f'{name}/{child}'
+
+
 def add_repo(manifest, repo, prefix, scope):
     if scope:
         manifest[prefix, 'HEAD'] = head(repo) or 'unborn'
@@ -84,8 +107,7 @@ def add_repo(manifest, repo, prefix, scope):
         dirs = git(repo, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir').decode().splitlines()
         for gitdir in dict.fromkeys(dirs):
             add_tree(manifest, gitdir, prefix)
-    for name in filter(None, git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')):
-        name = os.fsdecode(name)
+    for name in repository_entries(repo):
         add_path(manifest, os.path.join(repo, name), prefix + name, scope)
 
 
@@ -128,11 +150,12 @@ def changes(before, after):
                   for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
-def write_context(repo, directory, scope=None, shell='You have no shell.', delta=None):
+def write_context(repo, directory, scope=None, shell='You have no shell.', delta=None, extra=()):
     """A counterpart's view of git state, as files, and the preamble: a shell-free one has
     no shell to ask. With a scope range, also the committed changes in it, which a branch
     review needs and an uncommitted diff lacks. With a follow-up's narrowed discovery
-    range, also delta.diff: the changes since the previous review."""
+    range, also delta.diff: the changes since the previous review. extra holds further
+    (name, bytes) files."""
     directory.mkdir(exist_ok=True)
     if scope:
         (directory / 'base.diff').write_bytes(git(repo, 'diff', scope, *NO_FILTERS))
@@ -147,7 +170,7 @@ def write_context(repo, directory, scope=None, shell='You have no shell.', delta
     else:
         diff = git(repo, 'diff', '--cached', *NO_FILTERS) + git(repo, 'diff', *NO_FILTERS)
         log = b'no commits yet\n'
-    for name, data in (('status.txt', status), ('diff.txt', diff), ('log.txt', log)):
+    for name, data in (('status.txt', status), ('diff.txt', diff), ('log.txt', log), *extra):
         (directory / name).write_bytes(data)
     return CLAUDE_CONTEXT.format(shell=shell, context=directory,
                                  base=(CLAUDE_BASE.format(range=scope) if scope else '')

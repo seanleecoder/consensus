@@ -1,25 +1,21 @@
-"""Providers boundary for the consensus CLI."""
+"""Counterpart dispatch and the Claude and Codex adapters."""
 from pathlib import Path
 import json
 import os
-import re
-import shutil
 import tempfile
 
 import harness_config
 
-from . import discovery
+from . import antigravity, discovery
 from .capture import command_events, lenient_events, stream_events
 from .config import (
-    AGY_AGENT, AGY_AGENT_NAME, AGY_SHA256, AGY_TEXT, AGY_VERSION, CLAUDE_REVIEW_ALLOWED,
-    CLAUDE_REVIEW_TOOLS, CLAUDE_TOOLS, CLAUDE_VERIFY_TOOLS, CODEX_DISABLED, DEFAULT_WITH, QUIET_GIT,
-    harness_env,
+    CLAUDE_REVIEW_ALLOWED, CLAUDE_REVIEW_TOOLS, CLAUDE_TOOLS, CLAUDE_VERIFY_TOOLS,
+    CODEX_DISABLED, QUIET_GIT, harness_env,
 )
 from .errors import Failed
-from .integrity import git, write_context
-from .process import bounded, bounded_result
+from .integrity import write_context
+from .process import bounded_result
 from .rendering import denied_note
-from .storage import sha256
 
 
 def codex_flags(last):
@@ -72,7 +68,7 @@ def codex_turn(run, state, session, prompt, schema, scope, capture=None):
                     or [e.get('thread_id') for e in events if e.get('type') == 'thread.started'] != [thread]:
                 raise Failed('codex verification stream has missing or ambiguous terminal/session events')
             capture.update(command_events('codex', events))
-        return thread, last.read_text() if last.exists() else '', []
+        return thread, last.read_text() if last.exists() else '', ''
 
 
 def claude_turn(run, state, session, prompt, schema, scope, capture=None):
@@ -125,134 +121,10 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
     text = json.dumps(event['structured_output']) if schema else event.get('result') or ''
     denied = [d.get('tool_input', {}).get('command') or d.get('tool_name', '?')
               for d in event.get('permission_denials') or []]
-    return event.get('session_id'), text, denied
+    return event.get('session_id'), text, denied_note(denied)
 
 
-def antigravity_env():
-    return harness_env(AGY_CLI_DISABLE_AUTO_UPDATE='true', AGENT_NOTIFY='0')
-
-
-def antigravity_config(gemini):
-    """Flags for a fresh global discovery root that uses the login in place."""
-    return ['--gemini_dir', str(gemini), '--app_data_dir',
-            os.path.relpath(Path.home() / '.gemini/antigravity-cli', gemini)]
-
-
-def antigravity_runtime():
-    """Check the resolved executable, without loading a project or making a model call."""
-    executable = shutil.which('agy')
-    if not executable:
-        raise Failed('antigravity requires agy on PATH')
-    try:
-        path = Path(executable).resolve(strict=True)
-        before = sha256(path)
-        out = bounded([str(path), '--version'], '', tempfile.gettempdir(), antigravity_env(), model=False)
-        after = sha256(path)
-        if before != after or Path(shutil.which('agy') or '').resolve() != path:
-            raise Failed('antigravity executable changed during verification')
-    except OSError as error:
-        raise Failed(f'cannot verify antigravity executable: {error}') from None
-    version = out.strip()
-    if (version, after) != (AGY_VERSION, AGY_SHA256):
-        raise Failed(f'unsupported agy build ({version}); revalidate the Antigravity gates before updating the pin')
-    return {'path': str(path), 'version': version, 'sha256': after}
-
-
-def antigravity_result(out, err, session, schema):
-    events = stream_events(out, 'antigravity')
-    results = [event.get('result') for event in events if event.get('event') == 'result']
-    if len(results) != 1 or events[-1].get('event') != 'result' or not isinstance(results[0], dict):
-        raise Failed('antigravity did not return exactly one terminal result')
-    result = results[0]
-    if result.get('status') != 'SUCCESS':
-        raise Failed(f'antigravity turn did not succeed: {result.get("status")!r}')
-    identifier = result.get('conversation_id')
-    init_ids = [event.get('conversation_id') for event in events if event.get('event') == 'init']
-    if not isinstance(identifier, str) or not identifier.strip() or init_ids != [identifier] \
-            or (session and identifier != session):
-        raise Failed('antigravity returned missing or mismatched conversation IDs')
-    if re.search(r'conversation[^\n]*(?:not found|starting (?:a )?new)', err, re.I):
-        raise Failed('antigravity resumed a missing conversation by starting a new one')
-    denials = result.get('denied_actions', [])
-    if not isinstance(denials, list) or not all(isinstance(d, dict) for d in denials):
-        raise Failed('antigravity returned malformed denied_actions')
-    denied = [str(d.get('display_name') or d.get('action') or 'unknown tool') for d in denials]
-    if re.search(r'auto.denied|permission.denied', err, re.I):
-        denied.append('Antigravity reported a permission denial; see antigravity/stderr.txt')
-    structured = result.get('structured_output')
-    if not isinstance(structured, dict):
-        raise Failed('antigravity returned no structured answer; inspect antigravity/stderr.txt'
-                     + denied_note(denied))
-    if schema:
-        text = json.dumps(structured)
-    else:
-        if set(structured) != {'answer'} or not isinstance(structured['answer'], str):
-            raise Failed('antigravity returned an invalid text-answer envelope')
-        text = structured['answer']
-    return identifier, text, denied
-
-
-def antigravity_workspace(run, create=True):
-    """Only our agent may be discovered here. Never --add-dir the target repository:
-    on 1.4.4 its same-name agent wins. Read external absolute paths instead."""
-    workspace = Path(run) / 'antigravity/workspace'
-    agents = workspace / '.agents/agents'
-    agent = agents / f'{AGY_AGENT_NAME}.md'
-    if workspace.parent.is_symlink() or workspace.is_symlink():
-        raise Failed('antigravity controlled workspace is a symlink')
-    if not workspace.exists():
-        if not create:
-            raise Failed('antigravity controlled workspace disappeared')
-        workspace.mkdir(parents=True)
-        git(workspace, 'init', '-q', '--template=')
-        agents.mkdir(parents=True)
-        agent.write_text(AGY_AGENT)
-    if agents.parent.is_symlink() or agents.is_symlink():
-        raise Failed('antigravity controlled agent directory is a symlink')
-    if (workspace / '.git').is_symlink() or not (workspace / '.git').is_dir() \
-            or agent.is_symlink() or not agent.is_file() or agent.read_text() != AGY_AGENT \
-            or set(p.name for p in workspace.iterdir()) != {'.git', '.agents'} \
-            or set(p.name for p in agents.parent.iterdir()) != {'agents'} \
-            or set(p.name for p in agents.iterdir()) != {agent.name}:
-        raise Failed('antigravity controlled agent or workspace changed; start a new run')
-    return workspace
-
-
-def antigravity_turn(run, state, session, prompt, schema, scope, capture=None):  # Never verifies.
-    if state['mode'] not in ('plan', 'debug') or state['driver'] not in DEFAULT_WITH or prompt is None:
-        raise Failed('antigravity supports only a Claude or Codex driver in plan/debug mode; native review is unverified')
-    runtime = state.get('antigravity_runtime')
-    if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
-        raise Failed('antigravity runtime is missing or changed; start a new verified run')
-    workspace = antigravity_workspace(run)
-    context = Path(run) / 'context'
-    prompt = (f'The repository to investigate is {state["repo"]}. '
-              'Read and search absolute paths directly.\n\n'
-              + write_context(state['repo'], context, scope) + prompt)
-    message = json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n'
-    # Global MCP starts before inheritCustomizations takes effect. Give each
-    # call a fresh global discovery root, retaining the login in its original
-    # app-data directory. Neither credentials nor settings are copied/edited.
-    with tempfile.TemporaryDirectory(prefix='consensus-agy-config-') as tmp:
-        gemini = Path(tmp)
-        (gemini / 'config').mkdir()
-        argv = [runtime['path'], *antigravity_config(gemini), '--agent', AGY_AGENT_NAME, '--input-format', 'stream-json',
-                '--output-format', 'stream-json', '--disable-slash-commands',
-                '--print-timeout=0', '--json-schema', json.dumps(schema or AGY_TEXT)]
-        if session:
-            argv += ['--conversation', session]
-        out, err = bounded_result(argv, message, workspace, antigravity_env(),
-                                   Path(run) / 'antigravity/stderr.txt')
-    # Refuse a changed runtime/agent before accepting an answer. A failed call
-    # has no answer to accept: preserve its error or cancellation without
-    # starting more processes. turn() still verifies the repository on failure.
-    if antigravity_runtime() != runtime:
-        raise Failed('antigravity runtime changed during the turn; answer refused')
-    antigravity_workspace(run, create=False)
-    return antigravity_result(out, err, session, schema)
-
-
-TURN = {'codex': codex_turn, 'claude': claude_turn, 'antigravity': antigravity_turn}
+TURN = {'codex': codex_turn, 'claude': claude_turn, 'antigravity': antigravity.antigravity_turn}
 
 
 def side_of(state, side):

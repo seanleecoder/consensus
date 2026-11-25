@@ -85,7 +85,7 @@ class Defaults(unittest.TestCase):
                     self.assertEqual(cwd, directory)
 
     def test_antigravity_keeps_the_neutral_environment(self):
-        env = consult.providers.antigravity_env()
+        env = consult.antigravity.antigravity_env()
         self.assertNotIn('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', env)
         self.assertEqual(env['AGY_CLI_DISABLE_AUTO_UPDATE'], 'true')
         self.assertEqual(env['AGENT_NOTIFY'], '0')

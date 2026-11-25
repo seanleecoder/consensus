@@ -1,12 +1,17 @@
 # Implementation and measurement
 
 `consult.py` is the isolated-mode CLI. Internal modules form a one-way import
-graph: configuration/errors → process/storage → integrity/protocol →
-capture/sources/rendering → providers → registry/reports → orchestration. Shared toolkit helpers
-remain under toolkit/lib. Do not import the orchestrator from a lower boundary.
-Subprocess fixtures must copy the entire package and check-guidance template.
+graph. Configuration and errors feed the process, storage, integrity and
+protocol layers. Provider modules use those layers and capture, sources and
+rendering. Registry, reports and orchestration sit above provider dispatch.
+`antigravity.py` owns the live Antigravity implementation. `providers.py`
+owns counterpart dispatch and the Claude and Codex adapters. Shared toolkit
+helpers live in `toolkit/lib`.
+
+Subprocess fixtures copy the entire package and check-guidance template.
 Mutation helpers locate a unique anchor across actual module sources and fail
-when an anchor disappears. Unit mocks must patch the module owning the function.
+when an anchor disappears. Unit mocks patch the module that looks up the
+function, including imported helpers used by an adapter.
 
 ## Acceptance boundaries
 

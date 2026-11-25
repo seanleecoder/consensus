@@ -7,22 +7,34 @@ import os
 from . import discovery
 from .capture import execution_history
 from .config import (
-    ACTIVE_ROOT, ADDITION_KEYS, CANDIDATE_KEYS, CLOSURES, DISPOSITIONS, INVENTORY, LINE,
+    ACTIVE_ROOT, ADDITION_KEYS, CANDIDATE_KEYS, DISPOSITIONS, INVENTORY, LINE,
     PINNED, PROPOSAL_KEYS, RELATION_KEYS, RESPOND_ADDITION_KEYS, SIDES, SUPPLIED_KEYS, TAGS,
     THREAD_KEYS,
 )
 from .errors import Failed
-from .integrity import changes, dirty, entry, head, plan_digest, scope_digest, snapshot
+from .integrity import changes, current_branch, dirty, entry, head, plan_digest, scope_digest, snapshot
 from .protocol import (
-    by_root, commit_id, coverage, fixed_history, resolution_problems, string_fields,
+    by_root, closures_for, commit_id, coverage, fixed_history, merge_policy, resolution_problems, string_fields,
     structured_decisions,
 )
 from .providers import side_of
 from .readiness import completed_archive
 from .sources import (
-    excerpt_present, located, provenance, provider_key, reopening, source_map, source_root,
+    excerpt_present, located, provenance, provider_key, reopening, risk_response, source_map, source_root,
 )
 from .storage import atomic, dumps, load, locked, save, sha256, sha256_text
+
+
+def growth_baseline(repo, state):
+    """The first review's committed diff and its comparison anchors, when still comparable."""
+    base, tip = state.get('base_sha'), state.get('head')
+    merge_base = discovery.comparison_base(repo, base, tip) if state.get('dirty') is False else None
+    if not merge_base or state.get('root_merge_base', merge_base) != merge_base:
+        return {'root_base': None, 'root_merge_base': None, 'root_stat': None}
+    stat = state.get('root_stat')
+    if stat is None:
+        stat = discovery.numstat(repo, f'{merge_base}..{tip}')
+    return {'root_base': base, 'root_merge_base': merge_base, 'root_stat': stat}
 
 
 def in_scope(state):
@@ -33,6 +45,14 @@ def in_scope(state):
         if head(state['repo']) != state['head']:
             raise Failed('HEAD moved as the run started; nothing was sent. Start a new run with `new`')
         state['scope'] = digest
+        state['branch'] = current_branch(state['repo'])
+        if state.get('chain_depth') == 1:
+            state.update(growth_baseline(state['repo'], state))
+            state['diff_stat'] = state['root_stat']
+        elif (root_merge_base := state.get('root_merge_base')):
+            base = state.get('base_sha') or state['root_base']  # Reporting only, never review scope.
+            if discovery.comparison_base(state['repo'], base, state['head']) == root_merge_base:
+                state['diff_stat'] = discovery.numstat(state['repo'], f'{root_merge_base}..{state["head"]}')
     elif digest != state['scope']:
         start = 'supply' if state['mode'] == 'respond' else 'first findings'
         raise Failed(f'the reviewed code changed since the {start} (a commit, the index or a file in the '
@@ -92,19 +112,34 @@ def bind_provider_key(c, source):
     c['provider_keys'] = sorted({*c.get('provider_keys', []), key} - {''})
 
 
-def historical_provider_keys(saved, files):
-    """Recover provider/comment bindings from pinned snapshots, never live ancestors."""
+def ancestry(saved, files):
+    """Each pinned snapshot from saved back to its chain's root, with the snapshot's source map
+    and the blobs by digest. Each snapshot pins at most one content-addressed parent."""
     blobs = {digest: files[name] for name, digest in saved['files'].items()}
-    found, snapshot = {}, saved
-    # Each snapshot pins at most one content-addressed parent, so ancestry is a chain.
-    while snapshot['state']['mode'] == 'respond':
-        digest = entry(json.dumps(snapshot, sort_keys=True))
+    snapshot = saved
+    while True:
         manifest = snapshot['files']
-        if PINNED['bundle'] in manifest:
+        if snapshot['state']['mode'] != 'respond':
+            sources = {}
+        elif PINNED['bundle'] in manifest:
             sources = source_map(json.loads(blobs[manifest[PINNED['bundle']]]))
         else:  # Completed respond records before multi-source bundles.
             supplied = json.loads(blobs[manifest[PINNED['supplied']]])
             sources = {'s1': {'source': supplied['source']}}
+        yield snapshot, sources, blobs
+        if 'parent' not in sources:
+            return
+        snapshot = json.loads(blobs[manifest[sources['parent']['path']]])
+
+
+def historical_provider_keys(saved, files):
+    """Recover provider/comment bindings from pinned snapshots, never live ancestors."""
+    found = {}
+    for snapshot, sources, blobs in ancestry(saved, files):
+        if snapshot['state']['mode'] != 'respond':
+            break
+        digest = entry(json.dumps(snapshot, sort_keys=True))
+        manifest = snapshot['files']
         previous = json.loads(blobs[manifest[PINNED['history']]])['items'] \
             if PINNED['history'] in manifest else []
         for c in (h['candidate'] for h in previous):
@@ -114,10 +149,21 @@ def historical_provider_keys(saved, files):
             source = sources.get(c.get('source_id', 's1'))
             key = provider_key(source, c.get('ref', '')) if source else ''
             found.setdefault(legacy_root(c, digest), set()).update({*c.get('provider_keys', []), key} - {''})
-        if 'parent' not in sources:
-            break
-        snapshot = json.loads(blobs[manifest[sources['parent']['path']]])
     return {root: sorted(keys) for root, keys in found.items() if keys}
+
+
+def lineage(saved, files):
+    """Chain counts, based discovery and the chain's root state from pinned parent snapshots."""
+    depth = discoveries = 0
+    discovery_anchor = None
+    for snapshot, _, _ in ancestry(saved, files):
+        state = snapshot['state']
+        depth += 1
+        discoveries += discovery.ran_discovery(state)
+        if discovery_anchor is None and discovery.based_discovery(state):
+            discovery_anchor = {'base_sha': state['base_sha'], 'head': state['head'], 'dirty': state.get('dirty')}
+    return {'chain_depth': depth, 'discovery_runs': discoveries, 'discovery_anchor': discovery_anchor,
+            'root_state': state}
 
 
 def parent_snapshot(parent, repo):
@@ -171,17 +217,30 @@ def parent_snapshot(parent, repo):
         earlier = json.loads(files[PINNED['history']])['items'] if PINNED['history'] in files else []
         history = by_root(earlier)
         provider_keys = historical_provider_keys(saved, files)
+        chain = lineage(saved, files)
+        closures = closures_for(state)
+        items = {i['id']: i for i in proposal['items']}
+        responses = json.loads(files[PINNED['bundle']]).get('responses', []) if PINNED['bundle'] in files else []
         active = []
         for c in registry:
             c = {**c, 'root_id': legacy_root(c, digest),
                  **provenance(c, 'new', state['head'] if not state['dirty'] else '')}
             row = last['items'].get(c['id'], {})
             known_closed = row.get('status') == 'agreed' and row.get('driver') == row.get('counterpart') == 'withdraw' \
-                and row.get('driver_closure') == row.get('closure') and row.get('closure') in CLOSURES
-            h = {'candidate': c, 'decision': row, 'closed': known_closed,
-                 'parent_id': c['id'], 'parent_snapshot': digest}
+                and row.get('driver_closure') == row.get('closure') and row.get('closure') in closures
+            # Risk the user accepted is not renegotiated in every child; its root can still be reopened.
+            item = items.get(c['id'], {})
+            accepted = (merge_policy(state) and row.get('status') == 'agreed'
+                        and row.get('driver') == row.get('counterpart') == 'retain'
+                        and (item.get('thread') or {}).get('tag') == "won't fix"
+                        and risk_response(item, c, responses) is not None)
+            closed = known_closed or accepted
+            h = {'candidate': c, 'decision': row, 'closed': closed, 'parent_id': c['id'], 'parent_snapshot': digest}
+            if accepted:  # Its closure stays empty, so fixed_history() never counts it as fixed.
+                h['accepted'] = "won't fix"
+                h['risk_acceptance'] = item['risk_acceptance']
             history[c['root_id']] = h
-            if not known_closed:
+            if not closed:
                 active.append(h)
         for root, keys in provider_keys.items():
             if root in history:
@@ -189,6 +248,8 @@ def parent_snapshot(parent, repo):
         return {'digest': digest, 'path': str(parent), 'saved': saved, 'files': files, 'history': list(history.values()),
                 'active': active, 'head': state['head'], 'scope': state['scope'],
                 'empty': state['status'] == 'agreed' and not active,
+                **chain,
+                'goal': state.get('goal') or '',
                 'limitation': 'Parent decisions are unpinned recorded history, not authenticated prior agreement; '
                               'consistency checks cannot authenticate coordinated edits.'}
 
@@ -426,7 +487,7 @@ def proposal_problems(proposal, ids, repo, responding=False):
     problems, given = [], []
     keys = PROPOSAL_KEYS | set(RELATION_KEYS) if responding else PROPOSAL_KEYS
     for n, item in enumerate(proposal['items'], 1):
-        if not isinstance(item, dict) or set(item) != keys or not isinstance(item['id'], str):
+        if not isinstance(item, dict) or set(item) - {'risk_acceptance'} != keys or not isinstance(item['id'], str):
             problems.append(f'item {n}: needs exactly {sorted(keys)}, with a string id')
             continue
         given.append(item['id'])
@@ -441,6 +502,9 @@ def proposal_problems(proposal, ids, repo, responding=False):
             problems.append(f'{what}: a withdrawn candidate has "thread": null')
         if item['disposition'] == 'retain':
             problems += thread_problems(thread, what, repo)
+        if 'risk_acceptance' in item and (item['disposition'] != 'retain' or not isinstance(thread, dict)
+                                         or thread.get('tag') != "won't fix"):
+            problems.append(f"{what}: risk_acceptance applies only to a retained won't-fix thread")
     missing, extra = coverage(given, ids)
     if missing:
         problems.append(f'no decision for registered IDs {missing}: withdraw a candidate with a reason, '
@@ -471,11 +535,22 @@ def thread_problems(thread, what, repo):
     return problems
 
 
-def proposal_check(proposal, ids, repo, state, registry, history):
+def proposal_check(proposal, ids, repo, state, registry, history, responses=None):
     """Every problem read_proposal refuses; replay's corpus uses the same rule."""
     problems = proposal_problems(proposal, ids, repo, structured_decisions(state))
     if structured_decisions(state) and not problems:
-        problems += resolution_problems(proposal['items'], registry, history)
+        problems += resolution_problems(proposal['items'], registry, history, closures_for(state))
+    if not problems:
+        by_id = {c['id']: c for c in registry}
+        for item in proposal['items']:
+            if (item['thread'] or {}).get('tag') != "won't fix":
+                continue
+            # Historical corpus cases predate pinned risk citations. Live calls always pass a list.
+            if responses is None and 'risk_acceptance' not in item:
+                continue
+            if state['mode'] != 'respond' or risk_response(item, by_id[item['id']], responses or []) is None:
+                problems.append(f"ID {item['id']}: won't fix requires risk_acceptance citing a pinned "
+                                'active-user response for this finding in respond mode')
     return problems
 
 
@@ -487,8 +562,10 @@ def read_proposal(run, state, registry):
         proposal = json.loads(path.read_text())
     except ValueError as error:
         raise Failed(f'proposal.json is not JSON ({error}); nothing was sent') from None
+    responding = state['mode'] == 'respond'
     problems = proposal_check(proposal, [c['id'] for c in registry], state['repo'], state, registry,
-                              history_items(run) if state['mode'] == 'respond' else [])
+                              history_items(run) if responding else [],
+                              pinned_json(run, 'bundle')['responses'] if responding else [])
     if problems:
         raise Failed('proposal.json does not decide every candidate completely; nothing was sent:\n- '
                      + '\n- '.join(problems))

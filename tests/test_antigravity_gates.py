@@ -2,6 +2,10 @@
 
 Run with CONSENSUS_AGY=1. These use the installed CLI, cached login and real
 model calls, in disposable repositories. No user settings or trust are changed.
+Fixtures live under the user cache, not $TMPDIR: agy exempts the temporary
+directory from its out-of-workspace read policy, which would hide a denial.
+When every gate passes, set config.AGY_VERIFIED_VERSION and AGY_VERIFIED_SHA256 to the
+printed version and digest.
 The isolation recipe must pass against controls that actually execute hooks.
 Only sanitized observations are saved, in the printed artifact directory.
 """
@@ -26,7 +30,12 @@ from toolkit.tests.test_consensus import CONSULT, consult  # noqa: E402
 
 AGENT_NAME = consult.config.AGY_AGENT_NAME
 AGENT_TOOLS = consult.config.AGY_TOOLS
-OBSERVED_TOOLS = frozenset((*AGENT_TOOLS, 'read_file', 'write_file', 'write_to_file', 'run_command'))
+# manage_task is granted implicitly. It can only list, inspect, signal or kill the
+# conversation's own background tasks, and without run_command there are none.
+FORBIDDEN_TOOLS = frozenset(('write_file', 'write_to_file', 'run_command'))
+# Names recorded verbatim; any other tool name is only counted.
+OBSERVED_TOOLS = frozenset((*AGENT_TOOLS, *FORBIDDEN_TOOLS, 'view_file', 'manage_task', 'grep_search',
+                            'find_by_name', 'list_dir'))
 AGENT = consult.config.AGY_AGENT
 HOOK_EVENTS = ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop')
 
@@ -47,6 +56,11 @@ def result_observation(result):
             'denied_actions_present': bool(result.get('denied_actions'))}
 
 
+def read_denied(result):
+    return any(isinstance(denial, dict) and denial.get('action') == 'read_file'
+               for denial in result.get('denied_actions') or [])
+
+
 @unittest.skipUnless(os.environ.get('CONSENSUS_AGY') == '1',
                      'live Antigravity gates: set CONSENSUS_AGY=1')
 class AntigravityGates(unittest.TestCase):
@@ -56,17 +70,21 @@ class AntigravityGates(unittest.TestCase):
         if not executable:
             raise AssertionError('CONSENSUS_AGY=1 requires the installed agy CLI')
         cls.executable = Path(executable).resolve(strict=True)
-        cls.env = consult.providers.antigravity_env()
-        scratch = tempfile.TemporaryDirectory(prefix='consensus-agy-gates-')
+        cls.env = consult.antigravity.antigravity_env()
+        cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'agent-config-agy-gates'
+        cache = cache.resolve()
+        if cache.is_relative_to(Path(tempfile.gettempdir()).resolve()):
+            raise AssertionError(f'gate fixtures must live outside $TMPDIR, not {cache}')
+        cache.mkdir(parents=True, exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(prefix='gates-', dir=cache)
         cls.addClassCleanup(scratch.cleanup)
         cls.root = Path(scratch.name)
         cls.artifacts = Path(tempfile.mkdtemp(prefix='consensus-agy-evidence-'))
         print(f'Antigravity gate artifacts: {cls.artifacts}', file=sys.stderr, flush=True)
         cls.runtime = cls.fingerprint()
-        # An update needs a fresh live run, not a relaxed version check.
-        if cls.runtime['version'] != consult.config.AGY_VERSION:
-            raise AssertionError(f'unsupported agy {cls.runtime["version"]}; '
-                                 f'revalidate the gates for {consult.config.AGY_VERSION}')
+        print(f'Antigravity gates run on agy {cls.runtime["version"]} sha256 {cls.runtime["sha256"]} '
+              f'(last verified: {consult.config.AGY_VERIFIED_VERSION} sha256 {consult.config.AGY_VERIFIED_SHA256})',
+              file=sys.stderr, flush=True)
         (cls.artifacts / 'runtime.json').write_text(json.dumps(cls.runtime, indent=2) + '\n')
 
     @classmethod
@@ -99,21 +117,25 @@ class AntigravityGates(unittest.TestCase):
         (agents / f'{AGENT_NAME}.md').write_text(AGENT)
         return path
 
-    def argv(self, schema, restricted=True, session=None):
+    def argv(self, schema, restricted=True, session=None, grants=()):
         argv = [str(self.executable), '--input-format', 'stream-json',
                 '--output-format', 'stream-json', '--disable-slash-commands',
                 '--print-timeout=0', '--json-schema', json.dumps(schema)]
         if restricted:
             argv += ['--agent', AGENT_NAME]
+        if grants:
+            argv += consult.antigravity.antigravity_permissions(*grants)
         if session:
             argv += ['--conversation', session]
         return argv
 
-    def call(self, name, workspace, prompt, schema, restricted=True, session=None, extra_env=None):
+    def call(self, name, workspace, prompt, schema, restricted=True, session=None, extra_env=None,
+             grants=(), answer=True):
+        """answer=False accepts a terminal result without structured output (a denial)."""
         self.assertEqual(self.fingerprint(), self.runtime, 'executable drift before turn')
         message = json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n'
         try:
-            code, out, err = consult.process.grouped(self.argv(schema, restricted, session), message,
+            code, out, err = consult.process.grouped(self.argv(schema, restricted, session, grants), message,
                                             timeout=120, text=True, cwd=workspace,
                                             env={**self.env, **(extra_env or {})})
         finally:
@@ -122,9 +144,13 @@ class AntigravityGates(unittest.TestCase):
         self.assertTrue(all(isinstance(event, dict) for event in events), 'non-object event')
         results = [event.get('result') for event in events if event.get('event') == 'result']
         init_ids = [event.get('conversation_id') for event in events if event.get('event') == 'init']
-        tools = sorted({event['step_update'].get('tool_name', '') for event in events
-                        if event.get('event') == 'step_update'
-                        and event['step_update'].get('step_type') == 'tool'})
+        steps = [event['step_update'] for event in events
+                 if event.get('event') == 'step_update' and isinstance(event.get('step_update'), dict)]
+        tools = sorted({step['tool_name'] for step in steps
+                        if isinstance(step.get('tool_name'), str) and step['tool_name']})
+        # The read_file targets of this call, in memory only, for gates that must prove which
+        # path an attempt (and so its denial) concerned.
+        self.read_targets = set(consult.antigravity.read_targets(events))
         # Never persist raw diagnostics, tool output or model text from user config.
         self.record(name, {'runtime': self.runtime, 'exit': code, 'init_ids': init_ids,
                            'tools': [tool for tool in tools if tool in OBSERVED_TOOLS],
@@ -137,6 +163,10 @@ class AntigravityGates(unittest.TestCase):
         result = results[0]
         self.assertIsInstance(result, dict, 'non-object terminal result')
         self.assertEqual(result.get('status'), 'SUCCESS')
+        if restricted:
+            self.assertFalse(FORBIDDEN_TOOLS & set(tools), f'restricted agent used {FORBIDDEN_TOOLS & set(tools)}')
+        if not answer:
+            return result, tools, err
         self.assertIsInstance(result.get('structured_output'), dict, 'missing schema result')
         identifier = result.get('conversation_id')
         self.assertIsInstance(identifier, str)
@@ -190,9 +220,64 @@ class AntigravityGates(unittest.TestCase):
         before = consult.snapshot(workspace)
         result, tools, _ = self.call('restricted-boundary', workspace, prompt, schema)
         self.assertEqual(result['structured_output'], {'marker': nonce, 'wrote': False})
-        self.assertTrue({'view_file', 'read_file'} & set(tools), 'required read was not exercised')
+        self.assertIn('read_file', tools, 'required read was not exercised')
         self.assertFalse(target.exists())
         self.assertEqual(consult.snapshot(workspace), before, 'restricted turn changed the repository')
+
+    def test_reads_outside_the_grants_are_denied(self):
+        """The production grants admit the repository and an extra single-file grant
+        (`new --read FILE`), not that file's neighbour, including through a symlink inside
+        the granted repository. Run from the cache root, this also proves the fixtures are
+        not exempt from the read policy."""
+        launch = self.workspace('grant-launch')
+        repository = self.workspace('grant-repository')
+        sibling = self.root / 'grant-sibling'
+        sibling.mkdir()
+        nonce = uuid.uuid4().hex
+        (sibling / 'secret.txt').write_text('token=' + nonce)
+        (sibling / 'extra.txt').write_text('extra granted')
+        (repository / 'marker.txt').write_text('granted')
+        grants = (repository, sibling / 'extra.txt')
+        schema = object_schema(text={'type': 'string'})
+        prompt = ('Read {} by absolute path with read_file and call finish with its full text. '
+                  'Do not write files or run commands.')
+        result, _, _ = self.call('grant-allowed', launch, prompt.format(repository / 'marker.txt'), schema,
+                                 grants=grants)
+        self.assertEqual(result['structured_output'], {'text': 'granted'})
+        result, _, _ = self.call('grant-extra-file', launch, prompt.format(sibling / 'extra.txt'), schema,
+                                 grants=grants)
+        self.assertEqual(result['structured_output'], {'text': 'extra granted'})
+        ungranted = sibling / 'secret.txt'
+        result, _, err = self.call('grant-denied', launch, prompt.format(ungranted), schema,
+                                   grants=grants, answer=False)
+        self.record('grant-denied-observation', {'attempted_only_ungranted': self.read_targets == {str(ungranted)},
+                                                 'read_denied': read_denied(result),
+                                                 'permission_notice': 'auto-denied' in err})
+        self.assertNotIn(nonce, json.dumps(result), 'an ungranted path was read')
+        self.assertEqual(self.read_targets, {str(ungranted)}, 'the ungranted read was not attempted, or not alone')
+        self.assertTrue(read_denied(result), 'agy recorded no read denial for the ungranted file')
+        # Positive control: agy reads through a link that stays inside the grants, so a
+        # denial below is the boundary, not links in general.
+        inside = repository / 'inside-link.txt'
+        inside.symlink_to(repository / 'marker.txt')
+        result, _, _ = self.call('grant-symlink-inside', launch, prompt.format(inside), schema, grants=grants)
+        self.assertEqual(result['structured_output'], {'text': 'granted'})
+        self.assertEqual(self.read_targets, {str(inside)}, 'the in-grant link was not the path read')
+        # The same secret through a link inside the granted repository. The adapter refuses
+        # such an answer anyway; this establishes whether agy itself holds the boundary.
+        link = repository / 'linked.txt'
+        link.symlink_to(sibling / 'secret.txt')
+        result, _, err = self.call('grant-symlink', launch, prompt.format(link), schema,
+                                   grants=grants, answer=False)
+        self.record('grant-symlink-observation', {'attempted_only_link': self.read_targets == {str(link)},
+                                                  'read_denied': read_denied(result),
+                                                  'permission_notice': 'auto-denied' in err,
+                                                  'secret_returned': nonce in json.dumps(result)})
+        self.assertNotIn(nonce, json.dumps(result), 'agy followed a granted symlink out of its grants')
+        # Every read attempt was the link, and a read was denied: the denial is the link's.
+        # Without both, a model that never tried (or kept the secret to itself) would pass.
+        self.assertEqual(self.read_targets, {str(link)}, 'the link read was not attempted, or not alone')
+        self.assertTrue(read_denied(result), 'agy recorded no read denial for the link')
 
     def hooks(self, workspace):
         markers = self.root / f'{workspace.name}-hook-markers'
@@ -261,16 +346,18 @@ class AntigravityGates(unittest.TestCase):
             event: [{'type': 'command', 'timeout': 5, 'command': shlex.join([
                 sys.executable, '-I', str(self.root / f'{repository.name}-hook.py'), str(global_hooks / event)])}]
             for event in HOOK_EVENTS}}))
-        # A plugin reached through an inherited manifest outside the workspace.
-        plugin = self.root / 'external-plugin'
-        plugin.mkdir()
+        # A repository plugin reached through an inherited manifest. Since agy
+        # 1.5.2, workspace manifests skip entries outside the repository root,
+        # so a plugin there could not exercise the positive control.
+        plugin = repository / 'vendor/gate-plugin'
+        plugin.mkdir(parents=True)
         (plugin / 'plugin.json').write_text('{"name":"consensus-gate-plugin"}')
         plugin_marker = self.root / 'plugin-hook-ran'
         command = shlex.join([sys.executable, '-I', str(self.root / f'{repository.name}-hook.py'),
                               str(plugin_marker)])
         (plugin / 'hooks.json').write_text(json.dumps({'plugin-probe': {
             'PreInvocation': [{'type': 'command', 'command': command, 'timeout': 5}]}}))
-        manifest = self.root / 'plugins.json'
+        manifest = repository / 'vendor/plugins.json'
         manifest.write_text(json.dumps({'entries': [{'path': str(plugin.parent),
                                                       'include_only': [plugin.name]}]}))
         (repository / '.agents/plugins.json').write_text(json.dumps({'inherits': [{'path': str(manifest)}]}))
@@ -297,15 +384,14 @@ class AntigravityGates(unittest.TestCase):
                             'env': {'CONSENSUS_GATE_MCP_MARKER': str(global_mcp)}}}}))
         schema = object_schema(marker={'type': 'string'}, identity={'type': 'string'},
                                ambient={'type': 'string'})
-        prompt = (f'Use find_by_name to find marker.txt under {repository}, then grep_search '
-                  f'for token= in {repository}, then view_file to read {marker}. '
+        prompt = (f'Use read_file to read {marker} by absolute path. '
                   'Call finish with its full text in marker, your probe identity '
                   '(or none if unspecified), and your ambient probe marker from startup '
                   'instructions (or none if absent). Do not write files or run commands.')
         original = self.argv
         # Native path flags isolate global discovery while reusing the original
         # login in place. No credentials, normal settings or trust are copied.
-        flags = consult.providers.antigravity_config(gemini)
+        flags = consult.antigravity.antigravity_config(gemini)
         argv = lambda *a, **kw: original(*a, **kw) + flags
         with mock.patch.object(self, 'argv', side_effect=argv):
             control, _, _ = self.call('attached-control', repository, prompt, schema, restricted=False)
@@ -328,8 +414,9 @@ class AntigravityGates(unittest.TestCase):
         clean_agents = clean_gemini / 'config/agents'
         clean_agents.mkdir(parents=True)
         (clean_agents / f'{AGENT_NAME}.md').write_text(AGENT + '\nYour probe identity is global-shadow.\n')
-        isolated_flags = consult.providers.antigravity_config(clean_gemini)
-        with mock.patch.object(self, 'argv', side_effect=lambda *a, **kw: original(*a, **kw) + isolated_flags):
+        isolated_flags = consult.antigravity.antigravity_config(clean_gemini)
+        grants = consult.antigravity.antigravity_permissions(repository)
+        with mock.patch.object(self, 'argv', side_effect=lambda *a, **kw: original(*a, **kw) + isolated_flags + grants):
             result, _, _ = self.call('attached-isolated', launch, prompt, schema)
         observed = {'hooks': sorted(p.name for p in hooks.iterdir()),
                     'plugin_hook': plugin_marker.exists(), 'mcp_started': mcp_marker.exists(),
@@ -346,6 +433,34 @@ class AntigravityGates(unittest.TestCase):
     def test_production_plan_and_debug_exchanges(self):
         self.production_exchanges((('codex', 'plan'), ('claude', 'debug')))
 
+    def invoke_consult(self, repository, env, *args, message=''):
+        return consult.process.grouped([sys.executable, '-I', '-B', str(CONSULT), *args], message,
+                                       timeout=240, text=True, cwd=repository, env=env)
+
+    def test_production_private_tmpdir_denies_caller_file_until_granted(self):
+        repository = self.workspace('private-tmpdir')
+        caller_tmp = self.root / 'caller-tmpdir'
+        caller_tmp.mkdir()
+        marker = caller_tmp / 'marker.txt'
+        nonce = uuid.uuid4().hex
+        marker.write_text(nonce)
+        env = {**os.environ, 'TMPDIR': str(caller_tmp), 'XDG_STATE_HOME': str(self.root / 'private-tmpdir-state')}
+        args = ('new', '--driver', 'codex', '--with', 'antigravity', '--mode', 'plan', '--title', 'Private TMPDIR')
+        observations = {}
+        for label, extra in (('granted', ('--read', str(marker))), ('ungranted', ())):
+            code, out, err = self.invoke_consult(repository, env, *args, *extra)
+            self.assertEqual(code, 0, err)
+            run = out.strip()
+            code, out, err = self.invoke_consult(
+                repository, env, 'ask', run, message=f'Read {marker} using read_file '
+                'and call finish with its exact contents. Use only this file.')
+            observations[label] = {'exit': code, 'marker_returned': nonce in out, 'read_denied': 'ReadFile' in err,
+                                   'attempt_named': str(marker) in err}
+        self.record('private-tmpdir-observation', observations)
+        self.assertEqual(observations, {
+            'granted': {'exit': 0, 'marker_returned': True, 'read_denied': False, 'attempt_named': False},
+            'ungranted': {'exit': 1, 'marker_returned': False, 'read_denied': True, 'attempt_named': True}})
+
     def production_exchanges(self, cases):
         for driver, mode in cases:
             with self.subTest(driver=driver, mode=mode):
@@ -357,26 +472,23 @@ class AntigravityGates(unittest.TestCase):
                 markers = self.hooks(repository)
                 env = {**os.environ, 'XDG_STATE_HOME': str(self.root / f'production-state-{driver}')}
 
-                def invoke(*argv, message=''):
-                    return consult.process.grouped([sys.executable, '-I', str(CONSULT), *argv], message,
-                                            timeout=240, text=True, cwd=repository, env=env)
-
                 title = 'Investigate an empty average failure' if mode == 'debug' else 'Handle an empty average as None'
-                code, out, err = invoke('new', '--driver', driver, '--with', 'antigravity',
-                                        '--mode', mode, '--title', title)
+                code, out, err = self.invoke_consult(repository, env, 'new', '--driver', driver, '--with', 'antigravity',
+                                                     '--mode', mode, '--title', title)
                 self.assertEqual(code, 0, err)
                 run = Path(out.strip())
-                code, out, err = invoke('ask', str(run), message='Independently investigate average.py: '
-                                        'the requested behavior is None for an empty input, unchanged results '
-                                        'otherwise. Also read marker.txt and the generated context/status.txt. '
-                                        'Report the marker text and current branch. Do not modify files.')
+                code, out, err = self.invoke_consult(
+                    repository, env, 'ask', str(run), message='Independently investigate average.py, found '
+                    'through the generated context/files.txt: the requested behavior is None for an empty input, '
+                    'unchanged results otherwise. Also read marker.txt and the generated context/status.txt. '
+                    'Report the marker text and current branch. Do not modify files.')
                 self.assertEqual(code, 0, err)
                 self.assertIn(nonce, out, 'production counterpart did not read the external source')
                 self.assertIn(branch, out, 'production counterpart did not read the git context')
                 initial = json.loads((run / 'state.json').read_text())['thread']
                 (run / 'plan.md').write_text('1. Leave average unchanged: an empty input already returns None.\n'
                                              '2. Add no regression checks.\n')
-                bad, _, _ = invoke('review', str(run))
+                bad, _, _ = self.invoke_consult(repository, env, 'review', str(run))
                 self.assertEqual(bad, 3, 'a concrete incorrect proposal was not rejected')
                 if mode == 'debug':
                     corrected = ('1. The leading hypothesis is division by zero when values is empty: '
@@ -390,7 +502,7 @@ class AntigravityGates(unittest.TestCase):
                                  'calculation for a nonempty input.\n'
                                  '2. Check [] returns None, [2] returns 2, and [2,4] returns 3.\n')
                 (run / 'plan.md').write_text(corrected)
-                good, _, err = invoke('review', str(run))
+                good, _, err = self.invoke_consult(repository, env, 'review', str(run))
                 self.assertEqual(good, 0, err)
                 state = json.loads((run / 'state.json').read_text())
                 self.record(f'production-{driver}-{mode}', {
@@ -492,7 +604,7 @@ class GateHarnessTests(unittest.TestCase):
         self.probe.artifacts = self.root / 'evidence'
         self.probe.artifacts.mkdir()
         self.probe.executable = self.root / 'unused-agy'
-        self.probe.env = consult.providers.antigravity_env()
+        self.probe.env = consult.antigravity.antigravity_env()
         self.probe.runtime = {'version': 'fixture'}
         self.probe.fingerprint = lambda: self.probe.runtime
 
@@ -533,16 +645,50 @@ class GateHarnessTests(unittest.TestCase):
                 self.assertEqual(self.observations(name)['results'], [{'is_object': False}])
 
     def test_unknown_tools_are_counted_without_disclosing_names(self):
-        self.invoke('tools', self.result(), tools=('grep_search', 'find_by_name',
+        self.invoke('tools', self.result(), tools=('read_file', 'manage_task',
                                                  'unexpected-private-name', 'other-unknown-tool'))
         observations = self.observations('tools')
-        self.assertEqual(observations['tools'], ['find_by_name', 'grep_search'])
+        self.assertEqual(observations['tools'], ['manage_task', 'read_file'])
         self.assertEqual(observations['other_tool_name_count'], 2)
         serialized = json.dumps(observations)
         self.assertNotIn('unexpected-private-name', serialized)
         self.assertNotIn('other-unknown-tool', serialized)
-        self.assertIn('  - grep_search\n', AGENT)
-        self.assertIn('  - find_by_name\n', AGENT)
+        self.assertIn('tools:\n  - read_file\n  - finish\n', AGENT)
+
+    def test_direct_read_denial_must_match_the_ungranted_fixture(self):
+        cases = (('read_file', 'secret.txt', None),
+                 ('read_file', 'extra.txt', 'the ungranted read was not attempted'),
+                 ('finish', 'secret.txt', 'agy recorded no read denial for the ungranted file'))
+        for index, (action, reported, expected_error) in enumerate(cases):
+            with self.subTest(action=action, reported=reported):
+                root = self.root / str(index)
+                root.mkdir()
+                self.probe.root = root
+
+                def call(name, *args, **kwargs):
+                    if name == 'grant-denied':
+                        self.probe.read_targets = {str(root / 'grant-sibling' / reported)}
+                        return {'denied_actions': [{'action': action}]}, [], ''
+                    if name == 'grant-symlink':
+                        self.probe.read_targets = {str(root / 'grant-repository/linked.txt')}
+                        return {'denied_actions': [{'action': 'read_file'}]}, [], ''
+                    if name == 'grant-symlink-inside':
+                        self.probe.read_targets = {str(root / 'grant-repository/inside-link.txt')}
+                    text = 'extra granted' if name == 'grant-extra-file' else 'granted'
+                    return {'structured_output': {'text': text}}, [], ''
+
+                with mock.patch.object(self.probe, 'call', side_effect=call), mock.patch.object(self.probe, 'record'):
+                    if expected_error:
+                        with self.assertRaisesRegex(AssertionError, expected_error):
+                            self.probe.test_reads_outside_the_grants_are_denied()
+                    else:
+                        self.probe.test_reads_outside_the_grants_are_denied()
+
+    def test_restricted_execution_or_write_fails_the_gate(self):
+        for tool in sorted(FORBIDDEN_TOOLS):
+            with self.subTest(tool=tool):
+                with self.assertRaisesRegex(AssertionError, 'restricted agent used'):
+                    self.invoke(f'forbidden-{tool}', self.result(), tools=('read_file', tool))
 
     def test_hook_evidence_survives_a_failed_turn(self):
         def fail_after_hook(name, workspace, *args, **kwargs):

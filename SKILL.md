@@ -21,7 +21,7 @@ needs a new agreement or the user's direction.
 | Fresh code only | `review`; [review](references/review.md) |
 | Existing threads/replies plus new regressions, even without a local parent | `respond --discover --base REF`; [respond](references/respond.md), [follow-up](references/follow-up.md) |
 | Supplied findings/fixes only | Candidate-only `respond`; [respond](references/respond.md) |
-| Follow up a completed local review | `respond --previous RUN`, add discovery for regressions (narrowed to the changes since RUN when safe); [follow-up](references/follow-up.md) |
+| Follow up a completed local review | `respond --previous RUN`; add `--discover --base REF` to re-review the full branch (the chain's second and last discovery run); [follow-up](references/follow-up.md) |
 | Implementation plan or next debugging experiment | `plan` or `debug`; [plan/debug](references/plan-debug.md) |
 
 Do not register external threads into an ordinary fresh review: respond preserves
@@ -57,13 +57,16 @@ python3 -I -B consult.py list </dev/null
 use `RUN/proposal.json`; the script renders plan.md. Registry, sources, answers,
 transcript and final outcome remain saved. Agreed reviews add `threads.md`.
 `--rounds` defaults to six for review/respond, three otherwise.
-New ordinary reviews use format 7 with explicit closure/relationship fields;
-read [ordinary closures](references/ordinary-closures.md). Respond uses format 8,
-plan/debug at 5. Old in-flight ordinary reviews require a new run.
+New ordinary reviews use format 9 with explicit closure/relationship fields;
+read [ordinary closures](references/ordinary-closures.md). Respond uses format 10,
+plan/debug at 5. Old in-flight review/respond runs require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID. Pass `--driver claude|codex`
 when both or neither are set. `--with` overrides the other-harness default;
-driver and counterpart must differ. Antigravity supports plan/debug only.
+driver and counterpart must differ. Antigravity supports plan/debug only. Use
+narrow `new --read PATH` grants for required external files or directories and
+keep credentials and history out of the grants. See the
+[Antigravity adapter](../../../adapters/antigravity.md#consensus-provider).
 
 `findings` makes two bounded provider turns plus integrity/setup overhead.
 `assess`, `ask` and `review` may take minutes too. Claude: run long calls in
@@ -71,6 +74,25 @@ background and wait for completion. Codex: keep polling a yielded process until
 it exits. Allow more than twice CONSENSUS_TIMEOUT plus measured overhead for
 findings; the default per-turn timeout is 900 seconds. Never start a second call
 on the same run; the lock refuses it.
+
+## Merge verdict and chain budget
+
+Read [merge verdict](references/merge-verdict.md) before any review or respond run.
+
+- Pass `--goal` (what the branch is for, which adversaries are out of scope) on a
+  chain's first run; children inherit it.
+- Without `--goal`, hostile same-user processes and the installed harness binaries
+  are outside the threat model, unless the changes defend against them.
+- Judge every candidate against the merge-blocking bar. A valid finding below it is
+  withdrawn with closure `non-blocking`, not retained. A full-branch follow-up may
+  retain blockers the first review missed; delta and candidate-only follow-ups retain
+  only broken fixes and blocking regressions; new hardening of fix code never blocks.
+- A chain has at most 3 runs, of which at most 2 have fresh discovery: review →
+  full-branch `respond --previous --discover` (preferably from the other harness) →
+  candidate-only `respond --previous`. Never pass
+  `--allow-extra-followup`, or restart with a fresh review on an already-reviewed
+  branch, unless the user asked.
+- Report the `MERGE VERDICT` first. "Fix all kept findings" means the blocking IDs.
 
 ## Non-negotiable phase rules
 

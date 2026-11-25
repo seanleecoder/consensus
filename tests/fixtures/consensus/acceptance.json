@@ -2218,5 +2218,633 @@
       "additions": []
     },
     "accepted": false
+  },
+  {
+    "name": "review-codex-non-blocking",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 9
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": true
+  },
+  {
+    "name": "review-codex-non-blocking-format-7",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-non-blocking-disputed-retain",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 9
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-codex-non-blocking-disputed-closure",
+    "state": {
+      "mode": "review",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 9
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-codex-non-blocking",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true,
+      "format": 10
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": true
+  },
+  {
+    "name": "respond-codex-non-blocking-format-8",
+    "state": {
+      "mode": "respond",
+      "with": "codex",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true,
+      "format": 8
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-non-blocking",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 9
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": true
+  },
+  {
+    "name": "review-claude-non-blocking-format-7",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 7
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-non-blocking-disputed-retain",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 9
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "retain",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "review-claude-non-blocking-disputed-closure",
+    "state": {
+      "mode": "review",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": false,
+      "format": 9
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "refuted",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
+  },
+  {
+    "name": "respond-claude-non-blocking",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true,
+      "format": 10
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": true
+  },
+  {
+    "name": "respond-claude-non-blocking-format-8",
+    "state": {
+      "mode": "respond",
+      "with": "claude",
+      "revision": 1,
+      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "verify": true,
+      "format": 8
+    },
+    "ids": [
+      "1"
+    ],
+    "registry": [
+      {
+        "id": "1"
+      }
+    ],
+    "proposal": {
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "valid, but only a hostile same-user process can reach it",
+          "evidence": "boundary.py:2 caller is local only",
+          "thread": null,
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": ""
+        }
+      ]
+    },
+    "answer": {
+      "revision": 1,
+      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "items": [
+        {
+          "id": "1",
+          "disposition": "withdraw",
+          "reason": "agreed: outside the stated threat model",
+          "evidence": "boundary.py:2 only local callers",
+          "wording": "approve",
+          "suggestion": "",
+          "closure": "non-blocking",
+          "duplicate_of": "",
+          "recurrence_of": "",
+          "check": "static"
+        }
+      ],
+      "additions": []
+    },
+    "accepted": false
   }
 ]

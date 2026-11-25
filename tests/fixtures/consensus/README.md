@@ -6,6 +6,9 @@ and blocked-withdrawal controls. Ordinary review cases explicitly use format 7,
 with invalid-closure, retain-with-closure and duplicate-cycle negative controls
 for both providers. Review and respond also reject rounds with valid or malformed
 additions, blank proposal reasons and invalid proposal closures in both orientations.
+The `non-blocking` cases accept that closure in review format 9 and respond format 10,
+reject it in formats 7 and 8, and reject a round where the counterpart retains the
+candidate or picks a different closure.
 It contains synthetic source descriptions only.
 These are acceptance expectations, not labels inferred from historical agreement.
 `planning.json` adds plan/debug coverage and missing-ID controls.

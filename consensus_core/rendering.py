@@ -2,8 +2,19 @@
 import json
 import textwrap
 
-from .config import RELATION_KEYS
+from .config import AGY_VERIFIED_SHA256, AGY_VERIFIED_VERSION, RELATION_KEYS
 from .protocol import decisions
+
+
+def unverified_note(state):
+    """A run's warning when its agy is not the executable the live gates last passed on:
+    the version alone would also vouch for a different build that prints it."""
+    runtime = state.get('antigravity_runtime')
+    if not runtime or (runtime['version'], runtime['sha256']) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256):
+        return ''
+    return (f'agy {runtime["version"]} (sha256 {runtime["sha256"][:12]}) has not passed the Antigravity live '
+            f'gates (last passed on {AGY_VERIFIED_VERSION}, sha256 {AGY_VERIFIED_SHA256[:12]}); '
+            'its read-only isolation is unverified.')
 
 
 def driver_note(note):
@@ -28,6 +39,8 @@ def outcome(run, state, plan, verdict, headline):
     parts = [f'# {headline}\n', f'{state["title"]} — {state["mode"]}, counterpart {state["with"]}, '
              f'{state["rounds"]} round(s), plan sha256 {state["plan_sha"][:12]}, '
              f'HEAD {(state["head"] or "none")[:12]}\n']
+    if warning := unverified_note(state):
+        parts.append(f'**Warning:** {warning}\n')
     if open_items:
         parts.append('## Still disputed\n\n' + '\n'.join(
             f'- **{i["id"]}** ({i["position"]}): {i["comment"]}\n  evidence: {i["evidence"]}'
@@ -44,6 +57,18 @@ def listed(added):
 def where(c):
     """A location as `path:line `, `path `, or nothing."""
     return f'`{c["path"]}{":" + c["line"] if c["line"] else ""}` ' if c['path'] else ''
+
+
+def earlier_note(state):
+    found = state.get('earlier_runs') or []
+    if not found:
+        return ''
+    parent = state.get('earlier_parent')
+    prefix = f'{len(found)} completed consensus run(s) overlap this review. A fresh run restarts the follow-up budget.'
+    if parent:
+        return (f'{prefix} Continue the chain with `respond --previous {parent}` '
+                'unless the user asked for a fresh review.')
+    return f'{prefix} Check the prior review history to identify the intended branch and chain tip.'
 
 
 def cell(text):

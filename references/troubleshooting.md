@@ -91,21 +91,11 @@ movement ends the run as `stalled`.
   `git diff|log|show|status|blame|merge-base|rev-parse|ls-files` and `ls`. A
   `git diff --output=FILE` outside the repository would go unseen there, an exposure
   Codex's shell has on every turn. Denied calls are listed under the answer.
-- **Antigravity** is a plan/debug counterpart with read/search tools and `finish` only.
-  It launches from a controlled workspace with `inheritCustomizations: false`, and
-  a fresh global configuration directory excludes MCP startup before agent selection.
-  The target repository is read by absolute paths; attaching it with `--add-dir`
-  would let it shadow the controlled agent. The existing login is used in place;
-  normal settings and trust are not changed. Like Claude it reads git state from
-  `RUN/context/` and cannot run tests. Every answer uses `structured_output`, even
-  free-text `ask`; the response string may legitimately be empty. Denials are listed
-  under the answer, and the latest native stderr is in `RUN/antigravity/stderr.txt`.
-  The verified Termux agy 1.4.4 build is pinned by resolved path, version and SHA-256,
-  checked before each turn and before accepting its answer, with its updater disabled
-  per process. Failed calls preserve their original error or cancellation; the shared
-  repository check still runs. A CLI update requires revalidating the
-  [live gates](../../../tests/test_antigravity_gates.py)
-  and updating the pin; there is no automatic fallback to another provider.
+- **Antigravity** supports plan/debug with read-only access to the checkout,
+  generated context and explicit grants. A reported out-of-scope read retires
+  the run. See the [adapter](../../../../adapters/antigravity.md#consensus-provider)
+  for grant recovery, stream diagnostics, executable verification and the
+  isolation limits.
 - **For a branch review, pass `--base <ref>` to `new`** (e.g. `--base origin/main`),
   whichever counterpart you use. The ref is resolved to a commit once, at `new`, and
   every turn's prompt states the scope as `git diff <base commit>...<HEAD commit>`; a

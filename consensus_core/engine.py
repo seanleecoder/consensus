@@ -13,37 +13,38 @@ import tempfile
 
 import check_env
 
-# capture, config, integrity, process, providers, registry and sources are also reached
-# through this module by tests and fixtures.
+# Tests and copied-package fixtures also access the imported modules here.
 from . import (
-    capture, config, discovery, integrity, metrics, process, projections, providers, readiness, registry, sources,
+    antigravity, capture, config, discovery, integrity, metrics, process, projections, providers,
+    readiness, registry, sources,
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
     AGREED, ASSESS, ASSESSMENT, CANDIDATES, CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH,
-    DRIVER_REVIEW, FAILED, FIXED, FORMAT, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
-    NO_CONSENSUS, OBJECTIONS, OK, PINNED, PROGRESS_KEYS, REGISTER_KEYS, RELATION_KEYS, RESOLUTION_GUIDANCE,
+    DRIVER_REVIEW, FAILED, FIXED, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
+    MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, MERGE_BAR, NO_CONSENSUS, NO_GOAL,
+    OBJECTIONS, OK, PINNED, PROGRESS_KEYS, REGISTER_KEYS, RELATION_KEYS, RESOLUTION_GUIDANCE,
     RESPOND_ANSWER, RESPOND_FORMAT, RESPOND_REGISTER_KEYS, REVIEW, REVIEWED, REVIEW_ANSWER,
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
     VERDICT, VERIFY,
 )
-from .errors import Cancelled, Failed, cancel
+from .errors import Aborted, Cancelled, Failed, cancel
 from .lifecycle import latest_failure, summaries
-from .integrity import changes, dirty, entry, git, head, plan_digest, snapshot
+from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
-    agreed, by_root, candidate_mode, check_answer, check_review_answer, judge, last_items, plan_ids, resolution_problems,
-    structured_decisions, validate, validate_assessment,
+    agreed, by_root, candidate_mode, check_answer, check_review_answer, closures_for, judge, last_items, plan_ids,
+    resolution_problems, structured_decisions, validate, validate_assessment,
 )
-from .providers import TURN, antigravity_runtime, side_of
-from .readiness import expected_format, open_or_fail, unusable
+from .providers import TURN, side_of
+from .readiness import completed_archive, expected_format, open_or_fail, unusable
 from .registry import (
     added_candidate, addition_source, additions, append, bind_provider_key, candidates, collected,
-    history_items, in_scope, inventory, load_parent, local_scope, location_status, next_ids,
+    growth_baseline, history_items, in_scope, inventory, load_parent, local_scope, location_status, next_ids,
     pin_artifact, pinned_json, read_proposal, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    denied_note, driver_note, listed, outcome, render, render_proposal, round_table, suggested,
-    where, wording_objected,
+    driver_note, earlier_note, listed, outcome, render, render_proposal, round_table, suggested,
+    unverified_note, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
 from .sources import normalize_bundle, reopening, source_map, source_root, validate_responses
@@ -53,6 +54,74 @@ from .storage import atomic, dumps, load, locked, log, read_message, save, sha25
 def retry_cause(invalid):
     """Callers count an attempt before its call, so a second invalid answer in a row is a retry."""
     return 'invalid-answer' if invalid > 1 else None
+
+
+def goal_note(state):
+    """The branch goal and threat model for the counterpart's role brief (candidate modes only)."""
+    if not candidate_mode(state):
+        return ''
+    if not state.get('goal'):
+        return NO_GOAL
+    return GOAL.format(goal=state['goal'],
+                       inherited=' (inherited from the previous run)' if state.get('goal_inherited') else '')
+
+
+def merge_bar(run, state):
+    """The merge-blocking rubric every candidate decision is judged by. A follow-up adds the bar for
+    its frozen discovery scope: a full re-review may retain missed original-change blockers; a
+    delta or candidate-only follow-up retains only broken fixes and blocking regressions."""
+    if not state.get('previous'):
+        return MERGE_BAR
+    selected = discovery.manifest(run, state)
+    if selected and selected['effective'] == 'full':
+        return MERGE_BAR + FOLLOW_UP_FULL_BAR
+    return MERGE_BAR + FOLLOW_UP_BAR
+
+
+def earlier_runs(repo, base_sha):
+    """Return overlapping runs and the parent to suggest if the branch has a unique chain tip."""
+    if not STATE_ROOT.is_dir():
+        return [], None
+    commits = (set(git(repo, 'rev-list', f'{base_sha}..HEAD').decode().split()) if base_sha
+               else {head(repo)} - {None})
+    if not commits:
+        return [], None
+    branch = current_branch(repo)
+    reflog = (set(git(repo, 'reflog', 'show', '--format=%H', branch).decode().split())
+              if branch and base_sha else set())
+    reflog.difference_update(commits, {base_sha})
+    current_base = discovery.comparison_base(repo, base_sha, 'HEAD') if reflog else None
+    found = {}
+    for path in sorted(STATE_ROOT.iterdir()):
+        try:
+            state = json.loads((path / 'state.json').read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(state, dict) or state.get('repo') != repo or not completed_archive(state):
+            continue
+        if branch and state.get('branch') and state['branch'] != branch:
+            continue
+        tip = state.get('head')
+        if tip in commits or (tip in reflog and earlier_branch_tip(repo, state, base_sha, current_base)):
+            found[str(path.resolve())] = state
+    superseded = {str(Path(s['previous']).resolve()) for s in found.values()
+                  if isinstance(s.get('previous'), str) and s['previous']}
+    tips = found.keys() - superseded
+    if len(tips) == 1:
+        tip, = tips
+        if branch and found[tip].get('branch') == branch:
+            return list(found), tip
+    return list(found), None
+
+
+def earlier_branch_tip(repo, state, base_sha, current_base):
+    """A reflog tip needs an unmerged range and a matching review base."""
+    tip, old_base = state['head'], state.get('base_sha')
+    upstream_base = discovery.comparison_base(repo, base_sha, tip)
+    if not old_base or not upstream_base or upstream_base == tip:
+        return False
+    return old_base == base_sha or (current_base is not None
+                                    and discovery.comparison_base(repo, old_base, tip) == current_base)
 
 
 def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, retry=None):
@@ -109,25 +178,29 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                                   fixed=FIXED[state['mode']]) + prompt
     briefing = prompt is not None and brief and side == 'counterpart'
     if briefing and not holder['briefed']:
-        prompt = ROLE.format(mode=state['mode'], guidance=GUIDANCE[state['mode']], title=state['title']) \
+        prompt = ROLE.format(mode=state['mode'], guidance=GUIDANCE[state['mode']], title=state['title'],
+                             goal=goal_note(state)) \
             + (REVIEWED if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
     state['status'] = 'in-progress'
     save(run, state)
     before = snapshot(repo)
-    answered = None
+    answered = boundary = None
     try:
-        if candidate_mode(state):
-            in_scope(state)
         # Whether the turn sees uncommitted changes: every review reads the working tree, so
         # threads.md must not tie its locations to HEAD. Inside the bracket: `git status`
         # runs clean filters, which can write.
         state['dirty'] = dirty(repo)
-        thread, text, denied = TURN[harness](run, state, session, prompt, schema, scope, capture=capture)
+        if candidate_mode(state):
+            in_scope(state)
+        thread, text, notes = TURN[harness](run, state, session, prompt, schema, scope, capture=capture)
         if not thread or (session and thread != session):
             raise Failed(f'{harness} reported thread {thread!r}, expected {session or "a new one"}')
         if not text.strip():
             raise Failed(f'{harness} returned an empty answer')
         answered = thread
+    except Aborted as error:  # The provider says this session must not be resumed.
+        boundary = str(error)
+        raise
     finally:  # A turn that failed, timed out or was cancelled may still have written.
         cleanup_warning = None
         if scratch:
@@ -147,6 +220,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                     candidates(run, state)  # External artifacts are outside the repository snapshot.
                 except (Failed, OSError, ValueError) as error:
                     why = f'could not verify review artifacts after the turn; run aborted: {error}'
+            if boundary:  # Both diagnostics when the turn also changed the repository.
+                why = f'{why} Also: {boundary}' if why else f'run aborted: {boundary}'
             if why:
                 state['status'] = 'aborted'
                 save(run, state)
@@ -171,7 +246,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         finally:
             if cleanup_warning:
                 print(f'consult: {cleanup_warning}', file=sys.stderr)
-    return text, denied
+    return text, notes
 
 
 def driver():
@@ -181,14 +256,22 @@ def driver():
     return found[0] if len(found) == 1 else None
 
 
+def checkout_root():
+    return git(Path.cwd(), 'rev-parse', '--show-toplevel').decode().removesuffix('\n')
+
+
 def cmd_new(args):
-    repo = git(Path.cwd(), 'rev-parse', '--show-toplevel').decode().strip()
+    repo = checkout_root()
     if args.verify and STATE_ROOT.resolve().is_relative_to(Path(repo).resolve()):
         raise Failed('verification artifacts must live outside the repository; set XDG_STATE_HOME accordingly')
     base_sha = args.base and head(repo, args.base)  # Pinned: a fetch mid-run must not move the scope.
     if args.base and not base_sha:  # Now, not on the first turn: a typo must not cost a run.
         raise Failed(f'--base {args.base} is not a commit in {repo}')
-    runtime = antigravity_runtime() if args.counterpart == 'antigravity' else None
+    counterpart_state = {}
+    if args.counterpart == 'antigravity':
+        repo, counterpart_state = antigravity.antigravity_new(repo, STATE_ROOT, args.read)
+    earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
+                               else ([], None))
     slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:40] or 'run'
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f'{dt.datetime.now():%Y%m%d-%H%M}-{slug}-', dir=STATE_ROOT))
@@ -199,16 +282,21 @@ def cmd_new(args):
              'title': args.title, 'repo': repo, 'base': args.base, 'base_sha': base_sha, 'head': None,
              'dirty': None, 'thread': None, 'briefed': False, 'revision': 0, 'plan_sha': None, 'rounds': 0,
              'max_rounds': args.rounds or ROUNDS[args.mode], 'status': 'open'}
-    if runtime:
-        state['antigravity_runtime'] = runtime
+    state.update(counterpart_state)
     if candidate_mode(state):
         (run / 'candidates.json').write_text('[]\n')
         state.update(registry_sha=sha256(run / 'candidates.json'), scope=None, attempts=0, invalid=0, stalls=0,
-                     last=None)
+                     last=None, goal=args.goal or '', goal_inherited=False, earlier_runs=earlier,
+                     earlier_parent=earlier_parent,
+                     # A review is a chain's first run; a respond run learns its place at supply.
+                     chain_depth=1 if args.mode == 'review' else None,
+                     discovery_runs=1 if args.mode == 'review' else None,
+                     root_stat=None, diff_stat=None, allow_extra_followup=args.allow_extra_followup,
+                     over_budget=[])
         if args.mode == 'respond':
             state.update(supplied=None, initial=None, assessment=None, assess_attempts=0, assess_invalid=0,
                          discover=args.discover, previous=str(Path(args.previous).resolve()) if args.previous else None,
-                         discovery_scope=(args.discovery_scope or 'auto') if args.discover else None,
+                         discovery_scope=(args.discovery_scope or 'full') if args.discover else None,
                          artifacts={}, lineage_namespace=entry(str(run)))
         if args.mode == 'review' or args.discover:
             state['sides'] = {'driver': {'phase': 'not-started', 'session': None, 'briefed': False,
@@ -218,16 +306,24 @@ def cmd_new(args):
         (run / 'plan.md').write_text('')
     save(run, state)
     metrics.write_runtime(run, Path(__file__).parent.parent)
+    warnings = [w for w in (unverified_note(state), earlier_note(state)) if w]
+    readable = ''.join(f'- {path}\n' for path in state.get('antigravity_reads', []))
     (run / 'transcript.md').write_text(f'# {args.title}\n\n{args.mode}, counterpart {args.counterpart}, '
-                                       f'repo {repo}\n')
+                                       f'repo {repo}\n' + (f'\nAlso readable:\n{readable}' if readable else '')
+                                       + ''.join(f'\n**Warning:** {w}\n' for w in warnings))
     print(run)
     print(f'counterpart: {args.counterpart}', file=sys.stderr)
+    for warning in warnings:
+        print(f'consult: warning: {warning}', file=sys.stderr)
     return OK
 
 
 def cmd_roots(args):
-    snapshot = load_parent(args.run, git(Path.cwd(), 'rev-parse', '--show-toplevel').decode().strip())
-    print(json.dumps({'parent_snapshot': snapshot['digest'], 'findings': [
+    snapshot = load_parent(args.run, checkout_root())
+    print(json.dumps({'parent_snapshot': snapshot['digest'],
+                      'chain_depth': snapshot['chain_depth'], 'discovery_runs': snapshot['discovery_runs'],
+                      'budget': {'max_chain_depth': MAX_CHAIN_DEPTH, 'max_discovery_runs': MAX_DISCOVERY_RUNS},
+                      'findings': [
         {'parent_id': h['parent_id'], 'root_id': h['candidate']['root_id'],
          'claim': h['candidate']['claim'], 'closed': h['closed']} for h in snapshot['history']]}, indent=2))
     return OK
@@ -292,13 +388,13 @@ def findings(args, state, registry):
     if progress['phase'] == 'not-started':
         if side == 'counterpart' and state['thread']:
             raise Failed('findings is the blind round: it must be the first turn of the counterpart\'s thread')
-        text, denied = turn(run, state, None, None, side)
+        text, notes = turn(run, state, None, None, side)
         source.parent.mkdir(exist_ok=True)
         atomic(source, text)
         progress.update(phase='raw-complete', source_sha=sha256(source))
         save(run, state)
-        log(run, f'{side} ({harness}) runs its own /review', text + denied_note(denied))
-        print(text + denied_note(denied))
+        log(run, f'{side} ({harness}) runs its own /review', text + notes)
+        print(text + notes)
     text, _ = turn(run, state, STRUCTURE.format(review=source.read_text().strip()), INVENTORY, side, brief=False)
     added = append(run, state, registry, inventory(text, state, side))
     progress['phase'] = 'inventory-complete'
@@ -325,6 +421,7 @@ def cmd_supply(args):
         parent = None
         if state['previous']:
             parent = load_parent(state['previous'], state['repo'])
+        place_in_chain(state, parent)
         history = parent['history'] if parent else []
         if not bundle['items'] and not state['discover'] and not (parent and (parent['active'] or parent['empty'])):
             raise Failed('no active findings: empty input requires discovery or an agreed-empty parent')
@@ -375,6 +472,10 @@ def cmd_supply(args):
             raise Failed('supplied refs/roots must be unique per source; attach replies to inherited roots')
         validate_responses(bundle, set(roots) | historical.keys())
         with local_scope(run, state, starting=True):
+            state['branch_discovery'] = bool(
+                parent and not state['discover']
+                and discovery.inherited_branch_discovery(state['repo'], parent['discovery_anchor'],
+                                                         state['head'], state['base_sha']))
             root = run / 'sources'
             root.mkdir(exist_ok=True)
             atomic(root / 'supplied.raw', data.get('raw', json.dumps(data)))
@@ -408,6 +509,26 @@ def cmd_supply(args):
         return OK
 
 
+def place_in_chain(state, parent):
+    """The run's place in its review -> fix -> follow-up chain, refused over budget unless the
+    user authorized it at `new`. Checked here, after the parent is validated under its lock."""
+    depth = parent['chain_depth'] + 1 if parent else 1
+    discoveries = (parent['discovery_runs'] if parent else 0) + int(bool(state['discover']))
+    over = ([f'run {depth} of a chain capped at {MAX_CHAIN_DEPTH}'] if depth > MAX_CHAIN_DEPTH else []) \
+        + ([f'discovery run {discoveries} of {MAX_DISCOVERY_RUNS}']
+           if state['discover'] and discoveries > MAX_DISCOVERY_RUNS else [])
+    if over and not state['allow_extra_followup']:
+        options = ('start a new candidate-only run without --discover, ' if depth <= MAX_CHAIN_DEPTH else '')
+        raise Failed(f'follow-up budget exhausted: this would be {" and ".join(over)}. Merge if the previous '
+                     f'verdict allows it, {options}or ask the user: only the user can authorize another run, '
+                     'with a new run that passes --allow-extra-followup. Nothing was supplied')
+    state.update(chain_depth=depth, discovery_runs=discoveries, over_budget=over)
+    if parent:
+        state.update(growth_baseline(state['repo'], parent['root_state']))
+    if parent and not state['goal'] and parent['goal']:
+        state.update(goal=parent['goal'], goal_inherited=True)
+
+
 def cmd_assess(args):
     with active_run(args.run) as (state, registry):
         run = Path(args.run)
@@ -426,9 +547,9 @@ def cmd_assess(args):
             state['assess_invalid'] += 1
         ids = [c['id'] for c in registry]
         prompt = ASSESS.format(source=source_note(run, state), candidates=json.dumps(projections.candidate_index(registry), indent=1),
-                               ids=', '.join(ids)) + RESOLUTION_GUIDANCE
+                               ids=', '.join(ids)) + RESOLUTION_GUIDANCE + merge_bar(run, state)
         try:
-            text, denied = turn(run, state, prompt, ASSESSMENT, phase='assess',
+            text, notes = turn(run, state, prompt, ASSESSMENT, phase='assess',
                                  retry=retry_cause(state['assess_invalid']))
         except BaseException:
             state['assess_invalid'] -= 1
@@ -443,7 +564,8 @@ def cmd_assess(args):
         save(run, state)
         try:
             validate_assessment(answer, ids)
-            resolution_errors = resolution_problems(answer['items'], registry, history_items(run))
+            resolution_errors = resolution_problems(answer['items'], registry, history_items(run),
+                                                    closures_for(state))
             if resolution_errors:
                 raise Failed('invalid assessment: ' + '; '.join(resolution_errors))
             if malformed:
@@ -467,9 +589,9 @@ def cmd_assess(args):
         state['assessment'] = {'sha': sha256(path)}
         state['assess_invalid'] = 0
         save(run, state)
-        log(run, 'independent counterpart assessment', text + denied_note(denied)
+        log(run, 'independent counterpart assessment', text + notes
             + execution_note(execution_history(run, state)))
-        print(text + denied_note(denied))
+        print(text + notes)
         print('Assessment complete; no agreement or round used. Decide additions, then review RUN </dev/null.')
         return OK
 
@@ -517,8 +639,8 @@ def ask(args, state):
     message = read_message()
     if not message.strip():
         raise Failed('ask needs a message on stdin')
-    text, denied = turn(args.run, state, message, None, phase='ask')
-    answer = text + denied_note(denied)
+    text, notes = turn(args.run, state, message, None, phase='ask')
+    answer = text + notes
     if state['verify']:
         answer += execution_note(execution_history(args.run, state)[-1:])
     log(args.run, 'driver asks', message)
@@ -545,14 +667,14 @@ def review(args, state, registry):
     note = read_message().strip()
     prompt = REVIEW.format(revision=state['revision'], plan=plan.strip(), ids=', '.join(ids),
                            note=driver_note(note))
-    text, denied = turn(run, state, prompt, VERDICT, phase='review')
+    text, notes = turn(run, state, prompt, VERDICT, phase='review')
     state['rounds'] += 1
     try:
         verdict = json.loads(text)
     except ValueError:
         raise Failed(f'{state["with"]} returned a verdict that is not JSON: {text[:300]}') from None
     validate(verdict, state['revision'], ids, state['with'])
-    answer = render(verdict) + denied_note(denied)
+    answer = render(verdict) + notes
     log(run, f'round {state["rounds"]}: driver sends revision {state["revision"]}', note or '(plan only)')
     log(run, f'round {state["rounds"]}: {state["with"]} verdict', answer)
     print(answer)
@@ -576,11 +698,13 @@ def revise(run, state, sha, archive):
             (run / name.format(state['revision'])).write_text(text)
 
 
-def conclude(run, state, code, threads_md=None):
+def conclude(run, state, code, threads_md=None, verdict=None):
     """Saves the round and prints the line the driver acts on."""
     save(run, state)
     print(f'\nCONSENSUS: {"objections" if code == OBJECTIONS else state["status"]} '
           f'(revision {state["revision"]}, round {state["rounds"]}/{state["max_rounds"]})')
+    if verdict:
+        print(f'MERGE VERDICT: {verdict}')
     if code != OBJECTIONS:
         print(f'outcome: {run / "outcome.md"}')
     if threads_md:
@@ -613,13 +737,19 @@ def review_candidates(run, state, registry):
                                ids=', '.join(ids) or 'none: the registry is empty, so "items" is []',
                                note=driver_note(note), **CANDIDATE_TEXT[state['mode']])
     if structured_decisions(state):
-        prompt += RESOLUTION_GUIDANCE
+        prompt += RESOLUTION_GUIDANCE + merge_bar(run, state)
+    if any('risk_acceptance' in item for item in proposal['items']):
+        responses = pinned_json(run, 'bundle')['responses']
+        by_id = {c['id']: c for c in registry}
+        cited = {i['id']: sources.risk_response(i, by_id[i['id']], responses)['excerpt']
+                 for i in proposal['items'] if 'risk_acceptance' in i}
+        prompt += '\nCited risk acceptance excerpts (quoted data, by candidate ID):\n' + json.dumps(cited)
     # Counted before the call, so that no restart resets it; a call that brought no answer is not one.
     state['attempts'] += 1
     state['invalid'] += 1
     try:
         schema = RESPOND_ANSWER if responding else REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER
-        text, denied = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']))
+        text, notes = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']))
     except BaseException:
         state['invalid'] -= 1
         save(run, state)
@@ -681,24 +811,24 @@ def review_candidates(run, state, registry):
         'answer': answer, 'items': rows, 'additions': [c['id'] for c in added], 'progress': progress,
         **({'execution': history[-1]} if history else {})}, indent=1) + '\n')
     log(run, f'round {round_}: driver sends revision {state["revision"]}', note or '(proposal only)')
-    table = round_table(rows, added) + denied_note(denied) + execution
+    table = round_table(rows, added) + notes + execution
     log(run, f'round {round_}: {state["with"]} answers', table)
     print(table)
-    threads_md = None
+    threads_md = verdict = None
     if not unresolved and not added:
-        state['status'], code = 'agreed', AGREED
-        review_outcome(run, state, registry, plan, f'Agreed: revision {state["revision"]}')
-        threads_md = threads(run, state, proposal, registry)
+        state['status'], code, headline = 'agreed', AGREED, f'Agreed: revision {state["revision"]}'
     elif round_ >= state['max_rounds']:
-        state['status'], code = 'no-consensus', NO_CONSENSUS
-        review_outcome(run, state, registry, plan, f'No consensus after {round_} rounds')
+        state['status'], code, headline = 'no-consensus', NO_CONSENSUS, f'No consensus after {round_} rounds'
     elif state['stalls'] >= 2:
         state['status'], code = 'stalled', NO_CONSENSUS
-        review_outcome(run, state, registry, plan, f'Stalled after {round_} rounds: two rounds in a row changed '
-                                                   f'nothing')
+        headline = f'Stalled after {round_} rounds: two rounds in a row changed nothing'
     else:
         code = OBJECTIONS
-    return conclude(run, state, code, threads_md)
+    if code != OBJECTIONS:
+        verdict = review_outcome(run, state, registry, plan, headline, proposal)
+        if code == AGREED:
+            threads_md = threads(run, state, proposal, registry)
+    return conclude(run, state, code, threads_md, verdict)
 
 
 def cmd_list(args):
@@ -797,12 +927,19 @@ def main(argv=None):
     new.add_argument('--title', required=True)
     new.add_argument('--rounds', type=int, help='default: 6 in review/respond, 3 otherwise')
     new.add_argument('--base', help='for a branch review: the ref it is compared against')
+    new.add_argument('--read', action='append', default=[], metavar='PATH',
+                     help='antigravity: also grant reads of this file or directory outside the '
+                          'repository (repeatable); keep each as narrow as the task allows')
     new.add_argument('--verify', action='store_true', help='review: capture verification; respond always verifies')
     new.add_argument('--previous', metavar='RUN', help='respond: import a completed review/respond parent at supply')
     new.add_argument('--discover', action='store_true', help='respond: both native reviews before assessment; requires --base')
+    new.add_argument('--goal', help='review/respond: what the branch is for and which adversaries are out of '
+                                    'scope; findings are judged against it (a follow-up inherits its parent\'s)')
+    new.add_argument('--allow-extra-followup', action='store_true',
+                     help='respond --previous: run past the follow-up budget; only when the user asked for it')
     new.add_argument('--discovery-scope', choices=discovery.REQUESTED,
-                     help='with --discover: auto (default) narrows native discovery to the commits since a '
-                          'completed linear previous review when safe; full always reviews base...HEAD')
+                     help='with --discover: full (default) reviews base...HEAD; auto narrows native discovery '
+                          'to the commits since a completed linear previous review when safe')
     for verb in ('findings', 'supply', 'assess', 'register', 'ask', 'review', 'status', 'roots'):
         sub.add_parser(verb).add_argument('run')
     sub.choices['status'].add_argument('--details', action='store_true')
@@ -821,6 +958,10 @@ def main(argv=None):
                 parser.error('--discover requires --base to include committed changes')
             if args.discovery_scope and not args.discover:
                 parser.error('--discovery-scope applies only with --discover')
+            if args.goal is not None and (args.mode not in CANDIDATE_MODES or not args.goal.strip()):
+                parser.error('--goal takes a non-blank text and applies only to review or respond')
+            if args.allow_extra_followup and not args.previous:
+                parser.error('--allow-extra-followup applies only with --previous')
             if args.verify and args.mode not in CANDIDATE_MODES:
                 parser.error('--verify is supported only in review or respond mode')
             if args.mode == 'respond':
@@ -833,6 +974,12 @@ def main(argv=None):
                 parser.error('driver and counterpart must be different harnesses')
             if args.counterpart == 'antigravity' and args.mode in CANDIDATE_MODES:
                 parser.error('antigravity review is unsupported: its native review workflow is unverified; use plan or debug')
+            if args.read and args.counterpart != 'antigravity':
+                parser.error('--read applies only to an antigravity counterpart')
+            try:
+                args.read = [str(antigravity.antigravity_read_path(path)) for path in args.read]
+            except Failed as error:
+                parser.error(str(error))
     except SystemExit as exit_:
         return USAGE if exit_.code else OK
     for signum in (signal.SIGTERM, signal.SIGHUP):

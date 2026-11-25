@@ -104,6 +104,18 @@ def validate_responses(bundle, known_roots):
             raise Failed('response role must be active-user or third-party')
 
 
+def risk_response(item, candidate, responses):
+    """Find the cited active-user reply for this root; reviewers judge its meaning."""
+    citation = item.get('risk_acceptance')
+    root = candidate.get('root_id')
+    if not root or not isinstance(citation, dict) or set(citation) != {'source_id', 'ref'} \
+            or not all(isinstance(value, str) and value.strip() for value in citation.values()):
+        return None
+    return next((r for r in responses if r['role'] == 'active-user' and r['root_id'] == root
+                 and r['source_id'] == citation['source_id'] and r['ref'] == citation['ref']
+                 and r['excerpt'].strip()), None)
+
+
 def head_mismatch(source, state):
     return bool(source['head']) and source['head'].lower() != state['head']
 

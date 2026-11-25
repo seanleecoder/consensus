@@ -5,12 +5,14 @@ import textwrap
 
 from .capture import execution_history, execution_note
 from . import discovery
-from .config import PINNED, RELATION_KEYS
+from .config import (
+    BLOCKING_TAGS, GROWTH_FACTOR, GROWTH_FLOOR, MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, PINNED, RELATION_KEYS,
+)
 from .protocol import decisions, last_items
 from .readiness import pre_bundle_archive
 from .registry import history_items, lineage_note, pinned_json
-from .rendering import cell, round_table, suggested, where, wording_objected
-from .sources import head_mismatch, provenance
+from .rendering import cell, earlier_note, round_table, suggested, where, wording_objected
+from .sources import head_mismatch, provenance, risk_response
 
 
 def source_lines(label, source, state):
@@ -64,7 +66,7 @@ def validation_index(run, state, registry):
     # Final tags are carried in the archived proposal, not inferred from a human reply.
     final = json.loads((Path(run) / f'proposal.r{state["revision"]}.json').read_text())['items'] \
         if state['revision'] else []
-    final_tags = {i['id']: i['thread']['tag'] for i in final if i['thread']}
+    final_by_id = {i['id']: i for i in final}
     for c in registry:
         if c['origin'] not in ('supplied', 'inherited'):
             continue
@@ -80,9 +82,13 @@ def validation_index(run, state, registry):
         if row.get('check', other.get('check')) == 'blocked':
             result += ' (blocked; limited, not substantiated)'
         elif row.get('status') == 'agreed' and driver == 'retain':
-            tag = final_tags.get(c['id'], (mine.get('thread') or {}).get('tag', ''))
-            result += {'fix': ' (still open, possibly partial)', 'discuss': ' (limited/uncertain)',
-                       "won't fix": ' (accepted risk/rationale; not fixed)'}.get(tag, '')
+            item = final_by_id.get(c['id'], mine)
+            tag = (item.get('thread') or {}).get('tag')
+            if tag == "won't fix":
+                result += (' (accepted risk; not fixed)' if risk_response(item, c, bundle['responses'])
+                           else ' (unconfirmed risk; no cited user decision)')
+            else:
+                result += {'fix': ' (still open, possibly partial)', 'discuss': ' (limited/uncertain)'}.get(tag, '')
         anchor = f'{c["orig_path"]}:{c["orig_line"]} ({c["orig_side"]}, {c["orig_commit"] or "unknown commit"})'
         previous = c.get('previous', {})
         prior = (f'{previous.get("driver", "pending")} / {previous.get("counterpart", "pending")}; '
@@ -94,8 +100,11 @@ def validation_index(run, state, registry):
     historical = [h for h in history_items(run) if h['candidate']['root_id'] not in active_roots]
     lines += ['', f'Historical findings not reassessed: {len(historical)}. See {Path(run) / PINNED["history"]}.']
     for h in historical:
+        closure = h['decision'].get('closure') or h.get('accepted') or 'unknown'
+        if h.get('accepted') and not h.get('risk_acceptance'):
+            closure += ' (unconfirmed risk; no cited user decision)'
         lines.append(f'- {h["candidate"]["root_id"]}: {h["candidate"]["claim"]}; '
-                     f'previous closure {h["decision"].get("closure", "unknown")}; not freshly checked.')
+                     f'previous closure {closure}; not freshly checked.')
     lines += ['', 'Human responses (claims/context, not proof of a fix):']
     for response in bundle['responses']:
         mapping = response['root_id'] or 'UNMAPPED/AMBIGUOUS'
@@ -113,13 +122,131 @@ def validation_index(run, state, registry):
     return '\n'.join(lines) + '\n'
 
 
-def review_outcome(run, state, registry, plan, headline):
-    """One row per registered candidate: where it came from, each side's last decision,
-    and the round in which any of that last changed. Disputes show both sides' case."""
+def non_blocking(state, registry):
+    """Candidates both sides agreed are valid but do not block the merge."""
     last = last_items(state)
+    return [c for c in registry if (row := last.get(c['id'])) and row['status'] == 'agreed'
+            and row.get('closure') == row.get('driver_closure') == 'non-blocking']
+
+
+def merge_verdict(state, registry, proposal):
+    """(kind, verdict, blocking or unresolved IDs). Clean verdicts depend on discovery coverage."""
+    if state['status'] != 'agreed':
+        last = last_items(state)
+        return 'UNRESOLVED', 'UNRESOLVED — USER DECIDES', [c['id'] for c in registry
+                                                         if last.get(c['id'], {}).get('status') != 'agreed']
+    blockers = [i['id'] for i in decisions(proposal)
+                if i['disposition'] == 'retain' and i['thread']['tag'] in BLOCKING_TAGS]
+    depth = state.get('chain_depth') or 1
+    if not blockers:
+        if state.get('branch_discovery') or discovery.based_discovery(state):
+            if state.get('dirty') is not False:
+                return 'READY_DIRTY', 'READY TO MERGE — COMMIT AND PUSH REVIEWED CHANGES', []
+            return 'READY', 'READY TO MERGE', []
+        return 'SCOPED', 'CHECKED SCOPE CLEAR', []
+    if depth >= MAX_CHAIN_DEPTH:
+        return 'CHAIN', 'CHAIN LIMIT — USER DECIDES', blockers
+    return 'FIX', f'FIX BLOCKERS ({len(blockers)}), budget left {MAX_CHAIN_DEPTH - depth} run(s)', blockers
+
+
+def stat_text(stat):
+    return f'+{stat["insertions"]}/-{stat["deletions"]} in {stat["files"]} file(s)'
+
+
+def chain_lines(state):
+    """The run's place in its chain, the branch's growth since the chain's first review, and
+    whether the run restarted or overran a chain."""
+    depth, discoveries = state.get('chain_depth') or 1, state.get('discovery_runs') or 0
+    line = f'Chain: run {depth}/{MAX_CHAIN_DEPTH}, discovery {discoveries}/{MAX_DISCOVERY_RUNS}'
+    root, now = state.get('root_stat'), state.get('diff_stat')
+    growth = []
+    if root and now:
+        line += f'; branch diff {stat_text(root)} at the first review, now {stat_text(now)}'
+        grown = now['insertions'] + now['deletions']
+        first = root['insertions'] + root['deletions']
+        if grown > GROWTH_FACTOR * first and grown - first >= GROWTH_FLOOR:
+            growth.append(f'**Warning:** the branch diff has more than {GROWTH_FACTOR}x the changed lines of its '
+                          'first review. Consider rethinking the design before another round of patches.')
+    lines = [line + '.', *growth]
+    if state.get('over_budget'):
+        lines.append(f'**Over budget, authorized by the user** (--allow-extra-followup): '
+                     f'{"; ".join(state["over_budget"])}.')
+    if warning := earlier_note(state):
+        lines.append(f'**Warning:** {warning}')
+    goal = state.get('goal')
+    lines.append(f'Goal{" (inherited)" if state.get("goal_inherited") else ""}: {goal}' if goal
+                 else 'Goal: none stated; findings were judged against the title and the default threat model.')
+    return lines
+
+
+FIX_FIRST = ('Fix only the blocking IDs above. Each fix adds at most one regression test for its own finding, '
+             'with no new gates or hardening beyond it. ')
+
+NEXT = {'READY': 'Merge. No follow-up review is needed; the non-blocking findings below are optional.',
+        'READY_DIRTY': 'Commit and push the exact reviewed changes before merging. '
+                       'This review covers those changes.',
+        'SCOPED': 'The checked scope has no open blockers. '
+                  'This chain has no confirmed branch-wide discovery for the current branch range.',
+        'FIX': FIX_FIRST + 'Then run a candidate-only follow-up: `respond --previous RUN`, without `--discover`.',
+        'CHAIN': ('The user decides: merge as is, verify the remaining blockers with a candidate-only run (needs '
+                  'the user\'s --allow-extra-followup), or split further hardening into a new branch.'),
+        'UNRESOLVED': 'The user decides the unresolved candidates. See "Not agreed" for details.'}
+
+
+def next_action(state, kind):
+    """The Next line. While discovery budget remains, a blocker fix is followed by a full-branch
+    re-review, preferably from the other harness (recommended, never enforced)."""
+    if kind == 'FIX' and (state.get('discovery_runs') or 0) < MAX_DISCOVERY_RUNS:
+        driver, other = state.get('driver'), state.get('with')
+        swap = (f' (for example {other} driving with {driver} as counterpart)'
+                if driver and other and other in ('claude', 'codex') else '')
+        return (FIX_FIRST + 'Then run a full-branch follow-up, `respond --previous RUN --discover --base REF`, '
+                f'preferably from the other harness{swap}: fresh full reviews found blockers that the first '
+                'review missed.')
+    return NEXT[kind]
+
+
+def verdict_section(state, registry, proposal):
+    kind, verdict, ids = merge_verdict(state, registry, proposal)
+    by_id = {c['id']: c for c in registry}
+    items = {i['id']: i for i in decisions(proposal)}
+    last = last_items(state)
+    lines = [f'## Merge verdict: {verdict}\n', *chain_lines(state), '']
+    if ids:
+        lines.append('Unresolved:' if kind == 'UNRESOLVED' else 'Blocking:')
+        for id_ in ids:
+            thread = items.get(id_, {}).get('thread') or {}
+            label = f'[{thread["tag"]}] {thread["title"].strip()}' if thread else by_id[id_]['claim']
+            if kind == 'UNRESOLVED' and id_ not in last:
+                label = f'[pending] {label}'
+            location = thread if kind != 'UNRESOLVED' and 'path' in thread else by_id[id_]
+            lines.append(f'- **{id_}** {where(location)}{label}')
+        lines.append('')
+    lines.append(f'Next: {next_action(state, kind)}\n')
+    deferred = non_blocking(state, registry)
+    if deferred:
+        lines.append('## Valid, non-blocking (does not block merge)\n')
+        lines += [f'- **{c["id"]}** {where(c)}{c["claim"]}\n  why not blocking: {last[c["id"]]["driver_reason"]}'
+                  for c in deferred]
+        lines.append('')
+    return verdict, '\n'.join(lines)
+
+
+def review_outcome(run, state, registry, plan, headline, proposal):
+    """The merge verdict first, then one row per registered candidate: where it came from, each
+    side's last decision, and the round in which any of that last changed. Disputes show both
+    sides' case. Returns the verdict."""
+    last = last_items(state)
+    verdict, section = verdict_section(state, registry, proposal)
+    reviewed_head = f'HEAD {(state["head"] or "none")[:12]}'
+    if state.get('dirty'):
+        reviewed_head += ' with uncommitted working-tree changes'
+    elif state.get('dirty') is None:
+        reviewed_head += ' and working tree (cleanliness unverified)'
     parts = [f'# {headline}\n', f'{state["title"]} — {state["mode"]}, counterpart {state["with"]}, driver {state["driver"]}, '
              f'{state["rounds"]} round(s), proposal sha256 {state["plan_sha"][:12]}, '
-             f'HEAD {(state["head"] or "none")[:12]}\n',
+             f'{reviewed_head}\n',
+             section,
              '## Candidates\n\n| ID | Origin | Claim | Driver | Counterpart | Status | Last changed |\n'
              '| --- | --- | --- | --- | --- | --- | --- |']
     disputed = []
@@ -127,6 +254,11 @@ def review_outcome(run, state, registry, plan, headline):
         row = last.get(c['id'])
         if not row:
             parts.append(f'| {c["id"]} | {c["origin"]} | {cell(c["claim"])} | — | — | not answered | — |')
+            pending = f'- **{c["id"]}** {where(c)}{c["claim"]} (pending, added in round {c["round"]})'
+            for field in ('reason', 'evidence'):
+                if c.get(field):
+                    pending += f'\n  {field}: {c[field]}'
+            disputed.append(pending)
             continue
         parts.append(f'| {c["id"]} | {c["origin"]} | {cell(c["claim"])} | {row["driver"]} | {row["counterpart"]} '
                      f'| {row["status"]} | round {row["changed"]} |')
@@ -151,6 +283,7 @@ def review_outcome(run, state, registry, plan, headline):
     if state['verify']:
         parts.append(round_table(last, []) + '\n' + execution_note(execution_history(run, state)) + '\n')
     (run / 'outcome.md').write_text('\n'.join(parts))
+    return verdict
 
 
 def threads(run, state, proposal, registry):
@@ -194,5 +327,9 @@ def threads(run, state, proposal, registry):
         parts.append('No new findings to post.\n' if responding else 'No findings to post.\n')
     if skipped:
         parts.append("## Not to post: [won't fix]\n\n" + '\n'.join(skipped) + '\n')
+    deferred = non_blocking(state, registry)
+    if deferred:  # A reference list for the author, never paste blocks.
+        parts.append('## Non-blocking (does not block merge)\n\n'
+                     + '\n'.join(f'- **{c["id"]}** {where(c)}{c["claim"]}' for c in deferred) + '\n')
     (run / 'threads.md').write_text('\n'.join(parts))
     return run / 'threads.md'

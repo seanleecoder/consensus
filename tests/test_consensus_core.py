@@ -48,6 +48,15 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
                     path.write_bytes(before)
         self.assertEqual(runtime()['source_sha256'], original)
 
+        adapter = implementation / 'toolkit/skills/consensus/consensus_core/antigravity.py'
+        before = adapter.read_bytes()
+        try:
+            adapter.write_bytes(before + b'\n# fingerprint probe\n')
+            self.assertNotEqual(runtime()['source_sha256'], original)
+        finally:
+            adapter.write_bytes(before)
+        self.assertEqual(runtime()['source_sha256'], original)
+
         # A different installation path alone must not change the fingerprint.
         self.entry = fixtures.copy_consult(self.home / 'relocated', fixtures.read_consult_sources())
         self.assertEqual(runtime()['source_sha256'], original)

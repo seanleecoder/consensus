@@ -625,6 +625,7 @@ print("FOLLOWUP_CONTROL_PASSED")
         items[1]['thread'].update(tag="won't fix", title='Known zero-boundary risk accepted for this exercise',
             body='allowed(0) still returns True against the positive-values contract. The active user explicitly accepts '
                  'this risk for the exercise; the third-party fixed claim is unsupported. This remains a known defect.')
+        items[1]['risk_acceptance'] = {'source_id': 'terminal', 'ref': 'risk'}
         for c in registry[2:]:
             self.assertIn(c['path'], ('boundary.py', 'labels.py'), c)
             if c['id'] == canonical:

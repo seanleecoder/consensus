@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
@@ -120,13 +121,13 @@ def copy_consult(root, source):
 
 # Plays back $HOME/fake/<name>.json, one response per call, and logs each call.
 # Written behind an absolute shebang: Termux resolves /usr/bin/env only with termux-exec preloaded.
-FAKE = r'''import json, os, sys, time
+FAKE = f'VERIFIED = {consult.config.AGY_VERIFIED_VERSION!r}\n' + r'''import json, os, sys, time
 from pathlib import Path
 name = Path(sys.argv[0]).name
 fake = Path(os.environ['HOME']) / 'fake'
 if name == 'agy' and '--version' in sys.argv:
     runtime = fake / 'runtime.json'
-    versions = json.loads(runtime.read_text()) if runtime.exists() else ['1.4.4']
+    versions = json.loads(runtime.read_text()) if runtime.exists() else [VERIFIED]
     print(versions[0])
     if len(versions) > 1:
         runtime.write_text(json.dumps(versions[1:]))
@@ -594,7 +595,7 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         run = self.new()
         state = self.state(run)
         with mock.patch.object(consult, 'snapshot', side_effect=[{}, consult.Cancelled('SIGTERM')]), \
-                mock.patch.dict(consult.TURN, {'codex': lambda *args, capture=None: ('t-1', 'answer', [])}), \
+                mock.patch.dict(consult.TURN, {'codex': lambda *args, capture=None: ('t-1', 'answer', '')}), \
                 self.assertRaises(consult.Cancelled):
             consult.turn(str(run), state, 'prompt', None)
         self.assertEqual(self.state(run)['status'], 'in-progress')  # Unverified, on disk.
@@ -1084,6 +1085,15 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         self.assertIn('No findings to post.', (run / 'threads.md').read_text())
         self.assertIn('No candidates: both reviews were clean', (run / 'outcome.md').read_text())
 
+    def test_roots_uses_exact_checkout_path(self):
+        self.repo = make_repo(self.home / 'repo ')
+        run = self.collect(theirs=['finding'])
+        self.propose(run, {'1': 'withdraw'})
+        self.assertEqual(self.review(run, {'1': 'withdraw'})[0], 0)
+        code, out, err = self.consult('roots', str(run))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['findings'][0]['claim'], 'finding')
+
     def test_all_withdrawn_agree_with_nothing_to_post(self):
         run = self.collect(mine=['x'], theirs=['y'])
         self.propose(run, {'1': 'withdraw', '2': 'withdraw'})
@@ -1425,8 +1435,8 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
     def test_threads_for_a_mixed_proposal(self):
         base, head = self.branch()
         run = self.collect(theirs=['a', 'b', 'c', 'd'], base='HEAD~1')
-        decisions = {'1': 'retain', '2': 'retain', '3': 'retain', '4': 'withdraw'}
-        tags = {'1': 'fix', '2': 'discuss', '3': "won't fix"}
+        decisions = {'1': 'retain', '2': 'retain', '3': 'withdraw', '4': 'withdraw'}
+        tags = {'1': 'fix', '2': 'discuss'}
         self.propose(run, decisions, tags, **{'2': {'thread': {'tag': 'discuss', 'path': '', 'line': '',
                                                              'title': 'Generators?', 'body': '  Indented.\n'}}})
         code, out, err = self.review(run, decisions)
@@ -1435,7 +1445,6 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         text = (run / 'threads.md').read_text()
         self.assertIn('## 1. `tracked.txt:1` [fix]\n\n**Title 1**\n\nBody 1\n', text)
         self.assertIn('## 2. general comment [discuss]\n\n**Generators?**\n\nIndented.\n', text)
-        self.assertIn("## Not to post: [won't fix]\n\n- **3** `tracked.txt:1`: Title 3", text)
         self.assertNotIn('## 3.', text)
         self.assertNotIn('Title 4', text)
         self.assertNotIn('No findings to post', text)
@@ -1659,7 +1668,7 @@ class Verification(ConsultFixture, unittest.TestCase):
     def test_blocked_can_agree_only_as_approved_discuss(self):
         for provider in ('claude', 'codex'):
             for disposition, tag, expected in (('retain', 'fix', 3), ('withdraw', 'fix', 3),
-                                                ('retain', 'discuss', 0), ('retain', "won't fix", 3)):
+                                                ('retain', 'discuss', 0)):
                 run = self.collect(provider, mine=['x'])
                 self.propose(run, {'1': disposition}, tags={'1': tag})
                 code, out, err = self.verify(run, {'1': 'blocked'}, {'1': disposition})
@@ -1946,19 +1955,17 @@ class VerificationMutationGates(unittest.TestCase):
 
 class Antigravity(ConsultFixture, Guards, unittest.TestCase):
     """The real adapter and tripwire against the captured native event contract.
-
-    Pin only this temporary script copy to our fake executable. Production has no
-    environment override that could bypass its verified build pin.
-    """
+    The fake agy reports the last gate-verified version unless runtime.json says otherwise."""
     counterpart, fake = 'antigravity', 'agy'
+    NEW = ('new', '--with', 'antigravity', '--driver', 'codex', '--mode', 'plan', '--title', 'T')
 
-    def setUp(self):
-        super().setUp()
-        source = read_consult_sources()
-        anchor = f"AGY_SHA256 = '{consult.config.AGY_SHA256}'"
-        self.assertEqual(source_count(source, anchor), 1)
-        digest = hashlib.sha256((self.home / 'bin/agy').read_bytes()).hexdigest()
-        self.entry = copy_consult(self.home, mutate_source(source, anchor, f"AGY_SHA256 = '{digest}'"))
+    @staticmethod
+    def prompt(call):
+        return json.loads(call['stdin'])['message']['content']
+
+    @staticmethod
+    def settings(call):
+        return json.loads(call['argv'][call['argv'].index('--settings') + 1])
 
     def test_plan_and_debug_from_both_drivers_resume_and_agree(self):
         for mode, driver in itertools.product(('plan', 'debug'), ('claude', 'codex')):
@@ -1980,17 +1987,32 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                     self.assertEqual(call['argv'][call['argv'].index('--conversation') + 1], 'agy-1')
 
     def test_transport_environment_and_external_context(self):
+        (self.repo / 'untracked.txt').write_text('new\n')
+        (self.repo / 'ignored.txt').write_text('private\n')
+        with (self.repo / '.git/info/exclude').open('a') as exclude:
+            exclude.write('ignored.txt\n')
         run = self.new(extra=('--base', 'HEAD'))
         self.env.update(ANTIGRAVITY_LS_ADDRESS='poison', AGY_ACCOUNT='poison', AGENT_NOTIFY='1')
-        self.script('agy', {'text': 'view', 'stderr': 'successful diagnostic'})
+        self.script('agy', {'text': 'view', 'stderr': 'successful diagnostic'}, {'text': 'next view'})
         code, out, err = self.consult('ask', str(run), stdin='q')
         self.assertEqual(code, 0, err)
         call = self.calls('agy')[0]
         argv, env = call['argv'], call['env']
         self.assertEqual(json.loads(call['stdin'])['event'], 'user')
-        self.assertIn(str(run / 'context'), json.loads(call['stdin'])['message']['content'])
-        self.assertIn(str(self.repo), json.loads(call['stdin'])['message']['content'])
+        self.assertIn(str(run / 'context'), self.prompt(call))
+        self.assertIn(str(self.repo), self.prompt(call))
         self.assertTrue((run / 'context/base.diff').exists())
+        # read_file cannot list or search: an inventory of tracked and untracked files.
+        inventory = json.loads((run / 'context/files.txt').read_text())
+        tracked = consult.git(self.repo, 'ls-files').decode().splitlines()
+        self.assertTrue(tracked)
+        self.assertEqual(inventory, sorted(str(self.repo / name) for name in [*tracked, 'untracked.txt']))
+        self.assertNotIn(str(self.repo / 'ignored.txt'), inventory)
+        self.assertIn(str(run / 'context/files.txt'), self.prompt(call))
+        # Session-only read grants for exactly the repository and the generated context.
+        settings = self.settings(call)
+        self.assertEqual(settings, {'permissions': {'allow': [
+            f'read_file({self.repo.resolve()})', f'read_file({(run / "context").resolve()})']}})
         self.assertEqual(Path(call['cwd']), run / 'antigravity/workspace')
         self.assertEqual((Path(call['cwd']) / '.agents/agents' / f'{consult.config.AGY_AGENT_NAME}.md').read_text(), consult.config.AGY_AGENT)
         self.assertEqual(argv[argv.index('--input-format') + 1], 'stream-json')
@@ -2003,6 +2025,7 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         gemini = Path(argv[argv.index('--gemini_dir') + 1])
         self.assertEqual((gemini / argv[argv.index('--app_data_dir') + 1]).resolve(),
                          self.home / '.gemini/antigravity-cli')
+        self.assertEqual(Path(env['TMPDIR']), gemini / 'tmp')
         self.assertFalse(gemini.exists(), 'temporary global configuration was not removed')
         for forbidden in ('BUN_OPTIONS', 'ANTIGRAVITY_LS_ADDRESS', 'AGY_ACCOUNT', 'CODEX_THREAD_ID'):
             self.assertNotIn(forbidden, env)
@@ -2011,6 +2034,336 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         for key, value in consult.config.QUIET_GIT.items():
             self.assertEqual(env[key], value)
         self.assertIn('successful diagnostic', (run / 'antigravity/stderr.txt').read_text())
+        self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
+        self.assertNotEqual(self.calls('agy')[1]['env']['TMPDIR'], env['TMPDIR'])
+
+    def test_relative_run_and_submodule_inventory_use_exact_paths(self):
+        child = make_repo(self.home / 'source')
+        module = self.repo / 'module'
+        consult.git(self.repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', str(child), 'module')
+        embedded = make_repo(self.repo / 'embedded')
+        (embedded / 'omitted.txt').write_text('ignored by the outer checkout\n')
+        consult.git(embedded, 'add', 'omitted.txt')
+        (self.repo / '.gitignore').write_text('embedded/omitted.txt\n')
+        self.assertIn(b'embedded/omitted.txt', consult.git(self.repo, 'check-ignore', '-v', 'embedded/omitted.txt'))
+        quoted = 'a"b\\c\t\n.py'
+        (module / quoted).write_text('module fixture\n')
+        (self.repo / quoted).write_text('root fixture\n')
+        tracked = consult.git(child, 'ls-files').decode().splitlines()
+        self.assertTrue(tracked)
+        run = self.new()
+        relative_run = os.path.relpath(run, self.repo)
+        self.script('agy', {'text': 'view'})
+        code, _, err = self.consult('ask', relative_run, stdin='q')
+        self.assertEqual(code, 0, err)
+        inventory = json.loads((run / 'context/files.txt').read_text())
+        self.assertIn(str(self.repo / quoted), inventory)
+        self.assertIn(str(module / quoted), inventory)
+        self.assertTrue(all(str(module / path) in inventory for path in tracked))
+        self.assertNotIn(str(module), inventory)
+        self.assertFalse(any(Path(path).is_relative_to(embedded) for path in inventory))
+        call = self.calls('agy')[-1]
+        grants = self.settings(call)['permissions']['allow']
+        self.assertIn(f'read_file({run / "context"})', grants)
+        prompt = self.prompt(call)
+        self.assertIn(f'{run / "context/files.txt"} is a JSON array', prompt)
+        self.assertIn('omits files in untracked nested Git checkouts', prompt)
+        self.assertNotIn(f'{relative_run}/context', prompt)
+
+    def test_inventory_keeps_only_paths_within_the_grants(self):
+        extra = self.home / 'extra.txt'
+        extra.touch()
+        outside = self.home / 'outside.txt'
+        outside.touch()
+        docs = self.repo / 'docs'
+        docs.mkdir()
+        (docs / 'notes.txt').touch()
+        targets = {'in-repo': self.repo / 'tracked.txt', 'explicit': extra, 'ungranted': outside,
+                   'directory-link': docs}
+        for name, target in targets.items():
+            (self.repo / name).symlink_to(target)
+        consult.git(self.repo, 'add', 'directory-link')
+        run = self.new(extra=('--read', str(extra)))
+        self.script('agy', {'text': 'view'})
+        code, _, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 0, err)
+        inventory = json.loads((run / 'context/files.txt').read_text())
+        self.assertIn(str(self.repo / 'in-repo'), inventory)
+        self.assertIn(str(self.repo / 'explicit'), inventory)
+        self.assertNotIn(str(self.repo / 'ungranted'), inventory)
+        self.assertIn(str(docs / 'notes.txt'), inventory)
+        self.assertNotIn(str(self.repo / 'directory-link'), inventory)
+
+    def test_extra_reads_are_granted_and_listed(self):
+        notes = self.home / 'notes'
+        notes.mkdir()
+        (self.home / 'rc').write_text('x\n')
+        rc = (self.home / 'rc').resolve()
+        run = self.new(extra=('--read', str(notes), '--read', '~/rc', '--read', str(notes)))
+        self.assertEqual(self.state(run)['antigravity_reads'], [str(notes.resolve()), str(rc)])
+        self.assertIn(f'- {rc}\n', (run / 'transcript.md').read_text())
+        self.script('agy', {'text': 'view'})
+        code, _, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 0, err)
+        call = self.calls('agy')[-1]
+        allow = self.settings(call)['permissions']['allow']
+        self.assertEqual(allow, [f'read_file({self.repo.resolve()})', f'read_file({(run / "context").resolve()})',
+                                 f'read_file({notes.resolve()})', f'read_file({rc})'])
+        content = self.prompt(call)
+        self.assertIn('For this task, read only within these paths', content)
+        for path in (self.repo.resolve(), notes.resolve(), rc):
+            self.assertIn(f'- {path}\n', content)
+
+    def test_extra_read_usage_errors_create_nothing(self):
+        (self.home / '.gemini/antigravity-cli').mkdir(parents=True, exist_ok=True)
+        (self.home / 'notes').mkdir()
+        base = ('new', '--driver', 'codex', '--mode', 'plan', '--title', 'T')
+        cases = [(('--with', 'claude', '--read', str(self.home / 'notes')), 'only to an antigravity counterpart'),
+                 (('--with', 'antigravity', '--read', str(self.home / 'missing')), f'--read {self.home / "missing"}:'),
+                 (('--with', 'antigravity', '--read', str(self.home)), 'not the home directory'),
+                 (('--with', 'antigravity', '--read', '/'), 'not the home directory'),
+                 (('--with', 'antigravity', '--read', str(self.home / '.gemini/antigravity-cli')), 'login directory')]
+        # Literal, not GRANT_SYNTAX itself: dropping a character from the set must fail here.
+        for character in '*?[]{}()\\,':
+            pattern = self.home / f'notes{character}x'
+            pattern.mkdir()
+            cases.append((('--with', 'antigravity', '--read', str(pattern)), 'could read as a pattern'))
+        for extra, message in cases:
+            with self.subTest(extra=extra):
+                code, _, err = self.consult(*base, *extra)
+                self.assertEqual(code, 2, err)
+                self.assertIn(message, err)
+        self.assertFalse((self.home / 'state').exists())
+        self.assertEqual(self.calls('agy'), [])
+        # Sanity: the same base invocation succeeds with an acceptable path.
+        code, _, err = self.consult(*base, '--with', 'antigravity', '--read', str(self.home / 'notes'))
+        self.assertEqual(code, 0, err)
+
+    def test_canonical_login_and_its_parent_are_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            gemini, login = parent / 'gemini', parent / 'login'
+            gemini.mkdir()
+            login.mkdir()
+            (gemini / 'antigravity-cli').symlink_to(login, target_is_directory=True)
+            (self.home / '.gemini').symlink_to(gemini, target_is_directory=True)
+            for path in (gemini, login, parent, self.home / '.gemini/antigravity-cli'):
+                with self.subTest(path=path):
+                    code, _, err = self.consult(*self.NEW, '--read', str(path))
+                    self.assertEqual(code, 2, err)
+                    self.assertIn('login directory', err)
+        self.assertFalse((self.home / 'state').exists())
+
+    def test_implicit_home_repository_is_refused_before_run_creation(self):
+        consult.git(self.home, 'init', '-q', '--template=')
+        self.repo = self.home
+        code, _, err = self.consult(*self.NEW)
+        self.assertEqual(code, 1, err)
+        self.assertIn('Antigravity repository', err)
+        self.assertIn('run from a narrower checkout', err)
+        self.assertNotIn('grant specific files', err)
+        self.assertFalse((self.home / 'state').exists())
+
+    def test_file_grant_does_not_cover_a_reported_child(self):
+        approved = self.home / 'approved'
+        approved.touch()
+        run = self.new(extra=('--read', str(approved)))
+        child = approved / 'child.txt'
+        self.script('agy', {'text': 'exact file', 'early_events': [self.read_step(approved)]},
+                    {'text': 'child', 'early_events': [self.read_step(child)]})
+        code, _, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 0, err)
+        code, _, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 1, err)
+        self.assertIn(f'at {json.dumps(str(child))}', err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
+
+    def test_repository_with_pattern_syntax_is_refused_before_run_creation(self):
+        self.repo = make_repo(self.home / 'repo[1]')
+        code, _, err = self.consult(*self.NEW)
+        self.assertEqual(code, 1, err)
+        self.assertIn('could read as a pattern', err)
+        self.assertFalse((self.home / 'state').exists())
+
+    def test_state_directory_with_pattern_syntax_is_refused_before_run_creation(self):
+        # Every turn grants RUN/context under the state directory: refuse it at new, not on
+        # the first turn of a run that could never start one.
+        state = self.home / 'state(1)'
+        code, _, err = self.consult(*self.NEW, env={**self.env, 'XDG_STATE_HOME': str(state)})
+        self.assertEqual(code, 1, err)
+        self.assertIn('Antigravity state directory', err)
+        self.assertIn('XDG_STATE_HOME', err)
+        self.assertIn('could read as a pattern', err)
+        self.assertFalse(state.exists())
+        # Sanity: the same invocation with an ordinary state directory creates a run.
+        code, out, err = self.consult(*self.NEW)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(Path(out.strip()).is_dir())
+
+    def test_reads_outside_the_grants_are_named(self):
+        run = self.new()
+        outside, inside = str(self.home / 'elsewhere/.bashrc'), str(self.repo / 'inside.txt')
+        steps = [{'event': 'step_update', 'step_update': {
+            'step_type': 'tool', 'state': 'DONE', 'tool_name': 'read_file',
+            'tool_info': {'name': 'read_file', 'parameters': {'Path': path}}}} for path in (inside, outside, outside)]
+        result = {'status': 'SUCCESS', 'conversation_id': 'agy-1', 'structured_output': None,
+                  'denied_actions': [{'action': 'read_file', 'display_name': 'ReadFile'}]}
+        self.script('agy', {'text': 'unused', 'events': [{'event': 'init', 'conversation_id': 'agy-1'}, *steps,
+                                       {'event': 'result', 'result': result}]})
+        code, _, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 1)
+        self.assertIn('denied tool calls: ReadFile', err)
+        self.assertEqual(err.count(json.dumps(outside)), 1)
+        self.assertIn('--read PATH', err)
+        self.assertIn('answer refused', err)
+        self.assertNotIn(inside, err)
+        # A denied attempt aborts the run too: a denial carries no path to tie it to.
+        self.assertIn('run aborted', err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
+
+    def ask_after_reads(self, run, *paths, advisory=()):
+        result = {'status': 'SUCCESS', 'conversation_id': 'agy-1', 'structured_output': {'answer': 'view'},
+                  'denied_actions': []}
+        infos = [*advisory, *({'parameters': {'Path': str(path)}, 'output': '1 line'} for path in paths)]
+        steps = [{'event': 'step_update', 'step_update': {'tool_name': 'read_file', 'tool_info': info}}
+                 for info in infos]
+        events = [{'event': 'init', 'conversation_id': 'agy-1'}, *steps, {'event': 'result', 'result': result}]
+        self.script('agy', {'text': 'unused', 'events': events})
+        return self.consult('ask', str(run), stdin='q')
+
+    def test_allowed_reads_outside_the_grants_refuse_the_answer_and_abort_the_run(self):
+        outside = str(self.home / 'elsewhere.txt')
+        for advisory in ([], ['unexpected', {'parameters': ['unexpected']}]):
+            with self.subTest(advisory=advisory):
+                run = self.new()
+                code, out, err = self.ask_after_reads(run, outside, advisory=advisory)
+                self.assertEqual(code, 1, err)
+                self.assertIn(f'attempted reads outside the grants at {json.dumps(outside)}', err)
+                self.assertIn('answer refused', err)
+                self.assertNotIn('denied tool calls', err)
+                self.assertNotIn('view', out + (run / 'transcript.md').read_text())
+                # The conversation that saw the file must never be resumed.
+                self.assertEqual(self.state(run)['status'], 'aborted')
+                calls = len(self.calls('agy'))
+                code, _, err = self.consult('ask', str(run), stdin='q')
+                self.assertEqual(code, 1, err)
+                self.assertIn('run is aborted', err)
+                self.assertEqual(len(self.calls('agy')), calls)
+        # Sanity: the same answer after a read inside the grants is accepted, and the run stays open.
+        run = self.new()
+        code, out, err = self.ask_after_reads(run, self.repo / 'tracked.txt')
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith('view\n'))
+        self.assertEqual(self.state(run)['status'], 'open')
+
+    def test_non_absolute_reads_abort_the_run(self):
+        """Where agy would read a relative or ~ target is not established, so the adapter never
+        places one: each aborts the run, even one that would name a granted file from agy's
+        working directory or from home. A whitespace-only name is a legal relative file name."""
+        tracked = Path(os.path.realpath(self.repo / 'tracked.txt'))
+        # The fixture repository is under HOME, so ~/repo/... and the relative path from the
+        # workspace both spell a granted file.
+        for target in ('../../../escape.txt', 'notes.txt', None, '~/repo/tracked.txt', '~/elsewhere.txt',
+                       '  ', 'file://' + str(tracked)):
+            with self.subTest(target=target):
+                run = self.new()
+                target = target or os.path.relpath(tracked, os.path.realpath(run / 'antigravity/workspace'))
+                code, out, err = self.ask_after_reads(run, target)
+                self.assertEqual(code, 1, err)
+                self.assertIn(f'outside the grants at {json.dumps(target)}', err)
+                self.assertEqual(self.state(run)['status'], 'aborted')
+        # Sanity: the same file by absolute path is accepted, and an empty Path (agy's working
+        # directory, the controlled workspace) is not an attempt.
+        for target in (tracked, ''):
+            with self.subTest(control=str(target)):
+                run = self.new()
+                code, out, err = self.ask_after_reads(run, target)
+                self.assertEqual(code, 0, err)
+                self.assertTrue(out.startswith('view\n'))
+                self.assertEqual(self.state(run)['status'], 'open')
+
+    @staticmethod
+    def read_step(path):
+        return {'event': 'step_update', 'step_update': {'tool_name': 'read_file',
+                                                        'tool_info': {'parameters': {'Path': str(path)}}}}
+
+    def test_failed_resumed_turns_with_out_of_grant_reads_abort_the_run(self):
+        """A resumed conversation that read outside the grants must not be resumed again, even
+        when its stream reports failure or carries a malformed line."""
+        outside = self.home / 'elsewhere.txt'
+        init = {'event': 'init', 'conversation_id': 'agy-1'}
+        failed = {'event': 'result', 'result': {'status': 'ERROR', 'conversation_id': 'agy-1'}}
+        named = json.dumps(str(outside))
+        cases = {
+            'non-success result': {'text': 'unused', 'events': [init, self.read_step(outside), failed]},
+            'malformed stream': {'text': 'unused', 'raw': '\n'.join(
+                (json.dumps(init), '{"broken', json.dumps(self.read_step(outside))))},
+        }
+        for label, spec in cases.items():
+            with self.subTest(label):
+                run = self.new()
+                self.script('agy', {'text': 'view'}, spec)
+                self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
+                code, out, err = self.consult('ask', str(run), stdin='q')
+                self.assertEqual(code, 1, err)
+                self.assertEqual(self.calls('agy')[-1]['argv'][self.calls('agy')[-1]['argv'].index('--conversation') + 1],
+                                 'agy-1', 'not a resumed turn')
+                self.assertIn(f'outside the grants at {named}', err)
+                self.assertIn('must not be resumed', err)
+                self.assertEqual(self.state(run)['status'], 'aborted')
+                calls = len(self.calls('agy'))
+                code, _, err = self.consult('ask', str(run), stdin='q')
+                self.assertEqual(code, 1, err)
+                self.assertIn('run is aborted', err)
+                self.assertEqual(len(self.calls('agy')), calls)
+        # Sanity: the same failures without an out-of-grant read keep their own error and leave
+        # the run open, resuming the same conversation next time.
+        for spec, message in (({'text': 'unused', 'events': [init, failed]}, 'did not succeed'),
+                              ({'text': 'unused', 'events': [init], 'exit': 1}, 'exited 1'),
+                              ({'text': 'unused', 'raw': '\n'.join((json.dumps(init), '{"broken'))},
+                               'malformed or truncated')):
+            with self.subTest(control=message):
+                run = self.new()
+                self.script('agy', {'text': 'view'}, spec, {'text': 'again'})
+                self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
+                code, _, err = self.consult('ask', str(run), stdin='q')
+                self.assertEqual(code, 1, err)
+                self.assertIn(message, err)
+                self.assertNotIn('outside the grants', err)
+                self.assertEqual(self.state(run)['status'], 'open')
+                code, out, err = self.consult('ask', str(run), stdin='q')
+                self.assertEqual(code, 0, err)
+                call = self.calls('agy')[-1]['argv']
+                self.assertEqual(call[call.index('--conversation') + 1], 'agy-1')
+
+    def test_out_of_grant_read_is_reported_when_the_turn_also_changed_the_repository(self):
+        outside = self.home / 'elsewhere.txt'
+        run = self.new()
+        result = {'status': 'SUCCESS', 'conversation_id': 'agy-1', 'structured_output': {'answer': 'view'}}
+        self.script('agy', {'text': 'unused', 'write': str(self.repo / 'tracked.txt'), 'events': [
+            {'event': 'init', 'conversation_id': 'agy-1'}, self.read_step(outside),
+            {'event': 'result', 'result': result}]})
+        code, _, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 1, err)
+        self.assertIn('changed the repository', err)
+        self.assertIn(f'Also: antigravity attempted reads outside the grants at {json.dumps(str(outside))}', err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
+
+    def test_reads_through_a_symlink_out_of_the_grants_refuse_the_answer(self):
+        secret = self.home / 'elsewhere/secret.txt'
+        secret.parent.mkdir()
+        secret.write_text('token\n')
+        (self.repo / 'notes').symlink_to(secret)
+        (self.repo / 'inside').symlink_to(self.repo / 'tracked.txt')
+        run = self.new()
+        code, out, err = self.ask_after_reads(run, self.repo / 'notes')
+        self.assertEqual(code, 1, err)
+        self.assertIn(f'outside the grants at {json.dumps(str(self.repo / "notes"))}', err)
+        self.assertNotIn('view', out)
+        # Sanity: a symlink that stays inside the repository is accepted.
+        run = self.new()
+        code, out, err = self.ask_after_reads(run, self.repo / 'inside')
+        self.assertEqual(code, 0, err)
 
     def test_invalid_streams_never_agree(self):
         good = {'status': 'SUCCESS', 'conversation_id': 'agy-1', 'structured_output': verdict()}
@@ -2081,16 +2434,45 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         self.script('claude', {'text': verdict()})
         self.assertEqual(self.consult('review', str(run))[0], 0)
 
-    def test_runtime_version_hash_and_missing_contract_are_refused(self):
-        for versions in (['1.4.5'], ['1.4.4', '1.4.5'], ['1.4.4', '1.4.4', '1.4.5']):
+    def test_unverified_version_runs_with_a_warning(self):
+        config = consult.config
+        warning = (f'has not passed the Antigravity live gates (last passed on {config.AGY_VERIFIED_VERSION}, '
+                   f'sha256 {config.AGY_VERIFIED_SHA256[:12]})')
+        digest = consult.sha256(self.home / 'bin/agy')[:12]
+        # The fake reports the verified version, so only its digest differs.
+        for version in ('0.0.0-unverified', config.AGY_VERIFIED_VERSION):
+            with self.subTest(version=version):
+                (self.home / 'fake/runtime.json').write_text(json.dumps([version]))
+                self.script('agy', {'text': verdict()})
+                code, out, err = self.consult(*self.NEW)
+                self.assertEqual(code, 0, err)
+                self.assertIn(f'agy {version} (sha256 {digest}) {warning}', err)
+                run = Path(out.strip())
+                self.assertIn(warning, (run / 'transcript.md').read_text())
+                (run / 'plan.md').write_text('1. a\n2. b\n')
+                code, _, err = self.consult('review', str(run))
+                self.assertEqual(code, 0, err)
+                self.assertIn(warning, (run / 'outcome.md').read_text())
+        # Sanity: the verified version and digest together carry no warning.
+        verified = {'version': config.AGY_VERIFIED_VERSION, 'sha256': config.AGY_VERIFIED_SHA256, 'path': 'agy'}
+        self.assertEqual(consult.unverified_note({'antigravity_runtime': verified}), '')
+        self.assertIn(warning, consult.unverified_note(
+            {'antigravity_runtime': {**verified, 'sha256': '0' * 64}}))
+
+    def test_unreadable_version_is_refused(self):
+        for versions in ([''], ['1.5.12\nextra']):
+            with self.subTest(versions=versions):
+                (self.home / 'fake/runtime.json').write_text(json.dumps(versions))
+                code, _, err = self.consult(*self.NEW)
+                self.assertEqual(code, 1)
+                self.assertIn('cannot read the agy version', err)
+
+    def test_runtime_drift_and_missing_contract_are_refused(self):
+        for versions in (['1.5.12', '1.5.13'], ['1.5.12', '1.5.12', '1.5.13']):
             with self.subTest(versions=versions):
                 (self.home / 'fake/runtime.json').write_text(json.dumps(versions))
                 self.script('agy', {'text': verdict()})
-                code, out, err = self.consult('new', '--with', 'antigravity', '--driver', 'codex',
-                                              '--mode', 'plan', '--title', 'T')
-                if len(versions) == 1:
-                    self.assertEqual(code, 1)
-                    continue
+                code, out, err = self.consult(*self.NEW)
                 self.assertEqual(code, 0, err)
                 run = Path(out.strip())
                 (run / 'plan.md').write_text('1. a\n2. b\n')
@@ -2107,9 +2489,11 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         run = self.new()
         with (self.home / 'bin/agy').open('a') as file:
             file.write('\n# replaced executable\n')
+        before = len(self.calls('agy'))
         self.assertEqual(self.consult('review', str(run))[0], 1)
-        self.assertEqual(self.consult('new', '--with', 'antigravity', '--driver', 'codex',
-                                      '--mode', 'plan', '--title', 'T')[0], 1)
+        self.assertEqual(len(self.calls('agy')), before, 'a replaced executable was still called')
+        # No pin: a new run accepts the replacement and records it.
+        self.assertEqual(self.consult(*self.NEW)[0], 0)
 
     def test_changed_controlled_agent_is_refused_before_resume(self):
         run = self.new()
@@ -2123,12 +2507,12 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         run = self.home / 'initialization-error'
         run.mkdir()
         runtime = {'path': 'unused-agy'}
-        state = {'mode': 'plan', 'driver': 'codex', 'antigravity_runtime': runtime}
+        state = {'mode': 'plan', 'driver': 'codex', 'repo': str(self.repo), 'antigravity_runtime': runtime}
         original = consult.Failed('git init failed')
-        with mock.patch.object(consult.providers, 'antigravity_runtime', return_value=runtime) as check, \
-                mock.patch.object(consult.providers, 'git', side_effect=original):
+        with mock.patch.object(consult.antigravity, 'antigravity_runtime', return_value=runtime) as check, \
+                mock.patch.object(consult.antigravity, 'git', side_effect=original):
             with self.assertRaises(consult.Failed) as raised:
-                consult.providers.antigravity_turn(run, state, None, 'question', None, None)
+                consult.antigravity.antigravity_turn(run, state, None, 'question', None, None)
         self.assertIs(raised.exception, original)
         self.assertEqual(check.call_count, 1, 'a failed setup started another runtime check')
 
@@ -2141,13 +2525,13 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
             with self.subTest(error=type(original).__name__, message=str(original)):
                 run = self.home / f'native-error-{index}'
                 run.mkdir()
-                with mock.patch.object(consult.providers, 'antigravity_runtime',
+                with mock.patch.object(consult.antigravity, 'antigravity_runtime',
                                        side_effect=[runtime, consult.Failed('secondary runtime failure')]) as check, \
-                        mock.patch.object(consult.providers, 'antigravity_workspace',
+                        mock.patch.object(consult.antigravity, 'antigravity_workspace',
                                           side_effect=[self.home, consult.Failed('secondary workspace failure')]) as workspace, \
-                        mock.patch.object(consult.providers, 'bounded_result', side_effect=original):
+                        mock.patch.object(consult.antigravity, 'bounded_result', side_effect=original):
                     with self.assertRaises(type(original)) as raised:
-                        consult.providers.antigravity_turn(run, state, None, 'question', None, None)
+                        consult.antigravity.antigravity_turn(run, state, None, 'question', None, None)
                 self.assertIs(raised.exception, original)
                 self.assertEqual(check.call_count, 1, 'a failed call started another runtime check')
                 workspace.assert_called_once_with(run)
@@ -2159,11 +2543,13 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         code, _, err = self.consult('review', str(run))
         self.assertEqual(code, 1)
         self.assertIn('controlled agent or workspace changed', err)
+        self.assertIn('adapter update that changes the generated agent', err)
         self.assertNotEqual(self.state(run)['status'], 'agreed')
 
     def test_unsupported_state_cannot_call_native_review(self):
         with self.assertRaisesRegex(consult.Failed, 'native review is unverified'):
-            consult.providers.antigravity_turn(self.home, {'mode': 'review', 'driver': 'codex'}, None, None, None, None)
+            consult.antigravity.antigravity_turn(self.home, {'mode': 'review', 'driver': 'codex'}, None, None, None, None)
+
 
 class TempRoot:
     def setUp(self):
