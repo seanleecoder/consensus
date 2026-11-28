@@ -36,7 +36,7 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
         for relative in ('lib/check_env.py', 'lib/harness_config.py', 'lib/procgroup.py',
                          'check-guidance.md.in'):
             with self.subTest(source=relative):
-                path = implementation / 'toolkit' / relative
+                path = implementation / 'toolkit/agent-check' / relative
                 before = path.read_bytes()
                 try:
                     path.write_bytes(before + b'\n# fingerprint probe\n')

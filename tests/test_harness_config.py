@@ -12,6 +12,7 @@ from unittest import mock
 
 TOOLKIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLKIT / 'lib'))
+import agent_check_lib  # noqa: E402,F401  (agent-check's lib/)
 import harness_config as config  # noqa: E402
 import procgroup  # noqa: E402
 

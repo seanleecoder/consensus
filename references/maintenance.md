@@ -5,10 +5,12 @@ graph. Configuration and errors feed the process, storage, integrity and
 protocol layers. Provider modules use those layers and capture, sources and
 rendering. Registry, reports and orchestration sit above provider dispatch.
 `antigravity.py` owns the live Antigravity implementation. `providers.py`
-owns counterpart dispatch and the Claude and Codex adapters. Shared toolkit
-helpers live in `toolkit/lib`.
+owns counterpart dispatch and the Claude and Codex adapters. Shared helpers
+(`check_env`, `harness_config`, `procgroup`) live in agent-check's `lib/`, linked
+as `toolkit/agent-check` and put on `sys.path` by `toolkit/lib/agent_check_lib.py`.
 
-Subprocess fixtures copy the entire package and check-guidance template.
+Subprocess fixtures copy the entire package, `toolkit/lib` and agent-check's runtime
+(helpers and check-guidance template; `agent_check_lib.copy_checkout`).
 Mutation helpers locate a unique anchor across actual module sources and fail
 when an anchor disappears. Unit mocks patch the module that looks up the
 function, including imported helpers used by an adapter.
@@ -36,6 +38,7 @@ import functools
 import runpy
 import sys
 sys.path.insert(0, 'toolkit/lib')
+import agent_check_lib
 import check_run
 check_run.run = functools.partial(check_run.run, timeout=1800)
 sys.argv = ['toolkit/check-offline.py', '--durations', '15']
@@ -114,7 +117,7 @@ stays unknown when native timestamps cannot establish it. Start checkpoints coun
 interrupted CLI attempts with unknown duration/output/usage. `runtime.json` records
 implementation/Python/OS metadata; pin provider builds separately using the live
 gates' runtime artifact before making matched provider comparisons.
-New `source_sha256` fingerprints include every loaded `toolkit/lib` Python helper
+New `source_sha256` fingerprints include every loaded agent-check `lib/` Python helper
 (today `check_env`, `harness_config` and `procgroup`) plus the check-guidance template.
 Their individual hashes are recorded in `shared_sources_sha256` with stable
 relative labels, so moving an installation alone does not change the fingerprint.

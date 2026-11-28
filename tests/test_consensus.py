@@ -27,6 +27,8 @@ import uuid
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'toolkit/lib'))
+import agent_check_lib  # noqa: E402
 CONSULT = REPO / 'toolkit/skills/consensus/consult.py'
 spec = importlib.util.spec_from_file_location('consult', CONSULT)
 consult = importlib.util.module_from_spec(spec)
@@ -115,7 +117,7 @@ def copy_consult(root, source):
         path.write_text(text)
     shutil.copytree(REPO / 'toolkit/lib', root / 'toolkit/lib', dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('__pycache__'))
-    shutil.copy2(REPO / 'toolkit/check-guidance.md.in', root / 'toolkit/check-guidance.md.in')
+    agent_check_lib.copy_checkout(root / 'toolkit')  # helpers + check-guidance template
     shutil.copy2(REPO / 'toolkit/consensus-replay.py', root / 'toolkit/consensus-replay.py')
     return target
 
@@ -1606,7 +1608,7 @@ class Verification(ConsultFixture, unittest.TestCase):
                 self.assertEqual(call['env']['PYTHONDONTWRITEBYTECODE'], '1')
                 self.assertIn('HARNESS_ENV', call['stdin'])
                 self.assertIn('BUN_OPTIONS', call['stdin'])
-                toolkit = self.entry.resolve().parents[2]
+                toolkit = (self.entry.resolve().parents[2] / 'agent-check').resolve()
                 self.assertIn(str(toolkit / 'run-check.py'), call['stdin'])
                 with mock.patch.object(consult.check_env, 'TOOLKIT', toolkit):
                     self.assertIn(consult.check_env.guidance().strip(), call['stdin'])
