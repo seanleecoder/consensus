@@ -48,13 +48,16 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
                     path.write_bytes(before)
         self.assertEqual(runtime()['source_sha256'], original)
 
-        adapter = implementation / 'consensus_core/antigravity.py'
-        before = adapter.read_bytes()
-        try:
-            adapter.write_bytes(before + b'\n# fingerprint probe\n')
-            self.assertNotEqual(runtime()['source_sha256'], original)
-        finally:
-            adapter.write_bytes(before)
+        # A package module, and the loader that chose the agent-check lib/ above.
+        for relative in ('consensus_core/antigravity.py', 'consensus_core/agent_check.py'):
+            with self.subTest(source=relative):
+                module = implementation / relative
+                before = module.read_bytes()
+                try:
+                    module.write_bytes(before + b'\n# fingerprint probe\n')
+                    self.assertNotEqual(runtime()['source_sha256'], original)
+                finally:
+                    module.write_bytes(before)
         self.assertEqual(runtime()['source_sha256'], original)
 
         # Only consult.py and consensus_core/ are the runtime: for a clean checkout the inputs
