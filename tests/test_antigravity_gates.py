@@ -26,7 +26,7 @@ from unittest import mock
 import uuid
 
 # consult.py imports the shared consensus_core package; one loader serves every suite.
-from toolkit.tests.test_consensus import CONSULT, consult  # noqa: E402
+from tests.test_consensus import CONSULT, consult  # noqa: E402
 
 AGENT_NAME = consult.config.AGY_AGENT_NAME
 AGENT_TOOLS = consult.config.AGY_TOOLS

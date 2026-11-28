@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from toolkit.tests import test_consensus as fixtures
+from tests import test_consensus as fixtures
 from consensus_core import metrics, projections, replay, reports, lifecycle
 
 consult = fixtures.consult
@@ -401,7 +401,7 @@ class FixtureReferences(unittest.TestCase):
         import ast
         files = [*Path(__file__).parent.glob('test_consensus*.py'),
                  Path(__file__).parent / 'test_antigravity_gates.py',
-                 Path(__file__).parent / 'test_harness_config.py']
+                 Path(__file__).parent / 'test_consensus_harness.py']
         def missing(text):
             failures = []
             for node in ast.walk(ast.parse(text)):

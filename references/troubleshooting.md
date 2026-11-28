@@ -48,7 +48,7 @@ movement ends the run as `stalled`.
   the group with `setsid()` or `setpgid()` survives the kill. The live verification
   cancellation probe observed both Claude and Codex shell children doing this; fixture
   children are cleaned explicitly by the gate. Cancelling the harness does not guarantee its commands stopped.
-  The kill is `toolkit/agent-check/lib/procgroup.py`'s; its docstrings state the remaining limits.
+  The kill is agent-check's `lib/procgroup.py`; its docstrings state the remaining limits.
 - **Review/respond scope check** is a second hash, taken inside that bracket before every
   call: the pinned base, each repository's HEAD and staged entries, and the contents of
   every tracked and non-ignored untracked file, submodules included. It leaves out
@@ -75,7 +75,7 @@ movement ends the run as `stalled`.
   Termux** (a write succeeds), so snapshots provide repository change detection. User config, MCP
   servers, connectors, plugins, browser and computer use, and hooks are off; a loopback
   capture of its outgoing request proves that for plugins (opt-in:
-  `CONSENSUS_CAPTURE=1 agent-check -- work/local/venv/bin/python -B -m unittest toolkit.tests.test_consensus.CodexCapture`,
+  `CONSENSUS_CAPTURE=1 agent-check -- python3 -B -m unittest tests.test_consensus.CodexCapture`,
   re-run after a Codex update), but app connectors never load against loopback, so
   their removal rests on `--disable apps`. The model catalog still forces code-mode
   `exec` and sub-agent tools; sub-agents run under the same flags. Its review is
@@ -93,7 +93,7 @@ movement ends the run as `stalled`.
   Codex's shell has on every turn. Denied calls are listed under the answer.
 - **Antigravity** supports plan/debug with read-only access to the checkout,
   generated context and explicit grants. A reported out-of-scope read retires
-  the run. See the [adapter](../../../../adapters/antigravity.md#consensus-provider)
+  the run. See the [adapter](../docs/antigravity.md#consensus-provider)
   for grant recovery, stream diagnostics, executable verification and the
   isolation limits.
 - **For a branch review, pass `--base <ref>` to `new`** (e.g. `--base origin/main`),

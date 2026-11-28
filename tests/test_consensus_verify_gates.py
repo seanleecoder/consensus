@@ -1,6 +1,6 @@
 """Real Claude/Codex verification contracts. Re-run after either CLI updates.
 
-CONSENSUS_VERIFY=1 python3 -m unittest toolkit.tests.test_consensus_verify_gates -v
+CONSENSUS_VERIFY=1 python3 -m unittest tests.test_consensus_verify_gates -v
 Uses cached logins and disposable repositories; retains raw evidence in system tmp.
 """
 import json
@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 
 # consult.py imports the shared consensus_core package; one loader serves every suite.
-from toolkit.tests.test_consensus import CONSULT, consult  # noqa: E402
+from tests.test_consensus import CONSULT, consult  # noqa: E402
 
 BASE = '''import os
 import subprocess
@@ -660,7 +660,7 @@ print("FOLLOWUP_CONTROL_PASSED")
         self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
 
     def debug_workflow(self, provider):
-        from toolkit.tests.test_consensus import make_repo
+        from tests.test_consensus import make_repo
         repo = make_repo(self.artifacts / f'{provider}-debug', {'pagination.py':
             'import os\ndef pages(total):\n    size = int(os.environ.get("PAGE_SIZE", "20"))\n    return total // size\n'})
         before = consult.snapshot(repo)

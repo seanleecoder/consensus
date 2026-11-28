@@ -66,7 +66,7 @@ when both or neither are set. `--with` overrides the other-harness default;
 driver and counterpart must differ. Antigravity supports plan/debug only. Use
 narrow `new --read PATH` grants for required external files or directories and
 keep credentials and history out of the grants. See the
-[Antigravity adapter](../../../adapters/antigravity.md#consensus-provider).
+[Antigravity adapter](docs/antigravity.md#consensus-provider).
 
 `findings` makes two bounded provider turns plus integrity/setup overhead.
 `assess`, `ask` and `review` may take minutes too. Claude: run long calls in

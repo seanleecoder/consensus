@@ -1,5 +1,4 @@
-"""Shared defaults plus the intentional consensus/notifier policy boundaries."""
-import importlib.util
+"""Consensus policy boundaries on top of agent-check's shared harness defaults."""
 import json
 import os
 from pathlib import Path
@@ -10,60 +9,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-TOOLKIT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(TOOLKIT / 'lib'))
-import agent_check_lib  # noqa: E402,F401  (agent-check's lib/)
-import harness_config as config  # noqa: E402
+REPO = Path(__file__).resolve().parents[1]
+
+from tests.test_consensus import consult  # noqa: E402  (puts agent-check's lib/ on sys.path)
 import procgroup  # noqa: E402
 
 
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-from toolkit.tests.test_consensus import consult  # noqa: E402
-notify = load('configuration_notify', TOOLKIT / 'notify/agent-notify.py')
-
-
 class Defaults(unittest.TestCase):
-    def test_environment_has_only_platform_keys_and_explicit_extras(self):
-        inherited = {key: key for key in config.ENV_ALLOWLIST}
-        inherited.update(BUN_OPTIONS='--preload secret', ANTHROPIC_API_KEY='secret',
-                         SLACK_TOKEN='secret', ENABLE_CLAUDEAI_MCP_SERVERS='true')
-        with mock.patch.dict(os.environ, inherited, clear=True):
-            self.assertEqual(config.base_env(), {key: key for key in config.ENV_ALLOWLIST})
-            self.assertEqual(config.base_env('SLACK_TOKEN', 'UNSET'),
-                             {**{key: key for key in config.ENV_ALLOWLIST}, 'SLACK_TOKEN': 'secret'})
-            env = config.claude_env(ENABLE_CLAUDEAI_MCP_SERVERS='false')
-        self.assertEqual(set(env), {*config.ENV_ALLOWLIST, 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
-                                    'ENABLE_CLAUDEAI_MCP_SERVERS'})
-        self.assertEqual(env['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'], '1')
-        self.assertEqual(env['ENABLE_CLAUDEAI_MCP_SERVERS'], 'false')
-        self.assertNotIn('CLAUDE_CODE_SKIP_PROMPT_HISTORY', env)
-
-    def test_settings_are_fresh_and_preserve_explicit_permissions(self):
-        settings = config.claude_settings(permissions={'deny': ['write']})
-        self.assertEqual(settings, {'disableAllHooks': True, 'autoMemoryEnabled': False,
-                                    'permissions': {'deny': ['write']}})
-        settings['disableAllHooks'] = False
-        self.assertTrue(config.claude_settings()['disableAllHooks'])
-
-    def test_writer_guidance_exclusion_preserves_existing_rules_and_permissions(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, HOME=directory):
-            rule = Path(directory) / '.claude/rules/agent-checks.md'
-            rule.parent.mkdir(parents=True)
-            target = Path(directory) / 'canonical-guidance.md'
-            target.touch()
-            rule.symlink_to(target)
-            settings = config.claude_settings(exclude_check_guidance=True,
-                claudeMdExcludes=['existing'], permissions={'deny': ['write']})
-            self.assertEqual(settings['claudeMdExcludes'], ['existing', str(rule), str(target)])
-            self.assertEqual(settings['permissions'], {'deny': ['write']})
-            self.assertNotIn('claudeMdExcludes', config.claude_settings())
-
     def test_consensus_keeps_project_settings_and_persistent_native_review(self):
         result = json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False,
                              'session_id': 'existing', 'result': 'answer'})
@@ -97,11 +49,9 @@ class Defaults(unittest.TestCase):
         with mock.patch.object(procgroup, 'run', side_effect=procgroup.CleanupError()), \
                 self.assertRaisesRegex(consult.Failed, '^process cleanup failed$'):
             consult.process.grouped(['unused'])
-        with mock.patch.object(procgroup, 'run', side_effect=procgroup.CleanupError()):
-            self.assertFalse(notify.bounded(['unused']))
 
         # A runner failure must not skip the turn's final snapshot.
-        from toolkit.tests.test_consensus import make_repo
+        from tests.test_consensus import make_repo
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = make_repo(root / 'repo')
@@ -120,19 +70,12 @@ class Defaults(unittest.TestCase):
     def test_isolated_startup_from_symlink_and_another_cwd(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for target, check in (('skills/consensus/consult.py', ''),
-                                  ('notify/agent-notify.py', '; assert m["bounded"]([sys.executable, "-c", "pass"])')):
-                with self.subTest(target=target):
-                    entry = root / Path(target).name
-                    entry.symlink_to(TOOLKIT / target)
-                    code = 'import runpy, sys; m = runpy.run_path(sys.argv[1], run_name="import_probe")' + check
-                    result = subprocess.run([sys.executable, '-B', '-I', '-c', code, str(entry)],
-                                            cwd=root, capture_output=True, text=True, timeout=10)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_library_names_do_not_shadow_stdlib(self):
-        for name in ('harness_config', 'procgroup'):
-            self.assertNotIn(name, sys.stdlib_module_names)
+            entry = root / 'consult.py'
+            entry.symlink_to(REPO / 'consult.py')
+            code = 'import runpy, sys; m = runpy.run_path(sys.argv[1], run_name="import_probe")'
+            result = subprocess.run([sys.executable, '-B', '-I', '-c', code, str(entry)],
+                                    cwd=root, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class PolicyMutation(unittest.TestCase):
@@ -144,7 +87,7 @@ class PolicyMutation(unittest.TestCase):
 
                 def fake_run(command, *args, **kwargs):
                     nonlocal token
-                    if len(command) < 5 or command[3] != str(TOOLKIT / 'skills/consensus/consult.py'):
+                    if len(command) < 5 or command[3] != str(REPO / 'consult.py'):
                         return real_run(command, *args, **kwargs)
                     verb = command[4]
                     run = Path(kwargs['env']['XDG_STATE_HOME']) / 'fake-run'
@@ -170,15 +113,15 @@ class PolicyMutation(unittest.TestCase):
                     self.assertTrue(result.failures, 'acceptance check passed without remembered context')
 
     def test_project_settings_guard_rejects_a_user_only_consensus(self):
-        from toolkit.tests.test_consensus import read_consult_sources, source_count, mutate_source
+        from tests.test_consensus import read_consult_sources, source_count, mutate_source
         source = read_consult_sources()
         anchor = "*harness_config.CLAUDE_FLAGS,\n            '--tools', tools"
         self.assertEqual(source_count(source, anchor), 1)
-        from toolkit.tests.test_consensus import copy_consult
+        from tests.test_consensus import copy_consult
         with tempfile.TemporaryDirectory() as directory:
             path = copy_consult(Path(directory), mutate_source(source,
                 anchor, "*harness_config.CLAUDE_FLAGS, '--setting-sources', 'user',\n            '--tools', tools"))
-            from toolkit.tests.test_consensus import load_consult
+            from tests.test_consensus import load_consult
             mutated = load_consult(path)
             with mock.patch.dict(globals(), consult=mutated):
                 result = unittest.TestResult()
@@ -191,7 +134,7 @@ class PolicyMutation(unittest.TestCase):
                      'live Claude plan/resume: set CONSENSUS_CLAUDE_SMOKE=1')
 class ClaudePlanLive(unittest.TestCase):
     def test_plan_resumes_the_blind_session_with_shared_defaults(self):
-        from toolkit.tests.test_consensus import make_repo
+        from tests.test_consensus import make_repo
         with tempfile.TemporaryDirectory(prefix='claude-plan-smoke-') as directory:
             root = Path(directory)
             repo = make_repo(root / 'repo')
@@ -199,7 +142,7 @@ class ClaudePlanLive(unittest.TestCase):
                    'CONSENSUS_TIMEOUT': '180'}
 
             def cli(*args, message=''):
-                result = subprocess.run([sys.executable, '-B', '-I', str(TOOLKIT / 'skills/consensus/consult.py'),
+                result = subprocess.run([sys.executable, '-B', '-I', str(REPO / 'consult.py'),
                                          *args], cwd=repo, env=env, input=message,
                                         capture_output=True, text=True, timeout=240)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

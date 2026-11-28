@@ -187,7 +187,7 @@ def execution_note(history):
         if turn_['limitations']:
             lines.append('Capture incomplete: ' + '; '.join(turn_['limitations'])
                          + '. Re-run CONSENSUS_VERIFY=1 python3 -m unittest '
-                         'toolkit.tests.test_consensus_verify_gates -v on the installed runtimes.')
+                         'tests.test_consensus_verify_gates -v on the installed runtimes.')
     return '\n'.join(lines)
 
 

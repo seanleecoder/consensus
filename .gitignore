@@ -1,0 +1,4 @@
+# Link to the agent-check checkout, made by tools/install.py (AGENT_CHECK_ROOT, default ../agent-check).
+/agent-check
+__pycache__/
+*.pyc

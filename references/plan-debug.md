@@ -3,7 +3,7 @@
 1. **Investigate first, alone.** Read the code and gather evidence until you hold a
    view of your own. Draft it into `RUN/plan.md`, but do not send it yet. With
    Antigravity, pass a narrow `--read PATH` at `new` for each required external path.
-   See the [adapter](../../../../adapters/antigravity.md#consensus-provider)
+   See the [adapter](../docs/antigravity.md#consensus-provider)
    for the scope and recovery rules.
 2. **Blind round.** `ask` with the task only: scope, constraints, what the user asked,
    **not your conclusions**. Compare its answer with your draft; that difference is the

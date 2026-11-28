@@ -26,10 +26,8 @@ import unittest
 import uuid
 from unittest import mock
 
-REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / 'toolkit/lib'))
-import agent_check_lib  # noqa: E402
-CONSULT = REPO / 'toolkit/skills/consensus/consult.py'
+REPO = Path(__file__).resolve().parents[1]
+CONSULT = REPO / 'consult.py'
 spec = importlib.util.spec_from_file_location('consult', CONSULT)
 consult = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(consult)
@@ -108,17 +106,27 @@ def mutation_gates(gate, target, cases):
     return gate
 
 
+def copy_agent_check(root):
+    """Copy agent-check's runtime (not its tests or Git data) to <root>/agent-check.
+
+    A real copy, never a link, so a fixture that mutates a helper cannot change
+    the actual checkout."""
+    target = Path(root) / 'agent-check'
+    shutil.copytree((REPO / 'agent-check').resolve(), target, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns('.git', 'tests', '__pycache__'))
+    return target
+
+
 def copy_consult(root, source):
     """Copy the whole package, including mutations of the production-owning module."""
-    target = root / 'toolkit/skills/consensus/consult.py'
+    target = root / 'consult.py'
     for name, text in source.items():
         path = target.parent / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-    shutil.copytree(REPO / 'toolkit/lib', root / 'toolkit/lib', dirs_exist_ok=True,
+    copy_agent_check(root)  # helpers + check-guidance template
+    shutil.copytree(REPO / 'tools', root / 'tools', dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns('__pycache__'))
-    agent_check_lib.copy_checkout(root / 'toolkit')  # helpers + check-guidance template
-    shutil.copy2(REPO / 'toolkit/consensus-replay.py', root / 'toolkit/consensus-replay.py')
     return target
 
 # Plays back $HOME/fake/<name>.json, one response per call, and logs each call.
@@ -302,12 +310,12 @@ class ConsultFixture:
         return result.returncode, result.stdout, result.stderr
 
     def replay(self, *runs):
-        return self.run_entry('consensus-replay.py', *runs)
+        return self.run_entry('replay.py', *runs)
 
     def run_entry(self, script, *runs, cwd=None, timeout=30):
-        """Run a read-only toolkit entry script isolated, one --run per run."""
+        """Run a read-only tools/ entry script isolated, one --run per run."""
         args = [arg for run in runs for arg in ('--run', str(run))]
-        return subprocess.run([sys.executable, '-I', '-B', str(self.entry.parents[2] / script), *args],
+        return subprocess.run([sys.executable, '-I', '-B', str(self.entry.parent / 'tools' / script), *args],
                               cwd=cwd or self.repo, env=self.env, text=True, capture_output=True, timeout=timeout)
 
     def replay_refused(self, run, message):
@@ -1608,7 +1616,7 @@ class Verification(ConsultFixture, unittest.TestCase):
                 self.assertEqual(call['env']['PYTHONDONTWRITEBYTECODE'], '1')
                 self.assertIn('HARNESS_ENV', call['stdin'])
                 self.assertIn('BUN_OPTIONS', call['stdin'])
-                toolkit = (self.entry.resolve().parents[2] / 'agent-check').resolve()
+                toolkit = (self.entry.resolve().parent / 'agent-check').resolve()
                 self.assertIn(str(toolkit / 'run-check.py'), call['stdin'])
                 with mock.patch.object(consult.check_env, 'TOOLKIT', toolkit):
                     self.assertIn(consult.check_env.guidance().strip(), call['stdin'])

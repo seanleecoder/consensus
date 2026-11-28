@@ -7,10 +7,11 @@ rendering. Registry, reports and orchestration sit above provider dispatch.
 `antigravity.py` owns the live Antigravity implementation. `providers.py`
 owns counterpart dispatch and the Claude and Codex adapters. Shared helpers
 (`check_env`, `harness_config`, `procgroup`) live in agent-check's `lib/`, linked
-as `toolkit/agent-check` and put on `sys.path` by `toolkit/lib/agent_check_lib.py`.
+as `agent-check` at this repository's root and put on `sys.path` by
+`consensus_core/agent_check.py` when the package is imported.
 
-Subprocess fixtures copy the entire package, `toolkit/lib` and agent-check's runtime
-(helpers and check-guidance template; `agent_check_lib.copy_checkout`).
+Subprocess fixtures copy the entire package, `tools/` and agent-check's runtime
+(helpers and check-guidance template; `copy_agent_check` in `tests/test_consensus.py`).
 Mutation helpers locate a unique anchor across actual module sources and fail
 when an anchor disappears. Unit mocks patch the module that looks up the
 function, including imported helpers used by an adapter.
@@ -21,36 +22,23 @@ Run focused pure/integration/mutation tests through agent-check after each
 extraction or protocol change. Use unittest's `--durations N` report to identify
 slow cases. Real cancellation, timeout and heartbeat tests keep their durations;
 ordinary coordination should use bounded ready-file/event handshakes.
-At coherent boundaries run the canonical offline coordinator and committed
-opt-in gates. Missing prerequisites/credits are blocked, never passing. Keep
+At coherent boundaries run the whole suite (README) and committed opt-in gates. Missing prerequisites/credits are blocked, never passing. Keep
 original exits/counts and distinguish independent judgments from test activity.
 Never raise repository default deadlines to disguise test regressions.
 Pure validators, command-event normalization and telemetry controls live in
 `test_consensus_pure.py`; subprocess lifecycle/mutation contracts live separately.
 
-The 2026-11-02 acceptance measurement needed an explicit longer invocation; the
-900-second default target remains unmet. Reproduce that measurement from the repo
-root without changing repository defaults:
+Profile the suite with agent-check's runner, from the repository root:
 
 ```sh
-agent-check --timeout 3600 --log "$TMPDIR/consensus-offline.log" -- python3 -B - <<'PY'
-import functools
-import runpy
-import sys
-sys.path.insert(0, 'toolkit/lib')
-import agent_check_lib
-import check_run
-check_run.run = functools.partial(check_run.run, timeout=1800)
-sys.argv = ['toolkit/check-offline.py', '--durations', '15']
-runpy.run_path('toolkit/check-offline.py', run_name='__main__')
-PY
+agent-check --log "$TMPDIR/consensus-tests.log" -- python3 -B ../agent-check/check-unittest.py tests --durations 15
 ```
 
 Replay sanitized acceptance cases and matched retained runs with:
 
 ```sh
-agent-check -- python3 -I -B toolkit/consensus-replay.py --corpus toolkit/tests/fixtures/consensus/acceptance.json
-agent-check -- python3 -I -B toolkit/consensus-replay.py --run RUN_A --run RUN_B
+agent-check -- python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
+agent-check -- python3 -I -B tools/replay.py --run RUN_A --run RUN_B
 ```
 
 Retained-run replay takes the existing lock read-only and refuses a busy run
@@ -69,7 +57,7 @@ findings when granting executed credit. Omitted `findings_history` means `[]`.
 Aggregate outcomes across retained review and respond runs with:
 
 ```sh
-agent-check -- python3 -I -B toolkit/consensus-aggregate.py --root ~/.local/state/agent-config/consensus
+agent-check -- python3 -I -B tools/aggregate.py --root ~/.local/state/agent-config/consensus
 ```
 
 It validates each run exactly as replay does, under the same read-only lock, and
@@ -88,7 +76,7 @@ and respond with explicit `discover=false` cannot run native review or inventory
 Disabled phases are zero and do not affect completeness. Missing legacy discovery
 metadata does not establish that discovery was disabled. Missing all applicable
 timings still means `unknown`. Its
-golden output is `toolkit/tests/fixtures/consensus/aggregate.golden.json`;
+golden output is `tests/fixtures/consensus/aggregate.golden.json`;
 regenerate it with `UPDATE_GOLDEN=1` only for an intended format change.
 
 Replay accepts supported completed review/respond archives, including legacy

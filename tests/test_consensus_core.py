@@ -10,8 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from toolkit.tests import test_consensus as fixtures
-from toolkit.tests import test_consensus_pure as pure_fixtures
+from tests import test_consensus as fixtures
+from tests import test_consensus_pure as pure_fixtures
 
 # Import after the supported entry point establishes isolated package paths.
 from consensus_core import projections
@@ -36,7 +36,7 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
         for relative in ('lib/check_env.py', 'lib/harness_config.py', 'lib/procgroup.py',
                          'check-guidance.md.in'):
             with self.subTest(source=relative):
-                path = implementation / 'toolkit/agent-check' / relative
+                path = implementation / 'agent-check' / relative
                 before = path.read_bytes()
                 try:
                     path.write_bytes(before + b'\n# fingerprint probe\n')
@@ -48,7 +48,7 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
                     path.write_bytes(before)
         self.assertEqual(runtime()['source_sha256'], original)
 
-        adapter = implementation / 'toolkit/skills/consensus/consensus_core/antigravity.py'
+        adapter = implementation / 'consensus_core/antigravity.py'
         before = adapter.read_bytes()
         try:
             adapter.write_bytes(before + b'\n# fingerprint probe\n')

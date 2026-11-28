@@ -58,7 +58,7 @@ malformed/truncated streams fail the turn. Re-run the committed live gate after 
 Claude or Codex updates, before relying on capture:
 
 ```bash
-CONSENSUS_VERIFY=1 agent-check -- work/local/venv/bin/python -B -m unittest toolkit.tests.test_consensus_verify_gates -v
+CONSENSUS_VERIFY=1 agent-check -- python3 -B -m unittest tests.test_consensus_verify_gates -v
 ```
 
 The Claude heartbeat gate must observe progress during a bounded foreground command;

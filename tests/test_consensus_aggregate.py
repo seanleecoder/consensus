@@ -1,4 +1,4 @@
-"""consensus-aggregate.py over runs built by the fake-provider fixtures.
+"""tools/aggregate.py over runs built by the fake-provider fixtures.
 
 The golden file pins every outcome row and timing column; refused and excluded
 runs are named in it, so a run skipped silently changes the output."""
@@ -11,8 +11,8 @@ import subprocess
 import sys
 import unittest
 
-from toolkit.tests import test_consensus as fixtures
-from toolkit.tests import test_consensus_respond as respond_fixtures
+from tests import test_consensus as fixtures
+from tests import test_consensus_respond as respond_fixtures
 
 GOLDEN = Path(__file__).resolve().parent / 'fixtures/consensus/aggregate.golden.json'
 
@@ -23,7 +23,7 @@ class Aggregate(fixtures.ConsultFixture, unittest.TestCase):
     run_entry = fixtures.Consult.run_entry
 
     def aggregate(self, *runs, cwd=None):
-        return self.run_entry('consensus-aggregate.py', *runs, cwd=cwd, timeout=60)
+        return self.run_entry('aggregate.py', *runs, cwd=cwd, timeout=60)
 
     def completed(self):
         run = self.collect(theirs=['probe'])
@@ -159,7 +159,7 @@ class Aggregate(fixtures.ConsultFixture, unittest.TestCase):
         before = fixtures.tree(run)
         gone = self.home / 'gone'
         gone.mkdir()
-        entry = self.entry.parents[2] / 'consensus-aggregate.py'
+        entry = self.entry.parent / 'tools/aggregate.py'
         script = ('import os, runpy, sys\n'
                   'gone, entry = sys.argv[1:3]\n'
                   'sys.argv = sys.argv[2:]\n'

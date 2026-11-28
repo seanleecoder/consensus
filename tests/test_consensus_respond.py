@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from toolkit.tests import test_consensus as fixtures
+from tests import test_consensus as fixtures
 
 consult = fixtures.consult
 

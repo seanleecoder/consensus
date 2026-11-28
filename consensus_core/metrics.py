@@ -37,12 +37,20 @@ def append(run, name, record):
         warn(str(error))
 
 
+# Repository directories that are not the runtime: the source fingerprint covers
+# consult.py and consensus_core/ only, as when the skill lived in a toolkit tree.
+NOT_RUNTIME = ('tests', 'tools', 'agent-check')
+
+
 def runtime(root):
     digest = hashlib.sha256()
     for path in sorted(Path(root).rglob('*.py')):
+        if path.relative_to(root).parts[0] in NOT_RUNTIME:
+            continue
         record(digest, 'file', path.relative_to(root).as_posix(), path.read_bytes())
-    # Every loaded toolkit/lib helper plus the guidance it renders, labelled
-    # relative to the toolkit so moving an installation keeps the fingerprint.
+    # Every loaded agent-check lib/ helper plus the guidance it renders, labelled
+    # relative to the agent-check checkout so moving an installation keeps the
+    # fingerprint.
     lib = check_env.TOOLKIT / 'lib'
     loaded = {Path(module.__file__) for module in list(sys.modules.values())
               if getattr(module, '__file__', None)}

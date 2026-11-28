@@ -1,0 +1,102 @@
+# Antigravity (Gemini) as a consensus counterpart
+
+The CLI is `agy`. Set `AGY_CLI_DISABLE_AUTO_UPDATE=true` per process to suppress
+the background updater; the adapter does this for its own processes.
+[Vendor troubleshooting](https://antigravity.google/docs/cli-troubleshooting?hl=en).
+Antigravity discovers skills through installed plugins; `tools/install.py` links
+this repository into an existing plugin's `skills/` (see the README).
+
+## Consensus provider
+
+Select `--with antigravity` for a plan or debugging discussion driven by Codex
+or Claude Code. When driver detection is ambiguous, pass `--driver codex` or
+`--driver claude`.
+
+```sh
+python3 -I -B ~/.claude/skills/consensus/consult.py new --mode plan --with antigravity \
+  --driver codex --base origin/main --title "Review the plan" </dev/null
+```
+
+For a file or directory outside the checkout, pass `--read PATH` at `new`.
+Repeat the flag for each path. Prefer exact file grants and keep credentials
+out of the evidence. The grants stay fixed for the run. Antigravity can read
+files by absolute path and return a structured answer. It has no shell, list
+or search tool, or native consensus review phase.
+
+### Read scope and run recovery
+
+The checkout and generated `RUN/context/` are granted automatically. The
+context includes git status and diff files plus `files.txt`, a JSON inventory
+of tracked and non-ignored untracked checkout files, including initialized
+submodules. The inventory skips directory links, links resolving outside the
+grants, and files inside untracked nested checkouts. Grants control access
+independently of the inventory. A file grant covers one path and a directory
+grant covers its descendants. Use this workflow in trusted checkouts.
+
+Grants are validated once, at `new`. Their resolved paths must avoid glob or
+rule syntax (`* ? [ ] { } ( ) \ ,`), which agy would read as a pattern; rename
+such a path or set `XDG_STATE_HOME` for the state directory. Grants cannot
+cover the home directory, its ancestors, or the resolved Antigravity login.
+Never grant credentials, `~/.ssh` or shell history; the driver chooses the
+grants.
+
+The adapter refuses the answer and retires the run if a returned turn reports
+a read outside the grants, even if agy denied the read at the time. A later
+turn resumes the native conversation and may inherit what it read. The
+diagnostic names each out-of-scope path. Give the counterpart absolute paths:
+a relative or `~` target counts as outside. If more source material is needed,
+start a new run with the necessary `--read PATH` values. Restart also when the
+controlled workspace or generated agent has changed.
+
+Answers include any reported soft denials. Inspect the latest native
+diagnostics in `RUN/antigravity/stderr.txt`.
+
+### Runtime and isolation
+
+The live provider accepts installed agy builds. The latest gate-verified
+version and SHA-256 are recorded in
+[consensus configuration](../consensus_core/config.py).
+A build with a different version or digest is marked unverified at creation,
+in the transcript, and in the outcome. Each run records the executable's
+resolved path, version and digest. The adapter checks that identity before
+launch and before accepting a successful result, with the updater disabled
+for its processes.
+
+The controlled agent allows `read_file` and `finish`. Its workspace disables
+inherited customizations, MCP and default components. Each turn uses a fresh
+`--gemini_dir` because global MCP can start before agent settings apply. The
+relative `--app_data_dir` reuses the login in place. The checkout stays
+unattached to prevent a same-name agent from taking precedence. Session-only
+`--settings` grants access by absolute path, and a private `TMPDIR` limits
+agy's native temporary-directory exemption to files created for that turn.
+Native `manage_task` remains available for the conversation's background
+tasks. The agent has no command tool to start one.
+
+The native stream uses stdin JSON, disabled slash expansion, explicit
+`--conversation` on resumed turns, and `structured_output` in a terminal
+result, including for free text. This lets the adapter detect a resume that
+silently started a different native conversation.
+
+Native permissions enforce access during a read. After each turn that
+returns, the adapter checks the reported `read_file` paths, resolved at check
+time, as a backstop for unverified builds. Turns that fail, time out or are
+cancelled are not checked; their answers are discarded. The shared
+process-group cleanup and repository integrity check still apply. Hostile
+same-user processes and a malicious agy binary are out of scope: use a
+separately verified boundary for tasks that require host-file isolation.
+
+### Live gates
+
+```sh
+CONSENSUS_AGY=1 agent-check -- python3 -B -m unittest tests.test_antigravity_gates -v
+```
+
+The opt-in tests make real model calls using the existing login and save
+sanitized observations in the printed artifact directory. Read-denial
+fixtures live under `~/.cache/agent-config-agy-gates` because using the probe's
+`TMPDIR` would exercise the native exemption. The controls exercise direct
+and symlinked reads, the private temporary directory, workspace/global hooks
+and MCP, process-group cancellation, schema output and native resume. The
+production read check relies on agy reporting `read_file` steps with a `Path`,
+so re-run the gates when agy changes. Promote both the version and digest
+printed by the gates after the suite passes. [Verification history](../CHANGELOG.md).

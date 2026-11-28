@@ -10,9 +10,9 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from toolkit.tests import test_consensus as fixtures
-from toolkit.tests import test_consensus_respond as respond_fixtures
-from toolkit.tests import test_consensus_verify_gates as live_gates
+from tests import test_consensus as fixtures
+from tests import test_consensus_respond as respond_fixtures
+from tests import test_consensus_verify_gates as live_gates
 
 consult = fixtures.consult
 tree = fixtures.tree
