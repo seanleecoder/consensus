@@ -3,6 +3,7 @@ import copy
 import fcntl
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1151,26 +1152,88 @@ registry.append = append
         self.assertEqual(fixtures.tree(run), before)
 
     def test_submodule_ignore_setting_cannot_hide_a_dirty_checkout(self):
+        leaf = fixtures.make_repo(self.home / 'leaf', {'f.txt': 'leaf\n'})
         sub = self.home / 'submodule'
         fixtures.make_repo(sub, {'f.txt': 'one\n'})
+        fixtures.run_git(sub, 'submodule', '-q', 'add', str(leaf), 'leaf')
+        fixtures.run_git(sub, 'config', '-f', '.gitmodules', 'submodule.leaf.ignore', 'all')
+        fixtures.run_git(sub, 'add', '.gitmodules')
+        fixtures.run_git(sub, 'commit', '-qm', 'add ignored nested submodule')
         base = consult.head(self.repo)
         fixtures.run_git(self.repo, 'submodule', '-q', 'add', str(sub), 'sub')
+        fixtures.run_git(self.repo, 'submodule', 'update', '--init', '--recursive')
+        fixtures.run_git(self.repo, 'submodule', '-q', 'add', str(leaf), 'uninitialized')
         fixtures.run_git(self.repo, 'commit', '-qm', 'add submodule')
+        fixtures.run_git(self.repo, 'submodule', 'deinit', '-f', 'uninitialized')
+        self.assertFalse((self.repo / 'uninitialized/.git').exists())
         fixtures.run_git(self.repo, 'config', 'submodule.sub.ignore', 'all')
         (self.repo / 'sub/f.txt').write_text('two\n')  # a tracked edit the reviewers can read
         self.assertEqual(consult.git(self.repo, 'status', '--porcelain'), b'')  # hidden from plain status
         self.assertTrue(consult.dirty(self.repo))
-        for dirty, verdict in ((True, 'READY TO MERGE — COMMIT AND PUSH REVIEWED CHANGES'),
-                               (False, 'READY TO MERGE')):
-            with self.subTest(dirty=dirty):
-                if not dirty:
-                    (self.repo / 'sub/f.txt').write_text('one\n')
-                    self.assertFalse(consult.dirty(self.repo))
+        (self.repo / 'sub/f.txt').write_text('one\n')
+        fixtures.run_git(self.repo, 'config', '--unset', 'submodule.sub.ignore')
+        nested = self.repo / 'sub/leaf/f.txt'
+        for contents in ('leaf\n', 'edited\n', 'leaf\n'):
+            with self.subTest(contents=contents):
+                nested.write_text(contents)
+                dirty = contents == 'edited\n'
+                self.assertEqual(consult.git(self.repo, 'status', '--porcelain', '--ignore-submodules=none'), b'')
+                self.assertEqual(consult.dirty(self.repo), dirty)
+                verdict = 'READY TO MERGE — COMMIT AND PUSH REVIEWED CHANGES' if dirty else 'READY TO MERGE'
                 run = fixtures.Consult.collect(self, counterpart=self.counterpart, base=base)
                 fixtures.Consult.propose(self, run, {})
                 code, out, err = fixtures.Consult.review(self, run, {}, harness=self.counterpart)
                 self.assertEqual(code, 0, err)
                 self.assertIn(f'MERGE VERDICT: {verdict}\n', out)
+
+    def test_git_index_flags_cannot_hide_reviewed_edits_or_filter_unrelated_paths(self):
+        repo = self.repo
+        base = consult.head(repo)
+        filter_log = self.home / 'filter.log'
+        script = self.home / 'filter.py'
+        script.write_text('from pathlib import Path\nimport os, sys\n'
+                          'index = Path(os.environ.get("GIT_INDEX_FILE", ""))\n'
+                          'if index.parent.name.startswith("consensus-index-"):\n'
+                          '    with Path(sys.argv[1]).open("a") as f:\n'
+                          '        f.write(sys.argv[2] + "\\n")\n'
+                          'sys.stdout.buffer.write(sys.stdin.buffer.read())\n')
+        command = shlex.join([sys.executable, '-B', str(script), str(filter_log)]) + ' %f'
+        fixtures.run_git(repo, 'config', 'filter.counter.clean', command)
+        (repo / '.gitattributes').write_text('flagged.txt filter=counter\ntracked.txt filter=counter\n')
+        for name in ('skipped.txt', 'absent.txt', 'flagged.txt'):
+            (repo / name).write_text('original\n')
+        fixtures.run_git(repo, 'add', '.gitattributes', 'skipped.txt', 'absent.txt')
+        fixtures.run_git(repo, 'config', 'core.ignorestat', 'true')
+        fixtures.run_git(repo, 'add', 'flagged.txt')
+        fixtures.run_git(repo, 'commit', '-qm', 'add index fixtures')
+        fixtures.run_git(repo, 'update-index', '--skip-worktree', 'skipped.txt', 'absent.txt')
+        (repo / 'absent.txt').unlink()
+        flags = consult.git(repo, 'ls-files', '-v', '-z').split(b'\0')
+        self.assertIn(b'h flagged.txt', flags)  # Git assigned the bit at add time.
+        self.assertIn(b'H tracked.txt', flags)
+        self.assertIn(b'S absent.txt', flags)
+        index = (repo / '.git/index').read_bytes()
+        self.assertFalse(consult.dirty(repo))
+
+        for name in ('flagged.txt', 'skipped.txt'):
+            with self.subTest(path=name):
+                path = repo / name
+                path.write_text('edited\n')
+                try:
+                    self.assertEqual(consult.git(repo, 'status', '--porcelain', '--ignore-submodules=none'), b'')
+                    filter_log.write_text('')
+                    self.assertTrue(consult.dirty(repo))
+                    if name == 'flagged.txt':
+                        self.assertEqual(set(filter_log.read_text().splitlines()), {'flagged.txt'})
+                    self.assertEqual((repo / '.git/index').read_bytes(), index)
+                    run = fixtures.Consult.collect(self, counterpart=self.counterpart, base=base)
+                    fixtures.Consult.propose(self, run, {})
+                    code, out, err = fixtures.Consult.review(self, run, {}, harness=self.counterpart)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn('MERGE VERDICT: READY TO MERGE — COMMIT AND PUSH REVIEWED CHANGES\n', out)
+                finally:
+                    path.write_text('original\n')
+        self.assertFalse(consult.dirty(repo))
 
     def test_non_blocking_and_accepted_risk_close_in_children_and_can_be_reopened(self):
         original = self.create()
@@ -1215,11 +1278,14 @@ registry.append = append
         claim = self.registry(original)[1]['claim']
         accepted = 'I accept the sorting risk for this release.'
         reply = self.response_bundle(roots[1], raw=accepted, role='active-user')
+        historical = consult.head(self.repo)
+        reply['sources'][0]['source']['head'] = historical
         parent = self.child(original, data=reply)
         self.agree(parent, {'1': 'withdraw', '2': 'retain'}, tags={'2': "won't fix"},
                    closures={'1': 'non-blocking'}, proposal_overrides={
                        '2': {'risk_acceptance': {'source_id': 'terminal', 'ref': 'reply1'}}})
         # A full follow-up with empty supply: the pinned acceptance joins the child's own bundle.
+        self.commit('advanced.txt')
         child = self.child(parent, discover=True)
         bundle = consult.pinned_json(child, 'bundle')
         recovered = [s for s in bundle['sources'] if s['id'].startswith('ancestor-')]
@@ -1254,11 +1320,59 @@ registry.append = append
         self.assertIn(accepted, sent)
         index = consult.validation_index(child, self.state(child), self.registry(child))
         self.assertIn('(accepted risk; not fixed)', index)
+        sources = index.splitlines()
+        carried_line = next(i for i, line in enumerate(sources) if line.startswith(f'Source {sid}:'))
+        self.assertIn(f'historical review HEAD {historical}', sources[carried_line])
+        self.assertFalse(sources[carried_line + 1].startswith('Review-head mismatch:'))
+        parent_line = next(i for i, line in enumerate(sources) if line.startswith('Source parent:'))
+        self.assertTrue(sources[parent_line + 1].startswith('Review-head mismatch:'))
         grandchild = self.child(child, extra=('--allow-extra-followup',))  # a fourth run, past the chain cap
         history = {h['candidate']['root_id']: h for h in consult.history_items(grandchild)}
         self.assertTrue(history[roots[1]]['closed'])
         self.assertEqual(history[roots[1]]['accepted'], "won't fix")
         self.assertEqual(self.registry(grandchild), [])
+
+    def test_accepted_risk_reuses_each_pinned_source_for_multiple_reopened_roots(self):
+        claims = ('boundary bug', 'false sorted claim', 'third risk')
+        ids = ('1', '2', '3')
+        parent_choices = {i: 'retain' for i in ids}
+        original = self.create(data=self.envelope(claims=claims))
+        self.agree(original, parent_choices)
+        roots = [item['root_id'] for item in self.registry(original)]
+        accepted = 'I accept the listed risk.'
+        replies = self.response_bundle(roots[0], raw=accepted, sid='shared', role='active-user')
+        replies['responses'].append({**replies['responses'][0], 'ref': 'reply2', 'root_id': roots[1]})
+        other = self.response_bundle(roots[2], raw=accepted + ' Separately.', sid='separate', role='active-user')
+        replies['sources'].extend(other['sources'])
+        replies['responses'].extend(other['responses'])  # Same ref as the first reply, in a different source.
+        parent = self.child(original, data=replies)
+        tags = {i: "won't fix" for i in ids}
+        cites = {i: {'risk_acceptance': {'source_id': r['source_id'], 'ref': r['ref']}}
+                 for i, r in zip(ids, replies['responses'])}
+        self.agree(parent, parent_choices, tags=tags, proposal_overrides=cites)
+        collision = {'sources': [{'id': 'ancestor-1', 'source': replies['sources'][0]['source'], 'raw': 'Unrelated.'}],
+                     'items': [], 'responses': []}
+        child = self.child(parent, data=collision)
+        bundle = consult.pinned_json(child, 'bundle')
+        recovered = [(s['id'], s['path']) for s in bundle['sources'] if s['id'] in ('ancestor-2', 'ancestor-3')]
+        self.assertEqual([(r['root_id'], r['source_id'], r['ref']) for r in bundle['responses']],
+                         [(roots[0], 'ancestor-2', 'reply1'), (roots[1], 'ancestor-2', 'reply2'),
+                          (roots[2], 'ancestor-3', 'reply1')])
+        self.assertEqual(sorted(p.name for p in (child / 'sources').glob('ancestor-*.txt')),
+                         ['ancestor-2.txt', 'ancestor-3.txt'])
+        self.assertEqual([(sid, (child / path).read_text()) for sid, path in recovered],
+                         [('ancestor-2', accepted), ('ancestor-3', accepted + ' Separately.')])
+        result = self.consult('register', str(child), stdin=json.dumps(
+            [self.addition(claim, root_id=root) for claim, root in zip(claims, roots)]))
+        self.assertEqual(result[0], 0, result)
+        cites = {i: {'risk_acceptance': {'source_id': r['source_id'], 'ref': r['ref']}}
+                 for i, r in zip(ids, bundle['responses'])}
+        self.agree(child, parent_choices, tags=tags, proposal_overrides=cites)
+        before = tree(child)
+        result = self.replay(child)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)[0]['candidates'], 3)
+        self.assertEqual(tree(child), before)
 
     def test_legacy_wont_fix_is_still_active_on_direct_import(self):
         source = fixtures.mutate_source(fixtures.read_consult_sources(self.entry),

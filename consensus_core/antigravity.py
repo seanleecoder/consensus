@@ -265,7 +265,22 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
         if session:
             argv += ['--conversation', session]
         env = antigravity_env(TMPDIR=str(private_tmp))
-        out, err = bounded_result(argv, message, workspace, env, run / 'antigravity/stderr.txt')
+        raw, diagnostics = gemini / 'stdout.ndjson', run / 'antigravity/stderr.txt'
+        try:
+            out, err = bounded_result(argv, message, workspace, env, diagnostics, raw=raw)
+        except Failed as failure:
+            try:
+                out = raw.read_text(errors='replace')
+            except OSError:
+                raise failure from None
+            try:
+                err = diagnostics.read_text(errors='replace')
+            except OSError:
+                err = ''
+            violation = boundary_violation(out, err, grants)
+            if violation is not None:
+                raise Aborted(f'{violation}\nOriginal process failure: {failure}') from None
+            raise
         violation = boundary_violation(out, err, grants)  # Before cleanup, which could raise.
         if violation is not None:
             raise violation

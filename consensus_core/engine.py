@@ -278,8 +278,7 @@ def cmd_new(args):
     if args.counterpart == 'antigravity':
         repo, counterpart_state = antigravity.antigravity_new(repo, STATE_ROOT, args.read)
     # After Antigravity's own, more specific repository refusals; before anything is created.
-    if STATE_ROOT.resolve().is_relative_to(Path(repo).resolve()):  # Every turn writes into the run.
-        raise Failed(INSIDE_REPO)
+    check_run_location(STATE_ROOT, repo, args.verify, args.counterpart)
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
                                else ([], None))
     slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:40] or 'run'
@@ -348,11 +347,18 @@ def require_usable(state):
 INSIDE_REPO = 'run artifacts must live outside the repository; set XDG_STATE_HOME accordingly'
 
 
-def outside_repo(run, state):
-    """A run inside its checkout would change the repository snapshots with its own writes."""
-    repo = state.get('repo')
-    if isinstance(repo, str) and repo and Path(run).resolve().is_relative_to(Path(repo).resolve()):
-        raise Failed(INSIDE_REPO)
+def check_run_location(run, repo, verify, counterpart):
+    """Never put run artifacts in paths traversed by the repository snapshots."""
+    try:
+        path, repo = Path(run).resolve(), Path(repo).resolve()
+        in_checkout = path.is_relative_to(repo)
+        if not in_checkout or (not verify and counterpart != 'antigravity'):
+            in_git = any(path.is_relative_to(directory) for directory in integrity.git_directories(repo))
+            if not in_git and (not in_checkout or integrity.ignored_directory(repo, path.relative_to(repo))):
+                return
+    except (OSError, RuntimeError, Failed) as error:
+        raise Failed(f'{INSIDE_REPO} ({error})') from None
+    raise Failed(INSIDE_REPO)
 
 
 @contextmanager
@@ -362,11 +368,13 @@ def active_run(run):
     if create_lock:
         # Invalid records must not gain files. Existing locks can be acquired
         # read-only first, so a live turn is not diagnosed as an interruption.
-        require_usable(load(run))
+        state = load(run)
+        require_usable(state)
+        check_run_location(run, state['repo'], state['verify'], state['with'])
     with locked(run, create=create_lock):
         state = load(run)
         require_usable(state)
-        outside_repo(run, state)
+        check_run_location(run, state['repo'], state['verify'], state['with'])
         registry = candidates(run, state) if candidate_mode(state) else None
         try:
             yield state, registry
@@ -467,9 +475,9 @@ def cmd_supply(args):
                     inherited['duplicate_of'] = child_ids.get(c['duplicate_of'], '')
                 entries.append(inherited)
             # The user's earlier risk acceptance, from pinned ancestors, for a rediscovery to cite.
-            for source, response in accepted_risk_sources(parent, {s['id'] for s in bundle['sources']}):
-                bundle['sources'].append(source)
-                bundle['responses'].append(response)
+            recovered, replies = accepted_risk_sources(parent, {s['id'] for s in bundle['sources']})
+            bundle['sources'].extend(recovered)
+            bundle['responses'].extend(replies)
             bundle['parent'] = {k: parent[k] for k in ('digest', 'path', 'head', 'scope', 'limitation')}
             bundle['parent']['files'] = {name: f'sources/parent-files/{sha}.txt'
                                          for name, sha in parent['saved']['files'].items()}

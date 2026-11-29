@@ -92,12 +92,71 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
         run = self.new()  # an external state path succeeds
         moved = self.repo / 'moved-run'
         shutil.move(str(run), str(moved))
+        (moved / 'lock').unlink()
         code, _, err = self.consult('ask', str(moved), stdin='q')
         self.assertEqual(code, 1, err)
         self.assertIn('run artifacts must live outside the repository', err)
+        self.assertFalse((moved / 'lock').exists())
         self.assertEqual(self.calls(self.counterpart), [])
         code, out, err = self.consult('status', str(moved))
         self.assertEqual(code, 0, err)
+        self.assertIn('plan: open', out)
+
+    def test_only_safe_ignored_state_directories_can_be_used_inside_the_checkout(self):
+        ignore = self.repo / '.gitignore'
+        ignore.write_text('/ignored/\n/rules/*\n!/rules/open/\n/leaf/agent-config/consensus/probe\n'
+                          '/nested/state/\n')
+        fixtures.make_repo(self.repo / 'nested')
+        tracked = self.repo / 'ignored/tracked/agent-config/consensus/keep'
+        tracked.parent.mkdir(parents=True)
+        tracked.write_text('tracked\n')
+        fixtures.run_git(self.repo, 'add', '.gitignore')
+        fixtures.run_git(self.repo, 'add', '-f', str(tracked))
+        fixtures.run_git(self.repo, 'commit', '-qm', 'state directory fixtures')
+
+        def new(where, mode='plan', counterpart='codex', *extra):
+            return self.consult('new', '--mode', mode, '--driver', 'claude', '--with', counterpart,
+                                '--title', 'state location', *extra,
+                                env={**self.env, 'XDG_STATE_HOME': str(where)})
+
+        safe = self.repo / 'ignored/state'
+        code, out, err = new(safe)
+        self.assertEqual(code, 0, err)
+        run = Path(out.strip())
+        (run / 'lock').unlink()
+        self.script(self.counterpart, {'text': 'inside the ignored directory'})
+        code, out, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 0, err)
+        self.assertIn('inside the ignored directory', out)
+        self.assertTrue((run / 'lock').is_file())
+        for where, mode, provider, options in (
+                (self.repo / 'ignored/tracked', 'plan', 'codex', ()),
+                (self.repo / 'rules/open', 'plan', 'codex', ()),
+                (self.repo / 'leaf', 'plan', 'codex', ()),
+                (self.repo / 'nested/state', 'plan', 'codex', ()),
+                (safe, 'review', 'codex', ('--verify',)),
+                (safe, 'respond', 'codex', ()),
+                (safe, 'plan', 'antigravity', ()),
+        ):
+            with self.subTest(where=where, mode=mode, provider=provider):
+                code, _, err = new(where, mode, provider, *options)
+                self.assertEqual(code, 1, err)
+                self.assertIn('run artifacts must live outside the repository', err)
+        ignore.write_text('# state is no longer ignored\n')
+        code, _, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 1, err)
+        self.assertIn('run artifacts must live outside the repository', err)
+        self.assertEqual(len(self.calls(self.counterpart)), 1)
+
+        # A linked worktree's common Git directory sits outside its checkout.
+        linked = self.home / 'linked'
+        code_path = self.repo / '.git/private-state'
+        fixtures.run_git(self.repo, 'worktree', 'add', '-qb', 'linked', str(linked))
+        self.repo = linked
+        code, _, err = new(code_path)
+        self.assertEqual(code, 1, err)
+        self.assertIn('run artifacts must live outside the repository', err)
+        self.assertFalse(code_path.exists())
 
     def test_missing_executables_are_named_without_a_traceback(self):
         empty, git_only = self.home / 'no-tools', self.home / 'git-only'
@@ -144,6 +203,45 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
             with self.subTest(value=value):
                 state.write_text(json.dumps(value))
                 self.replay_refused(run, 'run state is not an object')
+
+    def test_corrupt_state_reports_a_diagnostic_without_modifying_the_run(self):
+        run = self.new()
+        code, out, err = self.consult('status', str(run))
+        self.assertEqual(code, 0, err)
+        self.assertIn('plan: open', out)
+        for contents in (b'{"status":', b'null', b'\xff'):
+            (run / 'state.json').write_bytes(contents)
+            before = fixtures.tree(run)
+            for verb in ('status', 'roots', 'ask'):
+                with self.subTest(contents=contents, verb=verb):
+                    code, _, err = self.consult(verb, str(run), stdin='check')
+                    self.assertEqual(code, 1, err)
+                    self.assertIn(str(run / 'state.json'), err)
+                    self.assertIn('consult:', err)
+                    self.assertNotIn('Traceback', err)
+                    self.assertEqual(fixtures.tree(run), before)
+
+    def test_raw_output_open_failure_records_no_provider_attempt(self):
+        run = self.new()
+        raw = self.home / 'missing' / 'raw.ndjson'
+        argv = [sys.executable, '-B', '-c', 'print("captured control")']
+        with fixtures.consult.metrics.phase(run, phase='review', side='counterpart', provider='codex'):
+            with mock.patch.object(fixtures.consult.process, 'grouped') as grouped:
+                with self.assertRaisesRegex(fixtures.consult.Failed, 'cannot write capture.*raw.ndjson'):
+                    fixtures.consult.process.bounded_result(argv, '', self.repo, raw=raw)
+                grouped.assert_not_called()
+        rows = (run / 'metrics.jsonl').read_text().splitlines()
+        self.assertEqual([json.loads(line)['event'] for line in rows],
+                         ['phase-start', 'phase-end'])
+        raw.parent.mkdir()
+        with fixtures.consult.metrics.phase(run, phase='review', side='counterpart', provider='codex'):
+            output, _ = fixtures.consult.process.bounded_result(argv, '', self.repo, raw=raw)
+        self.assertEqual(output, 'captured control\n')
+        records = [json.loads(line) for line in (run / 'metrics.jsonl').read_text().splitlines()]
+        started = [r['invocation_id'] for r in records if r['event'] == 'provider-call-start']
+        ended = [r['invocation_id'] for r in records if r['event'] == 'provider-call']
+        self.assertEqual(len(started), 1)
+        self.assertEqual(ended, started)
 
     def test_replay_keeps_json_and_failure_diagnostics_on_separate_streams(self):
         # Success keeping stderr empty is covered for every mode by the replay-before-any-command test.

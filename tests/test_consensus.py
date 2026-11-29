@@ -176,6 +176,9 @@ if spec.get('background'):  # A child left running in the counterpart's process 
         time.sleep(0.05)
 for event in spec.get('early_events', []):
     print(json.dumps(event), flush=True)
+if spec.get('invalid_stdout'):
+    sys.stdout.buffer.write(b'\xff\n')
+    sys.stdout.buffer.flush()
 time.sleep(spec.get('sleep', 0))
 text = spec['text'] if isinstance(spec['text'], str) else json.dumps(spec['text'])
 if name == 'agy':
@@ -1728,7 +1731,11 @@ class Verification(ConsultFixture, unittest.TestCase):
                 {'type': 'tool_use', 'id': 'cmd-1', 'name': 'Bash', 'input': input_}]}}
 
         denials = {'scalar denials': 'x', 'scalar denial entry': ['x'],
-                   'scalar denial input': [{'tool_use_id': 'cmd-1', 'tool_name': 'Bash', 'tool_input': 'x'}]}
+                   'scalar denial input': [{'tool_use_id': 'cmd-1', 'tool_name': 'Bash', 'tool_input': 'x'}],
+                   'false list': False, 'zero list': 0, 'blank list': '', 'empty object': {},
+                   'list tool-use ID': [{'tool_use_id': ['cmd-1']}],
+                   'object tool name': [{'tool_name': {}}],
+                   'list command': [{'tool_input': {'command': ['python3 probe.py']}}]}
         captured = {
             'scalar message': {'events': [{'type': 'assistant', 'message': 'unexpected'}]},
             'scalar content': {'events': [{'type': 'assistant', 'message': {'content': 'x'}}]},
@@ -1750,7 +1757,8 @@ class Verification(ConsultFixture, unittest.TestCase):
                 self.assertNotIn('Traceback', err)
                 self.assertEqual(self.state(run)['executions'], [])  # no ledger, no credit
                 self.assertEqual(self.state(run)['status'], 'open')
-        code, _, err = self.verify(run, events=execution_events('claude'))  # valid control
+        code, _, err = self.verify(run, events=execution_events('claude'),
+                                   result={'permission_denials': None})  # valid null control
         self.assertEqual(code, 0, err)
         self.assertTrue(consult.has_execution(consult.execution_history(run, self.state(run))))
         plan = self.new(counterpart='claude')
@@ -1761,7 +1769,13 @@ class Verification(ConsultFixture, unittest.TestCase):
                 self.assertEqual(code, 1, err)
                 self.assertIn('consult: claude returned', err)
                 self.assertNotIn('Traceback', err)
-        self.script('claude', {'text': 'answer', 'denied': ['rm -rf scratch']})  # valid control
+        self.script('claude', {'text': 'empty denials', 'result': {'permission_denials': []}},
+                    {'text': 'answer', 'result': {'permission_denials': [
+                        {'tool_use_id': None, 'tool_name': 'Read', 'tool_input': {'command': 'rm -rf scratch'}},
+                    ]}})  # valid list controls, including an uncorrelated denial
+        code, out, err = self.consult('ask', str(plan), stdin='q')
+        self.assertEqual(code, 0, err)
+        self.assertIn('empty denials', out)
         code, out, err = self.consult('ask', str(plan), stdin='q')
         self.assertEqual(code, 0, err)
         self.assertIn('rm -rf scratch', out)
@@ -2374,18 +2388,24 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
             'non-success result': {'text': 'unused', 'events': [init, self.read_step(outside), failed]},
             'malformed stream': {'text': 'unused', 'raw': '\n'.join(
                 (json.dumps(init), '{"broken', json.dumps(self.read_step(outside))))},
+            'nonzero exit': {'text': 'unused', 'events': [init, self.read_step(outside)], 'exit': 1,
+                             'invalid_stdout': True},
+            'process timeout': {'text': 'unused', 'early_events': [init, self.read_step(outside)], 'sleep': 30},
         }
         for label, spec in cases.items():
             with self.subTest(label):
                 run = self.new()
                 self.script('agy', {'text': 'view'}, spec)
                 self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
-                code, out, err = self.consult('ask', str(run), stdin='q')
+                code, out, err = self.consult('ask', str(run), stdin='q',
+                                              env={**self.env, 'CONSENSUS_TIMEOUT': '2'})
                 self.assertEqual(code, 1, err)
                 self.assertEqual(self.calls('agy')[-1]['argv'][self.calls('agy')[-1]['argv'].index('--conversation') + 1],
                                  'agy-1', 'not a resumed turn')
                 self.assertIn(f'outside the grants at {named}', err)
                 self.assertIn('must not be resumed', err)
+                if label in ('nonzero exit', 'process timeout'):
+                    self.assertIn('Original process failure:', err)
                 self.assertEqual(self.state(run)['status'], 'aborted')
                 calls = len(self.calls('agy'))
                 code, _, err = self.consult('ask', str(run), stdin='q')
@@ -2394,15 +2414,18 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                 self.assertEqual(len(self.calls('agy')), calls)
         # Sanity: the same failures without an out-of-grant read keep their own error and leave
         # the run open, resuming the same conversation next time.
+        inside = self.read_step(self.repo / 'tracked.txt')
         for spec, message in (({'text': 'unused', 'events': [init, failed]}, 'did not succeed'),
-                              ({'text': 'unused', 'events': [init], 'exit': 1}, 'exited 1'),
+                              ({'text': 'unused', 'events': [init, inside], 'exit': 1}, 'exited 1'),
+                              ({'text': 'unused', 'early_events': [init, inside], 'sleep': 30}, 'timed out after 2s'),
                               ({'text': 'unused', 'raw': '\n'.join((json.dumps(init), '{"broken'))},
                                'malformed or truncated')):
             with self.subTest(control=message):
                 run = self.new()
                 self.script('agy', {'text': 'view'}, spec, {'text': 'again'})
                 self.assertEqual(self.consult('ask', str(run), stdin='q')[0], 0)
-                code, _, err = self.consult('ask', str(run), stdin='q')
+                code, _, err = self.consult('ask', str(run), stdin='q',
+                                           env={**self.env, 'CONSENSUS_TIMEOUT': '2'})
                 self.assertEqual(code, 1, err)
                 self.assertIn(message, err)
                 self.assertNotIn('outside the grants', err)

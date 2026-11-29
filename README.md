@@ -51,7 +51,7 @@ Links run this checkout in place: a `git pull` needs no reinstall.
 
 Before this split the skill lived in agent-config's `toolkit/skills/consensus`.
 The installer recognises links to any `…/toolkit/skills/consensus` (also
-dangling ones), records them in `~/.local/state/consensus/install-backup.json`
+dangling ones), records them in `~/.local/state/consensus/install-backup-v2.json`
 and replaces them. It refuses any other existing entry, before changing
 anything. To go back:
 
@@ -59,11 +59,17 @@ anything. To go back:
 python3 -B ~/src/personal/consensus/tools/install.py --rollback
 ```
 
-The record is replaced atomically before each link changes, so an interrupted
-or failed install still leaves a usable one. Rollback restores each recorded link
-(or removes one that did not exist) only while it still points at this checkout;
-a file, directory, missing entry or link elsewhere is reported as left alone, and
-the remaining links are still restored. The record is consumed afterwards.
+The installer records the checkout it ran from and replaces the record atomically
+before each link changes. Run rollback from that checkout. Rollback restores each
+recorded link, or removes a link that did not exist, while it still points at the
+installing checkout. Entries already in their original state are reported as such.
+Other replacements are left alone while the remaining links are restored. A
+successful rollback consumes the record.
+
+The installer can adopt the legacy `install-backup.json` when the installed links
+identify a single owner. It preserves ambiguous legacy records and conflicting
+journals for inspection. The versioned filename also keeps older installer copies
+from consuming new rollback records.
 
 ## Runs and the archive
 

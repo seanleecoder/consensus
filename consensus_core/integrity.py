@@ -2,7 +2,11 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import stat
+import tempfile
+
+import check_env
 
 from .config import CLAUDE_BASE, CLAUDE_CONTEXT, CLAUDE_DELTA, NO_FILTERS, QUIET_GIT
 from .errors import Failed
@@ -10,12 +14,15 @@ from .process import grouped
 from .storage import record
 
 
-def git(repo, *args, quiet=False):
+def git(repo, *args, quiet=False, index=None):
     """git's stdout; any failure raises. With quiet, exit 1 and no stderr is an empty
     answer, as for an unborn or detached HEAD, not a failure. Grouped like a counterpart
     turn: `git status` and `git diff` run configured clean filters, which can fork."""
+    env = {**os.environ, **QUIET_GIT}
+    if index is not None:
+        env['GIT_INDEX_FILE'] = str(index)
     try:
-        code, out, err = grouped(['git', '-C', str(repo), *args], env={**os.environ, **QUIET_GIT})
+        code, out, err = grouped(['git', '-C', str(repo), *args], env=env)
     except OSError as error:  # No git to start: the same diagnostic as an unreadable snapshot path.
         raise Failed(f'cannot read {error.filename or "git"}: {error.strerror or error}') from None
     if code and not (quiet and code == 1 and not err.strip()):
@@ -85,16 +92,26 @@ def repository_entries(repo):
     return (os.fsdecode(path) for path in paths.split(b'\0') if path)
 
 
+def initialized_gitlinks(repo, staged):
+    """Submodule paths with their own Git metadata in the worktree."""
+    for item in staged.split(b'\0'):
+        if not item.startswith(b'160000 '):
+            continue
+        _, name = item.split(b'\t', 1)
+        name = os.fsdecode(name)
+        path = os.path.join(repo, name)
+        if not os.path.islink(path) and os.path.isdir(path) and os.path.lexists(os.path.join(path, '.git')):
+            yield name
+
+
 def repository_files(repo):
     """Repo-relative files, including files in initialized submodules."""
-    staged = git(repo, 'ls-files', '--stage', '-z')
-    submodules = {os.fsdecode(entry.split(b'\t', 1)[1]) for entry in staged.split(b'\0')
-                  if entry.startswith(b'160000 ')}
+    submodules = set(initialized_gitlinks(repo, git(repo, 'ls-files', '--stage', '-z')))
     for name in dict.fromkeys(repository_entries(repo)):
         path = os.path.join(repo, name.rstrip('/'))
         if not os.path.isdir(path) or os.path.islink(path):
             yield name
-        elif name in submodules and os.path.lexists(os.path.join(path, '.git')):
+        elif name in submodules:
             for child in repository_files(path):
                 yield f'{name}/{child}'
 
@@ -180,7 +197,85 @@ def write_context(repo, directory, scope=None, shell='You have no shell.', delta
                                  + (CLAUDE_DELTA.format(range=delta) if delta else ''))
 
 
-def dirty(repo):
-    # --ignore-submodules=none: a submodule's configured ignore=all must not hide changes a
-    # reviewer could read from the merge verdict's cleanliness check.
-    return bool(git(repo, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none').strip())
+def git_directories(repo):
+    return {Path(os.fsdecode(git(repo, 'rev-parse', '--path-format=absolute', flag).removesuffix(b'\n'))).resolve()
+            for flag in ('--git-dir', '--git-common-dir')}
+
+
+def ignored_directory(repo, relative):
+    """True only when Git excludes the directory itself and the snapshot won't enter it."""
+    if not git(repo, 'check-ignore', '--', './' + relative.as_posix() + '/', quiet=True):
+        return False
+    prefix = relative.as_posix()
+    entries = (path.rstrip('/') for path in repository_entries(repo))
+    return not any(path == prefix or path.startswith(prefix + '/') or prefix.startswith(path + '/')
+                   for path in entries)
+
+
+def index_scratch(root, repo):
+    excluded = {Path(root).resolve(), *git_directories(root)}
+    if repo != root:
+        excluded.update(git_directories(repo))
+    candidates = (*(os.environ.get(key) for key in ('TMPDIR', 'TEMP', 'TMP')),
+                  check_env.prefix(os.environ) / 'tmp', '/tmp', '/var/tmp', '/usr/tmp')
+    for candidate in dict.fromkeys(p for p in candidates if p):
+        try:
+            directory = Path(candidate).resolve()
+            if (any(directory.is_relative_to(path) for path in excluded)
+                    or any((parent / '.git').exists() for parent in (directory, *directory.parents))):
+                continue
+            return tempfile.TemporaryDirectory(prefix='consensus-index-', dir=directory)
+        except (OSError, RuntimeError):
+            continue
+    raise Failed('no writable scratch directory outside the checkout and its Git directories for the index check')
+
+
+def hidden_changes(repo, root, flags, staged):
+    gitlinks = {item.split(b'\t', 1)[1] for item in staged.split(b'\0') if item.startswith(b'160000 ')}
+    paths = []
+    for item in flags.split(b'\0'):
+        flag, name = item[:1], item[2:]
+        if not (flag.islower() or flag == b'S') or name in gitlinks:
+            continue
+        path = os.fsdecode(name)
+        if flag in (b'S', b's'):
+            try:
+                os.lstat(os.path.join(repo, path))
+            except FileNotFoundError:  # A sparse path can be absent without being deleted.
+                continue
+        paths.append(path)
+    if not paths:
+        return False
+    settings = ('--literal-pathspecs', '-c', 'core.ignoreStat=false', '-c', 'core.splitIndex=false',
+                '-c', 'core.sparseCheckout=false', '-c', 'index.sparse=false')
+    with index_scratch(root, repo) as directory:
+        index = Path(directory) / 'index'
+        git(repo, *settings, 'read-tree', 'HEAD', index=index)
+        status = ('status', '--porcelain=v1', '-z', '--untracked-files=no', '--no-renames',
+                  '--ignore-submodules=none', '--')
+        # Use literal pathspecs so the refresh itself never filters unrelated files.
+        batch, size = [], 0
+        for path in paths:
+            encoded = len(os.fsencode(path)) + 1
+            if batch and size + encoded > 32 * 1024:
+                if git(repo, *settings, *status, *batch, index=index):
+                    return True
+                batch, size = [], 0
+            batch.append(path)
+            size += encoded
+        return bool(git(repo, *settings, *status, *batch, index=index))
+
+
+def dirty(repo, *, root=None):
+    """Check each initialized submodule with its ignore config overridden locally."""
+    if git(repo, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none').strip():
+        return True
+    # An unmerged gitlink already made status dirty, so only stage-0 links reach recursion.
+    root = repo if root is None else root
+    staged = git(repo, 'ls-files', '--stage', '-z')
+    try:
+        if hidden_changes(repo, root, git(repo, 'ls-files', '-v', '-z'), staged):
+            return True
+        return any(dirty(os.path.join(repo, name), root=root) for name in initialized_gitlinks(repo, staged))
+    except OSError as error:
+        raise Failed(f'cannot check cleanliness in {repo}: {error}') from None

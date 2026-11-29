@@ -108,11 +108,13 @@ movement ends the run as `stalled`.
   round or a vote: only `review` answers count.
   In respond mode, `ask` and `review` require successful supply and assessment.
 - The repository must be a git repository: the tripwire needs it.
-- Runs live under `~/.local/state/agent-config/consensus/`, never in the repository:
-  `new` refuses an `XDG_STATE_HOME` inside the checkout in every mode, and mutating
-  commands refuse a run that sits inside its own checkout (read-only `status`, `list`
-  and replay still work). Each turn writes into its run, which would otherwise change
-  the repository snapshots.
+- Runs default to `~/.local/state/agent-config/consensus/`. Each turn writes to
+  its run directory, so `new` and mutating commands refuse paths covered by the
+  checkout snapshots, including Git directories outside the working tree.
+  Plan, debug and unverified review can use a directory Git ignores as a whole,
+  with no overlapping tracked paths. Verification and Antigravity require an
+  external run directory. Mutating commands recheck the location before creating
+  a missing lock. Read-only status, list and replay remain available.
 - One counterpart per run, one counterpart thread per run: every turn resumes the same
   session, so it remembers earlier rounds, its own /review included. The driver side's
   review has a session of its own, which only its listing resumes. `CONSENSUS_TIMEOUT`

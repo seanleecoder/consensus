@@ -160,36 +160,42 @@ def accepted_risk_sources(parent, taken):
     child-bundle citation path. taken: source IDs already in the child's bundle."""
     snapshots = {entry(json.dumps(snapshot, sort_keys=True)): (snapshot, sources, blobs)
                  for snapshot, sources, blobs in ancestry(parent['saved'], parent['files'])}
-    recovered = []
+    recovered, replies, responses = {}, [], {}
+    n = 1
     for h in parent['history']:
         citation, root = h.get('risk_acceptance'), h['candidate']['root_id']
         if not (h.get('closed') and h.get('accepted') and isinstance(citation, dict)):
             continue
-        snapshot, sources, blobs = snapshots.get(h.get('parent_snapshot'), (None, {}, {}))
+        parent_digest = h.get('parent_snapshot')
+        snapshot, sources, blobs = snapshots.get(parent_digest, (None, {}, {}))
         manifest = snapshot['files'] if snapshot else {}
-        if PINNED['bundle'] not in manifest or citation.get('source_id') not in sources:
+        original_id = citation.get('source_id')
+        if PINNED['bundle'] not in manifest or original_id not in sources:
             continue  # Not recoverable from pinned artifacts: the root stays closed history only.
-        bundle = json.loads(blobs[manifest[PINNED['bundle']]])
-        response = next((r for r in bundle.get('responses', []) if r.get('role') == 'active-user'
-                         and r.get('root_id') == root and r.get('source_id') == citation['source_id']
-                         and r.get('ref') == citation.get('ref')), None)
-        source = sources[citation['source_id']]
+        if parent_digest not in responses:
+            bundle = json.loads(blobs[manifest[PINNED['bundle']]])
+            responses[parent_digest] = {(r['source_id'], r['ref'], r['root_id']): r
+                                        for r in bundle.get('responses', []) if r.get('role') == 'active-user'}
+        response = responses[parent_digest].get((original_id, citation.get('ref'), root))
+        source = sources[original_id]
         if response is None or source.get('path') not in manifest:
             continue
-        n = 1
-        while f'ancestor-{n}' in taken:
+        key = parent_digest, original_id
+        if key not in recovered:
+            while f'ancestor-{n}' in taken:
+                n += 1
+            sid = f'ancestor-{n}'
             n += 1
-        sid = f'ancestor-{n}'
-        taken.add(sid)
-        metadata = source['source']
-        recovered.append(({'id': sid, 'path': f'sources/{sid}.txt', 'raw': blobs[manifest[source['path']]].decode(),
-                           'source': {'kind': 'pasted', 'url': metadata['url'], 'head': metadata['head'],
-                                      'label': f'Accepted risk for root {root}, recovered from the pinned ancestor run',
-                                      'retrieval': (f'Pinned ancestor snapshot {h["parent_snapshot"]}, source '
-                                                    f'{citation["source_id"]} ({metadata["label"]}); originally: '
-                                                    f'{metadata["retrieval"]}')}},
-                          {**response, 'source_id': sid}))
-    return recovered
+            metadata = source['source']
+            recovered[key] = {
+                'id': sid, 'path': f'sources/{sid}.txt', 'raw': blobs[manifest[source['path']]].decode(),
+                'source': {'kind': 'pasted', 'url': metadata['url'], 'head': '',
+                           'label': 'Accepted-risk replies recovered from the pinned ancestor run',
+                           'retrieval': (f'Pinned ancestor snapshot {parent_digest}, source {original_id} '
+                                         f'({metadata["label"]}), historical review HEAD '
+                                         f'{metadata["head"] or "unknown"}; originally: {metadata["retrieval"]}')}}
+        replies.append({**response, 'source_id': recovered[key]['id']})
+    return list(recovered.values()), replies
 
 
 def lineage(saved, files):

@@ -30,10 +30,14 @@ def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
 def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, model=True):
     """A grouped, bounded call; optionally retain stderr, including on failure.
     model=False marks a probe (not a model call) in telemetry."""
-    started = time.monotonic()
-    invocation = metrics.start(started, prompt, model=model)
     try:
-        with raw.open('w') if raw else nullcontext() as output:
+        stream = raw.open('w') if raw else nullcontext()
+    except OSError as error:
+        raise Failed(f'cannot write capture at {raw}: {error.strerror or error}') from None
+    try:
+        with stream as output:
+            started = time.monotonic()
+            invocation = metrics.start(started, prompt, model=model)
             try:
                 code, out, err = grouped(argv, prompt, TIMEOUT, stdout_file=output, text=True, cwd=cwd, env=env)
             except OSError as error:
@@ -59,7 +63,7 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
     if diagnostics:
         diagnostics.write_text(err)
     if raw:
-        out = raw.read_text()
+        out = raw.read_text(errors='replace' if code else 'strict')
     metrics.call(started, prompt, out, err, error=f'exit {code}' if code else None,
                  model=model, invocation_id=invocation)
     if code:

@@ -285,8 +285,9 @@ remains reopenable history.
 
 When fresh discovery rediscovers accepted risk under a new ID, nothing needs to be
 supplied again: at `supply` each closed accepted root's cited active-user reply is
-recovered from the pinned ancestor snapshot that accepted it and pinned in the
-child's bundle as an `ancestor-N` source, with a response mapped to that root.
+recovered from the pinned ancestor snapshot that accepted it. The child pins
+each recovered `ancestor-N` source once and maps each response to its historical
+root. A carried-forward source records its original review HEAD in its provenance.
 Register the historical root's exact claim with its `root_id` to reopen it,
 withdraw the fresh ID as its `duplicate`, and retain the reopened ID as `won't fix`
 citing `{"source_id": "ancestor-N", "ref": …}`. Both sides judge whether the

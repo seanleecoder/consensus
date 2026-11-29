@@ -12,11 +12,13 @@ skills/consensus (the only plugin layout verified with agy; a second plugin is
 not). Each must be absent, already this checkout, or a link to an older
 `toolkit/skills/consensus` (agent-config's copy, possibly dangling), which is
 recorded and replaced. Anything else is refused before any change is made.
-The record is replaced atomically before each link changes. Rollback restores or
-removes only links that still point at this checkout and reports any other entry
-as left alone. The archive stays at ~/.local/state/agent-config/consensus.
+The versioned record names the installing checkout and is replaced atomically
+before each link changes. Rollback restores or removes only links that still
+point at the recorded checkout. The archive stays at
+~/.local/state/agent-config/consensus.
 """
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -36,7 +38,61 @@ def targets(home):
 
 
 def manifest(home):
-    return home / '.local/state/consensus/install-backup.json'
+    return home / '.local/state/consensus/install-backup-v2.json'
+
+
+def read_record(path):
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        if not os.path.lexists(path):
+            return None
+        raise SystemExit(f'cannot read rollback record {path}: target is missing') from None
+    except (OSError, ValueError) as error:
+        raise SystemExit(f'cannot read rollback record {path}: {error}') from None
+    if not isinstance(value, dict):
+        raise SystemExit(f'invalid rollback record {path}')
+    return value
+
+
+def original_links(value, path):
+    if not isinstance(value, dict) or any(not Path(target).is_absolute() or (old is not None and not isinstance(old, str))
+                                          for target, old in value.items()):
+        raise SystemExit(f'invalid rollback link map in {path}')
+    return value
+
+
+def rollback_record(home):
+    """Read a journal only after checking ownership. Do not retire a legacy file here."""
+    record = manifest(home)
+    legacy = record.with_name('install-backup.json')
+    saved = read_record(record)
+    if saved is not None:
+        if (set(saved) != {'format', 'checkout', 'links'}
+                or saved['format'] != 2 or not isinstance(saved['checkout'], str)):
+            raise SystemExit(f'invalid rollback record {record}')
+        if saved['checkout'] != str(REPO):
+            raise SystemExit(f'refusing to use rollback record owned by {saved["checkout"]}: {record}')
+        previous = original_links(saved['links'], record)
+        legacy_map = read_record(legacy)
+        if legacy_map is not None and original_links(legacy_map, legacy) != previous:
+            raise SystemExit(f'refusing to use conflicting rollback records {record} and {legacy}')
+        return previous, legacy if legacy_map is not None else None
+
+    legacy_map = read_record(legacy)
+    if legacy_map is None:
+        return None, None
+    previous = original_links(legacy_map, legacy)
+    owners = set()
+    for name, old in previous.items():
+        target = Path(name)
+        if target.is_symlink() and os.readlink(target) != old:
+            destination = target.resolve()
+            if destination == REPO or (destination / 'tools/install.py').is_file():
+                owners.add(destination)
+    if owners != {REPO}:
+        raise SystemExit(f'refusing to use rollback record with unconfirmed checkout ownership: {legacy}')
+    return previous, legacy
 
 
 def agent_check_source(home):
@@ -74,7 +130,7 @@ def publish(record, previous):
     descriptor, temporary = tempfile.mkstemp(prefix=f'.{record.name}.', suffix='.tmp', dir=record.parent)
     try:
         with os.fdopen(descriptor, 'w') as out:
-            out.write(json.dumps(previous, indent=2) + '\n')
+            out.write(json.dumps({'format': 2, 'checkout': str(REPO), 'links': previous}, indent=2) + '\n')
         os.replace(temporary, record)
     except BaseException:
         try:
@@ -84,7 +140,17 @@ def publish(record, previous):
         raise
 
 
+def adopt(record, legacy, previous):
+    if legacy is not None:
+        if not record.exists():
+            publish(record, previous)
+        legacy.unlink()
+
+
 def install(home):
+    record = manifest(home)
+    previous, legacy = rollback_record(home)
+    previous = {} if previous is None else previous
     source = agent_check_source(home)
     own = REPO / 'agent-check'
     if own.exists() and not own.is_symlink():
@@ -93,10 +159,9 @@ def install(home):
     refused = [state for state in plans.values() if state not in ('absent', 'current', 'old')]
     if refused:
         raise SystemExit('\n'.join(refused))
+    adopt(record, legacy, previous)
     link(own, source)
     print(f'agent-check: {own} -> {source}')
-    record = manifest(home)
-    previous = json.loads(record.read_text()) if record.exists() else {}
     for target, state in plans.items():
         if state == 'current':
             print(f'unchanged: {target}')
@@ -111,16 +176,23 @@ def install(home):
 
 def rollback(home):
     record = manifest(home)
-    if not record.exists():
+    previous, legacy = rollback_record(home)
+    if previous is None:
         raise SystemExit(f'nothing to roll back: {record} does not exist')
-    previous = json.loads(record.read_text())
+    # Preserve a proven owner even if an interrupted rollback restores its only matching link.
+    adopt(record, legacy, previous)
     for name, old in previous.items():
         target = Path(name)
         # Only a link that still points here is ours: a file, a directory, a missing entry
         # or a link elsewhere was changed after the install (or never linked) and is kept.
         if not (target.is_symlink() and target.resolve() == REPO):
-            why = 'changed since install' if os.path.lexists(target) else 'missing'
-            print(f'left alone ({why}): {target}')
+            if target.is_symlink() and os.readlink(target) == old:
+                print(f'left alone (already original): {target}')
+            elif not os.path.lexists(target):
+                why = 'already absent' if old is None else 'missing'
+                print(f'left alone ({why}): {target}')
+            else:
+                print(f'left alone (changed since install): {target}')
             continue
         if old is None:
             target.unlink()
@@ -136,8 +208,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--rollback', action='store_true', help='restore the links the last install replaced')
     args = parser.parse_args(argv)
-    home = Path(os.environ.get('HOME') or Path.home())
-    return rollback(home) if args.rollback else install(home)
+    home = Path(os.environ.get('HOME') or Path.home()).absolute()
+    directory = manifest(home).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / 'install.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return rollback(home) if args.rollback else install(home)
 
 
 if __name__ == '__main__':

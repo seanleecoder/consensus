@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-11-29 — full-branch follow-up fixes
+
+- Merge readiness checks initialized nested submodules and verifies edits
+  hidden by index flags using a temporary index limited to the flagged paths.
+- New rollback journals are tied to the installing checkout. They preserve
+  the original link payloads, support identifiable legacy owners, and report
+  entries already in their original state.
+- Antigravity checks reported read paths on nonzero exits and timeouts.
+  Claude rejects malformed denial lists and denial fields before they can
+  affect execution credit.
+- Follow-ups pin each recovered acceptance source once and retain its
+  original review HEAD as historical provenance.
+- Non-verified runs can use safely ignored state directories. Mutating
+  commands validate the location before creating a missing lock.
+- Corrupt run state and unwritable capture files have normal diagnostics.
+  A denied capture open records no provider invocation.
+
 ## 2026-11-29 — whole-repository review fixes
 
 Fixes every finding of the first whole-repository consensus review, as agreed

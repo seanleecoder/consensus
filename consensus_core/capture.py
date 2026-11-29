@@ -52,15 +52,21 @@ def claude_field(container, key, kind, what, default):
 def claude_denials(event):
     """A Claude result event's permission denials (null or absent: none), each as
     (tool_use_id, tool_name, command); shared by captured and ordinary turns."""
-    denials = event.get('permission_denials') or []
+    denials = event.get('permission_denials')
+    if denials is None:
+        return []
     if not isinstance(denials, list):
         raise Failed('claude returned malformed permission_denials')
     found = []
     for denial in denials:
         if not isinstance(denial, dict):
             raise Failed('claude returned a malformed permission denial')
-        command = claude_field(denial, 'tool_input', dict, 'permission denial input', {}).get('command')
-        found.append((denial.get('tool_use_id'), denial.get('tool_name', '?'), command))
+        input_ = claude_field(denial, 'tool_input', dict, 'permission denial input', {})
+        found.append((
+            claude_field(denial, 'tool_use_id', (str, type(None)), 'permission denial tool_use_id', None),
+            claude_field(denial, 'tool_name', str, 'permission denial tool_name', '?'),
+            claude_field(input_, 'command', (str, type(None)), 'permission denial command', None),
+        ))
     return found
 
 

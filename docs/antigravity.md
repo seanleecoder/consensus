@@ -40,7 +40,7 @@ cover the home directory, its ancestors, or the resolved Antigravity login.
 Never grant credentials, `~/.ssh` or shell history; the driver chooses the
 grants.
 
-The adapter refuses the answer and retires the run if a returned turn reports
+The adapter refuses the answer and retires the run if captured turn output reports
 a read outside the grants, even if agy denied the read at the time. A later
 turn resumes the native conversation and may inherit what it read. The
 diagnostic names each out-of-scope path. Give the counterpart absolute paths:
@@ -77,13 +77,14 @@ The native stream uses stdin JSON, disabled slash expansion, explicit
 result, including for free text. This lets the adapter detect a resume that
 silently started a different native conversation.
 
-Native permissions enforce access during a read. After each turn that
-returns, the adapter checks the reported `read_file` paths, resolved at check
-time, as a backstop for unverified builds. Turns that fail, time out or are
-cancelled are not checked; their answers are discarded. The shared
-process-group cleanup and repository integrity check still apply. Hostile
-same-user processes and a malicious agy binary are out of scope: use a
-separately verified boundary for tasks that require host-file isolation.
+Native permissions enforce access during a read. The adapter checks the
+reported `read_file` paths, resolved at check time, as a backstop for unverified
+builds. This includes output captured before a nonzero exit or timeout. A
+reported out-of-grant read retires the session. Cancellation discards the
+answer without inspecting its stream. The shared process-group cleanup and
+repository integrity check still apply. Use a separately verified boundary
+for tasks that require host-file isolation from hostile same-user processes
+or malicious binaries.
 
 ### Live gates
 

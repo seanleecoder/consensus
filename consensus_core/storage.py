@@ -61,9 +61,15 @@ def sha256(path):
 
 def load(run):
     path = Path(run) / 'state.json'
-    if not path.is_file():
-        raise Failed(f'no consensus run at {run}')
-    return json.loads(path.read_text())
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        raise Failed(f'no consensus run at {run}') from None
+    except (OSError, ValueError) as error:
+        raise Failed(f'cannot read consensus state at {path}: {error}') from None
+    if not isinstance(state, dict):
+        raise Failed(f'consensus state at {path} is not a JSON object')
+    return state
 
 
 def save(run, state):

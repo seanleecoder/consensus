@@ -32,6 +32,8 @@ class Install(unittest.TestCase):
         self.claude = self.home / '.claude/skills/consensus'
         self.codex = self.home / '.agents/skills/consensus'
         self.plugin = self.home / '.gemini/config/plugins/agent-config'
+        self.backup = self.home / '.local/state/consensus/install-backup-v2.json'
+        self.legacy_backup = self.backup.with_name('install-backup.json')
         # agent-config's old canonical copy, gone after the split: a dangling link.
         self.old = self.root / 'agent-config/toolkit/skills/consensus'
 
@@ -80,15 +82,16 @@ class Install(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for path in (self.claude, self.codex, self.plugin / 'skills/consensus'):
             self.assertLinked(path)
-        backup = json.loads((self.home / '.local/state/consensus/install-backup.json').read_text())
-        self.assertEqual(set(backup.values()), {str(self.old)})
+        backup = json.loads(self.backup.read_text())
+        self.assertEqual((backup['format'], backup['checkout']), (2, str(self.checkout.resolve())))
+        self.assertEqual(set(backup['links'].values()), {str(self.old)})
         # A reinstall keeps the original record.
         self.assertEqual(self.install().returncode, 0)
         rollback = self.install('--rollback')
         self.assertEqual(rollback.returncode, 0, rollback.stderr)
         for path in (self.claude, self.codex, self.plugin / 'skills/consensus'):
             self.assertEqual(os.readlink(path), str(self.old))
-        self.assertFalse((self.home / '.local/state/consensus/install-backup.json').exists())
+        self.assertFalse(self.backup.exists())
 
     def test_rollback_removes_fresh_links_and_leaves_changed_ones(self):
         self.assertEqual(self.install().returncode, 0)
@@ -134,7 +137,7 @@ class Install(unittest.TestCase):
                 self.assertEqual(os.path.lexists(self.claude), label != 'absent')
                 self.assertEqual(os.readlink(self.codex), str(self.old))  # rollback continued past the skip
                 self.assertEqual([p.name for p in self.claude.parent.iterdir() if 'install-tmp' in p.name], [])
-                self.assertFalse((self.home / '.local/state/consensus/install-backup.json').exists())
+                self.assertFalse(self.backup.exists())
 
     def test_a_failed_record_write_keeps_the_previous_record(self):
         # The second record publication fails half-way through writing its content (as on
@@ -169,14 +172,91 @@ class Install(unittest.TestCase):
                                 env=environment, capture_output=True, text=True, timeout=30)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn('injected', failed.stderr)
-        record = self.home / '.local/state/consensus/install-backup.json'
-        self.assertEqual(json.loads(record.read_text()), {str(self.claude): str(self.old)})
+        record = self.backup
+        self.assertEqual(json.loads(record.read_text())['links'], {str(self.claude): str(self.old)})
         self.assertLinked(self.claude)
         self.assertEqual(os.readlink(self.codex), str(self.old))  # the second link was never changed
-        self.assertEqual([p.name for p in record.parent.iterdir() if p.name != record.name], [])
+        self.assertEqual({p.name for p in record.parent.iterdir()}, {record.name, 'install.lock'})
         rollback = self.install('--rollback')
         self.assertEqual(rollback.returncode, 0, rollback.stderr)
         self.assertEqual(os.readlink(self.claude), str(self.old))
+
+    def test_rollback_preserves_another_checkouts_record_and_resolves_legacy_ownership(self):
+        self.claude.parent.mkdir(parents=True)
+        relative = os.path.relpath(self.old, self.claude.parent)
+        self.claude.symlink_to(relative)
+        owner = self.checkout
+        other = owner.with_name('other-consensus')
+        shutil.copytree(owner, other, symlinks=True)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.checkout = other
+        self.addCleanup(setattr, self, 'checkout', owner)
+        result = self.install('--rollback')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('owned by', result.stderr)
+        self.assertIn(str(owner), result.stderr)
+        before = self.backup.read_bytes()
+        self.assertFalse(self.legacy_backup.exists())  # The older installer only opened this name.
+        self.assertEqual(self.claude.resolve(), owner)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.backup.read_bytes(), before)
+        self.checkout = owner
+
+        # Crash after upgrading a flat map and before removing its old filename.
+        previous = json.loads(before)['links']
+        conflicting = json.dumps({**previous, str(self.claude): 'different'})
+        self.legacy_backup.write_text(conflicting)
+        result = self.install('--rollback')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('conflicting rollback records', result.stderr)
+        self.assertEqual(self.backup.read_bytes(), before)
+        self.assertEqual(self.legacy_backup.read_text(), conflicting)
+        self.legacy_backup.write_text(json.dumps(previous))
+        self.assertEqual(self.install('--rollback').returncode, 0)
+        self.assertEqual(self.claude.readlink(), Path(relative))
+        self.assertFalse(self.backup.exists() or self.legacy_backup.exists())
+
+        # An older journal is usable with a single identifiable owner.
+        self.legacy_backup.write_text(json.dumps(previous))
+        self.claude.unlink()
+        self.claude.symlink_to(owner)
+        self.codex.symlink_to(other)
+        result = self.install('--rollback')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unconfirmed checkout ownership', result.stderr)
+        self.assertEqual(json.loads(self.legacy_backup.read_text()), previous)
+        self.codex.unlink()
+        result = self.install('--rollback')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.claude.readlink(), Path(relative))
+        self.assertFalse(self.backup.exists() or self.legacy_backup.exists())
+
+    def test_rollback_identifies_an_original_link_after_a_failed_replacement(self):
+        self.claude.parent.mkdir(parents=True)
+        self.claude.symlink_to(self.old)
+        install = self.checkout / 'tools/install.py'
+        inject = (
+            'import pathlib, runpy, sys\n'
+            'script = sys.argv[1]\n'
+            'real = pathlib.Path.symlink_to\n'
+            'def fail_replace(path, *args, **kwargs):\n'
+            '    if path.parent.name == "skills":\n'
+            '        raise PermissionError("injected replacement failure")\n'
+            '    return real(path, *args, **kwargs)\n'
+            'pathlib.Path.symlink_to = fail_replace\n'
+            'sys.argv = [script]\n'
+            'runpy.run_path(script, run_name="__main__")\n')
+        result = subprocess.run([sys.executable, '-I', '-B', '-c', inject, str(install)],
+                                env={**os.environ, 'HOME': str(self.home), 'AGENT_CHECK_ROOT': str(AGENT_CHECK)},
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('injected replacement failure', result.stderr)
+        rollback = self.install('--rollback')
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        self.assertIn('already original', rollback.stdout)
+        self.assertEqual(self.claude.readlink(), self.old)
+        self.assertFalse(self.backup.exists())
 
     def test_foreign_entries_are_refused_before_any_change(self):
         for label, make in (('directory', lambda path: path.mkdir(parents=True)),
