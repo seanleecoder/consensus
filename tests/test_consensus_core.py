@@ -57,9 +57,71 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
             adapter.write_bytes(before)
         self.assertEqual(runtime()['source_sha256'], original)
 
+        # Only consult.py and consensus_core/ are the runtime: for a clean checkout the inputs
+        # equal the previous enumeration (every *.py outside tests/, tools/ and agent-check), so
+        # its digest is unchanged, while unrelated Python files beside them never count.
+        from consensus_core import metrics
+        previous = sorted(path for path in implementation.rglob('*.py')
+                          if path.relative_to(implementation).parts[0] not in ('tests', 'tools', 'agent-check'))
+        self.assertEqual(metrics.runtime_sources(implementation), previous)
+        for stray in (implementation / 'scratch.py', implementation / '.venv/lib/site.py'):
+            stray.parent.mkdir(parents=True, exist_ok=True)
+            stray.write_text('local_only = True\n')
+        self.assertEqual(runtime()['source_sha256'], original)
+        entry = implementation / 'consult.py'
+        before = entry.read_bytes()
+        try:
+            entry.write_bytes(before + b'\n# fingerprint probe\n')
+            self.assertNotEqual(runtime()['source_sha256'], original)
+        finally:
+            entry.write_bytes(before)
+
         # A different installation path alone must not change the fingerprint.
         self.entry = fixtures.copy_consult(self.home / 'relocated', fixtures.read_consult_sources())
         self.assertEqual(runtime()['source_sha256'], original)
+
+    def test_run_artifacts_inside_the_checkout_are_refused_in_every_mode(self):
+        inside = self.repo / 'state'
+        code, _, err = self.consult('new', '--mode', 'plan', '--driver', 'codex', '--title', 't',
+                                    env={**self.env, 'XDG_STATE_HOME': str(inside)})
+        self.assertEqual(code, 1, err)
+        self.assertIn('run artifacts must live outside the repository', err)
+        self.assertFalse(inside.exists())
+        # A run already inside the checkout (older consult.py, or moved there) is refused for
+        # mutation before any provider call, while read-only status still works.
+        run = self.new()  # an external state path succeeds
+        moved = self.repo / 'moved-run'
+        shutil.move(str(run), str(moved))
+        code, _, err = self.consult('ask', str(moved), stdin='q')
+        self.assertEqual(code, 1, err)
+        self.assertIn('run artifacts must live outside the repository', err)
+        self.assertEqual(self.calls(self.counterpart), [])
+        code, out, err = self.consult('status', str(moved))
+        self.assertEqual(code, 0, err)
+
+    def test_missing_executables_are_named_without_a_traceback(self):
+        empty, git_only = self.home / 'no-tools', self.home / 'git-only'
+        empty.mkdir()
+        git_only.mkdir()
+        (git_only / 'git').symlink_to(shutil.which('git'))
+        with self.subTest('git'):
+            code, _, err = self.consult('new', '--mode', 'plan', '--driver', 'codex', '--title', 't',
+                                        env={**self.env, 'PATH': str(empty)})
+            self.assertEqual(code, 1, err)
+            self.assertIn('consult: cannot read git: ', err)
+            self.assertNotIn('Traceback', err)
+        with self.subTest('provider'):
+            run = self.new()
+            code, _, err = self.consult('ask', str(run), stdin='q', env={**self.env, 'PATH': str(git_only)})
+            self.assertEqual(code, 1, err)
+            self.assertIn('consult: cannot run codex: ', err)
+            self.assertNotIn('Traceback', err)
+            records = [json.loads(line) for line in (run / 'metrics.jsonl').read_text().splitlines()]
+            started = [r['invocation_id'] for r in records if r.get('event') == 'provider-call-start']
+            ended = [(r['invocation_id'], r['error']) for r in records if r.get('event') == 'provider-call']
+            self.assertEqual(len(started), 1)
+            self.assertEqual(ended, [(started[0], 'process error')])
+            self.assertEqual(self.state(run)['status'], 'open')
 
     def test_replay_names_missing_lock_without_creating_it(self):
         run = self.new(plan=None)
@@ -384,6 +446,44 @@ class OrdinaryClosures(fixtures.ConsultFixture, unittest.TestCase):
         self.assertIn('older consult.py', result[2])
         self.assertEqual(before, fixtures.tree(run))
         self.assertEqual(len(self.calls(self.counterpart)), count)
+
+
+class BaselineSnapshot(fixtures.ConsultFixture, unittest.TestCase):
+    queue, collect, propose = fixtures.Consult.queue, fixtures.Consult.collect, fixtures.Consult.propose
+    review_run = fixtures.Verification.review_run
+
+    def test_a_failed_baseline_snapshot_runs_nothing_and_leaves_the_run_usable(self):
+        consult = fixtures.consult
+        run = self.collect('codex', mine=['x'])
+        self.propose(run, {'1': 'retain'})
+
+        def provider(*args, **kwargs):
+            raise AssertionError('the provider ran after a failed baseline')
+
+        # A provider turn: verified, so it has verification scratch to remove.
+        made, scratch = [], consult.verification_scratch
+        with mock.patch.object(consult, 'snapshot', side_effect=consult.Failed('cannot read probe: injected')), \
+                mock.patch.object(consult, 'verification_scratch', side_effect=lambda repo: made.append(scratch(repo)) or made[-1]), \
+                mock.patch.dict(consult.TURN, {'codex': provider}), \
+                self.assertRaisesRegex(consult.Failed, 'injected'):
+            consult.turn(str(run), self.state(run), 'prompt', None, phase='ask')
+        self.assertEqual(len(made), 1)
+        self.assertFalse(Path(made[0].name).exists())
+        self.assertEqual(self.state(run)['status'], 'open')
+        self.queue('codex', {'text': 'checked', 'events': fixtures.execution_events('codex')})
+        self.assertEqual(self.consult('ask', str(run), stdin='check')[0], 0)  # the retry works
+
+        # A local operation.
+        state = self.state(run)
+        with mock.patch.object(consult.registry, 'snapshot', side_effect=consult.Failed('cannot read probe: injected')), \
+                self.assertRaisesRegex(consult.Failed, 'injected'):
+            with consult.registry.local_scope(str(run), state):
+                self.fail('the local body ran after a failed baseline')
+        self.assertEqual(self.state(run)['status'], 'open')
+        ran = []
+        with consult.registry.local_scope(str(run), self.state(run)):
+            ran.append(True)
+        self.assertEqual((ran, self.state(run)['status']), ([True], 'open'))
 
 
 class DiagnosticMutation(unittest.TestCase):

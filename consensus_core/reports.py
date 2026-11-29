@@ -40,7 +40,7 @@ def legacy_validation_index(run, state, registry):
     return '\n'.join(lines) + '\n'
 
 
-def validation_index(run, state, registry):
+def validation_index(run, state, registry, archived=False):
     if pre_bundle_archive(state):
         return legacy_validation_index(run, state, registry)
     bundle = pinned_json(run, 'bundle')
@@ -53,7 +53,7 @@ def validation_index(run, state, registry):
              f'dirty: {state["dirty"]}; frozen scope: {state["scope"]}.',
              'Agreement covers registered candidates, not the entire PR/MR or input completeness.',
              'Existing findings were already raised; this section contains no new-thread paste blocks.',
-             lineage_note(run, state)]
+             lineage_note(run, state, archived)]
     if state['discover']:
         lines.append('Fresh native discovery: ' + discovery.describe(run, state)
                      + ' Both inventories required. Independent by session/prompt, not filesystem containment.')

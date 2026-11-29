@@ -152,6 +152,46 @@ def historical_provider_keys(saved, files):
     return {root: sorted(keys) for root, keys in found.items() if keys}
 
 
+def accepted_risk_sources(parent, taken):
+    """For each closed historical root whose agreed won't fix cited an active-user reply, that
+    reply and its full source text, recovered from the pinned ancestor snapshot that accepted it.
+    They join the child's bundle as ordinary sources and responses mapped to the same root, so
+    a rediscovered finding can explicitly reopen that root and cite the reply on the single
+    child-bundle citation path. taken: source IDs already in the child's bundle."""
+    snapshots = {entry(json.dumps(snapshot, sort_keys=True)): (snapshot, sources, blobs)
+                 for snapshot, sources, blobs in ancestry(parent['saved'], parent['files'])}
+    recovered = []
+    for h in parent['history']:
+        citation, root = h.get('risk_acceptance'), h['candidate']['root_id']
+        if not (h.get('closed') and h.get('accepted') and isinstance(citation, dict)):
+            continue
+        snapshot, sources, blobs = snapshots.get(h.get('parent_snapshot'), (None, {}, {}))
+        manifest = snapshot['files'] if snapshot else {}
+        if PINNED['bundle'] not in manifest or citation.get('source_id') not in sources:
+            continue  # Not recoverable from pinned artifacts: the root stays closed history only.
+        bundle = json.loads(blobs[manifest[PINNED['bundle']]])
+        response = next((r for r in bundle.get('responses', []) if r.get('role') == 'active-user'
+                         and r.get('root_id') == root and r.get('source_id') == citation['source_id']
+                         and r.get('ref') == citation.get('ref')), None)
+        source = sources[citation['source_id']]
+        if response is None or source.get('path') not in manifest:
+            continue
+        n = 1
+        while f'ancestor-{n}' in taken:
+            n += 1
+        sid = f'ancestor-{n}'
+        taken.add(sid)
+        metadata = source['source']
+        recovered.append(({'id': sid, 'path': f'sources/{sid}.txt', 'raw': blobs[manifest[source['path']]].decode(),
+                           'source': {'kind': 'pasted', 'url': metadata['url'], 'head': metadata['head'],
+                                      'label': f'Accepted risk for root {root}, recovered from the pinned ancestor run',
+                                      'retrieval': (f'Pinned ancestor snapshot {h["parent_snapshot"]}, source '
+                                                    f'{citation["source_id"]} ({metadata["label"]}); originally: '
+                                                    f'{metadata["retrieval"]}')}},
+                          {**response, 'source_id': sid}))
+    return recovered
+
+
 def lineage(saved, files):
     """Chain counts, based discovery and the chain's root state from pinned parent snapshots."""
     depth = discoveries = 0
@@ -254,12 +294,19 @@ def parent_snapshot(parent, repo):
                               'consistency checks cannot authenticate coordinated edits.'}
 
 
-def lineage_note(run, state):
+def lineage_note(run, state, archived=False):
+    """archived: a completed run's status read, whose checkout may since have moved or gone;
+    the historical commit is then best effort. Live prompts still fail visibly."""
     bundle = pinned_json(run, 'bundle')
     parent = bundle.get('parent')
     if not parent:
         return ''
-    available = bool(parent['head'] and head(state['repo'], parent['head']))
+    try:
+        available = bool(parent['head'] and head(state['repo'], parent['head']))
+    except Failed:
+        if not archived:
+            raise
+        available = False
     selected = discovery.manifest(run, state)
     role = ('also the native discovery scope' if selected and selected['effective'] == 'delta'
             else 'not native discovery scope')
@@ -332,10 +379,11 @@ def location_status(state, item):
 
 @contextmanager
 def local_scope(run, state, starting=False):
-    """Bracket local imports/registry writes too: git reads may execute clean filters."""
+    """Bracket local imports/registry writes too: git reads may execute clean filters.
+    The baseline comes first: one that fails has run nothing and leaves the run usable."""
+    before = snapshot(state['repo'])
     state['status'] = 'in-progress'
     save(run, state)
-    before = snapshot(state['repo'])
     completed = False
     try:
         if starting:

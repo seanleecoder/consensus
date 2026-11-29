@@ -40,6 +40,30 @@ def stream_events(out, provider):
     return events
 
 
+def claude_field(container, key, kind, what, default):
+    """container[key] when it has the expected type, default when absent. Any other shape is
+    malformed: never skipped, since a skipped denial could change execution attribution."""
+    value = container.get(key, default)
+    if not isinstance(value, kind):
+        raise Failed(f'claude returned a malformed {what}')
+    return value
+
+
+def claude_denials(event):
+    """A Claude result event's permission denials (null or absent: none), each as
+    (tool_use_id, tool_name, command); shared by captured and ordinary turns."""
+    denials = event.get('permission_denials') or []
+    if not isinstance(denials, list):
+        raise Failed('claude returned malformed permission_denials')
+    found = []
+    for denial in denials:
+        if not isinstance(denial, dict):
+            raise Failed('claude returned a malformed permission denial')
+        command = claude_field(denial, 'tool_input', dict, 'permission denial input', {}).get('command')
+        found.append((denial.get('tool_use_id'), denial.get('tool_name', '?'), command))
+    return found
+
+
 def command_events(provider, events):
     """Observed activity only. Missing metadata stays null; requests/denials are not
     executions. Unknown formats are visible and cannot certify an executed claim."""
@@ -76,7 +100,7 @@ def command_events(provider, events):
             if kind == 'system' and event.get('subtype') == 'init':
                 cwd = event.get('cwd')
             elif kind in ('assistant', 'user'):
-                content = event.get('message', {}).get('content', [])
+                content = claude_field(event, 'message', dict, 'message', {}).get('content', [])
                 if not isinstance(content, list):
                     raise Failed('claude returned malformed message content')
                 for block in content:
@@ -88,14 +112,17 @@ def command_events(provider, events):
                             limitations.append(f'unsupported Claude tool: {block.get("name")}')
                     elif block.get('type') == 'tool_result':
                         results[block.get('tool_use_id')] = (block, event)
-                for meta in event.get('tool_result_meta', []):
-                    if meta.get('permission_decision', {}).get('decision') in ('deny', 'reject'):
+                for meta in claude_field(event, 'tool_result_meta', list, 'tool_result_meta', []):
+                    if not isinstance(meta, dict):
+                        raise Failed('claude returned a malformed tool_result_meta entry')
+                    decision = claude_field(meta, 'permission_decision', dict, 'permission decision', {})
+                    if decision.get('decision') in ('deny', 'reject'):
                         denials.add(meta.get('id'))
             elif kind == 'result':
-                for denial in event.get('permission_denials') or []:
-                    if denial.get('tool_use_id'):
-                        denials.add(denial['tool_use_id'])
-                    elif denial.get('tool_name') == 'Bash':
+                for tool_use_id, tool_name, _ in claude_denials(event):
+                    if tool_use_id:
+                        denials.add(tool_use_id)
+                    elif tool_name == 'Bash':
                         limitations.append('Bash denial without tool_use_id; execution cannot be correlated')
             elif kind == 'tool_progress':
                 # Native Bash heartbeats have synthetic IDs; only their parent
@@ -117,7 +144,7 @@ def command_events(provider, events):
         for id_, use in uses.items():
             if use.get('name') != 'Bash':  # StructuredOutput never counts as Bash.
                 continue
-            command = use.get('input', {}).get('command')
+            command = claude_field(use, 'input', dict, 'Bash request', {}).get('command')
             if not isinstance(id_, str) or not isinstance(command, str):
                 raise Failed('claude returned a malformed Bash request')
             block, event = results.get(id_, ({}, {}))

@@ -34,7 +34,13 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
     invocation = metrics.start(started, prompt, model=model)
     try:
         with raw.open('w') if raw else nullcontext() as output:
-            code, out, err = grouped(argv, prompt, TIMEOUT, stdout_file=output, text=True, cwd=cwd, env=env)
+            try:
+                code, out, err = grouped(argv, prompt, TIMEOUT, stdout_file=output, text=True, cwd=cwd, env=env)
+            except OSError as error:
+                # procgroup propagates Popen and communicate errors alike, so this does not
+                # claim the child never started; the telemetry invocation is still closed.
+                metrics.call(started, prompt, '', '', error='process error', model=model, invocation_id=invocation)
+                raise Failed(f'cannot run {argv[0]}: {error.strerror or error}') from None
     except subprocess.TimeoutExpired as error:
         def decoded(value):
             return value.decode(errors='replace') if isinstance(value, bytes) else value or ''

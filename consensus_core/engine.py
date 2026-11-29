@@ -38,7 +38,7 @@ from .protocol import (
 from .providers import TURN, side_of
 from .readiness import completed_archive, expected_format, open_or_fail, unusable
 from .registry import (
-    added_candidate, addition_source, additions, append, bind_provider_key, candidates, collected,
+    accepted_risk_sources, added_candidate, addition_source, additions, append, bind_provider_key, candidates, collected,
     growth_baseline, history_items, in_scope, inventory, load_parent, local_scope, location_status, next_ids,
     pin_artifact, pinned_json, read_proposal, source_candidate, source_note, source_pins,
 )
@@ -138,8 +138,9 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
     None runs the side's own /review on the run's scope instead of sending it a message;
     the counterpart's role brief then waits for the first message sent with brief.
 
-    The run is `in-progress` on disk from before the first snapshot until the second
-    one passes. A consult.py killed in between (SIGKILL, OOM, Android's phantom-process
+    The run is `in-progress` on disk from right after the first snapshot until the second
+    one passes. A first snapshot that fails has run nothing, so the run stays usable for a
+    retry (its verification scratch is removed). A consult.py killed in between (SIGKILL, OOM, Android's phantom-process
     killer, a second signal mid-check) leaves it so, and unusable() refuses it: the
     next turn's snapshot would otherwise absorb whatever the counterpart wrote.
     """
@@ -181,9 +182,17 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         prompt = ROLE.format(mode=state['mode'], guidance=GUIDANCE[state['mode']], title=state['title'],
                              goal=goal_note(state)) \
             + (REVIEWED if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
+    try:
+        before = snapshot(repo)
+    except BaseException:
+        if scratch:
+            try:
+                scratch.cleanup()
+            except OSError as error:
+                print(f'consult: scratch cleanup failed ({scratch.name}): {error}', file=sys.stderr)
+        raise
     state['status'] = 'in-progress'
     save(run, state)
-    before = snapshot(repo)
     answered = boundary = None
     try:
         # Whether the turn sees uncommitted changes: every review reads the working tree, so
@@ -262,14 +271,15 @@ def checkout_root():
 
 def cmd_new(args):
     repo = checkout_root()
-    if args.verify and STATE_ROOT.resolve().is_relative_to(Path(repo).resolve()):
-        raise Failed('verification artifacts must live outside the repository; set XDG_STATE_HOME accordingly')
     base_sha = args.base and head(repo, args.base)  # Pinned: a fetch mid-run must not move the scope.
     if args.base and not base_sha:  # Now, not on the first turn: a typo must not cost a run.
         raise Failed(f'--base {args.base} is not a commit in {repo}')
     counterpart_state = {}
     if args.counterpart == 'antigravity':
         repo, counterpart_state = antigravity.antigravity_new(repo, STATE_ROOT, args.read)
+    # After Antigravity's own, more specific repository refusals; before anything is created.
+    if STATE_ROOT.resolve().is_relative_to(Path(repo).resolve()):  # Every turn writes into the run.
+        raise Failed(INSIDE_REPO)
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
                                else ([], None))
     slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:40] or 'run'
@@ -335,6 +345,16 @@ def require_usable(state):
         raise Failed('run state is malformed; inspect it, then start a new run with `new`')
 
 
+INSIDE_REPO = 'run artifacts must live outside the repository; set XDG_STATE_HOME accordingly'
+
+
+def outside_repo(run, state):
+    """A run inside its checkout would change the repository snapshots with its own writes."""
+    repo = state.get('repo')
+    if isinstance(repo, str) and repo and Path(run).resolve().is_relative_to(Path(repo).resolve()):
+        raise Failed(INSIDE_REPO)
+
+
 @contextmanager
 def active_run(run):
     """Yield the run's (state, registry), verified under its lock; registry is None outside candidate modes."""
@@ -346,6 +366,7 @@ def active_run(run):
     with locked(run, create=create_lock):
         state = load(run)
         require_usable(state)
+        outside_repo(run, state)
         registry = candidates(run, state) if candidate_mode(state) else None
         try:
             yield state, registry
@@ -445,6 +466,10 @@ def cmd_supply(args):
                 if 'duplicate_of' in c:
                     inherited['duplicate_of'] = child_ids.get(c['duplicate_of'], '')
                 entries.append(inherited)
+            # The user's earlier risk acceptance, from pinned ancestors, for a rediscovery to cite.
+            for source, response in accepted_risk_sources(parent, {s['id'] for s in bundle['sources']}):
+                bundle['sources'].append(source)
+                bundle['responses'].append(response)
             bundle['parent'] = {k: parent[k] for k in ('digest', 'path', 'head', 'scope', 'limitation')}
             bundle['parent']['files'] = {name: f'sources/parent-files/{sha}.txt'
                                          for name, sha in parent['saved']['files'].items()}
@@ -668,12 +693,32 @@ def review(args, state, registry):
     prompt = REVIEW.format(revision=state['revision'], plan=plan.strip(), ids=', '.join(ids),
                            note=driver_note(note))
     text, notes = turn(run, state, prompt, VERDICT, phase='review')
-    state['rounds'] += 1
+    # Returned verdicts only: a failed provider call neither names an attempt nor counts as invalid.
+    # Defaults keep runs opened by an older consult.py (same format) working.
+    state['plan_attempts'] = state.get('plan_attempts', 0) + 1
     try:
-        verdict = json.loads(text)
-    except ValueError:
-        raise Failed(f'{state["with"]} returned a verdict that is not JSON: {text[:300]}') from None
-    validate(verdict, state['revision'], ids, state['with'])
+        try:
+            verdict = json.loads(text)
+        except ValueError:
+            raise Failed(f'{state["with"]} returned a verdict that is not JSON: {text[:300]}') from None
+        validate(verdict, state['revision'], ids, state['with'])
+    except Failed as error:
+        rounds_dir = run / 'rounds'
+        rounds_dir.mkdir(exist_ok=True)
+        saved = rounds_dir / f'plan-attempt-{state["plan_attempts"]:03}.invalid.txt'
+        saved.write_text(text)
+        state['plan_invalid'] = state.get('plan_invalid', 0) + 1
+        ended = state['plan_invalid'] >= INVALID_LIMIT
+        if ended:
+            state['status'] = 'failed'
+        save(run, state)
+        log(run, f'attempt {state["plan_attempts"]}: invalid verdict on revision {state["revision"]}',
+            f'{error}\n\nSaved to {saved}.')
+        raise Failed(f'{error}. No round was used; the raw answer is in {saved}'
+                     + (f'. That is {INVALID_LIMIT} invalid answers in a row: the run has failed' if ended
+                        else '; review may be retried')) from None
+    state['plan_invalid'] = 0
+    state['rounds'] += 1
     answer = render(verdict) + notes
     log(run, f'round {state["rounds"]}: driver sends revision {state["revision"]}', note or '(plan only)')
     log(run, f'round {state["rounds"]}: {state["with"]} verdict', answer)
@@ -860,7 +905,7 @@ def cmd_status(args):
             print('\n' + pending(state, registry, limit=None if args.details else 10))
             if state['mode'] == 'respond' and state['supplied']:
                 if args.details:
-                    print(validation_index(args.run, state, registry))
+                    print(validation_index(args.run, state, registry, archived=bool(archive)))
                 else:
                     source = PINNED['supplied' if readiness.pre_bundle_archive(state) else 'bundle']
                     print(f'Source, anchor, reply and unchecked-history limits: {Path(args.run) / source}; '

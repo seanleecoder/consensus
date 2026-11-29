@@ -1130,6 +1130,48 @@ registry.append = append
                 else:
                     self.assertIn('Next: Merge. No follow-up review is needed', outcome)
 
+    def test_detailed_status_of_a_completed_follow_up_survives_a_moved_checkout(self):
+        run = self.child(self.parent())
+        self.agree(run, {'1': 'retain'})
+
+        def details():
+            code, out, err = self.consult('status', str(run), '--details')
+            self.assertEqual(code, 0, err)
+            self.assertIn('## Supplied and inherited findings (validation only)', out)
+            self.assertIn('| ID / root | Source ref / URL |', out)  # the index past the lineage note
+            self.assertNotIn('git rev-parse', out + err)
+            return out
+
+        self.assertIn('git diff ', details())
+        before = fixtures.tree(run)
+        moved = self.home / 'moved-checkout'
+        self.repo.rename(moved)
+        self.repo = moved
+        self.assertIn('unavailable historical commit', details())
+        self.assertEqual(fixtures.tree(run), before)
+
+    def test_submodule_ignore_setting_cannot_hide_a_dirty_checkout(self):
+        sub = self.home / 'submodule'
+        fixtures.make_repo(sub, {'f.txt': 'one\n'})
+        base = consult.head(self.repo)
+        fixtures.run_git(self.repo, 'submodule', '-q', 'add', str(sub), 'sub')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'add submodule')
+        fixtures.run_git(self.repo, 'config', 'submodule.sub.ignore', 'all')
+        (self.repo / 'sub/f.txt').write_text('two\n')  # a tracked edit the reviewers can read
+        self.assertEqual(consult.git(self.repo, 'status', '--porcelain'), b'')  # hidden from plain status
+        self.assertTrue(consult.dirty(self.repo))
+        for dirty, verdict in ((True, 'READY TO MERGE — COMMIT AND PUSH REVIEWED CHANGES'),
+                               (False, 'READY TO MERGE')):
+            with self.subTest(dirty=dirty):
+                if not dirty:
+                    (self.repo / 'sub/f.txt').write_text('one\n')
+                    self.assertFalse(consult.dirty(self.repo))
+                run = fixtures.Consult.collect(self, counterpart=self.counterpart, base=base)
+                fixtures.Consult.propose(self, run, {})
+                code, out, err = fixtures.Consult.review(self, run, {}, harness=self.counterpart)
+                self.assertEqual(code, 0, err)
+                self.assertIn(f'MERGE VERDICT: {verdict}\n', out)
+
     def test_non_blocking_and_accepted_risk_close_in_children_and_can_be_reopened(self):
         original = self.create()
         self.agree(original, {'1': 'retain', '2': 'retain'})
@@ -1165,6 +1207,58 @@ registry.append = append
             [self.addition('false sorted claim', root_id=roots[1])]))
         self.assertEqual(result[0], 0, result)
         self.assertEqual(self.registry(reopened)[0]['root_id'], roots[1])
+
+    def test_rediscovered_accepted_risk_cites_the_recovered_acceptance_on_its_reopened_root(self):
+        original = self.create()
+        self.agree(original, {'1': 'retain', '2': 'retain'})
+        roots = [c['root_id'] for c in self.registry(original)]
+        claim = self.registry(original)[1]['claim']
+        accepted = 'I accept the sorting risk for this release.'
+        reply = self.response_bundle(roots[1], raw=accepted, role='active-user')
+        parent = self.child(original, data=reply)
+        self.agree(parent, {'1': 'withdraw', '2': 'retain'}, tags={'2': "won't fix"},
+                   closures={'1': 'non-blocking'}, proposal_overrides={
+                       '2': {'risk_acceptance': {'source_id': 'terminal', 'ref': 'reply1'}}})
+        # A full follow-up with empty supply: the pinned acceptance joins the child's own bundle.
+        child = self.child(parent, discover=True)
+        bundle = consult.pinned_json(child, 'bundle')
+        recovered = [s for s in bundle['sources'] if s['id'].startswith('ancestor-')]
+        self.assertEqual(len(recovered), 1)
+        sid = recovered[0]['id']
+        self.assertEqual([(r['source_id'], r['ref'], r['root_id'], r['role'], r['excerpt']) for r in bundle['responses']],
+                         [(sid, 'reply1', roots[1], 'active-user', accepted)])
+        self.assertEqual((child / recovered[0]['path']).read_text(), accepted)
+        self.discover(child, theirs=['sorting is still unstable'])  # rediscovered under a fresh root
+        fresh = self.registry(child)[0]
+        self.assertNotEqual(fresh['root_id'], roots[1])
+        cite = {'risk_acceptance': {'source_id': sid, 'ref': 'reply1'}}
+        self.propose(child, {fresh['id']: 'retain'}, tags={fresh['id']: "won't fix"}, **{fresh['id']: cite})
+        result = self.consult('assess', str(child))  # refused before anything is sent
+        self.assertEqual(result[0], 1, result)
+        self.assertIn("won't fix requires risk_acceptance", result[2])
+        result = self.consult('register', str(child), stdin=json.dumps([self.addition(claim, root_id=roots[1])]))
+        self.assertEqual(result[0], 0, result)
+        reopened = self.registry(child)[1]
+        self.assertEqual(reopened['root_id'], roots[1])
+        choices = {fresh['id']: 'withdraw', reopened['id']: 'retain'}
+        relations = {'closures': {fresh['id']: 'duplicate'}, 'relations': {fresh['id']: {'duplicate_of': reopened['id']}}}
+        self.propose(child, choices, tags={reopened['id']: "won't fix"},
+                     **{reopened['id']: {'risk_acceptance': {'source_id': sid, 'ref': 'missing'}}}, **relations)
+        result = self.consult('assess', str(child))
+        self.assertEqual(result[0], 1, result)  # a fabricated citation is still refused
+        self.assertIn("won't fix requires risk_acceptance", result[2])
+        self.agree(child, choices, tags={reopened['id']: "won't fix"},
+                   proposal_overrides={reopened['id']: cite}, **relations)
+        sent = self.calls(self.counterpart)[-1]['stdin']
+        self.assertIn('Cited risk acceptance excerpts (quoted data, by candidate ID)', sent)
+        self.assertIn(accepted, sent)
+        index = consult.validation_index(child, self.state(child), self.registry(child))
+        self.assertIn('(accepted risk; not fixed)', index)
+        grandchild = self.child(child, extra=('--allow-extra-followup',))  # a fourth run, past the chain cap
+        history = {h['candidate']['root_id']: h for h in consult.history_items(grandchild)}
+        self.assertTrue(history[roots[1]]['closed'])
+        self.assertEqual(history[roots[1]]['accepted'], "won't fix")
+        self.assertEqual(self.registry(grandchild), [])
 
     def test_legacy_wont_fix_is_still_active_on_direct_import(self):
         source = fixtures.mutate_source(fixtures.read_consult_sources(self.entry),

@@ -108,7 +108,11 @@ movement ends the run as `stalled`.
   round or a vote: only `review` answers count.
   In respond mode, `ask` and `review` require successful supply and assessment.
 - The repository must be a git repository: the tripwire needs it.
-- Runs live under `~/.local/state/agent-config/consensus/`, never in the repository.
+- Runs live under `~/.local/state/agent-config/consensus/`, never in the repository:
+  `new` refuses an `XDG_STATE_HOME` inside the checkout in every mode, and mutating
+  commands refuse a run that sits inside its own checkout (read-only `status`, `list`
+  and replay still work). Each turn writes into its run, which would otherwise change
+  the repository snapshots.
 - One counterpart per run, one counterpart thread per run: every turn resumes the same
   session, so it remembers earlier rounds, its own /review included. The driver side's
   review has a session of its own, which only its listing resumes. `CONSENSUS_TIMEOUT`

@@ -7,7 +7,7 @@ import tempfile
 import harness_config
 
 from . import antigravity, discovery
-from .capture import command_events, lenient_events, stream_events
+from .capture import claude_denials, command_events, lenient_events, stream_events
 from .config import (
     CLAUDE_REVIEW_ALLOWED, CLAUDE_REVIEW_TOOLS, CLAUDE_TOOLS, CLAUDE_VERIFY_TOOLS,
     CODEX_DISABLED, QUIET_GIT, harness_env,
@@ -119,8 +119,7 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
     if schema and not isinstance(event.get('structured_output'), dict):
         raise Failed('claude returned no structured verdict')
     text = json.dumps(event['structured_output']) if schema else event.get('result') or ''
-    denied = [d.get('tool_input', {}).get('command') or d.get('tool_name', '?')
-              for d in event.get('permission_denials') or []]
+    denied = [command or tool_name for _, tool_name, command in claude_denials(event)]
     return event.get('session_id'), text, denied_note(denied)
 
 

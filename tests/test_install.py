@@ -100,6 +100,84 @@ class Install(unittest.TestCase):
         self.assertEqual(os.readlink(self.codex), str(self.root))
         self.assertNotEqual(self.install('--rollback').returncode, 0)  # nothing left to roll back
 
+    def test_rollback_keeps_entries_changed_after_install_and_continues(self):
+        def as_file(path):
+            path.unlink()
+            path.write_text('mine\n')
+
+        def as_directory(path):
+            path.unlink()
+            path.mkdir()
+            (path / 'SKILL.md').write_text('mine\n')
+
+        for label, change in (('regular file', as_file), ('directory', as_directory), ('absent', Path.unlink)):
+            with self.subTest(label=label):
+                for path in (self.claude, self.codex):
+                    if path.is_symlink() or path.is_file():
+                        path.unlink()
+                    elif path.exists():
+                        shutil.rmtree(path)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.symlink_to(self.old)
+                result = self.install()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                change(self.claude)
+                before = (self.claude.read_text() if self.claude.is_file()
+                          else sorted(os.listdir(self.claude)) if self.claude.is_dir() else None)
+                rollback = self.install('--rollback')
+                self.assertEqual(rollback.returncode, 0, rollback.stderr)
+                self.assertIn('left alone', rollback.stdout)
+                self.assertFalse(self.claude.is_symlink())  # nothing restored over or into it
+                after = (self.claude.read_text() if self.claude.is_file()
+                         else sorted(os.listdir(self.claude)) if self.claude.is_dir() else None)
+                self.assertEqual(after, before)
+                self.assertEqual(os.path.lexists(self.claude), label != 'absent')
+                self.assertEqual(os.readlink(self.codex), str(self.old))  # rollback continued past the skip
+                self.assertEqual([p.name for p in self.claude.parent.iterdir() if 'install-tmp' in p.name], [])
+                self.assertFalse((self.home / '.local/state/consensus/install-backup.json').exists())
+
+    def test_a_failed_record_write_keeps_the_previous_record(self):
+        # The second record publication fails half-way through writing its content (as on
+        # ENOSPC), after the first link has already been replaced.
+        inject = (
+            'import errno, io, runpy, sys\n'
+            'real, opened = io.open, []\n'
+            'class Partial:\n'
+            '    def __init__(self, f): self.f = f\n'
+            '    def write(self, data):\n'
+            '        self.f.write(data[:len(data) // 2]); self.f.flush()\n'
+            '        raise OSError(errno.ENOSPC, "injected: no space left on device")\n'
+            '    def __enter__(self): return self\n'
+            '    def __exit__(self, *exc): self.f.close()\n'
+            '    def __getattr__(self, name): return getattr(self.f, name)\n'
+            'def fake(file, mode="r", *args, **kwargs):\n'
+            '    f = real(file, mode, *args, **kwargs)\n'
+            '    if "w" in mode:\n'
+            '        opened.append(file)\n'
+            '        if len(opened) == 2:\n'
+            '            return Partial(f)\n'
+            '    return f\n'
+            'io.open = fake\n'
+            'sys.argv = sys.argv[1:]\n'
+            'runpy.run_path(sys.argv[0], run_name="__main__")\n')
+        for path in (self.claude, self.codex):
+            path.parent.mkdir(parents=True)
+            path.symlink_to(self.old)
+        environment = {**os.environ, 'HOME': str(self.home)}
+        environment.pop('AGENT_CHECK_ROOT', None)
+        failed = subprocess.run([sys.executable, '-B', '-I', '-c', inject, str(self.checkout / 'tools/install.py')],
+                                env=environment, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('injected', failed.stderr)
+        record = self.home / '.local/state/consensus/install-backup.json'
+        self.assertEqual(json.loads(record.read_text()), {str(self.claude): str(self.old)})
+        self.assertLinked(self.claude)
+        self.assertEqual(os.readlink(self.codex), str(self.old))  # the second link was never changed
+        self.assertEqual([p.name for p in record.parent.iterdir() if p.name != record.name], [])
+        rollback = self.install('--rollback')
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        self.assertEqual(os.readlink(self.claude), str(self.old))
+
     def test_foreign_entries_are_refused_before_any_change(self):
         for label, make in (('directory', lambda path: path.mkdir(parents=True)),
                             ('foreign link', lambda path: (path.parent.mkdir(parents=True, exist_ok=True),

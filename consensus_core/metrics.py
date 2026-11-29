@@ -37,16 +37,17 @@ def append(run, name, record):
         warn(str(error))
 
 
-# Repository directories that are not the runtime: the source fingerprint covers
-# consult.py and consensus_core/ only, as when the skill lived in a toolkit tree.
-NOT_RUNTIME = ('tests', 'tools', 'agent-check')
+def runtime_sources(root):
+    """The source fingerprint covers consult.py and consensus_core/ only, as when the skill
+    lived in a toolkit tree: a .venv, a scratch script, tests/ or tools/ in the checkout are
+    not the runtime. One combined sort keeps a clean checkout's digest unchanged."""
+    root = Path(root)
+    return sorted([root / 'consult.py', *(root / 'consensus_core').rglob('*.py')])
 
 
 def runtime(root):
     digest = hashlib.sha256()
-    for path in sorted(Path(root).rglob('*.py')):
-        if path.relative_to(root).parts[0] in NOT_RUNTIME:
-            continue
+    for path in runtime_sources(root):
         record(digest, 'file', path.relative_to(root).as_posix(), path.read_bytes())
     # Every loaded agent-check lib/ helper plus the guidance it renders, labelled
     # relative to the agent-check checkout so moving an installation keeps the

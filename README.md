@@ -59,8 +59,11 @@ anything. To go back:
 python3 -B ~/src/personal/consensus/tools/install.py --rollback
 ```
 
-Rollback restores each recorded link (or removes one that did not exist) and
-leaves a link alone that someone changed after the install.
+The record is replaced atomically before each link changes, so an interrupted
+or failed install still leaves a usable one. Rollback restores each recorded link
+(or removes one that did not exist) only while it still points at this checkout;
+a file, directory, missing entry or link elsewhere is reported as left alone, and
+the remaining links are still restored. The record is consumed afterwards.
 
 ## Runs and the archive
 

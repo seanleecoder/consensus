@@ -435,14 +435,17 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(self.state(run)['status'], 'aborted')
         self.assertTrue((run / 'sources/supplied.raw').exists())
         self.assertEqual(self.consult('supply', str(run), stdin=json.dumps(self.envelope()))[0], 1)
-        # A hard interruption before the initial snapshot leaves a durable unverified marker.
+        # An interruption during the initial snapshot precedes every import step: nothing
+        # was written, so the run stays usable and the supply can be retried.
         run = self.create(supplied=False)
         with mock.patch.object(consult, 'read_message', return_value=json.dumps(self.envelope())), \
                 mock.patch.object(consult.registry, 'snapshot', side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 consult.cmd_supply(SimpleNamespace(run=str(run)))
-        self.assertEqual(self.state(run)['status'], 'in-progress')
-        self.assertIn('unverified', self.consult('supply', str(run), stdin=json.dumps(self.envelope()))[2])
+        self.assertEqual(self.state(run)['status'], 'open')
+        self.assertFalse((run / 'sources/supplied.raw').exists())
+        result = self.consult('supply', str(run), stdin=json.dumps(self.envelope()))
+        self.assertEqual(result[0], 0, result)
 
     def test_killed_assessment_stays_unverified_and_cannot_complete(self):
         run = self.create()

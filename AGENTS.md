@@ -11,7 +11,8 @@ tools; `tests/` the offline suite and opt-in live gates.
    puts the linked checkout's `lib/` on `sys.path`. Runtime provenance labels
    those helpers `lib/<name>.py` and `check-guidance.md.in`; keep that.
 2. **The source fingerprint covers `consult.py` and `consensus_core/` only**
-   (`metrics.NOT_RUNTIME` excludes `tests/`, `tools/`, `agent-check`).
+   (`metrics.runtime_sources` enumerates exactly those; anything else in the
+   checkout, such as `tests/`, `tools/`, `agent-check` or a `.venv`, is not hashed).
 3. **Completed archives are never rewritten** and stay readable; the archive
    path `~/.local/state/agent-config/consensus` is kept on purpose.
 4. **Run the suite before committing** (README → Tests) through agent-check.

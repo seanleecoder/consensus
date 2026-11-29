@@ -260,14 +260,16 @@ class ClaudeCommandResults(unittest.TestCase):
 class Telemetry(unittest.TestCase):
     def test_runtime_fingerprint_distinguishes_ambiguous_package_layouts(self):
         # These valid Python layouts have identical unframed path/content bytes,
-        # but boundary belongs to different modules.
-        layouts = ({'a.py': '# ', 'b.py': '\ndef boundary(): return 1\n'},
-                   {'a.py': '# b.py\ndef boundary(): return 1\n'})
+        # but boundary belongs to different modules. The fingerprint covers consult.py
+        # and consensus_core/ only, so the layouts live there.
+        layouts = ({'consult.py': '', 'consensus_core/a.py': '# ',
+                    'consensus_core/b.py': '\ndef boundary(): return 1\n'},
+                   {'consult.py': '', 'consensus_core/a.py': '# consensus_core/b.py\ndef boundary(): return 1\n'})
         with tempfile.TemporaryDirectory() as tmp:
             fingerprints = []
             for index, files in enumerate(layouts):
                 root = Path(tmp) / str(index)
-                root.mkdir()
+                (root / 'consensus_core').mkdir(parents=True)
                 for name, source in files.items():
                     compile(source, name, 'exec')
                     (root / name).write_text(source)

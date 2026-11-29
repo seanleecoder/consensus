@@ -14,7 +14,10 @@ def git(repo, *args, quiet=False):
     """git's stdout; any failure raises. With quiet, exit 1 and no stderr is an empty
     answer, as for an unborn or detached HEAD, not a failure. Grouped like a counterpart
     turn: `git status` and `git diff` run configured clean filters, which can fork."""
-    code, out, err = grouped(['git', '-C', str(repo), *args], env={**os.environ, **QUIET_GIT})
+    try:
+        code, out, err = grouped(['git', '-C', str(repo), *args], env={**os.environ, **QUIET_GIT})
+    except OSError as error:  # No git to start: the same diagnostic as an unreadable snapshot path.
+        raise Failed(f'cannot read {error.filename or "git"}: {error.strerror or error}') from None
     if code and not (quiet and code == 1 and not err.strip()):
         raise Failed(f'git {args[0]} in {repo} failed: {err.decode(errors="replace").strip()}')
     return out
@@ -178,4 +181,6 @@ def write_context(repo, directory, scope=None, shell='You have no shell.', delta
 
 
 def dirty(repo):
-    return bool(git(repo, 'status', '--porcelain', '--untracked-files=normal').strip())
+    # --ignore-submodules=none: a submodule's configured ignore=all must not hide changes a
+    # reviewer could read from the merge verdict's cleanliness check.
+    return bool(git(repo, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none').strip())

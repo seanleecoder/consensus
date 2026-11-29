@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-11-29 — whole-repository review fixes
+
+Fixes every finding of the first whole-repository consensus review, as agreed
+in the follow-up plan with Codex:
+
+- `tools/install.py --rollback` restores or removes only links that still point
+  at this checkout and continues past anything else; the rollback record is
+  replaced atomically before each link changes.
+- A failed initial repository snapshot no longer strands a run `in-progress`.
+- The runtime fingerprint enumerates `consult.py` and `consensus_core/` only;
+  a clean checkout's `source_sha256` is unchanged.
+- `status --details` of a completed follow-up still prints the validation index
+  when the reviewed checkout has moved or gone.
+- Run artifacts inside the checkout are refused in every mode, not only with
+  `--verify`; existing runs there are refused for mutation.
+- Merge-verdict cleanliness ignores `submodule.*.ignore`.
+- Plan/debug keep invalid verdicts under `rounds/` and fail after three in a row.
+- A missing `git` or provider executable is a `consult:` error, not a traceback;
+  provider telemetry closes the call.
+- Malformed Claude event shapes are a normal failure without execution credit.
+- A follow-up's bundle recovers each accepted risk's pinned user reply, so a
+  rediscovered finding can reopen its root and stay `won't fix`.
+
 ## 2026-11-28 — own repository
 
 - The skill moved out of agent-config (`toolkit/skills/consensus`) into this

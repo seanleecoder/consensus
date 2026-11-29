@@ -452,6 +452,28 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         self.assertEqual(self.consult('review', str(run))[0], 1)
         self.assertEqual(self.state(run)['status'], 'open')
 
+    def test_invalid_plan_verdicts_are_kept_and_three_in_a_row_fail_the_run(self):
+        run = self.new(rounds=6)
+        bad = {'text': 'not a verdict'}
+        # invalid, provider failure, invalid (streak 2), a valid objection (reset), then three invalid.
+        self.script('codex', bad, {'text': verdict(), 'exit': 1}, {'text': verdict(revision=7)},
+                    {'text': verdict(positions=('object', 'agree'))}, bad, bad, bad)
+        expected = [(1, 'raw answer is in', 'open'), (1, 'exited 1', 'open'), (1, 'raw answer is in', 'open'),
+                    (3, '', 'open'), (1, 'review may be retried', 'open'), (1, 'review may be retried', 'open'),
+                    (1, 'the run has failed', 'failed')]
+        for n, (code, message, status) in enumerate(expected, 1):
+            with self.subTest(call=n):
+                result = self.consult('review', str(run))
+                self.assertEqual(result[0], code, result)
+                self.assertIn(message, result[2])
+                self.assertEqual(self.state(run)['status'], status)
+        saved = sorted(p.name for p in (run / 'rounds').glob('plan-attempt-*.invalid.txt'))
+        self.assertEqual(saved, [f'plan-attempt-{n:03}.invalid.txt' for n in (1, 2, 4, 5, 6)])
+        self.assertEqual((run / 'rounds/plan-attempt-002.invalid.txt').read_text(),
+                         json.dumps(verdict(revision=7)))
+        self.assertEqual(self.state(run)['rounds'], 1)  # only the valid objection used a round
+        self.assertIn('Saved to', (run / 'transcript.md').read_text())
+
     def test_verdict_for_another_revision_fails(self):
         run = self.new()
         self.script('codex', {'text': verdict(revision=2)})
@@ -1699,6 +1721,50 @@ class Verification(ConsultFixture, unittest.TestCase):
                 code, out, err = self.verify(run, events=events)
                 self.assertEqual(code, 3, err)
                 self.assertFalse(consult.has_execution(consult.execution_history(run, self.state(run))))
+
+    def test_malformed_claude_event_shapes_fail_normally_without_execution_credit(self):
+        def bash(input_):
+            return {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'id': 'cmd-1', 'name': 'Bash', 'input': input_}]}}
+
+        denials = {'scalar denials': 'x', 'scalar denial entry': ['x'],
+                   'scalar denial input': [{'tool_use_id': 'cmd-1', 'tool_name': 'Bash', 'tool_input': 'x'}]}
+        captured = {
+            'scalar message': {'events': [{'type': 'assistant', 'message': 'unexpected'}]},
+            'scalar content': {'events': [{'type': 'assistant', 'message': {'content': 'x'}}]},
+            'scalar tool_result_meta': {'events': [{'type': 'user', 'message': {'content': []},
+                                                    'tool_result_meta': 'x'}]},
+            'scalar meta entry': {'events': [{'type': 'user', 'message': {'content': []}, 'tool_result_meta': ['x']}]},
+            'scalar permission_decision': {'events': [{'type': 'user', 'message': {'content': []},
+                                                       'tool_result_meta': [{'id': 'cmd-1', 'permission_decision': 'deny'}]}]},
+            'scalar Bash input': {'events': [bash('python3 probe.py')]},
+            **{label: {'events': execution_events('claude'), 'result': {'permission_denials': value}}
+               for label, value in denials.items()}}
+        run = self.collect('claude', mine=['x'])
+        self.propose(run, {'1': 'retain'})
+        for label, extra in captured.items():
+            with self.subTest(path='captured', case=label):
+                code, _, err = self.verify(run, **extra)
+                self.assertEqual(code, 1, err)
+                self.assertIn('consult: claude returned', err)
+                self.assertNotIn('Traceback', err)
+                self.assertEqual(self.state(run)['executions'], [])  # no ledger, no credit
+                self.assertEqual(self.state(run)['status'], 'open')
+        code, _, err = self.verify(run, events=execution_events('claude'))  # valid control
+        self.assertEqual(code, 0, err)
+        self.assertTrue(consult.has_execution(consult.execution_history(run, self.state(run))))
+        plan = self.new(counterpart='claude')
+        for label, value in denials.items():
+            with self.subTest(path='ordinary', case=label):
+                self.script('claude', {'text': 'answer', 'result': {'permission_denials': value}})
+                code, _, err = self.consult('ask', str(plan), stdin='q')
+                self.assertEqual(code, 1, err)
+                self.assertIn('consult: claude returned', err)
+                self.assertNotIn('Traceback', err)
+        self.script('claude', {'text': 'answer', 'denied': ['rm -rf scratch']})  # valid control
+        code, out, err = self.consult('ask', str(plan), stdin='q')
+        self.assertEqual(code, 0, err)
+        self.assertIn('rm -rf scratch', out)
 
     def test_late_denial_uses_tool_id_even_when_commands_match(self):
         events = execution_events('claude')

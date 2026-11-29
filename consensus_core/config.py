@@ -512,7 +512,10 @@ earlier review missed, an inherited fix broken or incomplete, or a blocking regr
 non-blocking when it is new hardening of code that earlier fixes added, a defect in tests or gates
 that exist only to cover a non-blocking finding, or a rediscovery of a finding an earlier run agreed
 was non-blocking, unless its impact worsened. A rediscovery of risk the user accepted earlier stays
-retain with a won't fix thread, which does not block the merge; it is never non-blocking.
+retain with a won't fix thread, which does not block the merge; it is never non-blocking. The bundle
+carries that acceptance as an ancestor-N source whose active-user reply maps to the historical root:
+the rediscovery is withdrawn as a duplicate of the reopened historical root (registered with its root_id
+and exact historical claim), and the reopened ID cites that reply as risk_acceptance, if it still applies.
 """
 
 GOAL = """Goal and threat model, as the user stated them{inherited}: {goal}

@@ -139,7 +139,7 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
 | 2 | Usage error: correct the invocation |
 
 Invalid answers use no round; raw output and valid additions are retained. Three
-consecutive invalid answers fail the run. Review progress requires counterpart
+consecutive invalid answers fail the run, in plan/debug as in review/respond. Review progress requires counterpart
 movement, a changed unresolved set or registry growth; argument rewording alone
 does not reset stalling. Assess and review have distinct acceptance gates.
 

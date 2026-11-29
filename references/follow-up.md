@@ -282,6 +282,16 @@ discovery counts as full, and their chain position is counted from pinned parent
 Direct import closes a format 9/10 `won't fix` finding only when the agreed
 proposal cites a pinned user decision. Unproven tags stay active. Accepted risk
 remains reopenable history.
+
+When fresh discovery rediscovers accepted risk under a new ID, nothing needs to be
+supplied again: at `supply` each closed accepted root's cited active-user reply is
+recovered from the pinned ancestor snapshot that accepted it and pinned in the
+child's bundle as an `ancestor-N` source, with a response mapped to that root.
+Register the historical root's exact claim with its `root_id` to reopen it,
+withdraw the fresh ID as its `duplicate`, and retain the reopened ID as `won't fix`
+citing `{"source_id": "ancestor-N", "ref": …}`. Both sides judge whether the
+acceptance still applies; a citation on the fresh root is refused, as is any
+reply that is not pinned. Children supplied before this change keep their pins.
 Ordinary reviews use format 9; plan/debug retain format 5.
 
 Example request:

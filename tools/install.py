@@ -12,13 +12,16 @@ skills/consensus (the only plugin layout verified with agy; a second plugin is
 not). Each must be absent, already this checkout, or a link to an older
 `toolkit/skills/consensus` (agent-config's copy, possibly dangling), which is
 recorded and replaced. Anything else is refused before any change is made.
-The archive stays at ~/.local/state/agent-config/consensus.
+The record is replaced atomically before each link changes. Rollback restores or
+removes only links that still point at this checkout and reports any other entry
+as left alone. The archive stays at ~/.local/state/agent-config/consensus.
 """
 import argparse
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 OLD_SUFFIX = ('toolkit', 'skills', 'consensus')
@@ -64,6 +67,23 @@ def link(path, destination):
     temporary.replace(path)
 
 
+def publish(record, previous):
+    """Replace the rollback record atomically: an interrupted or failed write leaves the
+    previous record intact (no power-loss durability is claimed)."""
+    record.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f'.{record.name}.', suffix='.tmp', dir=record.parent)
+    try:
+        with os.fdopen(descriptor, 'w') as out:
+            out.write(json.dumps(previous, indent=2) + '\n')
+        os.replace(temporary, record)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def install(home):
     source = agent_check_source(home)
     own = REPO / 'agent-check'
@@ -83,8 +103,7 @@ def install(home):
             continue
         # Only the first replacement is remembered, so a reinstall never loses the original.
         previous.setdefault(str(target), os.readlink(target) if state == 'old' else None)
-        record.parent.mkdir(parents=True, exist_ok=True)
-        record.write_text(json.dumps(previous, indent=2) + '\n')
+        publish(record, previous)  # Before the link changes, so a failure leaves a usable record.
         link(target, REPO)
         print(f'{"replaced" if state == "old" else "linked"}: {target} -> {REPO}')
     return 0
@@ -97,12 +116,14 @@ def rollback(home):
     previous = json.loads(record.read_text())
     for name, old in previous.items():
         target = Path(name)
-        if target.is_symlink() and target.resolve() != REPO:
-            print(f'left alone (changed since install): {target}')
+        # Only a link that still points here is ours: a file, a directory, a missing entry
+        # or a link elsewhere was changed after the install (or never linked) and is kept.
+        if not (target.is_symlink() and target.resolve() == REPO):
+            why = 'changed since install' if os.path.lexists(target) else 'missing'
+            print(f'left alone ({why}): {target}')
             continue
         if old is None:
-            if target.is_symlink():
-                target.unlink()
+            target.unlink()
             print(f'removed: {target}')
         else:
             link(target, old)
