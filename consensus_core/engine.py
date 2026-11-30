@@ -282,7 +282,11 @@ def cmd_new(args):
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
                                else ([], None))
     slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:40] or 'run'
-    STATE_ROOT.mkdir(parents=True, exist_ok=True)
+    previous_umask = os.umask(0o077)  # Directories this creates are private whatever the caller's umask.
+    try:
+        STATE_ROOT.mkdir(parents=True, exist_ok=True)
+    finally:
+        os.umask(previous_umask)
     run = Path(tempfile.mkdtemp(prefix=f'{dt.datetime.now():%Y%m%d-%H%M}-{slug}-', dir=STATE_ROOT))
     (run / 'lock').touch(exist_ok=False)
     state = {'format': expected_format({'mode': args.mode}),

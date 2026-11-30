@@ -10,7 +10,7 @@ from . import antigravity, discovery
 from .capture import claude_denials, command_events, lenient_events, stream_events
 from .config import (
     CLAUDE_REVIEW_ALLOWED, CLAUDE_REVIEW_TOOLS, CLAUDE_TOOLS, CLAUDE_VERIFY_TOOLS,
-    CODEX_DISABLED, QUIET_GIT, harness_env,
+    CODEX_DISABLED, QUIET_GIT, harness_env, model_flags,
 )
 from .errors import Failed
 from .integrity import write_context
@@ -19,7 +19,8 @@ from .rendering import denied_note
 
 
 def codex_flags(last):
-    return ['--ignore-user-config', '--ignore-rules', *[arg for feature in CODEX_DISABLED for arg in ('--disable', feature)],
+    return ['--ignore-user-config', '--ignore-rules', *model_flags('codex'),
+            *[arg for feature in CODEX_DISABLED for arg in ('--disable', feature)],
             '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '--json', '-o', str(last)]
 
 
@@ -89,7 +90,7 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
         else:
             prompt = write_context(state['repo'], context, scope, delta=delta) + prompt
     argv = ['claude', '-p', '--output-format', 'stream-json' if capture is not None else 'json',
-            *(['--verbose'] if capture is not None else []), *harness_config.CLAUDE_FLAGS,
+            *(['--verbose'] if capture is not None else []), *harness_config.CLAUDE_FLAGS, *model_flags('claude'),
             '--tools', tools, '--allowedTools', allowed, '--disallowedTools', 'mcp__*',
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', *extra,
             '--settings', json.dumps(harness_config.claude_settings())]

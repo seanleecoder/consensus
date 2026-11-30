@@ -530,3 +530,40 @@ class InterruptedTelemetry(unittest.TestCase):
             with mock.patch.object(Path, 'write_text', side_effect=OSError('unwritable')), \
                     contextlib.redirect_stderr(io.StringIO()):
                 metrics.write_runtime(tmp, Path(fixtures.CONSULT).parent)
+
+
+class Settings(unittest.TestCase):
+    """Environment settings: malformed values are usage errors; model overrides are opt-in."""
+
+    def test_timeout_parses_positive_seconds_and_refuses_the_rest(self):
+        from consensus_core import config
+        self.assertEqual(config._timeout(None), 900)
+        self.assertEqual(config._timeout('30'), 30)
+        for raw in ('oops', '0', '-5', '1.5', ''):
+            with self.subTest(raw), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as raised:
+                config._timeout(raw)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn('CONSENSUS_TIMEOUT', err.getvalue())
+
+    def test_model_overrides_reach_each_adapter_only_when_set(self):
+        from consensus_core import config, providers
+        unset = dict.fromkeys([*config.MODEL_ENV.values(), *config.EFFORT_ENV.values()], '')
+        with mock.patch.dict('os.environ', unset):
+            self.assertEqual(config.model_flags('claude'), [])
+            self.assertNotIn('--model', providers.codex_flags('last'))
+        with mock.patch.dict('os.environ', {'CONSENSUS_CODEX_MODEL': 'gpt-6-luna',
+                                            'CONSENSUS_CLAUDE_MODEL': 'haiku',
+                                            'CONSENSUS_AGY_MODEL': 'gemini-3.8-flash-low'}):
+            flags = providers.codex_flags('last')
+            self.assertEqual(flags[flags.index('--model') + 1], 'gpt-6-luna')
+            self.assertEqual(config.model_flags('claude'), ['--model', 'haiku'])
+            self.assertEqual(config.model_flags('antigravity'), ['--model', 'gemini-3.8-flash-low'])
+        with mock.patch.dict('os.environ', {**unset, 'CONSENSUS_CLAUDE_EFFORT': 'low', 'CONSENSUS_CODEX_EFFORT': 'low'}):
+            self.assertEqual(config.model_flags('claude'), ['--effort', 'low'])
+            self.assertEqual(config.model_flags('codex'), ['-c', 'model_reasoning_effort="low"'])
+        for name, bad in [*(('CONSENSUS_CLAUDE_MODEL', bad) for bad in ('-x', 'a b', '--dangerously', 'x' * 200)),
+                          ('CONSENSUS_CLAUDE_EFFORT', '--x'), ('CONSENSUS_CODEX_EFFORT', 'low" x="1')]:
+            with self.subTest(name=name, bad=bad), mock.patch.dict('os.environ', {name: bad}), \
+                    self.assertRaises(consult.Failed):
+                config.model_flags('claude' if 'CLAUDE' in name else 'codex')

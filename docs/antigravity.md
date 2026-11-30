@@ -1,10 +1,17 @@
 # Antigravity (Gemini) as a consensus counterpart
 
+**Experimental.** Antigravity is supported only as a plan/debug counterpart
+that Claude Code or Codex calls with `--with antigravity`. It cannot drive a run
+and has no review/respond mode. Letting `agy` itself discover the skill is an
+optional route that needs agent-config's Antigravity plugin
+([upgrading from agent-config](upgrading-from-agent-config.md)); the public
+install does not set it up. Set `CONSENSUS_AGY_MODEL` to choose the model.
+
 The CLI is `agy`. Set `AGY_CLI_DISABLE_AUTO_UPDATE=true` per process to suppress
 the background updater; the adapter does this for its own processes.
 [Vendor troubleshooting](https://antigravity.google/docs/cli-troubleshooting?hl=en).
 Antigravity discovers skills through installed plugins; `tools/install.py` links
-this repository into an existing plugin's `skills/` (see the README).
+this repository into agent-config's plugin `skills/` only when that plugin exists.
 
 ## Consensus provider
 

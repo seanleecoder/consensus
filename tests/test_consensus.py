@@ -2275,6 +2275,17 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         self.assertIn('could read as a pattern', err)
         self.assertFalse((self.home / 'state').exists())
 
+    def test_created_state_directories_are_private_under_a_permissive_umask(self):
+        state = self.home / 'fresh-state'
+        old = os.umask(0)
+        try:
+            code, out, err = self.consult(*self.NEW, env={**self.env, 'XDG_STATE_HOME': str(state)})
+        finally:
+            os.umask(old)
+        self.assertEqual(code, 0, err)
+        for path in (state, state / 'agent-config', state / 'agent-config/consensus', Path(out.strip())):
+            self.assertEqual(path.stat().st_mode & 0o077, 0, path)
+
     def test_state_directory_with_pattern_syntax_is_refused_before_run_creation(self):
         # Every turn grants RUN/context under the state directory: refuse it at new, not on
         # the first turn of a run that could never start one.

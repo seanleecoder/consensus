@@ -120,7 +120,7 @@ class AntigravityGates(unittest.TestCase):
     def argv(self, schema, restricted=True, session=None, grants=()):
         argv = [str(self.executable), '--input-format', 'stream-json',
                 '--output-format', 'stream-json', '--disable-slash-commands',
-                '--print-timeout=0', '--json-schema', json.dumps(schema)]
+                '--print-timeout=0', *consult.config.model_flags('antigravity'), '--json-schema', json.dumps(schema)]
         if restricted:
             argv += ['--agent', AGENT_NAME]
         if grants:

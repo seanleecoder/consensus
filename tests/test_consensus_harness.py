@@ -103,7 +103,7 @@ class PolicyMutation(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 0, output + '\n', '')
 
                 result = unittest.TestResult()
-                with mock.patch.object(ClaudePlanLive, '__unittest_skip__', False), \
+                with mock.patch.object(ClaudePlanLive, '__unittest_skip__', False, create=True), \
                         mock.patch.object(subprocess, 'run', fake_run):
                     ClaudePlanLive('test_plan_resumes_the_blind_session_with_shared_defaults').run(result)
                 self.assertEqual(result.errors, [], 'acceptance check failed for an unrelated reason')
@@ -115,12 +115,12 @@ class PolicyMutation(unittest.TestCase):
     def test_project_settings_guard_rejects_a_user_only_consensus(self):
         from tests.test_consensus import read_consult_sources, source_count, mutate_source
         source = read_consult_sources()
-        anchor = "*harness_config.CLAUDE_FLAGS,\n            '--tools', tools"
+        anchor = "*harness_config.CLAUDE_FLAGS, *model_flags('claude'),\n            '--tools', tools"
         self.assertEqual(source_count(source, anchor), 1)
         from tests.test_consensus import copy_consult
         with tempfile.TemporaryDirectory() as directory:
             path = copy_consult(Path(directory), mutate_source(source,
-                anchor, "*harness_config.CLAUDE_FLAGS, '--setting-sources', 'user',\n            '--tools', tools"))
+                anchor, "*harness_config.CLAUDE_FLAGS, *model_flags('claude'), '--setting-sources', 'user',\n            '--tools', tools"))
             from tests.test_consensus import load_consult
             mutated = load_consult(path)
             with mock.patch.dict(globals(), consult=mutated):

@@ -1,33 +1,43 @@
 # consensus
 
-A skill that lets Claude Code and Codex (and Antigravity, for plans and
-debugging) agree **before** anything is implemented or posted: review findings,
-follow-up reviews after fixes and replies, supplied findings, an implementation
-plan, or the next debugging experiment. Start it from either CLI in words ("get
-consensus with Codex on …"). Your harness drives; the other one is called
-headless through `consult.py`, resumes the same thread each round, and answers
-every item with agree, object or add. A run ends in a **report**, never an
-implementation. Protocol, guarantees and limits: [`SKILL.md`](SKILL.md) and
-[`references/`](references/); the merge verdict and chain budget:
-[`references/merge-verdict.md`](references/merge-verdict.md).
+A skill that lets Claude Code and Codex agree **before** anything is implemented
+or posted: review findings, follow-up reviews after fixes and replies, supplied
+findings, an implementation plan, or the next debugging experiment. Start it from
+either CLI in words ("get consensus with Codex on …"). Your harness drives; the
+other one is called headless through `consult.py`, resumes the same thread each
+round, and answers every item with agree, object or add. A run ends in a
+**report**, never an implementation. Protocol, guarantees and limits:
+[`SKILL.md`](SKILL.md) and [`references/`](references/); the merge verdict and
+chain budget: [`references/merge-verdict.md`](references/merge-verdict.md).
 
 This repository is the skill directory itself: the harnesses link to its root.
 
+**Support status**
+
+| Counterpart | Modes | Status |
+|---|---|---|
+| Claude Code ↔ Codex | review, respond, plan, debug | Supported |
+| Antigravity (`agy`) | plan, debug — as a counterpart called from Claude Code or Codex | Experimental ([docs](docs/antigravity.md)) |
+
 ## Requirements
 
-- Android (Termux) or another POSIX system with Python 3.11+ and Git.
-- [agent-check](../agent-check): its `lib/` provides `check_env`,
-  `harness_config` and `procgroup`, and its wrapper runs verification commands.
-  It is a dependency, not vendored.
-- The counterpart CLIs you use: `claude`, `codex`, optionally `agy`.
+- Python 3.11+ and Git on Linux, macOS or Android (Termux). Development and the
+  live gates run on Termux; the offline suite also runs in CI on Linux and macOS.
+- [agent-check](https://github.com/seanleecoder/agent-check), a separate
+  repository: its `lib/` provides `check_env`, `harness_config` and `procgroup`,
+  and its wrapper runs verification commands. It is a dependency, not vendored.
+- The CLIs you pair, installed and logged in: `claude` (Claude Code) and
+  `codex` (Codex CLI); optionally `agy`. See [Supported CLI versions](#supported-cli-versions).
 
 ## Install
 
+Clone both repositories side by side, in any directory you like:
+
 ```bash
-git clone <agent-check repository> ~/src/personal/agent-check
-git clone <this repository> ~/src/personal/consensus
-python3 -B ~/src/personal/agent-check/install-checks.py
-python3 -B ~/src/personal/consensus/tools/install.py
+git clone https://github.com/seanleecoder/agent-check.git
+git clone https://github.com/seanleecoder/consensus.git
+python3 -B agent-check/install-checks.py    # installs the agent-check command in ~/.local/bin
+python3 -B consensus/tools/install.py       # links agent-check into consensus, then the skill
 ```
 
 `tools/install.py` links agent-check as `agent-check` at this repository's root
@@ -38,45 +48,80 @@ python3 -B ~/src/personal/consensus/tools/install.py
 |---|---|
 | Claude Code | `~/.claude/skills/consensus` |
 | Codex | `~/.agents/skills/consensus` |
-| Antigravity | `~/.gemini/config/plugins/agent-config/skills/consensus`, only when agent-config has registered that plugin |
 
-Antigravity discovers skills through installed plugins; only agent-config's
-plugin layout has been verified with `agy`, so the installer joins it rather
-than registering a second plugin. It needs no `work/env` or other agent-config
-configuration.
+It refuses to replace any existing entry it does not recognise, before changing
+anything. Links run the checkout in place: a `git pull` needs no reinstall. Pull
+both repositories together; a consensus revision is tested against the
+agent-check `main` of the same date (see [CHANGELOG.md](CHANGELOG.md)).
 
-Links run this checkout in place: a `git pull` needs no reinstall.
+To check the install, open a session in any Git repository and ask for
+"consensus with Codex on a plan to …" (from Claude Code) or "… with Claude"
+(from Codex). From a shell, `python3 -I -B ~/.claude/skills/consensus/consult.py list </dev/null`
+lists past runs without calling a model.
 
-### Upgrading from agent-config
-
-Before this split the skill lived in agent-config's `toolkit/skills/consensus`.
-The installer recognises links to any `…/toolkit/skills/consensus` (also
-dangling ones), records them in `~/.local/state/consensus/install-backup-v2.json`
-and replaces them. It refuses any other existing entry, before changing
-anything. To go back:
+### Uninstall
 
 ```bash
-python3 -B ~/src/personal/consensus/tools/install.py --rollback
+python3 -B consensus/tools/install.py --rollback
 ```
 
-The installer records the checkout it ran from and replaces the record atomically
-before each link changes. Run rollback from that checkout. Rollback restores each
-recorded link, or removes a link that did not exist, while it still points at the
-installing checkout. Entries already in their original state are reported as such.
-Other replacements are left alone while the remaining links are restored. A
-successful rollback consumes the record.
+Run it from the checkout that installed. It removes the links that install
+created (or restores what they replaced) while they still point at this
+checkout, and leaves anything else alone. Then delete the checkouts and, if you
+want, the run archive (below). The `agent-check` command has its own
+`install-checks.py --rollback`.
 
-The installer can adopt the legacy `install-backup.json` when the installed links
-identify a single owner. It preserves ambiguous legacy records and conflicting
-journals for inspection. The versioned filename also keeps older installer copies
-from consuming new rollback records.
+Upgrading from an older layout in which the skill lived inside agent-config:
+see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
+
+## What a run sends, keeps and costs
+
+- **Every exchange is a real model call** on the account each CLI is logged in
+  to, billed or counted against that account's quota. A plan/debug run is a
+  blind round plus up to 3 review rounds; review/respond add both native
+  reviews, inventories and up to 6 rounds, and retries of invalid answers.
+- **Time.** Each provider turn is bounded by `CONSENSUS_TIMEOUT` (default 900 s);
+  `findings` makes two such turns, so one call can take over 30 minutes.
+- **What the counterpart sees.** Its prompt includes the plan or proposal, the
+  repository's Git status and diff for the run's scope, a list of checkout
+  files, and any supplied review threads. It can read files in the repository
+  (and paths you grant with `--read` for Antigravity) with its own tools, and
+  that content goes to its provider.
+- **What it may run.** Codex runs with `sandbox_mode="read-only"` and
+  `approval_policy="never"` and inherits your environment; Codex's own
+  shell-environment policy decides which variables its commands see. On Termux
+  that sandbox is **not enforced**. Claude runs with `--permission-mode dontAsk`,
+  an allowlisted environment, no hooks, MCP or memory, and read-only tools —
+  except in a verified discussion (`review --verify`, every `respond`), where
+  it also gets unrestricted Bash so it can run checks. In every mode
+  `consult.py` hashes the repository before and after each turn and aborts the
+  run if anything changed; this detects changes, it does not contain them
+  ([troubleshooting](references/troubleshooting.md)). Do not run it on a
+  repository or machine you would not let either harness work on unattended.
+- **What is kept locally.** Each run directory (below) keeps prompts, answers,
+  raw provider output, captured command output and copies of supplied sources,
+  with owner-only permissions. Nothing is pruned automatically. Each CLI also
+  keeps its own session transcripts (for example `~/.claude/projects/`,
+  `~/.codex/sessions/`).
+
+## Configuration
+
+| Variable | Effect |
+|---|---|
+| `CONSENSUS_TIMEOUT` | Seconds per provider turn (default 900). |
+| `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CODEX_MODEL`, `CONSENSUS_AGY_MODEL` | Optional model passed as `--model` to that CLI; unset uses the CLI's default. |
+| `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude `--effort`, Codex `model_reasoning_effort`. Antigravity encodes effort in its model names. |
+| `XDG_STATE_HOME` | Parent of the run archive (default `~/.local/state`). |
+| `AGENT_CHECK_ROOT` | agent-check checkout for `tools/install.py` (default `../agent-check`). |
 
 ## Runs and the archive
 
 Every run lives under `$XDG_STATE_HOME/agent-config/consensus/` (default
-`~/.local/state/agent-config/consensus/`); the path predates the split and is
-kept so existing archives stay in place. Completed older runs stay readable;
-`consult.py list` summarises them. Read-only tools, no provider calls:
+`~/.local/state/agent-config/consensus/`). The `agent-config` segment is a
+historical name kept so existing archives stay in place; nothing else from
+agent-config is needed. Completed runs are never rewritten and stay readable;
+`consult.py list` summarises them. Delete a run directory to discard it.
+Read-only tools, no provider calls:
 
 ```bash
 python3 -I -B tools/replay.py --run RUN                 # pins, ledgers, telemetry
@@ -84,19 +129,26 @@ python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
 python3 -I -B tools/aggregate.py --root ~/.local/state/agent-config/consensus
 ```
 
-## Tests
+## Supported CLI versions
 
-Offline, with fake providers and real Git, through agent-check's runner:
+The adapters depend on specific CLI flags and JSON event shapes (for example
+`claude --json-schema`, `codex exec --output-schema`, `codex exec review --base`,
+`agy --json-schema`). Developed and tested against:
 
-```bash
-agent-check --log "$TMPDIR/consensus-tests.log" -- python3 -B ../agent-check/check-unittest.py tests --jobs 5
-```
+| CLI | Version |
+|---|---|
+| Claude Code | 2.1.332 |
+| Codex CLI | 0.172.0 |
+| Antigravity | 1.5.13 (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`; other builds run labelled unverified) |
 
-About five minutes on the phone. An empty collection is a failure. Opt-in live
-gates make real model calls: `CONSENSUS_VERIFY=1` (`tests.test_consensus_verify_gates`),
-`CONSENSUS_CAPTURE=1` (`tests.test_consensus.CodexCapture`), `CONSENSUS_AGY=1`
-(`tests.test_antigravity_gates`, see [docs/antigravity.md](docs/antigravity.md))
-and `CONSENSUS_CLAUDE_SMOKE=1` (`tests.test_consensus_harness`). Run them with
-`python3 -B -m unittest MODULE -v` from the repository root after a CLI update.
+A CLI update that changes these surfaces makes a call fail with a `consult:`
+error; it never turns into agreement. After updating a CLI, run the live gates
+(see [CONTRIBUTING.md](CONTRIBUTING.md)) or report the failure as an issue with
+the CLI version.
 
-History: [CHANGELOG.md](CHANGELOG.md).
+## Contributing, security, license
+
+- Tests, live gates and maintainer rules: [CONTRIBUTING.md](CONTRIBUTING.md).
+- Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
+- History: [CHANGELOG.md](CHANGELOG.md).
+- License: [MIT](LICENSE).

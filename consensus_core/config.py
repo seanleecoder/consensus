@@ -2,13 +2,52 @@
 from pathlib import Path
 import os
 import re
+import sys
 
 import harness_config
+
+from .errors import Failed
 
 
 STATE_ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'agent-config/consensus'
 
-TIMEOUT = int(os.environ.get('CONSENSUS_TIMEOUT', '900'))
+
+def _timeout(raw):
+    """CONSENSUS_TIMEOUT in whole seconds; a malformed value is a usage error, not a traceback."""
+    if raw is None:
+        return 900
+    if raw.strip().isdigit() and int(raw) > 0:
+        return int(raw)
+    print(f'consult: CONSENSUS_TIMEOUT must be a positive whole number of seconds, not {raw!r}', file=sys.stderr)
+    raise SystemExit(2)
+
+
+TIMEOUT = _timeout(os.environ.get('CONSENSUS_TIMEOUT'))
+
+# Opt-in per-provider model and effort overrides, read at each call: without one the
+# provider CLI's own default is used. Meant for cheaper live gates, or by choice.
+# Antigravity encodes effort in its model names.
+MODEL_ENV = {'claude': 'CONSENSUS_CLAUDE_MODEL', 'codex': 'CONSENSUS_CODEX_MODEL',
+             'antigravity': 'CONSENSUS_AGY_MODEL'}
+EFFORT_ENV = {'claude': 'CONSENSUS_CLAUDE_EFFORT', 'codex': 'CONSENSUS_CODEX_EFFORT'}
+
+
+def _setting(name, pattern, what):
+    value = os.environ.get(name, '')
+    if value and not re.fullmatch(pattern, value):
+        raise Failed(f'{name} must be {what}, not {value!r}')
+    return value
+
+
+def model_flags(provider):
+    model = _setting(MODEL_ENV[provider], r'[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}',
+                     'a model name (letters, digits and ._:/@[]-)')
+    effort = _setting(EFFORT_ENV[provider], r'[a-z]{1,16}', 'an effort level such as low, medium or high') \
+        if provider in EFFORT_ENV else ''
+    flags = ['--model', model] if model else []
+    if effort:
+        flags += ['-c', f'model_reasoning_effort="{effort}"'] if provider == 'codex' else ['--effort', effort]
+    return flags
 
 OK = AGREED = 0  # Agreement is review's success; every other verb's is plain OK.
 

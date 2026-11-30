@@ -7,7 +7,7 @@ import shutil
 import tempfile
 
 from .capture import lenient_events, stream_events
-from .config import AGY_AGENT, AGY_AGENT_NAME, AGY_TEXT, DEFAULT_WITH, harness_env
+from .config import AGY_AGENT, AGY_AGENT_NAME, AGY_TEXT, DEFAULT_WITH, harness_env, model_flags
 from .errors import Aborted, Failed
 from .integrity import git, repository_files, write_context
 from .process import bounded, bounded_result
@@ -260,7 +260,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
         private_tmp.mkdir(mode=0o700)
         argv = [runtime['path'], *antigravity_config(gemini), '--agent', AGY_AGENT_NAME,
                 '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
-                '--print-timeout=0', '--json-schema', json.dumps(schema or AGY_TEXT),
+                '--print-timeout=0', *model_flags('antigravity'), '--json-schema', json.dumps(schema or AGY_TEXT),
                 *antigravity_permissions(*grants)]
         if session:
             argv += ['--conversation', session]
