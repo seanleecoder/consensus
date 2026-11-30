@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — reliability fixes from the live-gate runs
+
+Implements the plan agreed with Codex (run `20261130-1922-improve-consensus-reliability-…`,
+revision 3):
+
+- A verified (shell-capable) turn that times out or is cancelled inside its provider
+  call retires the run: procgroup only reaches the guarded group, and an escaped
+  command could write after the post-turn check. Interruptions before the call and
+  non-verified turns keep the run usable. The cancel message no longer claims every
+  command stopped.
+- The verification guidance states when a missing prerequisite blocks a claim: only a
+  material claim whose outcome static evidence leaves open. The live gates' blocked
+  fixture now has a concrete caller contract, an optional-coverage negative control,
+  an offline stand-in-tool control, and review notes that no longer name the label.
+- Plan/debug reviews object or add only for something material, naming what is at
+  stake; other suggestions go in an `agree` item's comment and cost no round. The
+  Claude smoke gate proves session recall with a second `ask`; the debug gate rejects
+  a non-discriminating experiment first and allows bounded revision.
+- agy's account-quota error is reported as `antigravity quota exhausted (resets in …)`
+  with no verdict and no round used; a read-boundary violation still takes
+  precedence. The Antigravity gates report it as BLOCKED.
+- The heartbeat gate checks its own probe (command text plus a per-run token, its
+  heartbeat and terminal result) rather than the number of commands.
+- The Antigravity cancellation probe releases its child only after cancellation and
+  classifies in-group survivors (failure) versus escaped children (recorded).
+- Verification gate cases declare their CLI prerequisites and record every attempt.
+
 ## Unreleased — public release preparation
 
 - MIT license, security policy and contributing guide; the README now covers

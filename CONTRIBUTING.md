@@ -47,6 +47,14 @@ them. Measured for the Claude gates (Claude Code 2.1.332, 2026-11-30):
 | `sonnet` high | passes the full set once, but `debug_claude` passed 1 of 4 runs |
 | `opus` low | passes the full set; `debug_claude` 3 of 3, blocked-check gates 2 of 2 |
 
+On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
+clock, which stops while the phone sleeps, so a suspended run stalls by wall clock
+and can then time out mid-turn.
+
+A case whose CLI is missing fails as `BLOCKED` (never skipped or passed), and
+the verification gates append every attempt to `attempts.jsonl` in their
+artifact directory; report all attempts, not just the passing rerun.
+
 Use `CONSENSUS_CLAUDE_MODEL=opus CONSENSUS_CLAUDE_EFFORT=low` for repeated
 Claude gate runs (about twice the reported cost of `sonnet` high, which is
 flaky). `CONSENSUS_CODEX_MODEL=gpt-6-luna` passed the Codex verification, debug

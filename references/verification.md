@@ -15,7 +15,11 @@ observed output and exit status. Do not force every issue into a runnable reprod
 
 Denials, missing dependencies and command startup failures are `blocked`, never a
 refutation. Name the missing tool, variable or prerequisite when known, distinguishing
-known absence from an undiagnosed failure. Blocked checks can agree only when **both retain**,
+known absence from an undiagnosed failure. A missing prerequisite blocks a *material* claim
+only when static evidence leaves its outcome open; independent static evidence can still
+settle a different claim (one that only asks for optional coverage, say) or justify a
+scope decision, judged by the merge-blocking bar with `check=static`.
+Blocked checks can agree only when **both retain**,
 the driver uses a **discuss** thread and the counterpart **approves its wording**. That
 wording must explain the limitation; the script checks the observable combination, not
 the meaning of prose. Blocked withdrawals are incomplete. Withdraw duplicates or out-of-scope
@@ -58,11 +62,20 @@ malformed/truncated streams fail the turn. Re-run the committed live gate after 
 Claude or Codex updates, before relying on capture:
 
 ```bash
-CONSENSUS_VERIFY=1 agent-check -- python3 -B -m unittest tests.test_consensus_verify_gates -v
+CONSENSUS_VERIFY=1 agent-check --timeout 5400 -- python3 -B -m unittest tests.test_consensus_verify_gates -v
 ```
 
+The module outlasts agent-check's default 900 s deadline. Each case declares its
+prerequisites (`REQUIRES`): native discovery and the full follow-up need both CLIs,
+the other cases only their counterpart; a missing one fails that case as `BLOCKED`,
+never a pass. Every attempt (case, outcome, duration, model/effort settings, the
+consult verb in flight on failure) is appended to `attempts.jsonl` beside
+`runtime.json` in the printed artifact directory.
+
 The Claude heartbeat gate must observe progress during a bounded foreground command;
-absence is a failure, not a pass. Historical hash-pinned ledgers are never rewritten.
+absence is a failure, not a pass. It identifies its probe by command text and a per-run
+output token and requires that command's own heartbeat and terminal result; other
+commands the model runs are recorded as diagnostics, not failures. Historical hash-pinned ledgers are never rewritten.
 An open run affected by unsupported heartbeats may recover with a new clean captured
 turn on the same frozen source/session; failed or retired runs, or changed source,
 require a new run. Keep executed evidence classified honestly rather than relabeling

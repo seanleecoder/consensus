@@ -13,4 +13,7 @@
    - **debug** — hypotheses ranked by evidence, and the **next experiment**, chosen
      to tell the leading hypotheses apart. Agree on what to test, not on a fix.
 4. **Review loop.** `review`, with a note answering the previous round's objections
-   item by item: correct → change `plan.md`; wrong → rebut it with evidence.
+   item by item: correct → change `plan.md`; wrong → rebut it with evidence. The
+   counterpart objects or adds only for something material and names the requirement,
+   correctness issue or experimental inference at stake; non-material suggestions come
+   as comments on `agree` items. Consider them, but they need no new revision.

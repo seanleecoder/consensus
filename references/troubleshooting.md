@@ -48,6 +48,11 @@ movement ends the run as `stalled`.
   the group with `setsid()` or `setpgid()` survives the kill. The live verification
   cancellation probe observed both Claude and Codex shell children doing this; fixture
   children are cleaned explicitly by the gate. Cancelling the harness does not guarantee its commands stopped.
+  Therefore a verified (shell-capable) turn that times out or is cancelled while its
+  provider process call is running retires the run (`aborted`, raw evidence kept, no
+  execution credit): an escaped command could still write after the post-turn check.
+  Start a new run. An interruption before that call, and every non-verified turn, keep
+  the run usable as before.
   The kill is agent-check's `lib/procgroup.py`; its docstrings state the remaining limits.
 - **Review/respond scope check** is a second hash, taken inside that bracket before every
   call: the pinned base, each repository's HEAD and staged entries, and the contents of

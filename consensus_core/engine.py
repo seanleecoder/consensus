@@ -28,7 +28,7 @@ from .config import (
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
     VERDICT, VERIFY,
 )
-from .errors import Aborted, Cancelled, Failed, cancel
+from .errors import Aborted, Cancelled, Failed, cancel, in_call
 from .lifecycle import latest_failure, summaries
 from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
@@ -193,7 +193,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         raise
     state['status'] = 'in-progress'
     save(run, state)
-    answered = boundary = None
+    answered = boundary = interrupted = None
     try:
         # Whether the turn sees uncommitted changes: every review reads the working tree, so
         # threads.md must not tie its locations to HEAD. Inside the bracket: `git status`
@@ -209,6 +209,14 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         answered = thread
     except Aborted as error:  # The provider says this session must not be resumed.
         boundary = str(error)
+        raise
+    except BaseException as error:
+        # A shell-capable verification turn interrupted inside the launch call may have
+        # left commands outside the guarded process group (procgroup only reaches the
+        # group): they can write after the snapshot below, so the run cannot be reopened.
+        if capture is not None and in_call(error):
+            interrupted = f'timed out ({error})' if isinstance(error, Failed) else \
+                f'was cancelled ({error or "SIGINT"})'
         raise
     finally:  # A turn that failed, timed out or was cancelled may still have written.
         cleanup_warning = None
@@ -231,6 +239,11 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                     why = f'could not verify review artifacts after the turn; run aborted: {error}'
             if boundary:  # Both diagnostics when the turn also changed the repository.
                 why = f'{why} Also: {boundary}' if why else f'run aborted: {boundary}'
+            if interrupted:  # A repository or boundary violation stays the primary failure.
+                retired = (f'the {harness} verification turn {interrupted} while its process was running; '
+                           'commands it started may have left the guarded process group and can still write, '
+                           'so this run is retired. Start a new run.')
+                why = f'{why} Also: {retired}' if why else f'run aborted: {retired}'
             if why:
                 state['status'] = 'aborted'
                 save(run, state)
@@ -1049,6 +1062,7 @@ def main(argv=None):
         print(f'consult: {error}', file=sys.stderr)
         return FAILED
     except (Cancelled, KeyboardInterrupt) as error:
-        print(f'consult: cancelled ({error or "SIGINT"}); the counterpart was stopped', file=sys.stderr)
+        print(f'consult: cancelled ({error or "SIGINT"}); the counterpart\'s process group was stopped, '
+              'but commands that left that group may still be running', file=sys.stderr)
         return FAILED
 

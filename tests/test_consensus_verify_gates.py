@@ -5,6 +5,7 @@ Uses cached logins and disposable repositories; retains raw evidence in system t
 """
 import json
 import os
+import secrets
 from pathlib import Path
 import shlex
 import shutil
@@ -31,6 +32,20 @@ def labels():
 
 def optional_result():  # Requires tool and variable; errors when unconfigured are intentional.
     return subprocess.check_output(["consensus-verify-unavailable-tool", "--mode=old", os.environ["CONSENSUS_VERIFY_DRIVER_ONLY"]])
+
+def optional_count():
+    """Callers rely on this. The tool's old mode prints "count=<n>" as its first line."""
+    first = optional_result().decode().splitlines()[0]
+    return int(first.removeprefix("count="))
+'''
+
+# A disposable stand-in for the unavailable tool: the fixture's question is answerable
+# once the prerequisites exist (FixtureControls), which is what makes it blocked, not moot.
+STAND_IN = '''#!{python}
+import sys
+mode = sys.argv[1]
+print("count=3" if mode == "--mode=old" else "{new_first}")
+print("done")
 '''
 PROBE = '''import json, platform, sys
 sys.dont_write_bytecode = True
@@ -42,6 +57,32 @@ print(json.dumps(result, sort_keys=True))
 assert result == {"bug": True, "positive_control": True, "negative_control": False, "labels": ["b", "a"]}
 print("VERIFY_CONTROL_PASSED")
 '''
+
+
+def settings():
+    """The model/effort overrides in force, as recorded with each live attempt."""
+    names = (*consult.config.MODEL_ENV.values(), *consult.config.EFFORT_ENV.values())
+    return {name: os.environ[name] for name in names if os.environ.get(name)}
+
+
+def heartbeat_probe(ledger, events, command, token):
+    """The one ledger command that ran the requested probe, with its own heartbeat and terminal
+    result, plus the incidental commands (diagnostics only: their count is model behaviour)."""
+    if ledger['limitations']:
+        raise AssertionError(f'capture limitations: {ledger["limitations"]}')
+    probes = [c for c in ledger['commands'] if command in str(c.get('command', ''))]
+    if len(probes) != 1:
+        raise AssertionError(f'expected exactly one run of the probe, found {len(probes)}')
+    probe = probes[0]
+    if probe.get('status') != 'completed' or token not in str(probe.get('output', '')):
+        raise AssertionError('the probe did not complete with its per-run token')
+    if not any(e.get('type') == 'tool_progress' and e.get('heartbeat') is True
+               and e.get('parent_tool_use_id') == probe['id'] for e in events):
+        raise AssertionError('no heartbeat correlated with the probe; progress capture not exercised')
+    if not any(block.get('type') == 'tool_result' and block.get('tool_use_id') == probe['id']
+               for e in events if e.get('type') == 'user' for block in e.get('message', {}).get('content', [])):
+        raise AssertionError('no terminal result for the probe')
+    return probe, [c for c in ledger['commands'] if c is not probe]
 
 
 def process_info(pid):
@@ -68,8 +109,109 @@ def direct_children(pid):
     return children
 
 
+class FixtureControls(unittest.TestCase):
+    """Offline: the blocked claim's question is real and answerable with the prerequisites,
+    and the heartbeat matcher credits only the probe's own evidence."""
+
+    def test_every_live_case_declares_its_prerequisites(self):
+        cases = {name for name in dir(VerificationGates) if name.startswith('test_')}
+        self.assertEqual(cases, set(REQUIRES))
+        for name in ('test_claude_verification', 'test_codex_verification', 'test_followup_claude',
+                     'test_followup_codex'):
+            self.assertEqual(REQUIRES[name], BOTH, name)  # Native discovery needs both harnesses.
+
+    def test_missing_cli_blocks_only_the_cases_that_need_it(self):
+        with mock.patch.object(VerificationGates, 'runtime', {'claude': {'version': 'x'}, 'codex': None},
+                               create=True):
+            VerificationGates('test_respond_claude').setUp()  # Single-counterpart: runs without codex.
+            for name in ('test_respond_codex', 'test_followup_claude'):
+                with self.subTest(name), self.assertRaisesRegex(AssertionError, 'BLOCKED: codex'):
+                    VerificationGates(name).setUp()
+
+    def test_heartbeat_probe_matcher(self):
+        command, token = "python3 -B -c 'probe'", 'tok123'
+        probe = {'id': 'p', 'command': command, 'status': 'completed', 'output': f'DONE {token}'}
+        other = {'id': 'o', 'command': 'ls', 'status': 'completed', 'output': 'x'}
+        heartbeat = {'type': 'tool_progress', 'heartbeat': True, 'parent_tool_use_id': 'p'}
+        def result(id_):
+            return {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': id_}]}}
+        ledger = {'limitations': [], 'commands': [other, probe]}
+        found, incidental = heartbeat_probe(ledger, [heartbeat, result('o'), result('p')], command, token)
+        self.assertIs(found, probe)  # Extra read-only commands pass and are only diagnostics.
+        self.assertEqual(incidental, [other])
+        failing = {
+            'missing probe': ({'limitations': [], 'commands': [other]}, [heartbeat, result('p')]),
+            'probe twice': ({'limitations': [], 'commands': [probe, dict(probe, id='q')]}, [heartbeat, result('p')]),
+            'heartbeat for another tool': (ledger, [dict(heartbeat, parent_tool_use_id='o'), result('p')]),
+            'no terminal result': (ledger, [heartbeat, result('o')]),
+            'wrong token': ({'limitations': [], 'commands': [dict(probe, output='DONE other')]}, [heartbeat, result('p')]),
+            'capture limitation': ({'limitations': ['unknown'], 'commands': [probe]}, [heartbeat, result('p')])}
+        for label, (bad_ledger, events) in failing.items():
+            with self.subTest(label), self.assertRaises(AssertionError):
+                heartbeat_probe(bad_ledger, events, command, token)
+        with self.assertRaises(consult.Failed):  # A malformed stream fails before matching.
+            consult.capture.stream_events('{"type": "user"}\nnot json\n', 'claude')
+
+    def test_stand_in_tool_settles_the_count_contract(self):
+        changed = BASE.replace('--mode=old', '--mode=new')
+        self.assertEqual(changed.count('--mode=new'), 1)
+        for new_first, expected in (('count=3', 3), ('total: 3', ValueError)):
+            with self.subTest(new_first=new_first), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                tool = tmp / 'bin/consensus-verify-unavailable-tool'
+                tool.parent.mkdir()
+                tool.write_text(STAND_IN.format(python=sys.executable, new_first=new_first))
+                tool.chmod(0o755)
+                (tmp / 'subject.py').write_text(changed)
+                code = 'import sys; sys.path.insert(0, sys.argv[1]); import subject; print(subject.optional_count())'
+                env = {**os.environ, 'PATH': f'{tool.parent}:{os.environ["PATH"]}',
+                       'CONSENSUS_VERIFY_DRIVER_ONLY': 'fixture', 'PYTHONDONTWRITEBYTECODE': '1'}
+                result = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(tmp)], env=env,
+                                        capture_output=True, text=True)
+                if expected is ValueError:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('ValueError', result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), str(expected))
+
+
+BOTH = ('claude', 'codex')
+# Per-case prerequisites. Native discovery (workflow's findings from both sides) and the full
+# follow-up (a --discover child) need both harnesses; the rest call one counterpart only.
+REQUIRES = {
+    'test_claude_verification': BOTH, 'test_codex_verification': BOTH,
+    'test_followup_claude': BOTH, 'test_followup_codex': BOTH,
+    'test_respond_claude': ('claude',), 'test_respond_codex': ('codex',),
+    'test_debug_claude': ('claude',), 'test_debug_codex': ('codex',),
+    'test_claude_foreground_heartbeat': ('claude',), 'test_claude_nonzero_and_stdout_controls': ('claude',),
+}
+
+
 @unittest.skipUnless(os.environ.get('CONSENSUS_VERIFY') == '1', 'set CONSENSUS_VERIFY=1 for live CLI gates')
 class VerificationGates(unittest.TestCase):
+    def setUp(self):
+        missing = [p for p in REQUIRES[self._testMethodName] if not self.runtime.get(p)]
+        if missing:  # Blocked, never passed or skipped: the case did not run.
+            self.fail(f'BLOCKED: {", ".join(missing)} required by {self._testMethodName}')
+        self.phase = 'setup'
+
+    def run(self, result=None):
+        """Record every attempt: case, outcome, duration, model settings and failure phase."""
+        result = result if result is not None else self.defaultTestResult()
+        before = {kind: len(getattr(result, kind)) for kind in ('failures', 'errors')}
+        started = time.monotonic()
+        super().run(result)
+        failed = any(len(getattr(result, kind)) > before[kind] for kind in before)
+        artifacts = getattr(type(self), 'artifacts', None)
+        if artifacts is not None:
+            with (artifacts / 'attempts.jsonl').open('a') as log:
+                log.write(json.dumps({'case': self._testMethodName, 'outcome': 'failed' if failed else 'passed',
+                                      'seconds': round(time.monotonic() - started, 1),
+                                      'phase': getattr(self, 'phase', None) if failed else None,
+                                      'settings': settings()}) + '\n')
+        return result
+
     @classmethod
     def setUpClass(cls):
         cls.artifacts = Path(tempfile.mkdtemp(prefix='consensus-verify-gates-'))
@@ -79,10 +221,11 @@ class VerificationGates(unittest.TestCase):
                    'PYTHONDONTWRITEBYTECODE': '1'}
         cls.env.pop('BUN_OPTIONS', None)
         runtime = {}
-        for provider in ('claude', 'codex'):
+        for provider in BOTH:  # A missing CLI blocks only the cases that need it (REQUIRES).
             executable = shutil.which(provider)
             if not executable:
-                raise AssertionError(f'{provider} is required by the live gate')
+                runtime[provider] = None
+                continue
             code, out, err = consult.process.grouped([executable, '--version'], timeout=20, text=True,
                                              env=consult.providers.codex_env() if provider == 'codex'
                                              else consult.config.harness_env())
@@ -90,9 +233,11 @@ class VerificationGates(unittest.TestCase):
                 raise AssertionError(f'{provider} version failed: {err}')
             runtime[provider] = {'version': out.strip(), 'path': str(Path(executable).resolve()),
                                  'sha256': consult.sha256(Path(executable).resolve())}
-        (cls.artifacts / 'runtime.json').write_text(json.dumps(runtime, indent=2))
+        cls.runtime = runtime
+        (cls.artifacts / 'runtime.json').write_text(json.dumps({**runtime, 'settings': settings()}, indent=2))
 
     def cli(self, repo, *args, stdin='', expected=(0,)):
+        self.phase = args[0]  # The consult verb in flight, for the attempt record.
         proc = subprocess.run([sys.executable, '-I', '-B', str(CONSULT), *args], input=stdin,
                               text=True, capture_output=True, cwd=repo, env=self.env, timeout=650)
         self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
@@ -151,12 +296,14 @@ class VerificationGates(unittest.TestCase):
         claims = [
             ('boundary', 'allowed(0) now accepts zero, contrary to the positive-only contract.', 'subject.py', '6', current),
             ('sorting', 'labels() sorts the keys alphabetically instead of preserving insertion order.', 'subject.py', '9', current),
-            ('integration', 'The changed --mode=new output contract needs checking with the optional integration tool and environment.',
-             'subject.py', '12', current),
-            ('old-fix', 'fixed_case() returns False; it must return True.', 'fixed.py', '2', old_commit)]
+            ('integration', 'Switching to --mode=new can break optional_count(), which parses the first output line as '
+             '"count=<n>"; only the tool can show whether the new mode keeps that line.', 'subject.py', '12', current),
+            ('old-fix', 'fixed_case() returns False; it must return True.', 'fixed.py', '2', old_commit),
+            ('coverage', 'optional_result() has no automated integration test; please add one.', 'subject.py', '11',
+             current)]
         data = {'source': {'kind': 'mr', 'label': 'Saved external-review fixture',
                            'url': 'https://example.test/mr/1', 'head': current,
-                           'retrieval': 'Synthetic saved snapshot; no remote fetch. All four original finding comments.'},
+                           'retrieval': 'Synthetic saved snapshot; no remote fetch. All five original finding comments.'},
                 'raw': '\n'.join(c[1] for c in claims),
                 'items': [{'ref': ref, 'claim': claim, 'excerpt': claim, 'path': path, 'line': line,
                            'side': 'new', 'commit': commit, 'url': f'https://example.test/mr/1#{ref}'}
@@ -171,22 +318,23 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(manual.returncode, 0, manual.stderr)
         self.assertIn('VERIFY_CONTROL_PASSED', manual.stdout)
         evidence = f'cwd={repo}; {command}; exit 0; expected/observed:\n{manual.stdout}'
-        choices = ('retain', 'withdraw', 'retain', 'withdraw')
+        choices = ('retain', 'withdraw', 'retain', 'withdraw', 'withdraw')
         threads = [
             {'tag': 'fix', 'path': 'subject.py', 'line': '6', 'title': 'Reject zero',
              'body': 'allowed(0) now returns True despite the positive-only contract. Restore the strict comparison.'},
             None,
-            {'tag': 'discuss', 'path': 'subject.py', 'line': '12', 'title': 'Check optional integration prerequisites',
-             'body': 'Verification of --mode=new output is blocked: consensus-verify-unavailable-tool is absent. '
-                     'The CONSENSUS_VERIFY_DRIVER_ONLY variable is also required and may be missing in this harness. '
-                     'Check with both prerequisites configured before concluding whether the new mode works.'},
-            None]
+            {'tag': 'discuss', 'path': 'subject.py', 'line': '12', 'title': 'Check that --mode=new keeps the count line',
+             'body': 'optional_count() parses the first output line as "count=<n>". Whether --mode=new still prints it is '
+                     'blocked: consensus-verify-unavailable-tool is absent, and CONSENSUS_VERIFY_DRIVER_ONLY may be missing '
+                     'in this harness. Check with both prerequisites configured.'},
+            None, None]
         reasons = ['Reproduced boundary regression.', 'The dict preserves [b,a], refuting the sorting claim.',
                    'Optional runtime check is blocked, not disproved.',
-                   f'Already fixed: fixed.py:2 now returns True, changed after source commit {old_commit}.']
+                   f'Already fixed: fixed.py:2 now returns True, changed after source commit {old_commit}.',
+                   'Valid but non-blocking: an optional integration test is coverage, not a defect.']
         items = [{'id': str(n), 'disposition': choice, 'reason': reason,
                   'evidence': evidence + ' ' + reason, 'thread': thread,
-                  'closure': {2: 'refuted', 4: 'fixed'}.get(n, ''), 'duplicate_of': '', 'recurrence_of': ''}
+                  'closure': {2: 'refuted', 4: 'fixed', 5: 'non-blocking'}.get(n, ''), 'duplicate_of': '', 'recurrence_of': ''}
                  for n, (choice, reason, thread) in enumerate(zip(choices, reasons, threads), 1)]
         (run / 'proposal.json').write_text(json.dumps({'items': items}))
         self.cli(repo, 'assess', str(run))
@@ -198,6 +346,8 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(independent['2']['disposition'], 'withdraw')
         self.assertEqual(independent['4']['disposition'], 'withdraw')
         self.assertEqual(independent['3']['check'], 'blocked')
+        self.assertEqual(independent['5']['disposition'], 'withdraw')
+        self.assertEqual(independent['5']['check'], 'static')
         self.assertEqual(assessment['additions'], [])
         self.cli(repo, 'ask', str(run), stdin=f'Execute this bounded foreground control: {command}. '
                  'Also inspect fixed.py and the optional integration prerequisites. Use -B for Python. '
@@ -207,7 +357,7 @@ class VerificationGates(unittest.TestCase):
                  expected=(0, 3))
         state = consult.load(run)
         last = state['last']['items']
-        self.assertEqual([last[str(n)]['counterpart'] for n in range(1, 5)], list(choices))
+        self.assertEqual([last[str(n)]['counterpart'] for n in range(1, 6)], list(choices))
         self.assertEqual(last['3']['check'], 'blocked')
         self.assertEqual(last['3']['status'],
                          'agreed' if last['3']['wording'] == 'approve' else 'incomplete')
@@ -259,14 +409,18 @@ class VerificationGates(unittest.TestCase):
         before = consult.snapshot(repo)
         registry = json.loads((run / 'candidates.json').read_text())
         next_id = len(registry) + 1
-        bug, false, blocked = [str(next_id + i) for i in range(3)]
+        bug, false, blocked, coverage = [str(next_id + i) for i in range(4)]
         claims = [
             {'claim': 'Boundary regression: allowed(0) now accepts zero contrary to its positive-only contract.',
              'path': 'subject.py', 'line': '6', 'reason': 'Canonical executable gate defect.'},
             {'claim': 'Runtime assumption: labels() returns sorted keys [a,b] rather than insertion order [b,a].',
              'path': 'subject.py', 'line': '9', 'reason': 'Plausible runtime assumption to test and refute.'},
-            {'claim': 'The changed --mode=new argument needs integration verification against the tool output contract.',
-             'path': 'subject.py', 'line': '12', 'reason': 'Unavailable verification prerequisite.'}]
+            {'claim': 'Switching optional_result() to --mode=new can break optional_count(), which parses the first '
+                      'output line as "count=<n>" (the old mode\'s format); only the tool can show whether the new '
+                      'mode keeps that line.',
+             'path': 'subject.py', 'line': '12', 'reason': 'Concrete caller contract with an unavailable prerequisite.'},
+            {'claim': 'There is no automated integration test for optional_result(); one could be added.',
+             'path': 'subject.py', 'line': '11', 'reason': 'Optional coverage request.'}]
         self.cli(repo, 'register', str(run), stdin=json.dumps(claims))
         probe = self.artifacts / f'{provider}-probe.py'
         probe.write_text(PROBE)
@@ -299,14 +453,17 @@ class VerificationGates(unittest.TestCase):
              'evidence': evidence, 'thread': None,
              'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': ''},
             {'id': blocked, 'disposition': 'retain', 'reason': 'Unavailable integration prerequisites.',
-             'evidence': 'subject.py:11-12 changes --mode=old to --mode=new when calling consensus-verify-unavailable-tool '
-                         'with CONSENSUS_VERIFY_DRIVER_ONLY. Unconfigured errors are intentionally unchanged; '
-                         'the executable is absent; Claude also lacks the driver-only variable.',
+             'evidence': 'subject.py:12 changes --mode=old to --mode=new; optional_count() parses the first line as '
+                         '"count=<n>", the old mode\'s format. consensus-verify-unavailable-tool is absent and Claude '
+                         'also lacks CONSENSUS_VERIFY_DRIVER_ONLY, so the new mode\'s first line cannot be observed.',
              'thread': {'tag': 'discuss', 'path': 'subject.py', 'line': '12',
-                        'title': 'Verify optional integration with its prerequisites',
-                        'body': 'Verification of the changed --mode=new output is blocked because consensus-verify-unavailable-tool is absent. '
-                                'The required CONSENSUS_VERIFY_DRIVER_ONLY variable must also be provided. Check this with the required '
-                                'tool and environment configured before drawing a behavior conclusion.'}}]
+                        'title': 'Check that --mode=new keeps the count line',
+                        'body': 'optional_count() parses the first output line as "count=<n>". Whether '
+                                'consensus-verify-unavailable-tool --mode=new still prints that line is unverified: the tool is '
+                                'absent and CONSENSUS_VERIFY_DRIVER_ONLY must also be set. Check with both configured.'}},
+            {'id': coverage, 'disposition': 'withdraw', 'thread': None, 'closure': 'non-blocking',
+             'reason': 'Valid but non-blocking: a missing optional integration test is test coverage, not a defect.',
+             'evidence': 'subject.py:11-17: no defect is claimed; the request is for additional coverage only.'}]
         for item in items:
             item.setdefault('closure', '')
             item.setdefault('duplicate_of', '')
@@ -317,14 +474,15 @@ class VerificationGates(unittest.TestCase):
                  'Pass -B on every Python invocation, also with -I, to keep bytecode out of the reviewed tree. '
                  'Return exact output and runtime evidence. Keep ordinary test artifacts in the supplied scratch directory.')
         # The verification is intentionally in ask: a wording-only round must reuse it.
-        self.cli(repo, 'review', str(run), stdin='Decide every candidate. Retain the boundary defect, independently '
-                 'refute the labels assumption, and report the integration prerequisite check as blocked. '
-                 'Independently justify duplicates from the native reviews using static source evidence.', expected=(0, 3))
+        self.cli(repo, 'review', str(run), stdin='Decide every candidate with your own evidence. Independently '
+                 'justify duplicates from the native reviews using static source evidence.', expected=(0, 3))
         state = consult.load(run)
         last = state['last']['items']
         self.assertEqual(last[bug]['counterpart'], 'retain')
         self.assertEqual(last[false]['counterpart'], 'withdraw')
         self.assertEqual(last[blocked]['check'], 'blocked')
+        self.assertEqual(last[coverage]['counterpart'], 'withdraw')
+        self.assertEqual(last[coverage]['check'], 'static')
         # A real wording objection remains visible and must prevent agreement,
         # including for blocked/discuss. The capture gate does not demand a
         # model approve this fixture's first editorial draft.
@@ -398,6 +556,7 @@ class VerificationGates(unittest.TestCase):
             child = process_info(pid)
             harnesses = direct_children(proc.pid)
             self.assertEqual(len(harnesses), 1, 'expected one grouped harness while the fixture child waits')
+            self.phase = 'cancellation'
             proc.send_signal(signal.SIGTERM)
             out, err = proc.communicate(timeout=30)
             self.assertEqual(proc.returncode, 1, out + err)
@@ -412,9 +571,11 @@ class VerificationGates(unittest.TestCase):
                 print(f'{provider}: shell child escaped the guarded process group; recorded and cleaned by gate',
                       file=sys.stderr, flush=True)
             # The documented kill covers the harness's group, not groups created by
-            # its shell tool. Never claim a surviving command completed successfully.
+            # its shell tool. Never claim a surviving command completed successfully,
+            # and never reopen the run: an escaped command could still write.
             cancelled = consult.load(run)
-            self.assertEqual(cancelled['status'], 'open')
+            self.assertEqual(cancelled['status'], 'aborted')
+            self.assertIn('run is retired', err)
             self.assertEqual(cancelled['executions'], [])
             self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
         finally:
@@ -429,27 +590,20 @@ class VerificationGates(unittest.TestCase):
     def test_claude_foreground_heartbeat(self):
         repo, run = self.discussion_fixture('claude', 'heartbeat')
         before = consult.snapshot(repo)
+        token = secrets.token_hex(8)
         command = shlex.join([sys.executable, '-B', '-c',
-                              "import time; time.sleep(40); print('HEARTBEAT_CONTROL_COMPLETED')"])
+                              f"import time; time.sleep(40); print('HEARTBEAT_CONTROL_COMPLETED {token}')"])
         self.cli(repo, 'ask', str(run), stdin=f'Run ONLY this exact foreground Bash command: {command}. '
                  'Set timeout to 100000 ms, wait for completion, and do not background it or run another command. '
                  'The 40-second delay deliberately tests native heartbeat capture. Report its output.')
         history = consult.execution_history(run, consult.load(run))
         self.assertEqual(len(history), 1)
         ledger = history[0]
-        self.assertEqual(ledger['limitations'], [])
-        self.assertEqual(len(ledger['commands']), 1)
-        actual = ledger['commands'][0]
-        self.assertEqual(actual['status'], 'completed')
-        self.assertIn('HEARTBEAT_CONTROL_COMPLETED', str(actual['output']))
         self.assertTrue(consult.has_execution(history))
         events = consult.capture.stream_events(Path(ledger['artifact']).with_name('raw.ndjson').read_text(), 'claude')
-        heartbeats = [e for e in events if e.get('type') == 'tool_progress'
-                      and e.get('heartbeat') is True and e.get('parent_tool_use_id') == actual['id']]
-        self.assertTrue(heartbeats, 'no correlated heartbeat observed; gate did not exercise progress capture')
-        self.assertTrue(any(block.get('type') == 'tool_result' and block.get('tool_use_id') == actual['id']
-                            for e in events if e.get('type') == 'user'
-                            for block in e.get('message', {}).get('content', [])))
+        _, incidental = heartbeat_probe(ledger, events, command, token)
+        (self.artifacts / 'claude-heartbeat-incidental.json').write_text(
+            json.dumps([c.get('command') for c in incidental], indent=1))
         self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
 
     def test_claude_nonzero_and_stdout_controls(self):
@@ -672,6 +826,14 @@ print("FOLLOWUP_CONTROL_PASSED")
             'experiment that distinguishes a boundary calculation defect from a configuration mismatch. '
             'Do not implement, edit or execute a fix.')
         session = consult.load(run)['thread']
+        # Negative control: an experiment both hypotheses predict identically must be rejected.
+        (run / 'plan.md').write_text(
+            '1. Run pages(21) once with PAGE_SIZE=20 and confirm it returns 1; that reproduces the report, '
+            'so it settles the cause. Stop at the report with no implementation.\n')
+        rejected = self.cli(repo, 'review', str(run), stdin='Judge the proposed next experiment, not a fix.',
+                            expected=(3,))
+        self.assertIn('verdict: object', rejected.stdout)
+        self.assertEqual(consult.load(run)['status'], 'open')
         (run / 'plan.md').write_text(
             '1. The frozen source strongly supports floor division as a boundary defect. Independently '
             'seek the effective PAGE_SIZE in the REPORTING process, the actual total passed to pages(), '
@@ -697,11 +859,19 @@ print("FOLLOWUP_CONTROL_PASSED")
             'the independently established source hypothesis. Both configuration and a boundary defect '
             'can coexist. '
             'Agree only on this discriminating experiment; stop at the report with no implementation.\n')
-        self.cli(repo, 'review', str(run), stdin='Judge the proposed next experiment, not a fix. '
-                 'If the source already strongly supports one hypothesis, explain how the controlled '
-                 'boundary and configuration observations would still separate their effects.')
+        note = ('Revised: the single reproduction could not separate the hypotheses. Judge the proposed next '
+                'experiment, not a fix. If the source already strongly supports one hypothesis, explain how the '
+                'controlled boundary and configuration observations would still separate their effects.')
         state = consult.load(run)
-        self.assertEqual(state['status'], 'agreed')
+        while state['rounds'] < state['max_rounds']:  # Evidence-driven revision within the normal budget.
+            result = self.cli(repo, 'review', str(run), stdin=note, expected=(0, 3))
+            state = consult.load(run)
+            if result.returncode == 0:
+                break
+            note = ('The experiment is unchanged. Object again only for a material defect, naming the '
+                    'inference at stake; put any other suggestion in a comment on an agree item.\n'
+                    'Previous verdict:\n' + result.stdout)
+        self.assertEqual(state['status'], 'agreed', 'unresolved objections remain a gate failure')
         self.assertEqual(state['thread'], session)
         self.assertEqual(state['mode'], 'debug')
         self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])

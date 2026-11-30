@@ -350,8 +350,11 @@ REVIEW = """Plan revision {revision}:
 </plan>
 {note}
 Reply with exactly one item per plan item ({ids}), its id being the number alone, and an
-"add" item, with an id of your choosing, for each thing the plan is missing. "verdict" is
-"agree" only if every item is "agree" and you have nothing to add. Set "revision" to {revision}."""
+"add" item, with an id of your choosing, for each material omission. Object to an item or
+add one only for something material: name in "comment" the user requirement, correctness
+issue or experimental inference at stake. Put a non-material suggestion in the "comment"
+of an "agree" item instead; it is recorded and costs no round. "verdict" is "agree" only
+if every item is "agree" and you have nothing material to add. Set "revision" to {revision}."""
 
 STRUCTURE = """List every finding that your review above reported, as JSON. Do not review again
 and add nothing new: this is an inventory of that review. For each finding: "claim", what is
@@ -445,6 +448,10 @@ status. A clean/absence claim needs a control that detects a failure. Static evi
 needs concrete source locations and a causal trace. A denial, missing dependency or
 startup failure is blocked, never a refutation: name the missing tool, variable or
 prerequisite when known; distinguish known absence from an undiagnosed startup failure.
+A missing prerequisite blocks a material claim only when static evidence leaves its
+outcome open. Independent static evidence can still settle a different claim (for
+example one that only asks for optional coverage) or justify a scope decision; judge
+that claim by the bar with check=static.
 A blocked item can agree ONLY if both retain it, the driver uses a discuss thread, and
 you approve wording that explains the limitation. Blocked withdrawal is incomplete;
 duplicate/out-of-scope withdrawals need independent static evidence and check=static.

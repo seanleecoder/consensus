@@ -81,7 +81,9 @@ see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
   blind round plus up to 3 review rounds; review/respond add both native
   reviews, inventories and up to 6 rounds, and retries of invalid answers.
 - **Time.** Each provider turn is bounded by `CONSENSUS_TIMEOUT` (default 900 s);
-  `findings` makes two such turns, so one call can take over 30 minutes.
+  `findings` makes two such turns, so one call can take over 30 minutes. The timeout
+  counts time the device is awake: on Android a sleeping phone stretches a turn by
+  wall clock (hold `termux-wake-lock` for long runs).
 - **What the counterpart sees.** Its prompt includes the plan or proposal, the
   repository's Git status and diff for the run's scope, a list of checkout
   files, and any supplied review threads. It can read files in the repository

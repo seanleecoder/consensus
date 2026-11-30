@@ -100,7 +100,18 @@ CONSENSUS_AGY=1 agent-check -- python3 -B -m unittest tests.test_antigravity_gat
 ```
 
 The opt-in tests make real model calls using the existing login and save
-sanitized observations in the printed artifact directory. Read-denial
+sanitized observations in the printed artifact directory. An exhausted account
+quota (`AGY_ERROR` with `RESOURCE_EXHAUSTED` and "quota reached") fails the
+affected cases as `BLOCKED … rerun after the reset`, never as a pass; a live
+suite with blocked cases is not eligible for sign-off. In production the same
+error reads `antigravity quota exhausted (resets in …)`: no verdict came back and
+no round was used, so retry after the reset. A transient 429 is not classified.
+
+The cancellation probe's hook child writes only after a gate-controlled release
+that follows cancellation, so a late write proves survival, not a write before the
+signal. An in-group survivor fails the gate; a child that left agy's process group
+is recorded and killed by identity as a provider limitation, which says nothing
+about production hook isolation (hooks are disabled there). Read-denial
 fixtures live under `~/.cache/agent-config-agy-gates` because using the probe's
 `TMPDIR` would exercise the native exemption. The controls exercise direct
 and symlinked reads, the private temporary directory, workspace/global hooks

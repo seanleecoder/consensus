@@ -121,7 +121,9 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
   credit. Do not relabel failed executed assessment as static to bypass capture.
 - Freeze code in review/respond. Do not edit during turns or between frozen calls.
   Changed source needs a new run. Interrupted `in-progress` runs remain refused;
-  inspect the repository and restart. Completed archives are never rewritten.
+  inspect the repository and restart. A verified turn that times out or is
+  cancelled during its provider call retires the run; start a new one.
+  Completed archives are never rewritten.
 - Tripwires hash tracked/non-ignored content and Git metadata; they detect changes,
   not containment. Ignored/external files and escaped process groups remain outside
   their protection. Codex's Termux read-only sandbox is not enforced.

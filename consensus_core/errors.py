@@ -10,6 +10,17 @@ class Aborted(Failed):
     """A provider failure after which the run must not continue: turn() marks it aborted."""
 
 
+class TimedOut(Failed):
+    """A provider process killed at CONSENSUS_TIMEOUT, inside the launch call."""
+    in_call = True
+
+
+def in_call(error):
+    """Whether a timeout or cancellation interrupted the provider launch call (process.grouped).
+    procgroup exposes no launch callback, so inside the call the launch is uncertain."""
+    return bool(getattr(error, 'in_call', False))
+
+
 class Cancelled(BaseException):
     """SIGTERM or SIGHUP: unwinds like KeyboardInterrupt, so every cleanup below runs."""
 

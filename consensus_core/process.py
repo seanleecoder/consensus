@@ -9,7 +9,7 @@ import procgroup
 
 from . import metrics
 from .config import TIMEOUT
-from .errors import Failed
+from .errors import Cancelled, Failed, TimedOut
 
 
 def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
@@ -24,6 +24,9 @@ def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
             **popen)
     except procgroup.CleanupError:
         raise Failed('process cleanup failed') from None
+    except (subprocess.TimeoutExpired, Cancelled, KeyboardInterrupt) as error:
+        error.in_call = True  # Interrupted inside the launch call: the child may have started.
+        raise
     return result.returncode, result.stdout, result.stderr
 
 
@@ -59,7 +62,7 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
                          model=model, invocation_id=invocation)
         if diagnostics:
             diagnostics.write_text(decoded(error.stderr))
-        raise Failed(f'{argv[0]} timed out after {TIMEOUT}s (CONSENSUS_TIMEOUT)') from None
+        raise TimedOut(f'{argv[0]} timed out after {TIMEOUT}s (CONSENSUS_TIMEOUT)') from None
     if diagnostics:
         diagnostics.write_text(err)
     if raw:

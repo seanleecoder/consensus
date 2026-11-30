@@ -394,7 +394,12 @@ class Guards:
         self.assertIn('cancelled (SIGTERM)', err)
         time.sleep(1.5)
         self.assertEqual(target.read_text(), 'x\n')
-        self.assertEqual(self.state(run)['status'], 'open')
+        # A shell-capable verification turn interrupted inside the launch call is retired:
+        # an escaped command could still write. Other turns stay usable.
+        verifying = isinstance(self, VerificationGuards)
+        self.assertEqual(self.state(run)['status'], 'aborted' if verifying else 'open')
+        if verifying:
+            self.assertIn('run is retired', err)
 
     def test_a_held_lock_refuses_a_second_invocation(self):
         run = self.new()
@@ -1909,6 +1914,51 @@ class Verification(ConsultFixture, unittest.TestCase):
             self.assertEqual(self.state(run)['executions'], [])
             self.env['CONSENSUS_TIMEOUT'] = '30'
 
+    def test_verification_interrupted_inside_the_launch_call_retires_the_run(self):
+        # procgroup only reaches the guarded group; a shell child that left it can write
+        # after the post-turn snapshot, so an interrupted verification turn is not reopened.
+        run = self.collect('codex', mine=['x'])
+        self.propose(run, {'1': 'retain'})
+        self.env['CONSENSUS_TIMEOUT'] = '1'
+        code, _, err = self.verify(run, sleep=20)
+        self.env['CONSENSUS_TIMEOUT'] = '30'
+        self.assertEqual(code, 1)
+        self.assertIn('timed out after 1s', err)
+        self.assertIn('run is retired', err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
+        code, _, err = self.verify(run)
+        self.assertEqual(code, 1, 'a retired run must refuse the next turn')
+        self.assertIn('aborted', err)
+
+        self.script('codex')  # Drop the refused turn's unused answer.
+        run = self.collect('claude', mine=['x'])
+        self.propose(run, {'1': 'retain'})
+        (self.home / 'fake/ready').unlink(missing_ok=True)
+        self.queue('claude', {**answer({'1': 'retain'}, checks={'1': 'executed'}), 'ready': True})
+        proc = subprocess.Popen([sys.executable, '-I', '-B', str(self.entry), 'review', str(run)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, cwd=self.repo, env=self.env)
+        ready, deadline = self.home / 'fake/ready', time.time() + 15
+        while not ready.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready.exists(), 'counterpart never started')
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('was cancelled (SIGTERM)', err)
+        self.assertIn('run is retired', err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
+
+    def test_verification_interrupted_before_the_launch_call_keeps_the_run(self):
+        for error in (consult.Cancelled('SIGTERM'), KeyboardInterrupt(), consult.Failed('provider failed')):
+            with self.subTest(error=type(error).__name__):
+                run = self.collect(mine=['x'])
+                state = consult.load(run)
+                with mock.patch.dict(consult.TURN, {'codex': mock.Mock(side_effect=error)}), \
+                        self.assertRaises(type(error)):
+                    consult.turn(run, state, 'check', None, phase='ask')
+                self.assertEqual(self.state(run)['status'], 'open')
+
     def test_background_launch_cannot_satisfy_executed_answer(self):
         run = self.collect('claude', mine=['x'])
         self.propose(run, {'1': 'retain'})
@@ -2356,6 +2406,53 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(out.startswith('view\n'))
         self.assertEqual(self.state(run)['status'], 'open')
+
+    QUOTA = ('error: Individual quota reached. Please upgrade your subscription to increase your limits. '
+             'Resets in 67h8m13s.\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota '
+             'reached. Please upgrade your subscription to increase your limits. Resets in 67h8m13s.",'
+             '"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}')
+
+    def test_quota_exhaustion_is_named_and_consumes_no_round(self):
+        # The first review of a new revision archives it before the provider call: the message
+        # must not claim the run is unchanged, only that no verdict came back and no round was used.
+        run = self.new()
+        self.script('agy', {'text': 'unused', 'exit': 3, 'stderr': self.QUOTA})
+        code, out, err = self.consult('review', str(run))
+        self.assertEqual(code, 1, err)
+        self.assertIn('antigravity quota exhausted (resets in 67h8m13s)', err)
+        self.assertIn('no round was consumed', err)
+        self.assertIn('exited 3', err)  # The original diagnostics stay.
+        state = self.state(run)
+        self.assertEqual((state['rounds'], state['revision'], state['status']), (0, 1, 'open'))
+        self.assertTrue((run / 'plan.r1.md').exists())
+        self.assertIn('Individual quota reached', (run / 'antigravity/stderr.txt').read_text())
+
+    def test_other_agy_failures_are_not_called_quota(self):
+        for label, stderr in (
+                ('transient 429', 'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Too many requests; '
+                                  'slow down.","status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":true}'),
+                ('unrelated exit 3', 'error: something else went wrong'),
+                ('malformed AGY_ERROR', 'AGY_ERROR: {not json quota reached')):
+            with self.subTest(label):
+                run = self.new()
+                self.script('agy', {'text': 'unused', 'exit': 3, 'stderr': stderr})
+                code, _, err = self.consult('ask', str(run), stdin='q')
+                self.assertEqual(code, 1, err)
+                self.assertIn('exited 3', err)
+                self.assertNotIn('quota exhausted', err)
+
+    def test_a_read_boundary_violation_outranks_quota(self):
+        run = self.new()
+        outside = str(self.home / 'elsewhere.txt')
+        steps = [{'event': 'step_update', 'step_update': {'tool_name': 'read_file',
+                  'tool_info': {'parameters': {'Path': outside}, 'output': '1 line'}}}]
+        self.script('agy', {'text': 'unused', 'exit': 3, 'stderr': self.QUOTA,
+                            'events': [{'event': 'init', 'conversation_id': 'agy-1'}, *steps]})
+        code, _, err = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(code, 1, err)
+        self.assertIn('attempted reads outside the grants', err)
+        self.assertNotIn('quota exhausted', err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
 
     def test_non_absolute_reads_abort_the_run(self):
         """Where agy would read a relative or ~ target is not established, so the adapter never
