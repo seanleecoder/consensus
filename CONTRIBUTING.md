@@ -42,7 +42,7 @@ Code 2.1.332 and Codex CLI 0.172.0:
 
 ```bash
 export CONSENSUS_CLAUDE_MODEL=haiku CONSENSUS_CLAUDE_EFFORT=low
-export CONSENSUS_CODEX_MODEL=gpt-6-luna CONSENSUS_CODEX_EFFORT=medium
+export CONSENSUS_CODEX_MODEL=gpt-6-luna CONSENSUS_CODEX_EFFORT=low
 ```
 
 | Setting | Result |
@@ -197,6 +197,29 @@ Every other item, its reason and evidence included, and the additions must stay
 identical. The Claude correction is credited. The Codex one is not: it changed
 item 1's judgement and reworded the evidence of items 2 to 6. So the result is
 12/12 and 23/25. The measured counts above stand as recorded.
+
+After the fresh-finding location rule and the gates' `findings` correction
+(2026-12-01, same CLI versions, Claude `haiku` low, Codex `gpt-6-luna` low only,
+wake lock held; the bar, set before the run, was 12/12 and 25/25 with every
+correction accounted for):
+
+| Run | Result | Corrections and failures |
+|---|---|---|
+| Claude smoke | passed | |
+| Full | 12/12 | none |
+| Rep 1–5 | 5/5 each | none |
+
+Every case passed on the first pass: no rejected answer or listing was saved, no
+retry hint was issued and no correction ran, so the correction credit rules were
+not exercised. The only repeated calls were the debug gate's planned revision and
+ordinary `review` objection rounds. The slowest `ask` took 172 s of its 360 s (the
+full run's `codex_verification`); in the repetitions the slowest took 88 s. Codex
+token use, mean of five repetitions: 600k uncached input, 34k output.
+
+Codex low meets the bar and is now the documented Codex setting. Five
+repetitions are a small sample: the previous run failed one of 25 on a class
+since closed, and low has failed on judgement before, so keep medium in mind
+when a low run fails.
 
 On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock

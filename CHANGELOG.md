@@ -114,9 +114,12 @@ revision 3):
   included) and the additions are identical. Each flagged item must make one repair
   its contradiction allows, and `wording` may change only when a withdrawn item
   becomes retained.
+  Measured afterwards with Claude `haiku` low and Codex `gpt-6-luna` low: the full
+  suite passed 12/12 and the repetitions 25/25, all on the first pass with no
+  correction. Codex low is now the documented setting.
 - After these changes the cheapest settings that pass the live gates dropped from
-  Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
-  with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.
+  Claude `opus`/low to `haiku`/low and Codex `gpt-6-luna`/medium to
+  `gpt-6-luna`/low. CONTRIBUTING lists the measurements.
 
 ## Unreleased — public release preparation
 
