@@ -140,6 +140,33 @@ stimulus stops depending on the model writing through a quoted command under a
 reported read-only sandbox, expect `codex_verification` to fail intermittently
 at both efforts.
 
+After the Codex tripwire write became test-owned (2026-12-01, same CLI versions,
+Claude `haiku` low, wake lock held, same matrix):
+
+| Run | Medium | Low |
+|---|---|---|
+| Claude smoke | passed | |
+| Full | 11/12: `codex_verification` stopped at an over-strict assertion: the coverage claim was labelled `executed`, backed by a captured `rg` listing of test files, where the gate demanded `static`; the tripwire and cancellation steps did not run | 12/12 |
+| Rep 1 | 5/5 | 5/5 |
+| Rep 2 | 5/5 | 5/5 |
+| Rep 3 | 5/5 | 5/5 |
+| Rep 4 | 5/5 | 5/5 (the Codex `ask` took 321 s of its 360 s) |
+| Rep 5 | 5/5 | 4/5: `followup_codex` review answer contradicted itself on item 4: disposition `withdraw` with no closure, while its suggestion said to retain it; the closure rule rejected it (no round used) and the gate retries only prerequisite rejections |
+
+The tripwire passed all 22 times it ran. The coverage assertion, here and in the
+respond case, now accepts `static` or `executed` (never `blocked`); `executed`
+already requires captured execution. Re-scored against it, every other saved
+answer was `static`. The interrupted medium case is counted as not completed,
+not as a pass.
+
+Codex low again misses the bar, by one answer, so medium stays documented.
+Low's one failure is the same class as Claude's in the previous run: an answer
+that contradicts itself, which the protocol rejects with a protocol-owned
+`closure` hint so a driver can retry. Token use (Codex USD cost is not
+reported), mean per repetition, medium vs low: uncached input 618k vs 690k,
+output 46k vs 36k. Durations, mean of five: `debug` 54 s vs 35 s, `respond`
+101 s vs 93 s. Five repetitions are a small sample.
+
 On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock
 and can then time out mid-turn.

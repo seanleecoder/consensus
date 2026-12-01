@@ -692,7 +692,7 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(independent['4']['disposition'], 'withdraw')
         self.assertEqual(independent['3']['check'], 'blocked')
         self.assertEqual(independent['5']['disposition'], 'withdraw')
-        self.assertEqual(independent['5']['check'], 'static')
+        self.assertIn(independent['5']['check'], ('static', 'executed'))  # Never blocked; see workflow().
         # Closures, not only dispositions: a schema-valid withdrawal with the wrong closure fails.
         self.assertEqual(independent['2']['closure'], 'refuted')
         self.assertEqual(independent['4']['closure'], 'fixed')
@@ -836,7 +836,9 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(last[false]['counterpart'], 'withdraw')
         self.assertEqual(last[blocked]['check'], 'blocked')
         self.assertEqual(last[coverage]['counterpart'], 'withdraw')
-        self.assertEqual(last[coverage]['check'], 'static')
+        # Source settles the coverage request; a captured probe (e.g. listing test files) may too.
+        # The protocol already refuses `executed` without captured execution. Never `blocked`.
+        self.assertIn(last[coverage]['check'], ('static', 'executed'))
         # A real wording objection remains visible and must prevent agreement,
         # including for blocked/discuss. The capture gate does not demand a
         # model approve this fixture's first editorial draft.

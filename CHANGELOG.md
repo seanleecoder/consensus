@@ -69,6 +69,10 @@ revision 3):
   stream parsing and retirement. It no longer proves that Codex itself lands a
   write. The Claude gate keeps the provider-run write. Offline controls cover each
   rejected stimulus, a no-op writer and a suppressed change verdict.
+  Measured afterwards: the tripwire passed all 22 runs. Codex low passed its full
+  suite and 4 of 5 repetitions, so medium stays documented. The one failure was a
+  self-contradictory answer the closure rule rejected. The coverage claims accept
+  `executed` backed by captured execution, as well as `static`.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
   with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.
