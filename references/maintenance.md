@@ -6,8 +6,9 @@ protocol layers. Provider modules use those layers and capture, sources and
 rendering. Registry, reports and orchestration sit above provider dispatch.
 `antigravity.py` owns the live Antigravity implementation, including the prompted
 review that replaces a native review command for agy. `providers.py`
-owns counterpart dispatch and the Claude and Codex adapters. Shared helpers
-(`check_env`, `harness_config`, `procgroup`) live in agent-check's `lib/`, linked
+owns counterpart dispatch and the Claude and Codex adapters; `harness_config.py`
+holds the environment allowlist and headless Claude defaults. Shared helpers
+(`check_env`, `procgroup`) live in agent-check's `lib/`, linked
 as `agent-check` at this repository's root and put on `sys.path` by
 `consensus_core/agent_check.py` when the package is imported.
 
@@ -110,7 +111,7 @@ interrupted CLI attempts with unknown duration/output/usage. `runtime.json` reco
 implementation/Python/OS metadata; pin provider builds separately using the live
 gates' runtime artifact before making matched provider comparisons.
 New `source_sha256` fingerprints include every loaded agent-check `lib/` Python helper
-(today `check_env`, `harness_config` and `procgroup`) plus the check-guidance template.
+(today `check_env` and `procgroup`) plus the check-guidance template.
 Their individual hashes are recorded in `shared_sources_sha256` with stable
 relative labels, so moving an installation alone does not change the fingerprint.
 Package file paths and contents use length-prefixed records to prevent different

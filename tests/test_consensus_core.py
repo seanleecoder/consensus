@@ -33,8 +33,7 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
             return json.loads((self.new(plan=None) / 'runtime.json').read_text())
 
         original = runtime()['source_sha256']
-        for relative in ('lib/check_env.py', 'lib/harness_config.py', 'lib/procgroup.py',
-                         'check-guidance.md.in'):
+        for relative in ('lib/check_env.py', 'lib/procgroup.py', 'check-guidance.md.in'):
             with self.subTest(source=relative):
                 path = implementation / 'agent-check' / relative
                 before = path.read_bytes()
@@ -47,9 +46,15 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
                 finally:
                     path.write_bytes(before)
         self.assertEqual(runtime()['source_sha256'], original)
+        # Only helpers consensus loads count: an agent-check lib/ that still ships harness_config.py
+        # does not add it once consensus uses its own.
+        self.assertEqual(sorted(runtime()['shared_sources_sha256']),
+                         ['check-guidance.md.in', 'lib/check_env.py', 'lib/procgroup.py'])
 
-        # A package module, and the loader that chose the agent-check lib/ above.
-        for relative in ('consensus_core/antigravity.py', 'consensus_core/agent_check.py'):
+        # Package modules (harness_config moved here from agent-check), and the loader that chose
+        # the agent-check lib/ above.
+        for relative in ('consensus_core/antigravity.py', 'consensus_core/harness_config.py',
+                         'consensus_core/agent_check.py'):
             with self.subTest(source=relative):
                 module = implementation / relative
                 before = module.read_bytes()

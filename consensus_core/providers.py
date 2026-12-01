@@ -4,9 +4,7 @@ import json
 import os
 import tempfile
 
-import harness_config
-
-from . import antigravity, discovery
+from . import antigravity, discovery, harness_config
 from .capture import claude_denials, command_events, lenient_events, stream_events
 from .config import (
     CLAUDE_REVIEW_ALLOWED, CLAUDE_REVIEW_TOOLS, CLAUDE_TOOLS, CLAUDE_VERIFY_TOOLS,

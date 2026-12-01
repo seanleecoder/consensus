@@ -25,7 +25,7 @@ This repository is the skill directory itself: the harnesses link to its root.
   live gates run on Termux; the offline suite also runs in CI on Linux and macOS
   (Apple Silicon).
 - [agent-check](https://github.com/seanleecoder/agent-check), a separate
-  repository: its `lib/` provides `check_env`, `harness_config` and `procgroup`,
+  repository: its `lib/` provides `check_env` and `procgroup`,
   and its wrapper runs verification commands. It is a dependency, not vendored.
 - The CLIs you pair, installed and logged in: `claude` (Claude Code) and
   `codex` (Codex CLI); optionally `agy`. See [Supported CLI versions](#supported-cli-versions).

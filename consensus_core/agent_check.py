@@ -1,6 +1,6 @@
 """Put the agent-check checkout's lib/ on sys.path before any helper import.
 
-check_env, harness_config and procgroup live in the agent-check repository. The
+check_env and procgroup live in the agent-check repository. The
 consensus installer (tools/install.py) links that checkout as `agent-check` at this repository's
 root (gitignored; AGENT_CHECK_ROOT, default a sibling ../agent-check). This
 module adds the link's *resolved* lib/ directory, so runtime provenance labels

@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 # -I deliberately excludes cwd; load only this canonical package. The package
-# puts the linked agent-check helpers (check_env, harness_config, procgroup) on
+# puts the linked agent-check helpers (check_env, procgroup) on
 # sys.path itself (consensus_core/agent_check.py).
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
