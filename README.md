@@ -141,7 +141,7 @@ The adapters depend on specific CLI flags and JSON event shapes (for example
 |---|---|
 | Claude Code | 2.1.332 |
 | Codex CLI | 0.172.0 |
-| Antigravity | 1.5.13 (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`; other builds run labelled unverified) |
+| Antigravity | 1.5.21 (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`; other builds run labelled unverified) |
 
 A CLI update that changes these surfaces makes a call fail with a `consult:`
 error; it never turns into agreement. After updating a CLI, run the live gates

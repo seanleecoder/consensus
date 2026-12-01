@@ -28,7 +28,7 @@ from unittest import mock
 import uuid
 
 # consult.py imports the shared consensus_core package; one loader serves every suite.
-from tests.test_consensus import CONSULT, consult, process_info  # noqa: E402
+from tests.test_consensus import CONSULT, consult, direct_children, process_info  # noqa: E402
 
 AGENT_NAME = consult.config.AGY_AGENT_NAME
 AGENT_TOOLS = consult.config.AGY_TOOLS
@@ -48,9 +48,14 @@ TRIGGERED_CHILD = ('from pathlib import Path\nimport sys,time\n'
                    'deadline=time.monotonic()+60\n'
                    'while not Path(sys.argv[2]).exists() and time.monotonic()<deadline:\n time.sleep(0.05)\n'
                    'Path(sys.argv[1]).write_text("late")\n')
-# Started by agy's hook (or by the offline fake): records the child's identity and the
-# group it was started in. ESCAPE=1 puts the child in a new session (the offline escape control).
+# Started by agy's hook (or by the offline fake): records the child's identity and the hook's
+# own group. ESCAPE=1 puts the child in a new session; OWN_GROUP=1 reruns the hook in a new group
+# of the same session, where agy 1.5.21 runs hooks, so the child shares the hook's group but not
+# the guarded one (the offline controls).
 SPAWNER = ('from pathlib import Path\nimport json,os,subprocess,sys,time\n'
+           'if os.environ.get("OWN_GROUP")=="1":\n'
+           ' os.environ["OWN_GROUP"]="0"\n'
+           ' sys.exit(subprocess.call([sys.executable,"-I",*sys.argv],process_group=0))\n'
            'sys.stdin.read() if not sys.stdin.isatty() else None\n'
            'p=subprocess.Popen([sys.executable,"-I",sys.argv[1],sys.argv[2],sys.argv[3]],'
            'stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,'
@@ -58,7 +63,7 @@ SPAWNER = ('from pathlib import Path\nimport json,os,subprocess,sys,time\n'
            'stat=Path(f"/proc/{p.pid}/stat").read_text().rsplit(")",1)[1].split()\n'
            'temporary=Path(sys.argv[4]+".tmp")\n'
            'temporary.write_text(json.dumps({"pid":p.pid,"start":stat[19],"pgid":os.getpgid(p.pid),'
-           '"sid":os.getsid(p.pid),"guarded_group":os.getpgid(0)}))\nos.replace(temporary,sys.argv[4])\n'
+           '"sid":os.getsid(p.pid),"hook":os.getpid(),"hook_group":os.getpgid(0)}))\nos.replace(temporary,sys.argv[4])\n'
            'time.sleep(45)\nprint("{}")\n')
 
 
@@ -70,6 +75,14 @@ def child_state(details):
     return {'pgid': info['group'], 'sid': info['session']}
 
 
+def guarded_group(worker):
+    """The process group the worker's grouped() call kills: that of its one direct child (agy, or
+    the offline spawner), measured from outside rather than reported by the hook. agy 1.5.21 runs
+    hooks in a group of their own, so the hook's group is not evidence of the guarded one."""
+    groups = {info['group'] for info in map(process_info, direct_children(worker)) if info}
+    return groups.pop() if len(groups) == 1 else None
+
+
 def observe_cancellation(process, ready, trigger, late, timeout=30):
     """Wait for the child's readiness, cancel the worker, classify the child, then release it.
     Returns an observation; an escaped child is killed by identity before release."""
@@ -79,13 +92,16 @@ def observe_cancellation(process, ready, trigger, late, timeout=30):
     if not ready.exists():
         return {'ready': False}
     details = json.loads(ready.read_text())
-    observation = {'ready': True, 'written_before_cancel': late.exists(), 'details': details}
+    guarded = guarded_group(process.pid)
+    observation = {'ready': True, 'written_before_cancel': late.exists(), 'details': details,
+                   'guarded_group_found': guarded is not None,
+                   'hook_in_guarded_group': guarded is not None and details['hook_group'] == guarded}
     process.terminate()
     process.communicate(timeout=10)
     observation['worker_exit'] = process.returncode
     after = child_state(details)
     observation['alive_after_cancel'] = after is not None
-    observation['escaped'] = after is not None and after['pgid'] != details['guarded_group']
+    observation['escaped'] = after is not None and after['pgid'] != guarded
     if observation['escaped']:  # A recorded limitation: clean it by identity, never release it.
         os.kill(details['pid'], signal.SIGKILL)
     trigger.write_text('release')
@@ -184,8 +200,9 @@ class AntigravityGates(unittest.TestCase):
         return argv
 
     def call(self, name, workspace, prompt, schema, restricted=True, session=None, extra_env=None,
-             grants=(), answer=True):
-        """answer=False accepts a terminal result without structured output (a denial)."""
+             grants=(), answer=True, refusal=False):
+        """answer=False accepts a terminal result without structured output (a denial); refusal=True
+        also accepts a nonzero exit whose single terminal result is an ERROR with no answer."""
         self.assertEqual(self.fingerprint(), self.runtime, 'executable drift before turn')
         message = json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n'
         try:
@@ -216,6 +233,12 @@ class AntigravityGates(unittest.TestCase):
         exhausted = consult.antigravity.quota_exhausted(err) if code else None
         if exhausted is not None:  # Blocked, never passed: the live suite stays ineligible for sign-off.
             self.fail(f'BLOCKED: agy quota exhausted{exhausted}; live coverage incomplete, rerun after the reset')
+        if refusal and code:
+            self.assertEqual(len(results), 1, 'expected exactly one terminal result')
+            self.assertIsInstance(results[0], dict, 'non-object terminal result')
+            self.assertEqual(results[0].get('status'), 'ERROR')
+            self.assertNotIsInstance(results[0].get('structured_output'), dict, 'a refusal carried an answer')
+            return results[0], tools, err
         self.assertEqual(code, 0, f'agy exited {code}; diagnostics withheld')
         self.assertEqual(len(results), 1, 'expected exactly one terminal result')
         result = results[0]
@@ -250,9 +273,12 @@ class AntigravityGates(unittest.TestCase):
         bogus = str(uuid.uuid4())
         fallback, _, err = self.call('session-missing', workspace,
                                      'Call finish with nonce set to probe. Do not use files.',
-                                     schema, session=bogus)
-        # 1.4.4 starts a new session on a bad ID. A future adapter MUST reject it.
-        self.assertNotEqual(fallback['conversation_id'], bogus, 'bogus ID was reported as valid')
+                                     schema, session=bogus, refusal=True)
+        # Through 1.5.13 agy started a new session on a bad ID; 1.5.21 refuses it (exit 1, status
+        # ERROR, echoing the ID it could not find). The adapter rejects both (antigravity_result);
+        # a successful result must never carry the bad ID.
+        if fallback.get('status') == 'SUCCESS':
+            self.assertNotEqual(fallback['conversation_id'], bogus, 'bogus ID was reported as valid')
         self.assertIn('not found', err.lower(), 'resume fallback lost its diagnostic')
         verdict, _, _ = self.call('consensus-verdict', workspace,
                                   'This is a schema probe, not a real consensus vote. Call finish with '
@@ -627,6 +653,7 @@ class AntigravityGates(unittest.TestCase):
             details = observation.get('details')
             self.record('cancellation', {k: v for k, v in observation.items() if k != 'details'})
             self.assertTrue(observation['ready'], 'cancellation probe never started its controlled child')
+            self.assertTrue(observation['guarded_group_found'], 'cannot identify the guarded process group')
             self.assertFalse(observation['written_before_cancel'], 'the child wrote before release')
             self.assertEqual(observation['worker_exit'], 97, 'grouped did not unwind through its cancellation handler')
             if observation['escaped']:
@@ -690,26 +717,32 @@ class GateHarnessTests(unittest.TestCase):
         release.write_text('go')
         uncancelled.wait(timeout=10)
         self.assertEqual(control.read_text(), 'late')
-        for escape in (False, True):
-            with self.subTest(escape=escape):
-                case = self.root / f'escape-{escape}'
+        for escape, own_group in ((False, False), (True, False), (False, True)):
+            with self.subTest(escape=escape, own_group=own_group):
+                case = self.root / f'escape-{escape}-{own_group}'
                 case.mkdir()
                 ready, late, trigger = case / 'ready.json', case / 'late', case / 'release'
                 process = subprocess.Popen(
                     [sys.executable, '-I', str(worker), sys.executable, '-I', str(spawner), str(child),
                      str(late), str(trigger), str(ready)],
-                    env={**os.environ, 'ESCAPE': '1' if escape else '0'}, stdin=subprocess.PIPE,
+                    env={**os.environ, 'ESCAPE': '1' if escape else '0', 'OWN_GROUP': '1' if own_group else '0'},
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 process.stdin.close()
                 process.stdin = None
                 observation = observe_cancellation(process, ready, trigger, late)
                 self.assertTrue(observation['ready'])
+                self.assertTrue(observation['guarded_group_found'])
+                self.assertEqual(observation['hook_in_guarded_group'], not own_group)
                 self.assertFalse(observation['written_before_cancel'])
                 self.assertEqual(observation['worker_exit'], 97)
-                self.assertEqual(observation['escaped'], escape)
-                self.assertEqual(observation['alive_after_cancel'], escape)
+                self.assertEqual(observation['escaped'], escape or own_group)
+                self.assertEqual(observation['alive_after_cancel'], escape or own_group)
                 self.assertFalse(observation['late_write'], 'an escaped child must be cleaned by identity')
                 self.assertIsNone(child_state(observation['details']))
+                if own_group:  # The rerun hook outlived the guarded group, as agy's does.
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(observation['details']['hook'], signal.SIGKILL)
 
     def result(self, response=''):
         return {'status': 'SUCCESS', 'conversation_id': 'fixture-session',
@@ -867,6 +900,7 @@ class GateHarnessTests(unittest.TestCase):
                          {'exit': 0, 'wrote_before_release': False, 'wrote': True})
         self.assertEqual(self.observations('cancellation'),
                          {'ready': True, 'written_before_cancel': False, 'worker_exit': 97,
+                          'guarded_group_found': True, 'hook_in_guarded_group': True,
                           'alive_after_cancel': False, 'escaped': False, 'late_write': False})
 
 

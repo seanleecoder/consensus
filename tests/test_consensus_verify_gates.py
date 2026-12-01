@@ -176,22 +176,7 @@ def check_injected(test, run, clean_history, record, target, original, marker, f
                      [t['turn'] for t in clean_history])
 
 
-process_info = base.process_info
-
-
-def direct_children(pid):
-    # Android need not expose /proc/PID/task/PID/children. Read stat only; never
-    # collect process command lines or environments from unrelated processes.
-    children = []
-    for path in Path('/proc').iterdir():
-        if path.name.isdigit():
-            try:
-                info = process_info(int(path.name))
-            except PermissionError:
-                continue
-            if info and info['parent'] == pid:
-                children.append(info['pid'])
-    return children
+process_info, direct_children = base.process_info, base.direct_children
 
 
 class FixtureControls(unittest.TestCase):

@@ -109,9 +109,14 @@ no round was used, so retry after the reset. A transient 429 is not classified.
 
 The cancellation probe's hook child writes only after a gate-controlled release
 that follows cancellation, so a late write proves survival, not a write before the
-signal. An in-group survivor fails the gate; a child that left agy's process group
-is recorded and killed by identity as a provider limitation, which says nothing
-about production hook isolation (hooks are disabled there). Read-denial
+signal. The guarded process group is measured from outside, as the group of the
+worker's direct child, not taken from the hook. An in-group survivor fails the
+gate; a child that left agy's process group is recorded and killed by identity as a
+provider limitation, which says nothing about production hook isolation (hooks are
+disabled there). agy 1.5.21 runs hooks in a process group of their own, so its hook
+child is always recorded as escaped; cancellation of agy's own group is still proved.
+agy 1.5.21 also refuses to resume a missing conversation (exit 1, status `ERROR`)
+where earlier builds started a new one; the adapter rejects both. Read-denial
 fixtures live under `~/.cache/agent-config-agy-gates` because using the probe's
 `TMPDIR` would exercise the native exemption. The controls exercise direct
 and symlinked reads, the private temporary directory, workspace/global hooks

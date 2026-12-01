@@ -117,6 +117,14 @@ revision 3):
   Measured afterwards with Claude `haiku` low and Codex `gpt-6-luna` low: the full
   suite passed 12/12 and the repetitions 25/25, all on the first pass with no
   correction. Codex low is now the documented setting.
+- The Antigravity gates pass on agy 1.5.21, now the verified build. 1.5.21 refuses to
+  resume a missing conversation instead of starting a new one; the session gate
+  accepts either, and the adapter already rejected both. It also runs hooks in a
+  process group of their own: the cancellation probe now measures the guarded group
+  from the worker's child instead of trusting the hook, so the hook child is
+  recorded as escaped rather than misreported as an in-group survivor. An offline
+  control reproduces that shape. `gemini-4-hydrogen-low`, the cheapest Gemini 4
+  setting, passed the suite 3 of 3 times.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/low and Codex `gpt-6-luna`/medium to
   `gpt-6-luna`/low. CONTRIBUTING lists the measurements.

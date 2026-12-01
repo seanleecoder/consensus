@@ -254,9 +254,9 @@ CODEX_DISABLED = ('apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_us
 # The agy executable on which the opt-in live gates last passed. Not a gate: another
 # build still runs, and its runs are labelled unverified. Update both only after
 # CONSENSUS_AGY=1 passes on the new executable, from the version and digest it prints.
-AGY_VERIFIED_VERSION = '1.5.13'
+AGY_VERIFIED_VERSION = '1.5.21'
 
-AGY_VERIFIED_SHA256 = '9eb98c2b808b6e5d0fc5c3e184de66394c2a6c21dd88bfe0bcb9e0762003f1c5'
+AGY_VERIFIED_SHA256 = 'eeb60b097a8c9932b9c41c02e6e89b71560abb8b8d8ca5e7251593103f59c641'
 
 AGY_AGENT_NAME = 'consensus-counterpart'
 

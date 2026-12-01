@@ -38,11 +38,12 @@ CONSENSUS_VERIFY=1 agent-check --timeout 5400 -- python3 -B -m unittest tests.te
 select a model and effort per CLI. For repeated gate runs use the cheapest
 setting measured to pass each CLI's full set and a repeat of its model-sensitive
 cases (verification, debug, respond, follow-up), cheapest first, on 2026-12-01 with Claude
-Code 2.1.332 and Codex CLI 0.172.0:
+Code 2.1.332, Codex CLI 0.172.0 and agy 1.5.21:
 
 ```bash
 export CONSENSUS_CLAUDE_MODEL=haiku CONSENSUS_CLAUDE_EFFORT=low
 export CONSENSUS_CODEX_MODEL=gpt-6-luna CONSENSUS_CODEX_EFFORT=low
+export CONSENSUS_AGY_MODEL=gemini-4-hydrogen-low
 ```
 
 | Setting | Result |
@@ -220,6 +221,21 @@ Codex low meets the bar and is now the documented Codex setting. Five
 repetitions are a small sample: the previous run failed one of 25 on a class
 since closed, and low has failed on judgement before, so keep medium in mind
 when a low run fails.
+
+Antigravity (2026-12-01, agy 1.5.21, Gemini 4 tiers tried cheapest first by list
+price: Hydrogen, then Neon, then Carbon; each tier's effort is part of the model name).
+Before the gate fixes below, every model from `gemini-4-hydrogen-low` to
+`gemini-4-carbon-medium` failed the same two cases, which showed they were build
+changes, not model failures:
+
+| Case | Cause | Fix |
+|---|---|---|
+| `schema_and_session_contract` | agy 1.5.21 refuses a missing conversation (exit 1, status `ERROR`) instead of starting a new one | the gate accepts either; a successful result must never carry the bad ID |
+| `cancelled_process_group_cannot_write_later` | agy 1.5.21 runs hooks in a process group of their own, and the probe took the hook's group as the guarded one, so it called an escaped child in-group | the guarded group is measured from the worker's child; an offline control reproduces the 1.5.21 shape |
+
+After the fixes `gemini-4-hydrogen-low`, the cheapest, passed the suite 3 of 3
+times (8 live cases each, plus 10 offline controls), with the hook child recorded as
+escaped every time. agy reports no cost; the calls draw on the login's quota.
 
 On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock

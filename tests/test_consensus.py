@@ -233,6 +233,21 @@ def process_info(pid):
         return None
 
 
+def direct_children(pid):
+    # Android need not expose /proc/PID/task/PID/children. Read stat only; never
+    # collect process command lines or environments from unrelated processes.
+    children = []
+    for path in Path('/proc').iterdir():
+        if path.name.isdigit():
+            try:
+                info = process_info(int(path.name))
+            except PermissionError:
+                continue
+            if info and info['parent'] == pid:
+                children.append(info['pid'])
+    return children
+
+
 def pid_alive(pid):
     try:
         os.kill(pid, 0)
