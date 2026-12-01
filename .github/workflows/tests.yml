@@ -15,7 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS is Intel: hosted arm64 (macos-latest) runners were not acquired for this
+        # private repository on 2026-12-01 (three attempts) while Intel started in seconds.
+        os: [ubuntu-latest, macos-15-intel]
         python: ['3.11', '3.13']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -26,7 +28,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: seanleecoder/agent-check
+          # The agent-check commit this revision was tested against (main, 0.1.0).
+          ref: 9c9f40904022c8f4d68307de097d9e0baa159f9d
           path: agent-check
+          persist-credentials: false
+      - name: Record the dependency commit
+        run: git -C agent-check rev-parse HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}

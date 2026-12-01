@@ -31,6 +31,9 @@ import uuid
 from tests.test_consensus import CONSULT, consult, direct_children, process_info  # noqa: E402
 
 AGENT_NAME = consult.config.AGY_AGENT_NAME
+# The cancellation fixtures identify processes through /proc/PID/stat; macOS has no procfs.
+# Production code never reads /proc, and tests/test_consensus.py keeps portable cancellation coverage.
+needs_procfs = unittest.skipUnless(Path('/proc/self/stat').exists(), 'needs procfs (/proc/PID/stat)')
 AGENT_TOOLS = consult.config.AGY_TOOLS
 # manage_task is granted implicitly. It can only list, inspect, signal or kill the
 # conversation's own background tasks, and without run_command there are none.
@@ -699,6 +702,7 @@ class GateHarnessTests(unittest.TestCase):
     def observations(self, name):
         return json.loads((self.probe.artifacts / f'{name}.json').read_text())
 
+    @needs_procfs
     def test_cancellation_probe_classifies_in_group_and_escaped_children(self):
         child, spawner, worker = self.root / 'child.py', self.root / 'spawner.py', self.root / 'worker.py'
         child.write_text(TRIGGERED_CHILD)
@@ -884,6 +888,7 @@ class GateHarnessTests(unittest.TestCase):
             exec(compile(script, 'generated-cancel-hook', 'exec'), {'__name__': '__main__'})
         self.assertEqual(json.loads(ready.read_text())['pid'], os.getpid())
 
+    @needs_procfs
     def test_cancellation_works_when_restricted_hooks_are_disabled(self):
         executable = self.root / 'fake-agy'
         executable.write_text(f'#!{sys.executable}\n'

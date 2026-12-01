@@ -143,7 +143,11 @@ revision 3):
 - A malformed `CONSENSUS_TIMEOUT` is a `consult:` usage error (exit 2), not an
   import-time traceback.
 - State directories created by `new` are owner-only whatever the umask.
-- CI runs the offline suite on Linux and macOS with Python 3.11 and 3.13.
+- CI runs the offline suite on Linux and macOS (Intel, `macos-15-intel`) with Python
+  3.11 and 3.13, against a pinned agent-check commit that each job logs. agent-check
+  is public, so CI needs no secret. Hosted arm64 macOS runners were not acquired for
+  this private repository in three attempts on 2026-12-01; capacity is the leading
+  explanation. Two offline cancellation controls need procfs and are skipped on macOS.
 - The Claude smoke gate's policy-mutation test no longer errors when
   `CONSENSUS_CLAUDE_SMOKE=1` (it patched a skip attribute that only exists when
   the gate is skipped).

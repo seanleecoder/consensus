@@ -16,7 +16,10 @@ agent-check --log "$TMPDIR/consensus-tests.log" -- python3 -B agent-check/check-
 ```
 
 An empty collection is a failure, and a missing prerequisite is reported as
-blocked, not passed. It takes about five minutes on a phone.
+blocked, not passed. It takes about five minutes on a phone. Two offline
+cancellation controls in `tests/test_antigravity_gates.py` need procfs
+(`/proc/PID/stat`) and are skipped where it is missing, as on macOS; they run on
+Linux and Termux.
 
 ## Live gates
 

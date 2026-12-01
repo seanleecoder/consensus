@@ -22,7 +22,8 @@ This repository is the skill directory itself: the harnesses link to its root.
 ## Requirements
 
 - Python 3.11+ and Git on Linux, macOS or Android (Termux). Development and the
-  live gates run on Termux; the offline suite also runs in CI on Linux and macOS.
+  live gates run on Termux; the offline suite also runs in CI on Linux and macOS
+  (Intel).
 - [agent-check](https://github.com/seanleecoder/agent-check), a separate
   repository: its `lib/` provides `check_env`, `harness_config` and `procgroup`,
   and its wrapper runs verification commands. It is a dependency, not vendored.
@@ -52,7 +53,8 @@ python3 -B consensus/tools/install.py       # links agent-check into consensus, 
 It refuses to replace any existing entry it does not recognise, before changing
 anything. Links run the checkout in place: a `git pull` needs no reinstall. Pull
 both repositories together; a consensus revision is tested against the
-agent-check `main` of the same date (see [CHANGELOG.md](CHANGELOG.md)).
+agent-check `main` of the same date (see [CHANGELOG.md](CHANGELOG.md)). CI pins
+the agent-check commit it tests against in `.github/workflows/tests.yml`.
 
 To check the install, open a session in any Git repository and ask for
 "consensus with Codex on a plan to …" (from Claude Code) or "… with Claude"
