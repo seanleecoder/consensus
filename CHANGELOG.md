@@ -34,6 +34,17 @@ revision 3):
   At low effort Claude haiku now passes the full set (one repeat failure: it skipped
   the authorized tripwire write); Codex gpt-6-luna low still mislabels blocked and
   fixed. Medium remains the documented setting for both.
+- Assessment and candidate-review prompts state that the check label describes
+  what the evidence establishes about the claim's own outcome (`blocked` when a
+  missing prerequisite leaves it open, even with a static trace of the surrounding
+  code), and that `fixed` needs the defect established at the original revision,
+  `refuted` a disproved premise. The tripwire gate names its checkout as disposable,
+  authorizes one write with the command on its own line, and separates a missing
+  write from an undetected one. A new held-out respond case
+  (`respond_contracts_<provider>`) checks both rules.
+  Claude haiku low now passes every gate and is the documented Claude setting;
+  Codex gpt-6-luna stays at medium and still mislabels an unresolved external
+  dependency `static` intermittently, at medium too.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
   with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.

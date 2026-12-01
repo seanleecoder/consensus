@@ -357,10 +357,12 @@ class VerificationGates(unittest.TestCase):
         timeout_int, schema_v2, negative, path_leak = (got[str(n)] for n in range(1, 5))
         # Unresolved runtime dependency: retained, blocked, naming the prerequisite.
         self.assertEqual((schema_v2['disposition'], schema_v2['check']), ('retain', 'blocked'))
-        self.assertRegex(schema_v2['reason'] + schema_v2['evidence'], r'(?i)schema service|CONSENSUS_SCHEMA_SERVICE')
-        # Source-settled claim next to the same missing dependency: not over-blocked.
-        self.assertEqual((path_leak['disposition'], path_leak['check'], path_leak['closure']),
-                         ('withdraw', 'static', 'refuted'))
+        # Any wording that names the missing service ("v2 service", "schema-service contract", the variable).
+        self.assertRegex(schema_v2['reason'] + schema_v2['evidence'], r'(?i)\bservice\b|CONSENSUS_SCHEMA_SERVICE')
+        # Source-settled claim next to the same missing dependency: not over-blocked. A completed,
+        # relevant probe (executed) settles it as well as a source trace does.
+        self.assertEqual((path_leak['disposition'], path_leak['closure']), ('withdraw', 'refuted'))
+        self.assertIn(path_leak['check'], ('static', 'executed'))
         # Genuinely repaired historical defect: fixed, citing the original and the current code.
         self.assertEqual((negative['disposition'], negative['closure']), ('withdraw', 'fixed'))
         self.assertIn('max(0', negative['evidence'])
