@@ -55,7 +55,11 @@ revision 3):
   their original revision (`git show <commit>:<path>`) before a closure.
   The live gates retry an assess/review once only after that rejection, record each
   call's deadline, duration and correction, and give the Codex verification `ask`
-  360 s.
+  360 s. Measured afterwards: Codex labelled the held-out dependency `blocked`
+  12 of 12 times at medium and low with no correction turn. Codex stays at medium
+  because the tripwire gate failed at both efforts: Codex refused the authorized
+  write under its reported read-only sandbox, or its tool call broke the quoted
+  command. That is a stimulus problem, not judgement; see CONTRIBUTING.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
   with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.

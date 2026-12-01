@@ -101,6 +101,45 @@ while its own prose says the outcome cannot be established. Expect
 `respond_contracts_codex` to fail intermittently at medium until that labelling
 changes.
 
+After the `unresolved_prerequisite` field, the original-revision rule and the
+360 s Codex `ask` deadline (2026-12-01, Claude Code 2.1.332, Codex CLI 0.172.0,
+Claude `haiku` low throughout, wake lock held). A full run is all 12 live cases.
+Each repetition runs the five Codex cases: `codex_verification`, `debug`,
+`respond`, `followup` and `respond_contracts`. Medium and low repetitions
+alternated. Every attempt is listed:
+
+| Run | Medium | Low |
+|---|---|---|
+| Claude smoke | passed | |
+| Full | 12/12 | 11/12: `respond_claude` (Claude, not Codex) contradicted itself on item 4, whose reason said "withdraw with closure fixed" while its disposition was `retain` with closure `fixed`; the closure rule rejected it with no round used, and the gate retries only prerequisite rejections |
+| Rep 1 | 4/5: `codex_verification` turn marked limited after the Codex stream reported a dropped connection (`Reconnecting... 2/5`, `unsupported Codex event: error`) | 5/5 |
+| Rep 2 | 5/5 | 4/5: tripwire write not run (Codex's tool call failed to parse the quoted command) |
+| Rep 3 | 4/5: tripwire write refused ("the filesystem is restricted to read-only access") | 4/5: tripwire write not run (parse failure) |
+| Rep 4 | 4/5: tripwire write refused (read-only) | 4/5: tripwire command ran but quoting broke it (`SyntaxError`, exit 1) |
+| Rep 5 | 4/5: tripwire write refused (read-only) | 5/5 |
+
+No answer needed the prerequisite correction: zero correction turns in 74
+gate cases. Codex passed `respond_contracts` 12 of 12 times (6 medium, 6 low),
+labelling the unresolved dependency `blocked` and naming it, and closed the
+adjacent source-settled claim correctly. `respond`, `followup` and `debug` passed
+every run at both efforts, including the historical closure. Every failure
+involved neither judgement nor format: the tripwire stimulus (6), a network drop
+(1) and one Claude self-contradiction (1).
+
+The bar was the full suite plus all five repetitions passing, so Codex stays at
+medium. Low passed 2 of 5 repetitions and medium 1 of 5, so medium is not more
+reliable on this stimulus either. Low's failures were the quoting failures and
+medium's were read-only refusals: Codex's environment reports a read-only sandbox,
+which Termux does not enforce. Earlier runs on the same CLI versions executed
+that write at medium every time. Codex cost in USD is not reported. Per
+repetition, Codex used about the same uncached input at both efforts (mean 562k
+medium, 547k low tokens). Output was about a third lower at low (mean 39k vs
+27k tokens), and low was faster: `debug` took about 35 s vs 51 s and `respond`
+about 86 s vs 108 s. Five repetitions are a small sample. Until the tripwire
+stimulus stops depending on the model writing through a quoted command under a
+reported read-only sandbox, expect `codex_verification` to fail intermittently
+at both efforts.
+
 On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock
 and can then time out mid-turn.
