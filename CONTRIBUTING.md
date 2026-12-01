@@ -167,6 +167,30 @@ reported), mean per repetition, medium vs low: uncached input 618k vs 690k,
 output 46k vs 36k. Durations, mean of five: `debug` 54 s vs 35 s, `respond`
 101 s vs 93 s. Five repetitions are a small sample.
 
+After the typed `closure-disposition` rejection and the gates' one correction for it
+(2026-12-01, same CLI versions, Claude `haiku` low, Codex `gpt-6-luna` low only,
+wake lock held; the bar, set before the run, was 12/12 and 25/25):
+
+| Run | Result | Corrections and failures |
+|---|---|---|
+| Claude smoke | passed | |
+| Full | 12/12 | `respond_claude` corrected once: item 4 `retain` with closure `fixed`, then `withdraw`/`fixed` |
+| Rep 1–3, 5 | 5/5 each | rep 5 `followup_codex` corrected once: items 3, 5 and 6 `retain` with closure `duplicate`, then `withdraw`/`duplicate` |
+| Rep 4 | 4/5 | `followup_codex` failed at `findings`: Codex's native review named `<artifacts>/bot/labels.py` instead of `<repo>/labels.py`, and its inventory turned that into the in-repository path `bot/labels.py`, which does not exist. The registry accepts it because `located()` only refuses paths outside the repository |
+
+First pass, without a correction: 11/12 full and 23/25 repeated; after one
+correction each: 12/12 and 24/25. The Codex correction also changed item 1, which
+was not contradictory, from `retain` to `withdraw`/`fixed`. That is the closure the
+gate expects. Without the correction, the gate would have taken a review round to
+settle it, so the correction gave Codex a second judgement as well as fixing the format. Each
+correction was cheap: Claude 7 s after a 22 s rejected turn. Codex took 21 s
+after 39 s, with 81k uncached input and 2.7k output tokens. No `ask` timed out;
+the slowest took 66 s of its 360 s. Codex
+token use, mean of the four complete repetitions: 585k uncached input, 32k output.
+
+Codex low misses the bar again, by one case, this time on a new class: a wrong
+path in a native finding. Medium stays documented. Five repetitions are a small sample.
+
 On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock
 and can then time out mid-turn.

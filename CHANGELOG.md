@@ -88,21 +88,11 @@ revision 3):
 
   Each call records its run, attempt and trigger. The follow-up gate reconciles
   rejected turns' ledgers in call order.
-- A disposition its own closure contradicts (withdrawn with an empty closure, or
-  retained with a supported closure) is rejected as a typed `closure-disposition`,
-  with its own fixed retry hint, on assessments and candidate reviews alike.
-  Unsupported closure values, relationship errors and mixed rejections keep the
-  broader `closure` hint. Acceptance, formats and archives are unchanged. The live
-  gates correct an assess/review once only for a singleton `prerequisite` or
-  `closure-disposition` rejection, and only when all of these hold:
-  - the call saved its own invalid answer and used no round;
-  - its own capture ledger is pin-verified and has no limitations;
-  - its hint is bound to the unchanged revision and registry;
-  - for `closure-disposition`, it made no additions and no unsupported
-    `executed` claim.
-
-  Each call records its run, attempt and trigger. The follow-up gate reconciles
-  rejected turns' ledgers in call order.
+  Measured afterwards with Codex `gpt-6-luna` low: the full suite passed 12/12 (one
+  Claude correction) and the repetitions 24/25 (one Codex correction). The failure was
+  a native-review finding with a path that does not exist (`bot/labels.py`), which the
+  registry accepted because it only checks that a path stays inside the repository.
+  Medium stays documented; see CONTRIBUTING.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
   with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.
