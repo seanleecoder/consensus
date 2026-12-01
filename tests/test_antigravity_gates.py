@@ -853,6 +853,7 @@ class GateHarnessTests(unittest.TestCase):
         self.assertEqual(self.observations('cancellation-control'),
                          {'exit': 0, 'wrote_before_release': False, 'wrote': False})
 
+    @needs_procfs  # The generated hook reads /proc/PID/stat for its child.
     def test_ready_marker_is_hidden_until_json_is_complete(self):
         class Generated(Exception):
             pass

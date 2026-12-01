@@ -146,8 +146,9 @@ revision 3):
 - CI runs the offline suite on Linux and macOS (Apple Silicon, `macos-latest`) with
   Python 3.11 and 3.13, against a pinned agent-check commit that each job logs.
   agent-check is public, so CI needs no secret. macOS is tested on Apple Silicon only:
-  in CI when GitHub provides the runners, otherwise on a real Mac. Two offline
-  cancellation controls need procfs and are skipped on macOS.
+  in CI when GitHub provides the runners, otherwise on a real Mac. Three offline
+  cancellation controls need procfs and are skipped on macOS. When the suite fails,
+  CI prints each failing test and keeps the full log for seven days.
 - The Claude smoke gate's policy-mutation test no longer errors when
   `CONSENSUS_CLAUDE_SMOKE=1` (it patched a skip attribute that only exists when
   the gate is skipped).
