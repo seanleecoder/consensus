@@ -144,10 +144,7 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
     queue, registry, review_run, collect, propose, review = (
         fixtures.Consult.queue, fixtures.Consult.registry, fixtures.Consult.review_run,
         fixtures.Consult.collect, fixtures.Consult.propose, fixtures.Consult.review)
-    rejected = 'Your previous answer to this step was rejected: '
-
-    def state(self, run):
-        return json.loads((run / 'state.json').read_text())
+    rejected = fixtures.REJECTED
 
     def candidate(self, claim, path):
         return {'claim': claim, 'path': path, 'line': '3', 'excerpt': claim}
@@ -276,9 +273,6 @@ class RespondLocations(fixtures.ConsultFixture, unittest.TestCase):
     queue, registry = fixtures.Consult.queue, fixtures.Consult.registry
     create, envelope, assess, propose = (respond_tests.Respond.create, respond_tests.Respond.envelope,
                                          respond_tests.Respond.assess, respond_tests.Respond.propose)
-
-    def state(self, run):
-        return json.loads((run / 'state.json').read_text())
 
     def test_new_findings_are_checked_source_bound_ones_are_not(self):
         data = self.envelope()

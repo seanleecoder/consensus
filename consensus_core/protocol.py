@@ -118,6 +118,9 @@ def closures_for(state):
     return CLOSURES if merge_policy(state) else LEGACY_CLOSURES
 
 
+CONTRADICTION = 'ID {}: withdraw needs a closure; retain needs empty closure'
+
+
 def resolution_problems(items, registry, history, closures=CLOSURES):
     problems, links = [], {}
     ids = {c['id'] for c in registry}
@@ -129,7 +132,7 @@ def resolution_problems(items, registry, history, closures=CLOSURES):
         id_, closure, target, recurrence = (item[k] for k in ('id', *RELATION_KEYS))
         if (item['disposition'] == 'withdraw' and closure not in closures) \
                 or (item['disposition'] == 'retain' and closure != ''):
-            problems.append(f'ID {id_}: withdraw needs a closure; retain needs empty closure')
+            problems.append(CONTRADICTION.format(id_))
         if (closure == 'duplicate') != bool(target) or target and (target not in ids or target == id_):
             problems.append(f'ID {id_}: duplicate closure needs another active duplicate_of ID, otherwise empty')
         if recurrence and not fixed_history(past.get(recurrence)):
@@ -156,8 +159,8 @@ def contradicts(item, closures):
 
 def resolution_failure(prefix, problems, items, closures=CLOSURES):
     """The rejection for resolution problems; typed only when every one is a contradiction."""
-    contradictions = {f'ID {i.get("id")}: withdraw needs a closure; retain needs empty closure'
-                      for i in items if isinstance(i, dict) and contradicts(i, closures)}
+    contradictions = {CONTRADICTION.format(i.get('id')) for i in items
+                      if isinstance(i, dict) and contradicts(i, closures)}
     kind = ClosureDisposition if problems and set(problems) <= contradictions else Failed
     return kind(prefix + '; '.join(problems))
 

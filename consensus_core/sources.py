@@ -74,8 +74,6 @@ def fresh_location(repo, path, commits, what):
     thread locations are never checked here, since they may name files that have since gone."""
     try:
         found = present(repo, path, commits)
-    except LookupFailed:
-        raise
     except Failed as error:
         raise LookupFailed(f'{what}: cannot check path {path!r}: {error}') from None
     if not found:

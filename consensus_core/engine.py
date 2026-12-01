@@ -15,8 +15,8 @@ import check_env
 
 # Tests and copied-package fixtures also access the imported modules here.
 from . import (
-    antigravity, capture, config, discovery, integrity, metrics, process, projections, providers,
-    readiness, registry, sources,
+    antigravity, capture, config, discovery, integrity, metrics, process, projections, protocol,
+    providers, readiness, registry, sources,
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
@@ -30,7 +30,7 @@ from .config import (
     VERDICT, VERIFY,
 )
 from .errors import (
-    Aborted, Cancelled, ClosureDisposition, Exited, Failed, FindingLocation, InvalidListing, PrerequisiteMismatch,
+    Aborted, Cancelled, Exited, Failed, FindingLocation, InvalidListing,
     cancel, in_call,
 )
 from .lifecycle import latest_failure, summaries
@@ -76,12 +76,12 @@ def hint_codes(message, parsed, error=None):
         return ['not-json']
     if getattr(error, 'codes', None):  # A mixed rejection, classified by rejection().
         return list(error.codes)
-    if isinstance(error, (PrerequisiteMismatch, ClosureDisposition, FindingLocation)):
+    if getattr(error, 'hint', None):  # A typed rejection.
         return [error.hint]
     fragments = (('recurrence_of', 'recurrence'), ('assessment additions', 'additions'),
                  ('invalid answer (addition', 'additions'), ('exactly once', 'coverage'), ('missing [', 'coverage'),
                  ('answered revision', 'revision'), ('revision or proposal_sha', 'revision'),
-                 ('it answered revision', 'revision'), ('closure', 'closure'), ('executed claimed', 'executed'),
+                 ('closure', 'closure'), ('executed claimed', 'executed'),
                  ('top-level keys', 'shape'), ('not JSON with exactly', 'shape'), ('is not a list', 'shape'),
                  ('expected items and additions lists', 'shape'), ('item keys', 'fields'), ('fields', 'fields'),
                  ('disposition', 'fields'), ('check must be', 'fields'), ('verdict)', 'fields'))
@@ -97,6 +97,20 @@ def remember_rejection(state, phase, codes, registry_sha):
     candidate set the rejected answer was checked against (before its additions)."""
     state['retry_hint'] = {'phase': phase, 'codes': list(codes), 'revision': state.get('revision'),
                            'registry_sha': registry_sha}
+
+
+def remember_exit(state, phase, error, registry_sha):
+    """Remember a recognized provider exit's hint (Exited.hint); whether there was one."""
+    if isinstance(error, Exited) and error.hint:
+        remember_rejection(state, phase, [error.hint], registry_sha)
+        return True
+    return False
+
+
+def drop_inventory_hint(state, side):
+    hint = state.get('retry_hint') or {}
+    if hint.get('phase') == 'inventory' and hint.get('side') == side:
+        state.pop('retry_hint')
 
 
 def rejection(error, malformed, wrap):
@@ -555,12 +569,11 @@ def findings(args, state, registry):
         saved = run / 'sources' / f'{side}-inventory-{attempt:03}.invalid.json'
         atomic(saved, text)
         progress['inventory_invalid'] = progress.get('inventory_invalid', 0) + 1
-        hint = state.get('retry_hint') or {}
         if isinstance(error, FindingLocation):
             _, holder, key = side_of(state, side)
             state['retry_hint'] = {**binding, 'codes': [error.hint], 'session': holder[key], 'attempt': attempt}
-        elif hint.get('phase') == 'inventory' and hint.get('side') == side:
-            state.pop('retry_hint')
+        else:
+            drop_inventory_hint(state, side)
         ended = progress['inventory_invalid'] >= INVALID_LIMIT
         if ended:
             state['status'] = 'failed'
@@ -572,9 +585,7 @@ def findings(args, state, registry):
     added = append(run, state, registry, found)
     progress['phase'] = 'inventory-complete'
     progress['inventory_invalid'] = 0
-    hint = state.get('retry_hint') or {}
-    if hint.get('phase') == 'inventory' and hint.get('side') == side:
-        state.pop('retry_hint')
+    drop_inventory_hint(state, side)
     save(run, state)
     found = listed(added) or 'none: the review is clean'
     log(run, f'{side} ({harness}) lists its findings', found)
@@ -737,8 +748,7 @@ def cmd_assess(args):
                                  + retry_note(state, 'assess'))
         except BaseException as error:
             state['assess_invalid'] -= 1
-            if isinstance(error, Exited) and error.hint:
-                remember_rejection(state, 'assess', [error.hint], asked)
+            remember_exit(state, 'assess', error, asked)
             save(run, state)
             raise
         try:
@@ -863,13 +873,13 @@ def review(args, state, registry):
         text, notes = turn(run, state, prompt, VERDICT, phase='review',
                            tail=output_checklist('plan', None) + retry_note(state, 'plan'))
     except Exited as error:
-        if error.hint:
-            remember_rejection(state, 'plan', [error.hint], None)
+        if remember_exit(state, 'plan', error, None):
             save(run, state)
         raise
     # Returned verdicts only: a failed provider call neither names an attempt nor counts as invalid.
     # Defaults keep runs opened by an older consult.py (same format) working.
     state['plan_attempts'] = state.get('plan_attempts', 0) + 1
+    verdict = None
     try:
         try:
             verdict = json.loads(text)
@@ -877,11 +887,7 @@ def review(args, state, registry):
             raise Failed(f'{state["with"]} returned a verdict that is not JSON: {text[:300]}') from None
         validate(verdict, state['revision'], ids, state['with'])
     except Failed as error:
-        try:
-            parsed = isinstance(json.loads(text), dict)
-        except ValueError:
-            parsed = False
-        remember_rejection(state, 'plan', hint_codes(str(error), parsed), None)
+        remember_rejection(state, 'plan', hint_codes(str(error), isinstance(verdict, dict)), None)
         rounds_dir = run / 'rounds'
         rounds_dir.mkdir(exist_ok=True)
         saved = rounds_dir / f'plan-attempt-{state["plan_attempts"]:03}.invalid.txt'
@@ -981,8 +987,7 @@ def review_candidates(run, state, registry):
                            + retry_note(state, 'review'))
     except BaseException as error:
         state['invalid'] -= 1
-        if isinstance(error, Exited) and error.hint:
-            remember_rejection(state, 'review', [error.hint], asked)
+        remember_exit(state, 'review', error, asked)
         save(run, state)
         raise
     round_ = state['rounds'] + 1

@@ -75,14 +75,7 @@ def codex_turn(run, state, session, prompt, schema, scope, capture=None):
 def claude_result(stdout):
     """Claude's single terminal result from JSON or stream-JSON stdout, or None when it is
     missing, malformed or ambiguous. Used for diagnostics only, never to accept an answer."""
-    candidates = []
-    for line in (stdout or '').splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get('type') == 'result':
-            candidates.append(event)
+    candidates = [e for e in lenient_events(stdout or '') if e.get('type') == 'result']
     if not candidates:
         try:
             event = json.loads(stdout or '')

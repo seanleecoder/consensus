@@ -9,6 +9,7 @@ printed version and digest.
 The isolation recipe must pass against controls that actually execute hooks.
 Only sanitized observations are saved, in the printed artifact directory.
 """
+import contextlib
 import hashlib
 import io
 import json
@@ -27,7 +28,7 @@ from unittest import mock
 import uuid
 
 # consult.py imports the shared consensus_core package; one loader serves every suite.
-from tests.test_consensus import CONSULT, consult  # noqa: E402
+from tests.test_consensus import CONSULT, consult, process_info  # noqa: E402
 
 AGENT_NAME = consult.config.AGY_AGENT_NAME
 AGENT_TOOLS = consult.config.AGY_TOOLS
@@ -63,13 +64,10 @@ SPAWNER = ('from pathlib import Path\nimport json,os,subprocess,sys,time\n'
 
 def child_state(details):
     """The recorded child's current /proc identity, or None once it is gone or reused."""
-    try:
-        fields = Path(f'/proc/{details["pid"]}/stat').read_text().rsplit(')', 1)[1].split()
-    except FileNotFoundError:
+    info = process_info(details['pid'])
+    if not info or info['start'] != details['start'] or info['state'] == 'Z':
         return None
-    if fields[19] != details['start'] or fields[0] == 'Z':
-        return None
-    return {'pgid': int(fields[2]), 'sid': int(fields[3])}
+    return {'pgid': info['group'], 'sid': info['session']}
 
 
 def observe_cancellation(process, ready, trigger, late, timeout=30):
@@ -648,14 +646,9 @@ class AntigravityGates(unittest.TestCase):
                 process.kill()
                 process.communicate()
             # Clean up only our recorded child, and only if its start time still matches.
-            if details:
-                stat = Path(f'/proc/{details["pid"]}/stat')
-                try:
-                    fields = stat.read_text().rsplit(')', 1)[1].split()
-                    if fields[19] == details['start']:
-                        os.kill(details['pid'], signal.SIGKILL)
-                except (FileNotFoundError, ProcessLookupError):
-                    pass
+            if details and child_state(details):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(details['pid'], signal.SIGKILL)
             self.assertEqual(self.fingerprint(), before, 'executable drift during cancellation probe')
 
 

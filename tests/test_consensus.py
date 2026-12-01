@@ -224,6 +224,15 @@ sys.exit(spec.get('exit', 0))
 '''
 
 
+def process_info(pid):
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return {'pid': pid, 'state': fields[0], 'parent': int(fields[1]), 'group': int(fields[2]),
+                'session': int(fields[3]), 'start': fields[19]}
+    except FileNotFoundError:
+        return None
+
+
 def pid_alive(pid):
     try:
         os.kill(pid, 0)
@@ -1608,9 +1617,12 @@ def claude_progress_events(code=0):
             {'type': 'system', 'subtype': 'task_notification'}]
 
 
+REJECTED = 'Your previous answer to this step was rejected: '
+
+
 class RetryAndDiagnostics(ConsultFixture, unittest.TestCase):
     """Named provider failures and protocol-owned retry hints, in plan mode."""
-    REJECTED = 'Your previous answer to this step was rejected: '
+    REJECTED = REJECTED
     EXHAUSTED = {'subtype': 'error_max_structured_output_retries', 'is_error': True,
                  'terminal_reason': 'structured_output_retry_exhausted',
                  'errors': ["Failed to provide valid structured output after 5 attempts: root: must have "

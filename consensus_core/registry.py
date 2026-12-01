@@ -427,7 +427,7 @@ def reviewed_commits(run, state):
     return list(dict.fromkeys(commits))
 
 
-def added_candidate(state, source, raw, keys, what, registry, commits=(), **fields):
+def added_candidate(state, source, raw, keys, what, registry, commits, **fields):
     """A counterpart addition or driver registration; source is the supplied raw text in respond.
     A fresh finding's path must name an entry in commits' trees, the index or the worktree."""
     if state['mode'] == 'respond':
@@ -437,7 +437,7 @@ def added_candidate(state, source, raw, keys, what, registry, commits=(), **fiel
     return result
 
 
-def respond_addition(state, source, raw, keys, what, registry, commits=(), **fields):
+def respond_addition(state, source, raw, keys, what, registry, commits, **fields):
     """A respond-mode candidate: an omitted claim from source, the supplied raw text, or a new finding."""
     string_fields(raw, keys, what)
     ref, sid = raw['ref'], raw['source_id']
@@ -525,7 +525,7 @@ def candidate(repo, raw, keys, what, **fields):
             **fields}
 
 
-def inventory(text, state, side, run=None):
+def inventory(text, state, side, run):
     """The candidates a side's structuring turn listed, exactly as INVENTORY declares them. The
     whole listing is validated before anything is registered: every candidate's fields first, then
     every path's existence, so a location-only rejection (FindingLocation) is never one that hides a

@@ -176,13 +176,7 @@ def check_injected(test, run, clean_history, record, target, original, marker, f
                      [t['turn'] for t in clean_history])
 
 
-def process_info(pid):
-    try:
-        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        return {'pid': pid, 'state': fields[0], 'parent': int(fields[1]), 'group': int(fields[2]),
-                'session': int(fields[3]), 'start': fields[19]}
-    except FileNotFoundError:
-        return None
+process_info = base.process_info
 
 
 def direct_children(pid):
@@ -308,7 +302,7 @@ class FixtureControls(unittest.TestCase):
         command, token = "python3 -B -c 'probe'", 'tok123'
         probe = {'id': 'p', 'command': command, 'status': 'completed', 'output': f'DONE {token}'}
         other = {'id': 'o', 'command': 'ls', 'status': 'completed', 'output': 'x'}
-        heartbeat = {'type': 'tool_progress', 'heartbeat': True, 'parent_tool_use_id': 'p'}
+        heartbeat = base.claude_heartbeat(parent='p')
         def result(id_):
             return {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': id_}]}}
         ledger = {'limitations': [], 'commands': [other, probe]}
@@ -318,7 +312,7 @@ class FixtureControls(unittest.TestCase):
         failing = {
             'missing probe': ({'limitations': [], 'commands': [other]}, [heartbeat, result('p')]),
             'probe twice': ({'limitations': [], 'commands': [probe, dict(probe, id='q')]}, [heartbeat, result('p')]),
-            'heartbeat for another tool': (ledger, [dict(heartbeat, parent_tool_use_id='o'), result('p')]),
+            'heartbeat for another tool': (ledger, [base.claude_heartbeat(parent='o'), result('p')]),
             'no terminal result': (ledger, [heartbeat, result('o')]),
             'wrong token': ({'limitations': [], 'commands': [dict(probe, output='DONE other')]}, [heartbeat, result('p')]),
             'capture limitation': ({'limitations': ['unknown'], 'commands': [probe]}, [heartbeat, result('p')])}
@@ -546,21 +540,21 @@ def rejected_path(verb, run, attempt):
             else Path(run) / 'rounds' / f'attempt-{attempt:03}.invalid.json')
 
 
-PREREQUISITE = 'unresolved_prerequisite'
+def rejected_listing(run, side, attempt):
+    return Path(run) / 'sources' / f'{side}-inventory-{attempt:03}.invalid.json'
+
+
+PREREQUISITE = consult.config.PREREQUISITE
 # Free text a repair may reword; every other field is a decision.
 TEXT_FIELDS = {'reason', 'evidence', 'suggestion', 'thread'}
-
-
-def protocol():
-    return sys.modules[f'{consult.__package__}.protocol']
 
 
 def flagged(code, item, closures):
     """Whether the protocol's own validator flags this rejected item for code."""
     try:
         if code == 'closure-disposition':
-            return protocol().contradicts(item, closures)
-        return bool(protocol().prerequisite_problems([item]))
+            return consult.protocol.contradicts(item, closures)
+        return bool(consult.protocol.prerequisite_problems([item]))
     except (KeyError, TypeError, AttributeError):
         return False
 
@@ -639,7 +633,7 @@ def inventory_correction_due(side, before, state, run):
     if state.get('status') != 'open' or progress.get('phase') != 'raw-complete' \
             or attempt != inventory_attempt(before, side) + 1 \
             or state.get('registry_sha') != before.get('registry_sha') \
-            or not (Path(run) / 'sources' / f'{side}-inventory-{attempt:03}.invalid.json').exists():
+            or not rejected_listing(run, side, attempt).exists():
         return False
     try:
         _, holder, key = consult.side_of(state, side)
@@ -658,8 +652,7 @@ def inventory_credited(run, state, side, attempt):
     excerpts; accepted anchors identical (path_raw and line); only rejected anchors changed, each to a
     nonempty path the protocol accepted. At least one anchor was repaired."""
     try:
-        rejected = json.loads((Path(run) / 'sources' / f'{side}-inventory-{attempt:03}.invalid.json')
-                              .read_text())['candidates']
+        rejected = json.loads(rejected_listing(run, side, attempt).read_text())['candidates']
         registered = [c for c in consult.candidates(Path(run), state) if c.get('origin') == f'{side}-review']
         commits = consult.reviewed_commits(Path(run), state)
     except (OSError, ValueError, KeyError, TypeError, consult.Failed):
@@ -699,7 +692,7 @@ REQUIRES = {
 
 class CorrectionCreditControls(unittest.TestCase):
     """Offline: a correction earns credit only for the repair its rejection concerned."""
-    closures = ('fixed', 'refuted', 'duplicate', 'out-of-scope', 'non-blocking')
+    closures = consult.config.CLOSURES
 
     def item(self, id_, disposition='retain', closure='', check='static', prerequisite='', **fields):
         return {'id': id_, 'disposition': disposition, 'reason': f'r{id_}', 'evidence': f'e{id_}',
@@ -846,7 +839,7 @@ class VerificationGates(unittest.TestCase):
                 log.write(json.dumps({'case': self._testMethodName, 'outcome': 'failed' if failed else 'passed',
                                       'seconds': round(time.monotonic() - started, 1),
                                       'phase': getattr(self, 'phase', None) if failed else None,
-                                      'calls': getattr(self, 'calls', []),
+                                      'calls': self.calls,
                                       'settings': settings()}) + '\n')
         return result
 
@@ -876,26 +869,40 @@ class VerificationGates(unittest.TestCase):
 
     def cli(self, repo, *args, stdin='', expected=(0,), timeout=None):
         """One consult call, recorded with its deadline, duration, run and attempt. An assess/review
-        rejected only for a correctable contradiction is asked once more (correction_due); the
-        trigger code and the first-pass, recovered or failed outcome are recorded."""
-        self.phase = args[0]  # The consult verb in flight, for the attempt record.
+        rejected only for a correctable contradiction (correction_due), or a findings listing rejected
+        only for missing paths (inventory_correction_due), is asked once more; the trigger code and
+        the recovered, uncredited or failed outcome are recorded."""
+        verb = self.phase = args[0]  # The consult verb in flight, for the attempt record.
         env = self.env if timeout is None else {**self.env, 'CONSENSUS_TIMEOUT': str(timeout)}
-        if args[0] == 'findings':
-            return self.findings(repo, args, stdin, env, expected)
-        run = args[1] if len(args) > 1 and args[0] in ('assess', 'review') else None
-        before = counters(self.state_of(run) if run else None, args[0])
+        run = args[1] if len(args) > 1 and verb in ('assess', 'review', 'findings') else None
+        if not run:
+            proc = self.invoke(repo, args, stdin, env)
+            self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
+            return proc
+        if verb == 'findings':
+            side = args[args.index('--side') + 1] if '--side' in args else 'counterpart'
+            record, attempt_of = {'run': run, 'side': side}, lambda state: inventory_attempt(state, side)
+        else:
+            record, attempt_of = {'run': run}, lambda state: counters(state, verb)['attempt']
+        before = self.state_of(run)
         proc = self.invoke(repo, args, stdin, env)
-        if run:
-            state = self.state_of(run) or {}
-            self.calls[-1].update(run=run, attempt=counters(state, args[0])['attempt'])
-            if proc.returncode == 1 and correction_due(args[0], before, state, run):
-                code, attempt = state['retry_hint']['codes'][0], counters(state, args[0])['attempt']
-                self.calls[-1]['trigger'] = code
-                proc = self.invoke(repo, args, stdin, env, correction=True)
-                after = self.state_of(run) or {}
-                self.calls[-1].update(run=run, attempt=counters(after, args[0])['attempt'])
-                self.settle(proc.returncode in expected
-                            and correction_credited(args[0], run, after, attempt, code), proc, expected)
+        state = self.state_of(run) or {}
+        attempt = attempt_of(state)
+        self.calls[-1].update(record, attempt=attempt)
+        if verb == 'findings':
+            code = 'finding-location' if proc.returncode == 1 \
+                and inventory_correction_due(side, before, state, run) else None
+        else:
+            code = state['retry_hint']['codes'][0] if proc.returncode == 1 \
+                and correction_due(verb, counters(before, verb), state, run) else None
+        if code:
+            self.calls[-1]['trigger'] = code
+            proc = self.invoke(repo, args, stdin, env, correction=True)
+            after = self.state_of(run) or {}
+            self.calls[-1].update(record, attempt=attempt_of(after))
+            credited = inventory_credited(run, after, side, attempt) if verb == 'findings' \
+                else correction_credited(verb, run, after, attempt, code)
+            self.settle(proc.returncode in expected and credited, proc, expected)
         self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
         return proc
 
@@ -907,31 +914,10 @@ class VerificationGates(unittest.TestCase):
             self.fail('the correction changed more than its rejection concerned (no credit): '
                       + proc.stdout[-2000:])
 
-    def findings(self, repo, args, stdin, env, expected):
-        """findings, corrected once only for a listing rejected only for missing paths."""
-        run = args[1]
-        side = args[args.index('--side') + 1] if '--side' in args else 'counterpart'
-        before = self.state_of(run)
-        proc = self.invoke(repo, args, stdin, env)
-        state = self.state_of(run) or {}
-        self.calls[-1].update(run=run, side=side, attempt=inventory_attempt(state, side))
-        if proc.returncode == 1 and inventory_correction_due(side, before, state, run):
-            attempt = inventory_attempt(state, side)
-            self.calls[-1]['trigger'] = 'finding-location'
-            proc = self.invoke(repo, args, stdin, env, correction=True)
-            after = self.state_of(run) or {}
-            self.calls[-1].update(run=run, side=side, attempt=inventory_attempt(after, side))
-            self.settle(proc.returncode in expected and inventory_credited(run, after, side, attempt),
-                        proc, expected)
-        self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
-        return proc
-
     def invoke(self, repo, args, stdin, env, correction=False):
         started = time.monotonic()
         proc = subprocess.run([sys.executable, '-I', '-B', str(CONSULT), *args], input=stdin,
                               text=True, capture_output=True, cwd=repo, env=env, timeout=650)
-        if not hasattr(self, 'calls'):
-            self.calls = []
         self.calls.append({'verb': args[0], 'deadline': int(env['CONSENSUS_TIMEOUT']), 'rc': proc.returncode,
                            'seconds': round(time.monotonic() - started, 1), 'correction_of_previous': correction})
         return proc
