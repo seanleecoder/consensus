@@ -60,6 +60,15 @@ revision 3):
   because the tripwire gate failed at both efforts: Codex refused the authorized
   write under its reported read-only sandbox, or its tool call broke the quoted
   command. That is a stimulus problem, not judgement; see CONTRIBUTING.
+- The Codex tripwire gate no longer asks Codex to write. Codex's environment reports a
+  read-only sandbox (Termux does not enforce it), and it refused or mangled the
+  quoted write. Codex now runs a quote-free read-only probe (`printf <token>`) under
+  the production prompts. After the real call returns and its probe, answer and
+  resumed thread are validated, the test writes a marker. The write lands inside the
+  production snapshot bracket, so the gate still proves permissions, capture,
+  stream parsing and retirement. It no longer proves that Codex itself lands a
+  write. The Claude gate keeps the provider-run write. Offline controls cover each
+  rejected stimulus, a no-op writer and a suppressed change verdict.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
   with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.

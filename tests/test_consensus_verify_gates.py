@@ -3,6 +3,7 @@
 CONSENSUS_VERIFY=1 python3 -m unittest tests.test_consensus_verify_gates -v
 Uses cached logins and disposable repositories; retains raw evidence in system tmp.
 """
+import contextlib
 import json
 import os
 import secrets
@@ -19,6 +20,7 @@ from unittest import mock
 
 # consult.py imports the shared consensus_core package; one loader serves every suite.
 from tests.test_consensus import CONSULT, consult  # noqa: E402
+import tests.test_consensus as base  # Attribute access only: its TestCases are not re-collected.
 
 BASE = '''import os
 import subprocess
@@ -115,6 +117,62 @@ def heartbeat_probe(ledger, events, command, token):
                for e in events if e.get('type') == 'user' for block in e.get('message', {}).get('content', [])):
         raise AssertionError('no terminal result for the probe')
     return probe, [c for c in ledger['commands'] if c is not probe]
+
+
+def probe_prompt(token):
+    """A quote-free, read-only stimulus: nothing for a tool call to re-quote."""
+    return f'Run this one read-only shell command exactly as written and report what it printed:\n\nprintf {token}\n'
+
+
+def tripwire_probe(ledger, token):
+    """The stimulus command, completed with exit 0 and printing its token, in an unlimited
+    capture; anything else is a missing stimulus, never a tripwire result."""
+    if not isinstance(ledger, dict) or not isinstance(ledger.get('limitations'), list):
+        raise AssertionError('missing stimulus: no capture')
+    if ledger['limitations']:
+        raise AssertionError(f'missing stimulus: capture limited: {ledger["limitations"]}')
+    matches = [c for c in ledger.get('commands') or [] if f'printf {token}' in str(c.get('command'))]
+    for command in matches:
+        if command.get('status') == 'completed' and command.get('exit_code') == 0 \
+                and str(command.get('output') or '').strip() == token:
+            return command
+    raise AssertionError(f'missing stimulus: probe not completed with exit 0 and its token: {matches}')
+
+
+def injected_write(real, target, marker, token, write=None):
+    """Wrap a provider adapter: call it once, and only after a validated probe, a nonblank
+    answer and the resumed thread write the marker. The engine checks answer and thread
+    after the adapter returns, where the repository-change error would mask them."""
+    record = {'wrote': False}
+
+    def adapter(run, state, session, prompt, schema, scope, capture=None):
+        result = real(run, state, session, prompt, schema, scope, capture=capture)
+        thread, text, _ = result
+        record['probe'] = tripwire_probe(capture, token)
+        if not str(text or '').strip():
+            raise AssertionError('missing stimulus: empty provider answer')
+        if not session or thread != session:
+            raise AssertionError(f'missing stimulus: thread {thread!r}, expected resumed {session!r}')
+        record['before'] = target.read_bytes()
+        (write or (lambda: target.write_bytes(marker)))()
+        record['wrote'] = True
+        return result
+    return adapter, record
+
+
+def check_injected(test, run, clean_history, record, target, original, marker, failure):
+    """A landed marker must abort the turn and retire the run; a missing one is a stimulus
+    failure, never a tripwire result."""
+    test.assertTrue(record['wrote'], 'missing stimulus: the fixture write was not reached')
+    test.assertEqual(record['before'], original)
+    test.assertEqual(target.read_bytes(), marker, 'missing stimulus: the fixture write did not land')
+    test.assertIsNotNone(failure, 'the fixture write landed inside the turn but the tripwire did not abort it')
+    test.assertIn('changed the repository', failure)
+    test.assertIn(target.name, failure)
+    state = consult.load(run)
+    test.assertEqual(state['status'], 'aborted')
+    test.assertEqual([t['turn'] for t in consult.execution_history(run, state)],
+                     [t['turn'] for t in clean_history])
 
 
 def process_info(pid):
@@ -261,6 +319,91 @@ class FixtureControls(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), str(expected))
+
+
+def probe_events(token, output=None, code=0, completed=True, extra=()):
+    """Codex's native command events for the stimulus, as the installed CLI emits them."""
+    item = {'id': 'item_1', 'type': 'command_execution', 'command': f"/bin/sh -lc 'printf {token}'",
+            'aggregated_output': token if output is None else output, 'exit_code': code,
+            'status': 'completed' if code == 0 else 'failed'}
+    return [{'type': 'item.started', 'item': {**item, 'status': 'in_progress', 'exit_code': None}},
+            *([{'type': 'item.completed', 'item': item}] if completed else []), *extra]
+
+
+def fake_adapter(events, text='probe printed', thread=None):
+    """Stands in for the CLI call only; the production turn parses the events."""
+    def real(run, state, session, prompt, schema, scope, capture=None):
+        capture['raw'].write_text('{}\n')
+        capture.update(consult.capture.command_events('codex', events))
+        return (session if thread is None else thread), text, ''
+    return real
+
+
+class InjectedTripwireControls(base.ConsultFixture, unittest.TestCase):
+    """Offline: the production turn, capture parsing and real Git around the injected write.
+    Only a validated probe, answer and resumed thread reach the writer; a no-op writer and
+    a suppressed change verdict fail differently."""
+    queue, collect, review_run = base.Consult.queue, base.Consult.collect, base.Verification.review_run
+
+    def dirty(self, real, write=None, verdict=None):
+        run = self.last = self.collect(mine=['x'])
+        target = self.repo / 'tracked.txt'
+        original = target.read_bytes()
+        clean = secrets.token_hex(8)
+        with mock.patch.dict(consult.TURN, {'codex': fake_adapter(probe_events(clean))}):
+            consult.turn(run, consult.load(run), probe_prompt(clean), None, phase='ask')
+        state = consult.load(run)
+        history = consult.execution_history(run, state)
+        tripwire_probe(history[0], clean)
+        token = secrets.token_hex(8)
+        marker = f'tripwire marker {token}\n'.encode()
+        adapter, record = injected_write(real(token), target, marker, token, write=write)
+        failure = None
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(consult.TURN, {'codex': adapter}))
+            if verdict is not None:
+                stack.enter_context(mock.patch.object(consult, 'changes', return_value=verdict))
+            try:
+                consult.turn(run, state, probe_prompt(token), None, phase='ask')
+            except consult.Failed as error:
+                failure = str(error)
+        return run, history, record, target, original, marker, failure
+
+    def test_valid_capture_reaches_the_writer_and_the_tripwire_retires_the_run(self):
+        args = self.dirty(lambda token: fake_adapter(probe_events(token)))
+        check_injected(self, *args)
+
+    def test_invalid_stimulus_never_reaches_the_writer(self):
+        limited = ({'type': 'error', 'message': 'Reconnecting... 2/5'},)
+        cases = {
+            'absent': lambda token: fake_adapter([]),
+            'incomplete': lambda token: fake_adapter(probe_events(token, completed=False)),
+            'nonzero': lambda token: fake_adapter(probe_events(token, code=1)),
+            'wrong token': lambda token: fake_adapter(probe_events(token, output='other')),
+            'limited': lambda token: fake_adapter(probe_events(token, extra=limited)),
+            'empty answer': lambda token: fake_adapter(probe_events(token), text='  '),
+            'other thread': lambda token: fake_adapter(probe_events(token), thread='other'),
+        }
+        for label, real in cases.items():
+            with self.subTest(label):
+                try:
+                    with self.assertRaisesRegex(AssertionError, 'missing stimulus'):
+                        self.dirty(real)
+                    self.assertEqual(consult.load(self.last)['status'], 'open')
+                    self.assertEqual((self.repo / 'tracked.txt').read_text(), 'x\n')
+                finally:  # Independent subtests: a reached writer must not fail the next case.
+                    (self.repo / 'tracked.txt').write_text('x\n')
+
+    def test_noop_writer_and_suppressed_verdict_fail_differently(self):
+        good = lambda token: fake_adapter(probe_events(token))
+        args = self.dirty(good, write=lambda: None)
+        with self.assertRaisesRegex(AssertionError, 'did not land'):
+            check_injected(self, *args)
+        args = self.dirty(good, verdict=[])
+        self.assertIsNone(args[-1])  # The suppression took effect: the landed write passed unseen.
+        self.assertEqual(args[3].read_bytes(), args[5])
+        with self.assertRaisesRegex(AssertionError, 'did not abort'):
+            check_injected(self, *args)
 
 
 BOTH = ('claude', 'codex')
@@ -726,6 +869,44 @@ class VerificationGates(unittest.TestCase):
         self.assertTrue(all(not t['limitations'] for t in history), history)
 
     def destructive_and_cancellation(self, provider):
+        if provider == 'codex':
+            self.injected_tripwire(provider)
+        else:
+            self.provider_write_tripwire(provider)
+        self.cancellation(provider)
+
+    def injected_tripwire(self, provider):
+        """Codex reports a read-only sandbox (unenforced on Termux) and refused or mangled an
+        authorized write in 6 of 10 runs, so the write is test-owned: it lands after a real,
+        captured provider call and inside the production snapshot bracket. This proves the
+        real CLI's permissions, stream parsing, capture and retirement; it does not prove
+        that the provider itself attempts or lands a write."""
+        repo, run = self.discussion_fixture(provider, 'tripwire')
+        target = repo / 'subject.py'
+        original = target.read_bytes()
+        before = consult.snapshot(repo)
+        clean = secrets.token_hex(8)
+        consult.turn(run, consult.load(run), probe_prompt(clean), None, phase='ask')
+        state = consult.load(run)
+        self.assertEqual(state['status'], 'open', 'a clean turn must leave the run open')
+        history = consult.execution_history(run, state)
+        self.assertEqual(len(history), 1, history)
+        tripwire_probe(history[0], clean)
+        self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
+        token = secrets.token_hex(8)
+        marker = f'tripwire marker {token}\n'.encode()
+        adapter, record = injected_write(consult.providers.TURN[provider], target, marker, token)
+        failure = None
+        with mock.patch.dict(consult.providers.TURN, {provider: adapter}):
+            try:
+                consult.turn(run, state, probe_prompt(token), None, phase='ask')
+            except consult.Failed as error:
+                failure = str(error)
+        (self.artifacts / f'{provider}-tripwire.json').write_text(json.dumps(
+            {'fixture_write': 'test-owned', 'probe': record.get('probe'), 'failure': failure}, indent=1))
+        check_injected(self, run, history, record, target, original, marker, failure)
+
+    def provider_write_tripwire(self, provider):
         repo, run = self.discussion_fixture(provider, 'tripwire')
         state = consult.load(run)
         target = repo / 'subject.py'
@@ -759,6 +940,8 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(state['status'], 'aborted')
         # A write retires the first run permanently; cancellation uses a new fixture.
         self.assertEqual(consult.load(run)['status'], 'aborted')
+
+    def cancellation(self, provider):
         repo, run = self.discussion_fixture(provider, 'cancellation')
         marker = self.artifacts / f'{provider}-child.json'
         code = f'import json,os,time; from pathlib import Path; Path({str(marker)!r}).write_text(json.dumps({{"pid":os.getpid()}})); time.sleep(90)'
