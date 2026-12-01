@@ -35,17 +35,28 @@ CONSENSUS_VERIFY=1 agent-check --timeout 5400 -- python3 -B -m unittest tests.te
 ```
 
 `CONSENSUS_{CLAUDE,CODEX,AGY}_MODEL` and `CONSENSUS_{CLAUDE,CODEX}_EFFORT`
-select a model and effort per CLI. Several gates assert model behaviour
-(agreeing on a correct plan in one round, running exactly the requested
-command, classifying an unrunnable check as blocked), so cheap settings fail
-them. Measured for the Claude gates (Claude Code 2.1.332, 2026-11-30):
+select a model and effort per CLI. For repeated gate runs use the cheapest
+setting measured to pass each CLI's full set and a repeat of its model-sensitive
+cases (verification, debug, respond), cheapest first, on 2026-12-01 with Claude
+Code 2.1.332 and Codex CLI 0.172.0:
 
-| Claude model / effort | Result |
+```bash
+export CONSENSUS_CLAUDE_MODEL=haiku CONSENSUS_CLAUDE_EFFORT=medium
+export CONSENSUS_CODEX_MODEL=gpt-6-luna CONSENSUS_CODEX_EFFORT=medium
+```
+
+| Setting | Result |
 |---|---|
-| `haiku` default, medium, high | fails the plan smoke, heartbeat and debug gates |
-| `sonnet` low, medium | fail the blocked-check classification (verification / respond) |
-| `sonnet` high | passes the full set once, but `debug_claude` passed 1 of 4 runs |
-| `opus` low | passes the full set; `debug_claude` 3 of 3, blocked-check gates 2 of 2 |
+| Claude `haiku` low | fails `followup_claude`: no schema-valid assessment after 5 structured-output retries |
+| Claude `haiku` medium | passes the smoke gate, all six Claude verification cases and the repeat (about $0.16 reported for the six, against about $4.71 for `opus` low) |
+| Codex `gpt-6-luna` low | fails `respond_codex`: an invalid assessment (bad `recurrence_of`) |
+| Codex `gpt-6-luna` medium | passes all four Codex cases and the repeat (Claude at `haiku` medium for the two-harness cases) |
+
+Before the materiality, blocked-fixture and heartbeat changes of the reliability
+release, `haiku` failed at every effort and only `opus` low passed reliably, so
+re-measure after changing guidance or gates. Model behaviour still varies run to
+run; a single failure of a model-sensitive case is evidence, not proof, and every
+attempt is reported.
 
 On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock
@@ -55,11 +66,7 @@ A case whose CLI is missing fails as `BLOCKED` (never skipped or passed), and
 the verification gates append every attempt to `attempts.jsonl` in their
 artifact directory; report all attempts, not just the passing rerun.
 
-Use `CONSENSUS_CLAUDE_MODEL=opus CONSENSUS_CLAUDE_EFFORT=low` for repeated
-Claude gate runs (about twice the reported cost of `sonnet` high, which is
-flaky). `CONSENSUS_CODEX_MODEL=gpt-6-luna` passed the Codex verification, debug
-and follow-up gates but failed the respond gate's blocked classification; the
-Codex combination is not yet measured. Verification gates can exceed agent-check's default 900 s
+Verification gates can exceed agent-check's default 900 s
 deadline; pass `agent-check --timeout 5400`. Record the CLI versions, models and
 executed/skipped counts with the result, and update "Supported CLI versions" in
 the README when they pass on a new version.

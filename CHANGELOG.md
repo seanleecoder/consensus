@@ -26,6 +26,9 @@ revision 3):
 - The Antigravity cancellation probe releases its child only after cancellation and
   classifies in-group survivors (failure) versus escaped children (recorded).
 - Verification gate cases declare their CLI prerequisites and record every attempt.
+- After these changes the cheapest settings that pass the live gates dropped from
+  Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
+  with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.
 
 ## Unreleased — public release preparation
 
