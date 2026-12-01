@@ -19,6 +19,12 @@ class Exited(Failed):
         self.code, self.stdout, self.stderr, self.hint = code, stdout, stderr, None
 
 
+class PrerequisiteMismatch(Failed):
+    """A verified item whose unresolved_prerequisite disagrees with its check, or a blocked item
+    closed fixed/refuted. Typed so the retry hint is chosen by type, never by message text."""
+    hint = 'prerequisite'
+
+
 class TimedOut(Failed):
     """A provider process killed at CONSENSUS_TIMEOUT, inside the launch call."""
     in_call = True

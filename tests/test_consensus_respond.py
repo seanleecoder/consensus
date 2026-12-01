@@ -45,10 +45,13 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
             self.assertEqual(result[0], 0, result)
         return run
 
-    def assess(self, run, choices=None, checks=None, additions=(), events=(), closures=None, relations=None, **spec):
+    def assess(self, run, choices=None, checks=None, additions=(), events=(), closures=None, relations=None,
+               prerequisites=None, **spec):
         choices = choices or {c['id']: 'retain' for c in self.registry(run)}
         items = [{'id': id_, 'disposition': choice, 'reason': 'independent reason',
                   'evidence': 'tracked.txt:1 causal trace', 'check': (checks or {}).get(id_, 'static'),
+                  'unresolved_prerequisite': fixtures.prerequisite_for((checks or {}).get(id_, 'static'), id_,
+                                                                       prerequisites),
                   **relation_fields(id_, choice, closures, relations)}
                  for id_, choice in choices.items()]
         self.queue(self.counterpart, {'text': {'items': items, 'additions': list(additions)},
@@ -221,6 +224,53 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(self.state(run)['status'], 'failed')
         self.assertEqual(len(self.calls(self.counterpart)), 3)
         self.assertEqual(self.consult('assess', str(run))[0], 1)
+
+    def test_prerequisite_mismatch_is_rejected_by_type_and_can_be_corrected(self):
+        rejected = 'Your previous answer to this step was rejected: '
+        hint = consult.config.RETRY_HINTS['prerequisite']
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        # Item 1 names a missing service but says static; item 2 is source-settled beside it.
+        result = self.assess(run, checks={'1': 'static'}, prerequisites={'1': 'schema service is unavailable'})
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('unresolved_prerequisite must be named exactly when check is blocked', result[2])
+        self.assertEqual(self.state(run)['retry_hint']['codes'], ['prerequisite'])
+        self.assertTrue((run / 'sources/assessment-001.invalid.json').exists())  # Raw answer kept.
+        self.assertIsNone(self.state(run)['assessment'])
+        result = self.assess(run, checks={'1': 'blocked'}, prerequisites={'1': 'schema service is unavailable'})
+        self.assertEqual(result[0], 0, result)
+        first, second = (call['stdin'] for call in self.calls(self.counterpart))
+        self.assertNotIn(rejected, first)
+        self.assertIn(rejected + hint, second)
+        for prompt in (first, second):
+            self.assertIn(consult.config.PREREQUISITE_RULE, prompt)
+            self.assertIn('Every item also carries unresolved_prerequisite', prompt)
+            self.assertIn('git show <commit>:<path>', prompt)
+        self.assertNotIn('retry_hint', self.state(run))
+        # Candidate review: blocked without a named prerequisite, then blocked and refuted.
+        self.propose(run, {'1': 'retain', '2': 'withdraw'}, tags={'1': 'discuss'})
+        result = self.review(run, {'1': 'retain', '2': 'withdraw'}, checks={'1': 'blocked'},
+                             prerequisites={'1': ''})
+        self.assertEqual(result[0], 1, result)
+        self.assertEqual(self.state(run)['rounds'], 0)
+        result = self.review(run, {'1': 'retain', '2': 'withdraw'}, checks={'1': 'blocked', '2': 'blocked'},
+                             closures={'2': 'refuted'})
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('a blocked check cannot support fixed or refuted', result[2])
+        retry = self.calls(self.counterpart)[-1]['stdin']
+        self.assertIn(rejected + hint, retry)
+        self.assertIn(consult.config.PREREQUISITE_RULE, retry)
+        result = self.review(run, {'1': 'retain', '2': 'withdraw'}, checks={'1': 'blocked'})
+        self.assertIn(result[0], (0, 3), result)
+        self.assertEqual(self.state(run)['rounds'], 1)
+
+    def test_prerequisite_mismatches_exhaust_the_invalid_budget(self):
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        for _ in range(consult.config.INVALID_LIMIT):
+            result = self.assess(run, checks={'1': 'blocked'}, prerequisites={'1': ''})
+            self.assertEqual(result[0], 1, result)
+        self.assertEqual(self.state(run)['status'], 'failed')
 
     def test_assessment_retry_hint_and_output_checklist(self):
         rejected = 'Your previous answer to this step was rejected: '
@@ -556,7 +606,9 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
     def test_blocked_withdrawal_is_incomplete_and_discuss_can_agree(self):
         run = self.ready()
         self.propose(run, {'1': 'withdraw', '2': 'retain'})
-        result = self.review(run, {'1': 'withdraw', '2': 'retain'}, checks={'1': 'blocked'})
+        # A scope closure: blocked evidence can never support fixed/refuted (rejected outright).
+        result = self.review(run, {'1': 'withdraw', '2': 'retain'}, checks={'1': 'blocked'},
+                             closures={'1': 'out-of-scope'})
         self.assertEqual(result[0], 3, result)
         self.assertEqual(self.state(run)['last']['items']['1']['status'], 'incomplete')
         self.propose(run, {'1': 'retain', '2': 'retain'}, tags={'1': 'discuss'})

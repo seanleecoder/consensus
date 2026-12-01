@@ -55,28 +55,33 @@ OBJECTIONS, NO_CONSENSUS, FAILED, USAGE = 3, 4, 1, 2
 
 FORMAT = 5
 
-# 7 added explicit structured closure decisions in ordinary reviews; 9 adds the
-# non-blocking closure, the merge verdict and the chain budget.
-REVIEW_FORMAT = 9
+# 7 added explicit structured closure decisions in ordinary reviews; 9 added the
+# non-blocking closure, the merge verdict and the chain budget; 11 adds
+# unresolved_prerequisite to verified answers (10 is respond's, so numbers stay unique).
+REVIEW_FORMAT = 11
 
-# 6 added the closure/source protocol; 8 pinned the follow-up discovery scope; 10 adds the
-# non-blocking closure, the merge verdict and the chain budget.
-RESPOND_FORMAT = 10  # Older binaries must reject a run whose closures they would misread.
+# 6 added the closure/source protocol; 8 pinned the follow-up discovery scope; 10 added the
+# non-blocking closure, the merge verdict and the chain budget; 12 adds
+# unresolved_prerequisite to assessments and verified answers.
+RESPOND_FORMAT = 12  # Older binaries must reject a run whose closures they would misread.
 
 # The first format of each mode with a feature; a mode not listed never has it.
 # structured: decisions carry closures and relationships (respond always did).
 # pinned_scope: supply pins the follow-up discovery scope.
 # merge: non-blocking closures, the merge verdict and accepted-risk citations.
+# prerequisite: verified items carry unresolved_prerequisite, nonblank exactly when blocked.
 FEATURE_FORMATS = {
     'structured': {'review': 7, 'respond': 0},
     'pinned_scope': {'respond': 8},
-    'merge': {'review': REVIEW_FORMAT, 'respond': RESPOND_FORMAT},
+    'merge': {'review': 9, 'respond': 10},
+    'prerequisite': {'review': REVIEW_FORMAT, 'respond': RESPOND_FORMAT},
 }
 
 # Completed review/respond records stay readable: 5 predates all bumps above; 6 is the
 # respond format before pinned discovery scope, whose discovery was always the full branch;
-# 7 and 8 are review and respond before non-blocking closures.
-ARCHIVE_FORMATS = (5, 6, 7, 8, REVIEW_FORMAT, RESPOND_FORMAT)
+# 7 and 8 are review and respond before non-blocking closures; 9 and 10 before
+# unresolved_prerequisite.
+ARCHIVE_FORMATS = (5, 6, 7, 8, 9, 10, REVIEW_FORMAT, RESPOND_FORMAT)
 
 # A review -> fix -> follow-up chain: at most this many linked runs, and at most this many
 # of them with fresh native discovery (the first review counts as one). A further run needs
@@ -158,8 +163,12 @@ CHECKS = ('executed', 'static', 'blocked')
 
 VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 
+# The prerequisite that leaves this item's outcome open, or "": nonblank exactly when blocked.
+# Current schemas carry it; validation requires it from FEATURE_FORMATS['prerequisite'] on.
+PREREQUISITE = 'unresolved_prerequisite'
+
 VERIFY_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'], 'items': objects(
-    VERIFY_KEYS, **ITEM_ENUMS, check={'type': 'string', 'enum': list(CHECKS)})}}
+    (*VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check={'type': 'string', 'enum': list(CHECKS)})}}
 
 REGISTER_KEYS = {'claim', 'path', 'line', 'reason'}
 
@@ -193,19 +202,19 @@ ASSESS_KEYS = ('id', 'disposition', 'reason', 'evidence', 'check', *RELATION_KEY
 
 ASSESSMENT = {
     'type': 'object', 'additionalProperties': False, 'required': ['items', 'additions'],
-    'properties': {'items': objects(ASSESS_KEYS, disposition=ITEM_ENUMS['disposition'],
+    'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_ENUMS['disposition'],
                                    check={'type': 'string', 'enum': list(CHECKS)}),
                    'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 RESPOND_ANSWER = {**VERIFY_ANSWER, 'properties': {
-    **VERIFY_ANSWER['properties'], 'items': objects(RESPOND_VERIFY_KEYS, **ITEM_ENUMS,
+    **VERIFY_ANSWER['properties'], 'items': objects((*RESPOND_VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS,
         check={'type': 'string', 'enum': list(CHECKS)}), 'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 REVIEW_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'],
     'items': objects((*ANSWER_KEYS, *RELATION_KEYS), **ITEM_ENUMS)}}
 
 REVIEW_VERIFY_ANSWER = {**VERIFY_ANSWER, 'properties': {**VERIFY_ANSWER['properties'],
-    'items': objects((*VERIFY_KEYS, *RELATION_KEYS), **ITEM_ENUMS,
+    'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_ENUMS,
                      check={'type': 'string', 'enum': list(CHECKS)})}}
 
 CANDIDATE_MODES = ('review', 'respond')
@@ -454,6 +463,10 @@ a source trace settles it; blocked when a missing prerequisite leaves it open, e
 your evidence is a static trace of the surrounding code. Independent static evidence can still settle a different claim (for
 example one that only asks for optional coverage) or justify a scope decision; judge
 that claim by the bar with check=static.
+Every item also carries unresolved_prerequisite: name the missing prerequisite (tool,
+service, variable, data or access) that leaves THAT item's outcome open, or "" when your
+evidence settles it. It is nonblank exactly when check is blocked, and a blocked item is
+never closed fixed or refuted.
 A blocked item can agree ONLY if both retain it, the driver uses a discuss thread, and
 you approve wording that explains the limitation. Blocked withdrawal is incomplete;
 duplicate/out-of-scope withdrawals need independent static evidence and check=static.
@@ -497,8 +510,8 @@ This is candidate validation, not a native review or a fresh repository-wide fin
 {candidates}
 </candidates>
 
-Return items for exactly IDs {ids}, each with disposition retain/withdraw, reason, evidence and
-check executed/static/blocked. No wording vote is needed yet. Audit raw source for omitted claims;
+Return items for exactly IDs {ids}, each with disposition retain/withdraw, reason, evidence,
+check executed/static/blocked and unresolved_prerequisite. No wording vote is needed yet. Audit raw source for omitted claims;
 additions use claim/path/line/reason/evidence/source_id/ref/excerpt/root_id/closure/duplicate_of/recurrence_of
 (all strings). Use a known source_id, unique ref and verbatim excerpt for an omitted source claim;
 source_id/ref/excerpt are empty for a genuinely new code finding. closure is empty in additions.
@@ -516,6 +529,8 @@ OUTPUT_SHAPE = {
     'plan': 'one JSON object {"revision": N, "verdict": "agree"|"object", "items": [...]}, with "items" a '
             'JSON array of objects, one per plan item plus any "add" items',
 }
+PREREQUISITE_RULE = ('Every item has "unresolved_prerequisite": the missing prerequisite that leaves that '
+                     'item\'s outcome open, nonblank exactly when "check" is "blocked"; otherwise "".')
 NO_RECURRENCE = ('There is no eligible recurrence target: set "recurrence_of": "" on every item and addition.')
 SOME_RECURRENCE = ('Eligible recurrence targets (previously fixed roots): {roots}. Use one only when this '
                    'finding is that fixed defect come back; otherwise "". A finding fixed now is closure '
@@ -534,17 +549,24 @@ RETRY_HINTS = {
     'additions': 'an addition was malformed; follow the addition fields described above',
     'executed': 'it claimed check executed without a completed command in this turn; run the check, or '
                 'classify it static or blocked',
+    'prerequisite': 'an item\'s unresolved_prerequisite disagreed with its check, or a blocked item was '
+                    'closed fixed or refuted; name the missing prerequisite and use check blocked only when '
+                    'it leaves that item\'s outcome open, otherwise leave it "" and label what your evidence '
+                    'establishes; a blocked item is retained or withdrawn without fixed or refuted',
     'structured-output': 'it did not produce schema-valid structured output; return exactly the required '
                          'object with every required key and JSON arrays where the checklist says so',
     'invalid': 'it was rejected by the validator; recheck every required field',
 }
-ID_SPECIFIC_HINTS = {'coverage', 'closure', 'recurrence', 'executed'}
+ID_SPECIFIC_HINTS = {'coverage', 'closure', 'recurrence', 'executed', 'prerequisite'}
 
 RESOLUTION_GUIDANCE = """
 For every decision include closure, duplicate_of and recurrence_of (strings).
 Withdrawals require closure fixed/refuted/duplicate/out-of-scope/non-blocking; retains use empty closure.
 For duplicate closure, duplicate_of names the canonical active ID; otherwise it is empty.
 recurrence_of is empty or a historical root_id of a previously fixed finding. Targets must agree.
+Before deciding a claim tied to a supplied original commit, read that revision with a bounded
+local command (for example git show <commit>:<path>); a stale or unavailable location is a
+reason to check the original, never evidence for refuted.
 Before choosing fixed or refuted, judge the report at the revision it applies to: fixed when
 evidence establishes the reported defect in the original code and shows how the frozen code
 removes it; refuted when evidence disproves the report's premise in the context it claims.

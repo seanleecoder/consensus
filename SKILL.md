@@ -57,8 +57,8 @@ python3 -I -B consult.py list </dev/null
 use `RUN/proposal.json`; the script renders plan.md. Registry, sources, answers,
 transcript and final outcome remain saved. Agreed reviews add `threads.md`.
 `--rounds` defaults to six for review/respond, three otherwise.
-New ordinary reviews use format 9 with explicit closure/relationship fields;
-read [ordinary closures](references/ordinary-closures.md). Respond uses format 10,
+New ordinary reviews use format 11 with explicit closure/relationship fields;
+read [ordinary closures](references/ordinary-closures.md). Respond uses format 12,
 plan/debug at 5. Old in-flight review/respond runs require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID. Pass `--driver claude|codex`

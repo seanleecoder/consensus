@@ -612,3 +612,89 @@ class RetryHints(unittest.TestCase):
         self.assertIn(consult.config.RETRY_HINTS['shape'], note)
         self.assertEqual(engine.retry_note({**state, 'revision': 4}, 'review'), '')
         self.assertEqual(engine.retry_note({'revision': 1}, 'plan'), '')  # Older states have no hint.
+
+
+class Prerequisite(unittest.TestCase):
+    """unresolved_prerequisite is nonblank exactly when check is blocked, from review format 11
+    and respond format 12; blocked never supports fixed/refuted; older formats are untouched."""
+
+    def items(self, rows, closure=True):
+        return [{'id': id_, 'disposition': disposition, 'reason': 'r', 'evidence': 'e', 'wording': 'approve',
+                 'suggestion': '', 'check': check, 'unresolved_prerequisite': prerequisite,
+                 **({'closure': closing, 'duplicate_of': '', 'recurrence_of': ''} if closure else {})}
+                for id_, disposition, check, prerequisite, closing in rows]
+
+    def check(self, state, rows, legacy=False):
+        items = self.items(rows)
+        if legacy:
+            for item in items:
+                del item['unresolved_prerequisite']
+        answer = {'revision': 1, 'proposal_sha': 'a' * 64, 'items': items, 'additions': []}
+        consult.check_answer(answer, {'with': 'codex', 'revision': 1, 'plan_sha': 'a' * 64, 'verify': True, **state},
+                             [r[0] for r in rows])
+
+    def test_answer_rule_applies_from_the_new_formats_only(self):
+        from consensus_core.errors import PrerequisiteMismatch
+        settled = ('2', 'withdraw', 'static', '', 'refuted')  # Source-settled claim beside the dependency.
+        consistent = [('1', 'retain', 'blocked', 'schema service unavailable', ''), settled]
+        for state in ({'mode': 'review', 'format': consult.REVIEW_FORMAT},
+                      {'mode': 'respond', 'format': consult.RESPOND_FORMAT}):
+            with self.subTest(state=state):
+                self.check(state, consistent)
+                bad = {'named but static': [('1', 'retain', 'static', 'schema service unavailable', ''), settled],
+                       'blocked but unnamed': [('1', 'retain', 'blocked', ' ', ''), settled],
+                       'blocked and refuted': [('1', 'withdraw', 'blocked', 'service down', 'refuted'), settled],
+                       'blocked and fixed': [('1', 'withdraw', 'blocked', 'service down', 'fixed'), settled]}
+                for label, rows in bad.items():
+                    with self.subTest(label):
+                        with self.assertRaises(PrerequisiteMismatch):
+                            self.check(state, rows)
+                # A blocked withdrawal with a scope closure is valid here (agreement marks it incomplete).
+                self.check(state, [('1', 'withdraw', 'blocked', 'service down', 'out-of-scope'), settled])
+                with self.assertRaisesRegex(consult.Failed, 'item keys'):
+                    self.check(state, consistent, legacy=True)
+        for state in ({'mode': 'review', 'format': 9}, {'mode': 'respond', 'format': 10}):
+            with self.subTest(state=state):
+                # Archived answers have no field, and their mislabels stay what they were.
+                self.check(state, [('1', 'retain', 'static', '', ''), settled], legacy=True)
+                self.check(state, [('1', 'withdraw', 'blocked', '', 'refuted'), settled], legacy=True)
+                with self.assertRaisesRegex(consult.Failed, 'item keys'):
+                    self.check(state, consistent)
+
+    def test_assessment_rule_and_feature_floors(self):
+        from consensus_core import protocol
+        from consensus_core.errors import PrerequisiteMismatch
+        rows = [('1', 'retain', 'blocked', 'schema service unavailable', ''), ('2', 'withdraw', 'static', '', 'fixed')]
+        items = [{k: v for k, v in item.items() if k not in ('wording', 'suggestion')} for item in self.items(rows)]
+        protocol.validate_assessment({'items': items, 'additions': []}, ['1', '2'])
+        items[0]['check'] = 'static'
+        with self.assertRaises(PrerequisiteMismatch):
+            protocol.validate_assessment({'items': items, 'additions': []}, ['1', '2'])
+        legacy = [{k: v for k, v in item.items() if k != 'unresolved_prerequisite'} for item in items]
+        protocol.validate_assessment({'items': legacy, 'additions': []}, ['1', '2'], prerequisite=False)
+        for state, merge, prerequisite in (({'mode': 'review', 'format': 9}, True, False),
+                                            ({'mode': 'respond', 'format': 10}, True, False),
+                                            ({'mode': 'review', 'format': 11}, True, True),
+                                            ({'mode': 'respond', 'format': 12}, True, True),
+                                            ({'mode': 'plan', 'format': 5}, False, False)):
+            with self.subTest(state=state):
+                self.assertEqual(protocol.merge_policy(state), merge)
+                self.assertEqual(protocol.prerequisite_required(state), prerequisite)
+        self.assertTrue({9, 10, 11, 12} <= set(consult.config.ARCHIVE_FORMATS))
+
+    def test_hint_is_chosen_by_type_never_by_text(self):
+        from consensus_core import engine
+        from consensus_core.errors import PrerequisiteMismatch
+        text = "invalid assessment: ID 1: unresolved_prerequisite must be named exactly when check is blocked"
+        self.assertNotIn('prerequisite', engine.hint_codes(text, True))
+        self.assertNotIn('prerequisite', engine.hint_codes(text, True, consult.Failed(text)))
+        self.assertEqual(engine.hint_codes('anything', True, PrerequisiteMismatch('anything')), ['prerequisite'])
+        self.assertEqual(engine.hint_codes('anything', False, PrerequisiteMismatch('anything')), ['not-json'])
+        state = {'revision': 3, 'registry_sha': 'a'}
+        engine.remember_rejection(state, 'assess', ['prerequisite'], 'a')
+        self.assertIn(consult.config.RETRY_HINTS['prerequisite'], engine.retry_note(state, 'assess'))
+        for moved in ({**state, 'registry_sha': 'b'}, {**state, 'revision': 4}):
+            self.assertEqual(engine.retry_note(moved, 'assess'), '')
+        self.assertEqual(engine.retry_note(state, 'review'), '')
+        self.assertIn(consult.config.PREREQUISITE_RULE, engine.output_checklist('assess', [], True))
+        self.assertNotIn(consult.config.PREREQUISITE_RULE, engine.output_checklist('review', [], False))

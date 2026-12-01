@@ -3,10 +3,10 @@ from collections import Counter
 
 from .config import (
     ANSWER, ANSWER_KEYS, ASSESS_KEYS, CANDIDATE_MODES, CHECKS, CLOSURES, COMMIT_ID, DISPOSITIONS,
-    FEATURE_FORMATS, ITEM, ITEM_KEYS, LEGACY_CLOSURES, POSITIONS, RELATION_KEYS, RESPOND_VERIFY_KEYS,
-    VERDICT, VERIFY_KEYS, WORDING,
+    FEATURE_FORMATS, ITEM, ITEM_KEYS, LEGACY_CLOSURES, POSITIONS, PREREQUISITE, RELATION_KEYS,
+    RESPOND_VERIFY_KEYS, VERDICT, VERIFY_KEYS, WORDING,
 )
-from .errors import Failed
+from .errors import Failed, PrerequisiteMismatch
 
 
 def plan_ids(plan):
@@ -96,6 +96,23 @@ def merge_policy(state):
     return since(state, 'merge')
 
 
+def prerequisite_required(state):
+    """Whether this record's verified items carry unresolved_prerequisite."""
+    return since(state, 'prerequisite')
+
+
+def prerequisite_problems(items):
+    """Items whose named prerequisite disagrees with their check, or blocked items closed
+    fixed/refuted. Only registered IDs are named, after coverage has been checked."""
+    problems = []
+    for item in items:
+        if bool(item[PREREQUISITE].strip()) != (item['check'] == 'blocked'):
+            problems.append(f'ID {item["id"]}: unresolved_prerequisite must be named exactly when check is blocked')
+        elif item['check'] == 'blocked' and item.get('closure') in ('fixed', 'refuted'):
+            problems.append(f'ID {item["id"]}: a blocked check cannot support fixed or refuted')
+    return problems
+
+
 def closures_for(state):
     """Archives before non-blocking keep the legacy set of withdrawal closures."""
     return CLOSURES if merge_policy(state) else LEGACY_CLOSURES
@@ -162,6 +179,9 @@ def check_answer(answer, state, ids):
         VERIFY_KEYS if state.get('verify') else ANSWER_KEYS
     if structured_decisions(state) and state.get('mode') != 'respond':
         keys = (*keys, *RELATION_KEYS)
+    prerequisite = 'check' in keys and prerequisite_required(state)
+    if prerequisite:
+        keys = (*keys, PREREQUISITE)
     for item in answer['items']:
         if not isinstance(item, dict) or set(item) != set(keys) \
                 or not all(isinstance(item[k], str) for k in keys):
@@ -173,6 +193,9 @@ def check_answer(answer, state, ids):
     missing, extra = coverage((i['id'] for i in answer['items']), ids)
     if missing or extra:
         raise bad(f'not every registered ID exactly once: missing {missing}, unknown or repeated {extra}')
+    problems = prerequisite_problems(answer['items']) if prerequisite else []
+    if problems:
+        raise PrerequisiteMismatch(f'{counterpart} returned an invalid answer ({"; ".join(problems)})')
 
 
 def judge(proposal, answer, verify=False, observed=False):
@@ -216,18 +239,22 @@ def judge(proposal, answer, verify=False, observed=False):
     return rows
 
 
-def validate_assessment(answer, ids):
+def validate_assessment(answer, ids, prerequisite=True):
     if not isinstance(answer, dict) or set(answer) != {'items', 'additions'} \
             or not isinstance(answer['items'], list) or not isinstance(answer['additions'], list):
         raise Failed('invalid assessment: expected items and additions lists')
+    keys = (*ASSESS_KEYS, PREREQUISITE) if prerequisite else ASSESS_KEYS
     for item in answer['items']:
-        string_fields(item, ASSESS_KEYS, 'assessment item')
+        string_fields(item, keys, 'assessment item')
         if item['disposition'] not in DISPOSITIONS or item['check'] not in CHECKS \
                 or not item['reason'].strip() or not item['evidence'].strip():
             raise Failed('invalid assessment: disposition, check, reason or evidence')
     missing, extra = coverage((i['id'] for i in answer['items']), ids)
     if missing or extra:
         raise Failed(f'invalid assessment: missing {missing}, unknown or repeated {extra}')
+    problems = prerequisite_problems(answer['items']) if prerequisite else []
+    if problems:
+        raise PrerequisiteMismatch('invalid assessment: ' + '; '.join(problems))
 
 
 def decisions(proposal):

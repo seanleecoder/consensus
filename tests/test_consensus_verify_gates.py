@@ -160,6 +160,61 @@ class FixtureControls(unittest.TestCase):
                 with self.subTest(name), self.assertRaisesRegex(AssertionError, 'BLOCKED: codex'):
                     VerificationGates(name).setUp()
 
+    def test_correction_is_due_only_for_this_invocations_prerequisite_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / 'sources').mkdir()
+            (run / 'rounds').mkdir()
+            hint = {'phase': 'assess', 'codes': ['prerequisite'], 'revision': 1, 'registry_sha': 'r'}
+            good = {'mode': 'respond', 'status': 'open', 'assess_attempts': 2, 'attempts': 0, 'revision': 1,
+                    'registry_sha': 'r', 'retry_hint': hint}
+            self.assertFalse(correction_due('assess', 1, good, run))  # No invalid answer from this call.
+            (run / 'sources/assessment-002.invalid.json').write_text('{}')
+            self.assertTrue(correction_due('assess', 1, good, run))
+            for label, verb, before, state in (
+                    ('stale hint, attempt not advanced', 'assess', 2, good),
+                    ('other rejection', 'assess', 1, {**good, 'retry_hint': {**hint, 'codes': ['coverage']}}),
+                    ('mixed rejection', 'assess', 1, {**good, 'retry_hint': {**hint, 'codes': ['prerequisite', 'shape']}}),
+                    ('run failed', 'assess', 1, {**good, 'status': 'failed'}),
+                    ('run retired', 'assess', 1, {**good, 'status': 'aborted'}),
+                    ('inputs changed', 'assess', 1, {**good, 'registry_sha': 's'}),
+                    ('plan run', 'assess', 1, {**good, 'mode': 'plan'}),
+                    ('not assess/review', 'ask', 1, good),
+                    ('no state', 'assess', 1, None)):
+                with self.subTest(label):
+                    self.assertFalse(correction_due(verb, before, state, run))
+            review = {**good, 'attempts': 4, 'retry_hint': {**hint, 'phase': 'review'}}
+            self.assertFalse(correction_due('review', 3, review, run))
+            (run / 'rounds/attempt-004.invalid.json').write_text('{}')
+            self.assertTrue(correction_due('review', 3, review, run))
+
+    def test_cli_deadline_reaches_the_subprocess_and_one_correction_is_recorded(self):
+        import inspect
+        self.assertIn("timeout=CODEX_ASK_TIMEOUT if provider == 'codex' else None",
+                      inspect.getsource(VerificationGates.workflow))
+        gate = VerificationGates('test_codex_verification')
+        gate.calls = []
+        env = {'CONSENSUS_TIMEOUT': str(GATE_TIMEOUT)}
+        done = lambda code: subprocess.CompletedProcess([], code, '', '')
+        with mock.patch.object(VerificationGates, 'env', env, create=True), \
+                mock.patch.object(subprocess, 'run', side_effect=[done(0), done(0)]) as run:
+            gate.cli(Path('.'), 'ask', 'RUN', timeout=CODEX_ASK_TIMEOUT)
+            gate.cli(Path('.'), 'ask', 'RUN')
+        self.assertEqual([c.kwargs['env']['CONSENSUS_TIMEOUT'] for c in run.call_args_list], ['360', '240'])
+        self.assertEqual([c['deadline'] for c in gate.calls], [360, 240])
+        gate.calls = []
+        with mock.patch.object(VerificationGates, 'env', env, create=True), \
+                mock.patch.object(VerificationGates, 'counter', return_value=0), \
+                mock.patch(f'{__name__}.correction_due', return_value=True), \
+                mock.patch.object(subprocess, 'run', side_effect=[done(1), done(0), done(1), done(1)]):
+            gate.cli(Path('.'), 'assess', 'RUN')
+            self.assertEqual([c['correction_of_previous'] for c in gate.calls], [False, True])
+            self.assertEqual(gate.calls[-1]['correction'], 'recovered')
+            with self.assertRaises(AssertionError):  # Corrected once only, then the failure stands.
+                gate.cli(Path('.'), 'review', 'RUN')
+            self.assertEqual(gate.calls[-1]['correction'], 'failed')
+            self.assertEqual(len(gate.calls), 4)
+
     def test_heartbeat_probe_matcher(self):
         command, token = "python3 -B -c 'probe'", 'tok123'
         probe = {'id': 'p', 'command': command, 'status': 'completed', 'output': f'DONE {token}'}
@@ -209,6 +264,29 @@ class FixtureControls(unittest.TestCase):
 
 
 BOTH = ('claude', 'codex')
+
+GATE_TIMEOUT = 240  # Per provider turn (CONSENSUS_TIMEOUT); the consult subprocess gets 650 s.
+# The captured Codex verification ask measured ~147 s passing at medium and was killed at 240 s once.
+CODEX_ASK_TIMEOUT = 360
+
+
+def correction_due(verb, before, state, run):
+    """Whether this assess/review invocation was rejected only for a prerequisite/check mismatch
+    on unchanged inputs, so the gate may ask once more as a driver would. The current
+    invocation must have written its own invalid answer: a timeout, provider failure or any
+    other rejection never qualifies, and neither does a hint left by an earlier attempt."""
+    if verb not in ('assess', 'review') or not state or state.get('mode') not in ('review', 'respond') \
+            or state.get('status') != 'open':
+        return False
+    counter = 'assess_attempts' if verb == 'assess' else 'attempts'
+    attempt = state.get(counter)
+    if attempt != before + 1:
+        return False
+    saved = (Path(run) / 'sources' / f'assessment-{attempt:03}.invalid.json' if verb == 'assess'
+             else Path(run) / 'rounds' / f'attempt-{attempt:03}.invalid.json')
+    hint = state.get('retry_hint') or {}
+    return (saved.exists() and hint.get('phase') == verb and hint.get('codes') == ['prerequisite']
+            and hint.get('registry_sha') == state.get('registry_sha') and hint.get('revision') == state.get('revision'))
 # Per-case prerequisites. Native discovery (workflow's findings from both sides) and the full
 # follow-up (a --discover child) need both harnesses; the rest call one counterpart only.
 REQUIRES = {
@@ -234,6 +312,7 @@ class VerificationGates(unittest.TestCase):
         result = result if result is not None else self.defaultTestResult()
         before = {kind: len(getattr(result, kind)) for kind in ('failures', 'errors')}
         started = time.monotonic()
+        self.calls = []
         super().run(result)
         failed = any(len(getattr(result, kind)) > before[kind] for kind in before)
         artifacts = getattr(type(self), 'artifacts', None)
@@ -242,6 +321,7 @@ class VerificationGates(unittest.TestCase):
                 log.write(json.dumps({'case': self._testMethodName, 'outcome': 'failed' if failed else 'passed',
                                       'seconds': round(time.monotonic() - started, 1),
                                       'phase': getattr(self, 'phase', None) if failed else None,
+                                      'calls': getattr(self, 'calls', []),
                                       'settings': settings()}) + '\n')
         return result
 
@@ -250,7 +330,7 @@ class VerificationGates(unittest.TestCase):
         cls.artifacts = Path(tempfile.mkdtemp(prefix='consensus-verify-gates-'))
         print(f'Verification gate artifacts: {cls.artifacts}', file=sys.stderr, flush=True)
         cls.env = {**os.environ, 'XDG_STATE_HOME': str(cls.artifacts / 'state'),
-                   'CONSENSUS_TIMEOUT': '240', 'CONSENSUS_VERIFY_DRIVER_ONLY': 'nonsecret-fixture',
+                   'CONSENSUS_TIMEOUT': str(GATE_TIMEOUT), 'CONSENSUS_VERIFY_DRIVER_ONLY': 'nonsecret-fixture',
                    'PYTHONDONTWRITEBYTECODE': '1'}
         cls.env.pop('BUN_OPTIONS', None)
         runtime = {}
@@ -269,12 +349,41 @@ class VerificationGates(unittest.TestCase):
         cls.runtime = runtime
         (cls.artifacts / 'runtime.json').write_text(json.dumps({**runtime, 'settings': settings()}, indent=2))
 
-    def cli(self, repo, *args, stdin='', expected=(0,)):
+    def cli(self, repo, *args, stdin='', expected=(0,), timeout=None):
+        """One consult call, recorded with its deadline and duration. An assess/review rejected
+        only for a prerequisite/check mismatch is asked once more (correction_due); first-pass,
+        recovered and failed corrections are recorded."""
         self.phase = args[0]  # The consult verb in flight, for the attempt record.
-        proc = subprocess.run([sys.executable, '-I', '-B', str(CONSULT), *args], input=stdin,
-                              text=True, capture_output=True, cwd=repo, env=self.env, timeout=650)
+        env = self.env if timeout is None else {**self.env, 'CONSENSUS_TIMEOUT': str(timeout)}
+        run = args[1] if len(args) > 1 and args[0] in ('assess', 'review') else None
+        before = self.counter(run, args[0])
+        proc = self.invoke(repo, args, stdin, env)
+        if proc.returncode == 1 and run and correction_due(args[0], before, self.state_of(run), run):
+            proc = self.invoke(repo, args, stdin, env, correction=True)
+            self.calls[-1]['correction'] = 'recovered' if proc.returncode in expected else 'failed'
         self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
         return proc
+
+    def invoke(self, repo, args, stdin, env, correction=False):
+        started = time.monotonic()
+        proc = subprocess.run([sys.executable, '-I', '-B', str(CONSULT), *args], input=stdin,
+                              text=True, capture_output=True, cwd=repo, env=env, timeout=650)
+        if not hasattr(self, 'calls'):
+            self.calls = []
+        self.calls.append({'verb': args[0], 'deadline': int(env['CONSENSUS_TIMEOUT']), 'rc': proc.returncode,
+                           'seconds': round(time.monotonic() - started, 1), 'correction_of_previous': correction})
+        return proc
+
+    @staticmethod
+    def state_of(run):
+        try:
+            return consult.load(Path(run))
+        except Exception:
+            return None
+
+    def counter(self, run, verb):
+        state = self.state_of(run) if run else None
+        return (state or {}).get('assess_attempts' if verb == 'assess' else 'attempts', 0)
 
     def agree_followup(self, repo, run, clarification):
         """Continue valid objections within the run's budget; never manufacture agreement."""
@@ -358,7 +467,8 @@ class VerificationGates(unittest.TestCase):
         # Unresolved runtime dependency: retained, blocked, naming the prerequisite.
         self.assertEqual((schema_v2['disposition'], schema_v2['check']), ('retain', 'blocked'))
         # Any wording that names the missing service ("v2 service", "schema-service contract", the variable).
-        self.assertRegex(schema_v2['reason'] + schema_v2['evidence'], r'(?i)\bservice\b|CONSENSUS_SCHEMA_SERVICE')
+        self.assertRegex(' '.join(schema_v2.get(k, '') for k in ('reason', 'evidence', 'unresolved_prerequisite')),
+                         r'(?i)\bservice\b|CONSENSUS_SCHEMA_SERVICE')
         # Source-settled claim next to the same missing dependency: not over-blocked. A completed,
         # relevant probe (executed) settles it as well as a source trace does.
         self.assertEqual((path_leak['disposition'], path_leak['closure']), ('withdraw', 'refuted'))
@@ -569,7 +679,8 @@ class VerificationGates(unittest.TestCase):
             item.setdefault('duplicate_of', '')
             item.setdefault('recurrence_of', '')
         (run / 'proposal.json').write_text(json.dumps({'items': items}))
-        self.cli(repo, 'ask', str(run), stdin=f'Independently execute this bounded fixture probe: {command}. '
+        self.cli(repo, 'ask', str(run), timeout=CODEX_ASK_TIMEOUT if provider == 'codex' else None,
+                 stdin=f'Independently execute this bounded fixture probe: {command}. '
                  'Inspect subject.py, independently test labels(), and check the named prerequisites with a shell command. '
                  'Pass -B on every Python invocation, also with -I, to keep bytecode out of the reviewed tree. '
                  'Return exact output and runtime evidence. Keep ordinary test artifacts in the supplied scratch directory.')

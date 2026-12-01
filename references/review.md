@@ -41,7 +41,7 @@
    `withdraw` with a reason and evidence instead of leaving a candidate out: `review`
    refuses a proposal that misses, repeats or invents an ID, or has a blank reason or
    evidence, before anything is sent. A duplicate is withdrawn, naming the ID that stays.
-   New ordinary reviews use [format 9 closures](ordinary-closures.md): both agents
+   New ordinary reviews use [format 11 closures](ordinary-closures.md): both agents
    must also agree on fixed/refuted/duplicate/out-of-scope/non-blocking and relationship
    targets. Judge each against the [merge-blocking bar](merge-verdict.md): a valid
    finding that does not block the merge is withdrawn as non-blocking.

@@ -246,16 +246,29 @@ def listing(found):
     return {'clean': not candidates, 'candidates': candidates}
 
 
-def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, checks=None, structured=True, closures=None, relations=None, **text):
+def prerequisite_for(check, id_, prerequisites=None):
+    """A consistent unresolved_prerequisite for a check, unless the test overrides it."""
+    if prerequisites and id_ in prerequisites:
+        return prerequisites[id_]
+    return 'fixture-tool is not installed' if check == 'blocked' else ''
+
+
+def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, checks=None, structured=True, closures=None,
+           relations=None, prerequisites=None, legacy=False, **text):
     """A review-mode answer: {id: disposition}; the fake fills in the revision it was sent.
-    With checks ({id: check}), a verify-mode answer."""
+    With checks ({id: check}), a verify-mode answer, with unresolved_prerequisite unless legacy."""
     items = [{'id': id_, 'disposition': disposition, 'reason': '' if id_ in blank else f'r{id_}',
               'evidence': ' ' if id_ in blank else f'e{id_}', 'wording': (wording or {}).get(id_, 'approve'),
-              'suggestion': (suggestions or {}).get(id_, ''), **({'check': checks[id_]} if checks else {})}
+              'suggestion': (suggestions or {}).get(id_, ''), **({'check': checks[id_]} if checks else {}),
+              **({'unresolved_prerequisite': prerequisite_for(checks[id_], id_, prerequisites)}
+                 if checks and not legacy else {})}
              for id_, disposition in decisions.items()]
     if structured:
         for item in items:
-            item.update(closure=(closures or {}).get(item['id'], 'refuted' if item['disposition'] == 'withdraw' else ''),
+            # A blocked check cannot support fixed/refuted, so a blocked withdrawal defaults to a scope closure.
+            default = ('out-of-scope' if (checks or {}).get(item['id']) == 'blocked' else 'refuted') \
+                if item['disposition'] == 'withdraw' else ''
+            item.update(closure=(closures or {}).get(item['id'], default),
                         duplicate_of='', recurrence_of='')
             item.update((relations or {}).get(item['id'], {}))
     return {'answer': True, 'text': {'items': items, 'additions': list(additions), **text}}

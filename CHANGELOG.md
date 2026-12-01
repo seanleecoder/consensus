@@ -45,6 +45,17 @@ revision 3):
   Claude haiku low now passes every gate and is the documented Claude setting;
   Codex gpt-6-luna stays at medium and still mislabels an unresolved external
   dependency `static` intermittently, at medium too.
+- Verified answers and assessments carry `unresolved_prerequisite` (review format 11,
+  respond format 12; plan/debug stay 5): the missing prerequisite that leaves that
+  item's outcome open, or "". The script rejects an answer whose field and `check`
+  disagree, or that closes a blocked item `fixed`/`refuted`, with a typed rejection, a
+  fixed retry hint and no round used; answers are never rewritten. Merge-policy
+  semantics stay pinned to formats 9/10; completed 9/10 archives stay readable and
+  importable, and open 9/10 runs are refused. Historical claims are checked against
+  their original revision (`git show <commit>:<path>`) before a closure.
+  The live gates retry an assess/review once only after that rejection, record each
+  call's deadline, duration and correction, and give the Codex verification `ask`
+  360 s.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
   with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.

@@ -21,7 +21,7 @@ from . import (
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
     AGREED, ASSESS, ASSESSMENT, CANDIDATES, CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH,
-    DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, NO_RECURRENCE, OUTPUT_SHAPE, RETRY_HINTS,
+    DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, NO_RECURRENCE, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
     SOME_RECURRENCE, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
     MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, MERGE_BAR, NO_CONSENSUS, NO_GOAL,
     OBJECTIONS, OK, PINNED, PROGRESS_KEYS, REGISTER_KEYS, RELATION_KEYS, RESOLUTION_GUIDANCE,
@@ -29,12 +29,12 @@ from .config import (
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
     VERDICT, VERIFY,
 )
-from .errors import Aborted, Cancelled, Exited, Failed, cancel, in_call
+from .errors import Aborted, Cancelled, Exited, Failed, PrerequisiteMismatch, cancel, in_call
 from .lifecycle import latest_failure, summaries
 from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
     agreed, by_root, candidate_mode, check_answer, check_review_answer, closures_for, fixed_history, judge,
-    last_items, plan_ids,
+    last_items, plan_ids, prerequisite_required,
     resolution_problems, structured_decisions, validate, validate_assessment,
 )
 from .providers import TURN, side_of
@@ -53,21 +53,26 @@ from .sources import normalize_bundle, reopening, source_map, source_root, valid
 from .storage import atomic, dumps, load, locked, log, read_message, save, sha256, sha256_text
 
 
-def output_checklist(phase, history):
-    """The answer-format checklist, and for structured phases the recurrence rule derived from
-    pinned history with the validator's own predicate (protocol.fixed_history)."""
+def output_checklist(phase, history, prerequisite=False):
+    """The answer-format checklist, the prerequisite rule for verified items of a current format,
+    and for structured phases the recurrence rule derived from pinned history with the
+    validator's own predicate (protocol.fixed_history)."""
     lines = [f'\nOutput checklist: {OUTPUT_SHAPE[phase]}.']
+    if prerequisite:
+        lines.append(PREREQUISITE_RULE)
     if history is not None:  # Phases whose decisions carry recurrence_of.
         roots = sorted(root for root, item in by_root(history).items() if fixed_history(item))
         lines.append(SOME_RECURRENCE.format(roots=', '.join(roots)) if roots else NO_RECURRENCE)
     return '\n'.join(lines) + '\n'
 
 
-def hint_codes(message, parsed):
-    """Retry hint codes for a rejection, chosen from fixed fragments of the validator's own
-    messages; the message text itself is never sent back."""
+def hint_codes(message, parsed, error=None):
+    """Retry hint codes for a rejection: by type for a typed rejection, otherwise chosen from
+    fixed fragments of the validator's own messages; the message text itself is never sent back."""
     if not parsed:
         return ['not-json']
+    if isinstance(error, PrerequisiteMismatch):
+        return [error.hint]
     fragments = (('recurrence_of', 'recurrence'), ('assessment additions', 'additions'),
                  ('invalid answer (addition', 'additions'), ('exactly once', 'coverage'), ('missing [', 'coverage'),
                  ('answered revision', 'revision'), ('revision or proposal_sha', 'revision'),
@@ -656,7 +661,8 @@ def cmd_assess(args):
         try:
             text, notes = turn(run, state, prompt, ASSESSMENT, phase='assess',
                                  retry=retry_cause(state['assess_invalid']),
-                                 tail=output_checklist('assess', history_items(run)) + retry_note(state, 'assess'))
+                                 tail=output_checklist('assess', history_items(run), prerequisite_required(state))
+                                 + retry_note(state, 'assess'))
         except BaseException as error:
             state['assess_invalid'] -= 1
             if isinstance(error, Exited) and error.hint:
@@ -671,7 +677,7 @@ def cmd_assess(args):
         added = append(run, state, registry, kept)  # turn() has just checked scope and repository.
         save(run, state)
         try:
-            validate_assessment(answer, ids)
+            validate_assessment(answer, ids, prerequisite_required(state))
             resolution_errors = resolution_problems(answer['items'], registry, history_items(run),
                                                     closures_for(state))
             if resolution_errors:
@@ -682,7 +688,7 @@ def cmd_assess(args):
                     and not has_execution(execution_history(run, state)):
                 raise Failed('invalid assessment: executed claimed without recognized completed command')
         except Failed as error:
-            remember_rejection(state, 'assess', hint_codes(str(error), answer is not None), asked)
+            remember_rejection(state, 'assess', hint_codes(str(error), answer is not None, error), asked)
             path = run / 'sources' / f'assessment-{state["assess_attempts"]:03}.invalid.json'
             atomic(path, text)
             if state['assess_invalid'] >= INVALID_LIMIT:
@@ -895,7 +901,8 @@ def review_candidates(run, state, registry):
     try:
         schema = RESPOND_ANSWER if responding else REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER
         text, notes = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']),
-                           tail=output_checklist('review', history) + retry_note(state, 'review'))
+                           tail=output_checklist('review', history, bool(state['verify']) and prerequisite_required(state))
+                           + retry_note(state, 'review'))
     except BaseException as error:
         state['invalid'] -= 1
         if isinstance(error, Exited) and error.hint:
@@ -918,7 +925,7 @@ def review_candidates(run, state, registry):
         if malformed:
             raise Failed(f'{state["with"]} returned an invalid answer ({"; ".join(malformed)})')
     except Failed as error:
-        remember_rejection(state, 'review', hint_codes(str(error), answer is not None), asked)
+        remember_rejection(state, 'review', hint_codes(str(error), answer is not None, error), asked)
         saved = rounds_dir / f'attempt-{state["attempts"]:03}.invalid.json'
         saved.write_text(text)
         ended = state['invalid'] >= INVALID_LIMIT

@@ -1,4 +1,4 @@
-# Ordinary review closure protocol (format 7, non-blocking since format 9)
+# Ordinary review closure protocol (format 7, non-blocking since format 9, prerequisite field since 11)
 
 New ordinary reviews require `closure`, `duplicate_of` and `recurrence_of` strings
 in every proposal and counterpart item. Retain uses empty closure. Withdraw uses
@@ -11,9 +11,10 @@ Blocked withdrawals remain incomplete. A user can record risk acceptance in
 `respond` by citing an explicit pinned active-user reply with `risk_acceptance`.
 
 This changes persisted proposal/decision schemas, so ordinary reviews use format 7;
-format 9 adds the non-blocking closure, the merge verdict and the chain budget.
-Plan/debug remain format 5 and respond uses format 10. In-flight old ordinary
-reviews are refused before any provider call. Completed format-5 to 10 archives
+format 9 added the non-blocking closure, the merge verdict and the chain budget;
+format 11 adds `unresolved_prerequisite` to verified answers ([verification](verification.md)).
+Plan/debug remain format 5 and respond uses format 12. In-flight old ordinary
+reviews are refused before any provider call. Completed format-5 to 12 archives
 remain readable and importable as recorded history without rewriting them; format-7
 and format-8 decisions stay validated against the closures they had.
 Legacy withdrawals without structured closure remain conservatively active.
