@@ -25,6 +25,13 @@ class PrerequisiteMismatch(Failed):
     hint = 'prerequisite'
 
 
+class ClosureDisposition(Failed):
+    """Every resolution problem is a disposition/closure contradiction: a withdrawal with an empty
+    closure, or a retain carrying a supported closure. Typed so the retry hint is chosen by type;
+    an unsupported closure value or a relationship error is never this."""
+    hint = 'closure-disposition'
+
+
 class TimedOut(Failed):
     """A provider process killed at CONSENSUS_TIMEOUT, inside the launch call."""
     in_call = True

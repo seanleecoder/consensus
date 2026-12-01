@@ -225,6 +225,39 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(len(self.calls(self.counterpart)), 3)
         self.assertEqual(self.consult('assess', str(run))[0], 1)
 
+    def test_closure_disposition_contradiction_is_typed_and_can_be_corrected(self):
+        rejected = 'Your previous answer to this step was rejected: '
+        hint = consult.config.RETRY_HINTS['closure-disposition']
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'withdraw'})
+        # The saved Claude pattern: retained, yet closed fixed.
+        result = self.assess(run, {'1': 'retain', '2': 'withdraw'}, closures={'1': 'fixed'})
+        self.assertEqual(result[0], 1, result)
+        self.assertIn('withdraw needs a closure; retain needs empty closure', result[2])
+        self.assertEqual(self.state(run)['retry_hint']['codes'], ['closure-disposition'])
+        self.assertEqual(self.state(run)['rounds'], 0)
+        raw = (run / 'sources/assessment-001.invalid.json').read_text()
+        self.assertEqual(json.loads(raw)['items'][0]['closure'], 'fixed')  # Kept verbatim.
+        result = self.assess(run, {'1': 'retain', '2': 'withdraw'})
+        self.assertEqual(result[0], 0, result)
+        first, second = (call['stdin'] for call in self.calls(self.counterpart))
+        self.assertNotIn(rejected, first)
+        self.assertIn(rejected + hint, second)
+        # The saved Codex pattern in candidate review: withdrawn without a closure.
+        self.propose(run, {'1': 'retain', '2': 'withdraw'})
+        result = self.review(run, {'1': 'retain', '2': 'withdraw'}, closures={'2': ''})
+        self.assertEqual(result[0], 1, result)
+        self.assertEqual(self.state(run)['retry_hint']['codes'], ['closure-disposition'])
+        self.assertEqual(self.state(run)['rounds'], 0)
+        # A bad value is not a contradiction: the broader hint, never the typed one.
+        result = self.review(run, {'1': 'retain', '2': 'withdraw'}, closures={'2': 'typo'})
+        self.assertEqual(result[0], 1, result)
+        self.assertEqual(self.state(run)['retry_hint']['codes'], ['closure'])
+        self.assertIn(rejected + hint, self.calls(self.counterpart)[-1]['stdin'])  # The previous rejection's.
+        result = self.review(run, {'1': 'retain', '2': 'withdraw'})
+        self.assertIn(result[0], (0, 3), result)
+        self.assertIn(rejected + consult.config.RETRY_HINTS['closure'], self.calls(self.counterpart)[-1]['stdin'])
+
     def test_prerequisite_mismatch_is_rejected_by_type_and_can_be_corrected(self):
         rejected = 'Your previous answer to this step was rejected: '
         hint = consult.config.RETRY_HINTS['prerequisite']

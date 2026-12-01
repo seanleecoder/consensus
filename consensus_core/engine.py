@@ -29,13 +29,13 @@ from .config import (
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
     VERDICT, VERIFY,
 )
-from .errors import Aborted, Cancelled, Exited, Failed, PrerequisiteMismatch, cancel, in_call
+from .errors import Aborted, Cancelled, ClosureDisposition, Exited, Failed, PrerequisiteMismatch, cancel, in_call
 from .lifecycle import latest_failure, summaries
 from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
     agreed, by_root, candidate_mode, check_answer, check_review_answer, closures_for, fixed_history, judge,
     last_items, plan_ids, prerequisite_required,
-    resolution_problems, structured_decisions, validate, validate_assessment,
+    resolution_failure, resolution_problems, structured_decisions, validate, validate_assessment,
 )
 from .providers import TURN, side_of
 from .readiness import completed_archive, expected_format, open_or_fail, unusable
@@ -71,7 +71,7 @@ def hint_codes(message, parsed, error=None):
     fixed fragments of the validator's own messages; the message text itself is never sent back."""
     if not parsed:
         return ['not-json']
-    if isinstance(error, PrerequisiteMismatch):
+    if isinstance(error, (PrerequisiteMismatch, ClosureDisposition)):
         return [error.hint]
     fragments = (('recurrence_of', 'recurrence'), ('assessment additions', 'additions'),
                  ('invalid answer (addition', 'additions'), ('exactly once', 'coverage'), ('missing [', 'coverage'),
@@ -681,7 +681,8 @@ def cmd_assess(args):
             resolution_errors = resolution_problems(answer['items'], registry, history_items(run),
                                                     closures_for(state))
             if resolution_errors:
-                raise Failed('invalid assessment: ' + '; '.join(resolution_errors))
+                raise resolution_failure('invalid assessment: ', resolution_errors, answer['items'],
+                                         closures_for(state))
             if malformed:
                 raise Failed('invalid assessment additions: ' + '; '.join(malformed))
             if any(i['check'] == 'executed' for i in answer['items']) \

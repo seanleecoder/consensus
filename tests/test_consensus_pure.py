@@ -614,6 +614,57 @@ class RetryHints(unittest.TestCase):
         self.assertEqual(engine.retry_note({'revision': 1}, 'plan'), '')  # Older states have no hint.
 
 
+class ClosureDispositionRejection(unittest.TestCase):
+    """Only a disposition its own closure contradicts is typed closure-disposition; unsupported
+    values, relationship errors and mixed rejections keep the broader closure hint."""
+
+    def items(self, *rows):
+        return [{'id': id_, 'disposition': disposition, 'closure': closure, 'duplicate_of': duplicate,
+                 'recurrence_of': ''} for id_, disposition, closure, duplicate in rows]
+
+    def failure(self, *rows, closures=consult.config.CLOSURES):
+        from consensus_core import protocol
+        items = self.items(*rows)
+        problems = protocol.resolution_problems(items, [{'id': r[0]} for r in rows], [], closures)
+        self.assertTrue(problems)
+        return protocol.resolution_failure('invalid closure/relationships: ', problems, items, closures)
+
+    def test_only_contradictions_are_typed(self):
+        from consensus_core.errors import ClosureDisposition
+        ok = ('3', 'retain', '', '')
+        typed = {'withdraw without closure (saved Codex review)': [('4', 'withdraw', '', ''), ok],
+                 'retain closed fixed (saved Claude assessment)': [('4', 'retain', 'fixed', ''), ok],
+                 'two contradictions': [('4', 'withdraw', '', ''), ('5', 'retain', 'non-blocking', '')]}
+        for label, rows in typed.items():
+            with self.subTest(label):
+                error = self.failure(*rows)
+                self.assertIsInstance(error, ClosureDisposition)
+                self.assertIn('withdraw needs a closure; retain needs empty closure', str(error))
+                self.assertEqual(consult.hint_codes(str(error), True, error), ['closure-disposition'])
+        broad = {'unsupported withdraw value': [('4', 'withdraw', 'typo', ''), ok],
+                 'unsupported retain value': [('4', 'retain', 'typo', ''), ok],
+                 'legacy set lacks non-blocking': None,
+                 'duplicate cycle': [('4', 'withdraw', 'duplicate', '5'), ('5', 'withdraw', 'duplicate', '4')],
+                 'duplicate target missing': [('4', 'withdraw', 'duplicate', ''), ok],
+                 'contradiction mixed with a relationship error':
+                     [('4', 'withdraw', '', ''), ('5', 'withdraw', 'duplicate', '9')]}
+        for label, rows in broad.items():
+            with self.subTest(label):
+                if rows is None:
+                    error = self.failure(('4', 'retain', 'non-blocking', ''), ok,
+                                         closures=consult.config.LEGACY_CLOSURES)
+                else:
+                    error = self.failure(*rows)
+                self.assertNotIsInstance(error, ClosureDisposition)
+                self.assertIn('closure', consult.hint_codes(str(error), True, error))
+                self.assertNotIn('closure-disposition', consult.hint_codes(str(error), True, error))
+
+    def test_hint_is_fixed_text_and_id_specific(self):
+        hint = consult.config.RETRY_HINTS['closure-disposition']
+        self.assertIn('closure-disposition', consult.config.ID_SPECIFIC_HINTS)
+        self.assertNotIn('ID 4', hint)
+
+
 class Prerequisite(unittest.TestCase):
     """unresolved_prerequisite is nonblank exactly when check is blocked, from review format 11
     and respond format 12; blocked never supports fixed/refuted; older formats are untouched."""

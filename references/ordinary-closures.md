@@ -7,6 +7,14 @@ fixed, refuted, duplicate, out-of-scope or non-blocking: valid, but below the
 cycles/self/unknown targets are refused. Recurrence names a known fixed historical
 root; an ordinary review with no imported history cannot invent that relationship.
 Both agents must agree on closure/relationships as well as disposition and wording.
+An answer whose only resolution problems are dispositions their own closures
+contradict (withdrawn with no closure, or retained with one) is rejected with the
+fixed `closure-disposition` retry hint; any other closure or relationship error
+keeps the broader `closure` hint. Neither uses a round, and acceptance is unchanged.
+An answer whose only resolution problems are dispositions their own closures
+contradict (withdrawn with no closure, or retained with one) is rejected with the
+fixed `closure-disposition` retry hint; any other closure or relationship error
+keeps the broader `closure` hint. Neither uses a round, and acceptance is unchanged.
 Blocked withdrawals remain incomplete. A user can record risk acceptance in
 `respond` by citing an explicit pinned active-user reply with `risk_acceptance`.
 

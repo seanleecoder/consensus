@@ -6,7 +6,7 @@ from .config import (
     FEATURE_FORMATS, ITEM, ITEM_KEYS, LEGACY_CLOSURES, POSITIONS, PREREQUISITE, RELATION_KEYS,
     RESPOND_VERIFY_KEYS, VERDICT, VERIFY_KEYS, WORDING,
 )
-from .errors import Failed, PrerequisiteMismatch
+from .errors import ClosureDisposition, Failed, PrerequisiteMismatch
 
 
 def plan_ids(plan):
@@ -146,6 +146,22 @@ def resolution_problems(items, registry, history, closures=CLOSURES):
     return problems
 
 
+def contradicts(item, closures):
+    """A disposition its own closure contradicts: withdrawn without a closure, or retained with a
+    supported one. An unsupported value is a bad value, not a contradiction."""
+    closure = item.get('closure')
+    return (item.get('disposition') == 'withdraw' and closure == '') \
+        or (item.get('disposition') == 'retain' and closure in closures)
+
+
+def resolution_failure(prefix, problems, items, closures=CLOSURES):
+    """The rejection for resolution problems; typed only when every one is a contradiction."""
+    contradictions = {f'ID {i.get("id")}: withdraw needs a closure; retain needs empty closure'
+                      for i in items if isinstance(i, dict) and contradicts(i, closures)}
+    kind = ClosureDisposition if problems and set(problems) <= contradictions else Failed
+    return kind(prefix + '; '.join(problems))
+
+
 def structured_decisions(state):
     return since(state, 'structured')
 
@@ -156,7 +172,8 @@ def check_review_answer(answer, state, ids, registry, history):
     if structured_decisions(state):
         problems = resolution_problems(answer['items'], registry, history, closures_for(state))
         if problems:
-            raise Failed('invalid closure/relationships: ' + '; '.join(problems))
+            raise resolution_failure('invalid closure/relationships: ', problems, answer['items'],
+                                     closures_for(state))
 
 
 def check_answer(answer, state, ids):

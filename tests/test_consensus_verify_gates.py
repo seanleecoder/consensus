@@ -21,6 +21,7 @@ from unittest import mock
 # consult.py imports the shared consensus_core package; one loader serves every suite.
 from tests.test_consensus import CONSULT, consult  # noqa: E402
 import tests.test_consensus as base  # Attribute access only: its TestCases are not re-collected.
+import tests.test_consensus_respond as respond_tests  # Same: attribute access only.
 
 BASE = '''import os
 import subprocess
@@ -218,33 +219,59 @@ class FixtureControls(unittest.TestCase):
                 with self.subTest(name), self.assertRaisesRegex(AssertionError, 'BLOCKED: codex'):
                     VerificationGates(name).setUp()
 
-    def test_correction_is_due_only_for_this_invocations_prerequisite_rejection(self):
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_correction_is_due_only_for_this_invocations_correctable_rejection(self):
+        """Bindings and answer checks; the own-ledger rule is exercised on real runs in
+        CorrectionLedgerControls."""
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch(f'{__name__}.own_ledger', return_value=[]) as ledger:
             run = Path(tmp)
             (run / 'sources').mkdir()
             (run / 'rounds').mkdir()
             hint = {'phase': 'assess', 'codes': ['prerequisite'], 'revision': 1, 'registry_sha': 'r'}
             good = {'mode': 'respond', 'status': 'open', 'assess_attempts': 2, 'attempts': 0, 'revision': 1,
-                    'registry_sha': 'r', 'retry_hint': hint}
-            self.assertFalse(correction_due('assess', 1, good, run))  # No invalid answer from this call.
+                    'registry_sha': 'r', 'retry_hint': hint, 'rounds': 0}
+            one = {'attempt': 1, 'rounds': 0, 'executions': 0}
+            self.assertFalse(correction_due('assess', one, good, run))  # No invalid answer from this call.
             (run / 'sources/assessment-002.invalid.json').write_text('{}')
-            self.assertTrue(correction_due('assess', 1, good, run))
+            self.assertTrue(correction_due('assess', one, good, run))
             for label, verb, before, state in (
-                    ('stale hint, attempt not advanced', 'assess', 2, good),
-                    ('other rejection', 'assess', 1, {**good, 'retry_hint': {**hint, 'codes': ['coverage']}}),
-                    ('mixed rejection', 'assess', 1, {**good, 'retry_hint': {**hint, 'codes': ['prerequisite', 'shape']}}),
-                    ('run failed', 'assess', 1, {**good, 'status': 'failed'}),
-                    ('run retired', 'assess', 1, {**good, 'status': 'aborted'}),
-                    ('inputs changed', 'assess', 1, {**good, 'registry_sha': 's'}),
-                    ('plan run', 'assess', 1, {**good, 'mode': 'plan'}),
-                    ('not assess/review', 'ask', 1, good),
-                    ('no state', 'assess', 1, None)):
+                    ('stale hint, attempt not advanced', 'assess', {**one, 'attempt': 2}, good),
+                    ('round consumed', 'assess', one, {**good, 'rounds': 1}),
+                    ('broad closure rejection', 'assess', one, {**good, 'retry_hint': {**hint, 'codes': ['closure']}}),
+                    ('other rejection', 'assess', one, {**good, 'retry_hint': {**hint, 'codes': ['coverage']}}),
+                    ('mixed rejection', 'assess', one, {**good, 'retry_hint': {**hint, 'codes': ['prerequisite', 'shape']}}),
+                    ('both correctable codes', 'assess', one,
+                     {**good, 'retry_hint': {**hint, 'codes': ['prerequisite', 'closure-disposition']}}),
+                    ('run failed', 'assess', one, {**good, 'status': 'failed'}),
+                    ('run retired', 'assess', one, {**good, 'status': 'aborted'}),
+                    ('inputs changed', 'assess', one, {**good, 'registry_sha': 's'}),
+                    ('revision changed', 'assess', one, {**good, 'revision': 2}),
+                    ('plan run', 'assess', one, {**good, 'mode': 'plan'}),
+                    ('not assess/review', 'ask', one, good),
+                    ('no state', 'assess', one, None)):
                 with self.subTest(label):
                     self.assertFalse(correction_due(verb, before, state, run))
-            review = {**good, 'attempts': 4, 'retry_hint': {**hint, 'phase': 'review'}}
-            self.assertFalse(correction_due('review', 3, review, run))
-            (run / 'rounds/attempt-004.invalid.json').write_text('{}')
-            self.assertTrue(correction_due('review', 3, review, run))
+            ledger.return_value = None  # The rejected turn's own capture missing or limited.
+            self.assertFalse(correction_due('assess', one, good, run))
+            ledger.return_value = []
+            review = {**good, 'attempts': 4, 'retry_hint': {**hint, 'phase': 'review', 'codes': ['closure-disposition']}}
+            three = {**one, 'attempt': 3}
+            self.assertFalse(correction_due('review', three, review, run))
+            saved = run / 'rounds/attempt-004.invalid.json'
+            item = {'id': '4', 'disposition': 'withdraw', 'closure': '', 'check': 'static'}
+            for label, answer, history, due in (
+                    ('contradiction alone', {'items': [item], 'additions': []}, [], True),
+                    ('with an addition', {'items': [item], 'additions': [{'claim': 'x'}]}, [], False),
+                    ('additions missing', {'items': [item]}, [], False),
+                    ('executed without execution', {'items': [{**item, 'check': 'executed'}], 'additions': []}, [], False),
+                    ('executed with execution', {'items': [{**item, 'check': 'executed'}], 'additions': []},
+                     [{'limitations': [], 'commands': [{'status': 'completed'}]}], True)):
+                with self.subTest(label):
+                    saved.write_text(json.dumps(answer))
+                    ledger.return_value = history
+                    self.assertEqual(correction_due('review', three, review, run), due)
+            saved.write_text('not json')
+            self.assertFalse(correction_due('review', three, review, run))
 
     def test_cli_deadline_reaches_the_subprocess_and_one_correction_is_recorded(self):
         import inspect
@@ -261,13 +288,16 @@ class FixtureControls(unittest.TestCase):
         self.assertEqual([c.kwargs['env']['CONSENSUS_TIMEOUT'] for c in run.call_args_list], ['360', '240'])
         self.assertEqual([c['deadline'] for c in gate.calls], [360, 240])
         gate.calls = []
+        rejected = {'attempts': 1, 'retry_hint': {'codes': ['closure-disposition']}}
         with mock.patch.object(VerificationGates, 'env', env, create=True), \
-                mock.patch.object(VerificationGates, 'counter', return_value=0), \
+                mock.patch.object(VerificationGates, 'state_of', return_value=rejected), \
                 mock.patch(f'{__name__}.correction_due', return_value=True), \
                 mock.patch.object(subprocess, 'run', side_effect=[done(1), done(0), done(1), done(1)]):
             gate.cli(Path('.'), 'assess', 'RUN')
             self.assertEqual([c['correction_of_previous'] for c in gate.calls], [False, True])
             self.assertEqual(gate.calls[-1]['correction'], 'recovered')
+            self.assertEqual(gate.calls[0]['trigger'], 'closure-disposition')
+            self.assertEqual({c['run'] for c in gate.calls}, {'RUN'})
             with self.assertRaises(AssertionError):  # Corrected once only, then the failure stands.
                 gate.cli(Path('.'), 'review', 'RUN')
             self.assertEqual(gate.calls[-1]['correction'], 'failed')
@@ -406,6 +436,41 @@ class InjectedTripwireControls(base.ConsultFixture, unittest.TestCase):
             check_injected(self, *args)
 
 
+class CorrectionLedgerControls(base.ConsultFixture, unittest.TestCase):
+    """Offline, on real respond runs with fake providers: only a rejected invocation whose own
+    ledger is clean earns a correction; earlier clean execution never stands in for it."""
+    queue, registry = base.Consult.queue, base.Consult.registry
+    create, propose, assess, envelope = (respond_tests.Respond.create, respond_tests.Respond.propose,
+                                         respond_tests.Respond.assess, respond_tests.Respond.envelope)
+
+    def review(self, run, choices, closures, events):
+        spec = base.answer(choices, checks={id_: 'static' for id_ in choices}, closures=closures)
+        self.queue(self.counterpart, {**spec, 'events': events})  # Native events, not answer fields.
+        return self.consult('review', str(run))
+
+    def rejected(self, verb, call):
+        before = counters(consult.load(self.run_), verb)
+        result = call()
+        self.assertEqual(result[0], 1, result)
+        state = consult.load(self.run_)
+        self.assertEqual(state['retry_hint']['codes'], ['closure-disposition'])
+        return correction_due(verb, before, state, self.run_)
+
+    def test_only_a_clean_own_ledger_earns_a_correction(self):
+        clean = base.execution_events('codex')
+        limited = [*clean, {'type': 'error', 'message': 'Reconnecting... 2/5'}]
+        run = self.run_ = self.create()
+        choices = {'1': 'retain', '2': 'withdraw'}
+        self.propose(run, choices)
+        self.assertTrue(self.rejected('assess', lambda: self.assess(run, choices, closures={'1': 'fixed'}, events=clean)))
+        self.assertFalse(self.rejected('assess', lambda: self.assess(run, choices, closures={'1': 'fixed'}, events=limited)))
+        result = self.assess(run, choices, events=clean)  # A clean, accepted turn earlier in the run.
+        self.assertEqual(result[0], 0, result)
+        self.propose(run, choices)
+        self.assertFalse(self.rejected('review', lambda: self.review(run, choices, {'2': ''}, limited)))
+        self.assertTrue(self.rejected('review', lambda: self.review(run, choices, {'2': ''}, clean)))
+
+
 BOTH = ('claude', 'codex')
 
 GATE_TIMEOUT = 240  # Per provider turn (CONSENSUS_TIMEOUT); the consult subprocess gets 650 s.
@@ -413,23 +478,69 @@ GATE_TIMEOUT = 240  # Per provider turn (CONSENSUS_TIMEOUT); the consult subproc
 CODEX_ASK_TIMEOUT = 360
 
 
+# Rejections a gate may correct once, as a driver would: typed, protocol-owned codes for an
+# answer that contradicts itself. Every other rejection fails the gate.
+CORRECTABLE = ('prerequisite', 'closure-disposition')
+
+
+def counters(state, verb):
+    """What an assess/review invocation may advance, read before it starts."""
+    state = state or {}
+    return {'attempt': state.get('assess_attempts' if verb == 'assess' else 'attempts', 0),
+            'rounds': state.get('rounds', 0), 'executions': state.get('execution_attempts', 0)}
+
+
+def own_ledger(run, state, verb, before):
+    """The rejected invocation's own capture: exactly one new, pin-verified ledger for this
+    phase with no limitations. Earlier clean execution never stands in for it."""
+    if state.get('execution_attempts') != before['executions'] + 1:
+        return None
+    try:
+        history = consult.execution_history(Path(run), state)
+    except (consult.Failed, OSError, ValueError, KeyError):
+        return None
+    own = [h for h in history if h.get('turn') == state['execution_attempts']]
+    if len(own) != 1 or own[0].get('phase') != verb or own[0].get('limitations'):
+        return None
+    return history
+
+
 def correction_due(verb, before, state, run):
-    """Whether this assess/review invocation was rejected only for a prerequisite/check mismatch
-    on unchanged inputs, so the gate may ask once more as a driver would. The current
-    invocation must have written its own invalid answer: a timeout, provider failure or any
-    other rejection never qualifies, and neither does a hint left by an earlier attempt."""
+    """Whether this assess/review invocation was rejected only for a correctable contradiction on
+    unchanged inputs, so the gate may ask once more as a driver would. The invocation must have
+    saved its own invalid answer, used no round and captured its own clean ledger; a timeout,
+    provider or capture failure, any other rejection, or a hint left by an earlier attempt never
+    qualifies."""
     if verb not in ('assess', 'review') or not state or state.get('mode') not in ('review', 'respond') \
             or state.get('status') != 'open':
         return False
-    counter = 'assess_attempts' if verb == 'assess' else 'attempts'
-    attempt = state.get(counter)
-    if attempt != before + 1:
+    attempt = counters(state, verb)['attempt']
+    if attempt != before['attempt'] + 1 or state.get('rounds') != before['rounds']:
         return False
     saved = (Path(run) / 'sources' / f'assessment-{attempt:03}.invalid.json' if verb == 'assess'
              else Path(run) / 'rounds' / f'attempt-{attempt:03}.invalid.json')
     hint = state.get('retry_hint') or {}
-    return (saved.exists() and hint.get('phase') == verb and hint.get('codes') == ['prerequisite']
-            and hint.get('registry_sha') == state.get('registry_sha') and hint.get('revision') == state.get('revision'))
+    if not (saved.exists() and hint.get('phase') == verb and hint.get('codes') in [[c] for c in CORRECTABLE]
+            and hint.get('registry_sha') == state.get('registry_sha')
+            and hint.get('revision') == state.get('revision')):
+        return False
+    history = own_ledger(run, state, verb, before)
+    if history is None:
+        return False
+    if hint['codes'] == ['closure-disposition']:
+        try:
+            answer = json.loads(saved.read_text())
+        except ValueError:
+            return False
+        items = answer.get('items') if isinstance(answer, dict) else None
+        if not isinstance(items, list) or answer.get('additions') != []:
+            return False
+        if any(isinstance(i, dict) and i.get('check') == 'executed' for i in items) \
+                and not consult.has_execution(history):
+            return False
+    return True
+
+
 # Per-case prerequisites. Native discovery (workflow's findings from both sides) and the full
 # follow-up (a --discover child) need both harnesses; the rest call one counterpart only.
 REQUIRES = {
@@ -493,17 +604,22 @@ class VerificationGates(unittest.TestCase):
         (cls.artifacts / 'runtime.json').write_text(json.dumps({**runtime, 'settings': settings()}, indent=2))
 
     def cli(self, repo, *args, stdin='', expected=(0,), timeout=None):
-        """One consult call, recorded with its deadline and duration. An assess/review rejected
-        only for a prerequisite/check mismatch is asked once more (correction_due); first-pass,
-        recovered and failed corrections are recorded."""
+        """One consult call, recorded with its deadline, duration, run and attempt. An assess/review
+        rejected only for a correctable contradiction is asked once more (correction_due); the
+        trigger code and the first-pass, recovered or failed outcome are recorded."""
         self.phase = args[0]  # The consult verb in flight, for the attempt record.
         env = self.env if timeout is None else {**self.env, 'CONSENSUS_TIMEOUT': str(timeout)}
         run = args[1] if len(args) > 1 and args[0] in ('assess', 'review') else None
-        before = self.counter(run, args[0])
+        before = counters(self.state_of(run) if run else None, args[0])
         proc = self.invoke(repo, args, stdin, env)
-        if proc.returncode == 1 and run and correction_due(args[0], before, self.state_of(run), run):
-            proc = self.invoke(repo, args, stdin, env, correction=True)
-            self.calls[-1]['correction'] = 'recovered' if proc.returncode in expected else 'failed'
+        if run:
+            state = self.state_of(run) or {}
+            self.calls[-1].update(run=run, attempt=counters(state, args[0])['attempt'])
+            if proc.returncode == 1 and correction_due(args[0], before, state, run):
+                self.calls[-1]['trigger'] = state['retry_hint']['codes'][0]
+                proc = self.invoke(repo, args, stdin, env, correction=True)
+                self.calls[-1].update(run=run, attempt=counters(self.state_of(run) or {}, args[0])['attempt'])
+                self.calls[-1]['correction'] = 'recovered' if proc.returncode in expected else 'failed'
         self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
         return proc
 
@@ -523,10 +639,6 @@ class VerificationGates(unittest.TestCase):
             return consult.load(Path(run))
         except Exception:
             return None
-
-    def counter(self, run, verb):
-        state = self.state_of(run) if run else None
-        return (state or {}).get('assess_attempts' if verb == 'assess' else 'attempts', 0)
 
     def agree_followup(self, repo, run, clarification):
         """Continue valid objections within the run's budget; never manufacture agreement."""
@@ -1216,7 +1328,13 @@ print("FOLLOWUP_CONTROL_PASSED")
         self.assertEqual(state['last']['items'][canonical]['counterpart'], 'retain')
         history = consult.execution_history(child, state)
         self.assertTrue(consult.has_execution(history), 'No fresh observed execution in the follow-up')
-        self.assertEqual([h['phase'] for h in history], ['assess', *(['review'] * state['rounds'])])
+        # Capture is pinned before answer validation, so a rejected-then-corrected turn has a ledger
+        # too: reconcile every assess/review call on this run, in call order.
+        made = [c['verb'] for c in self.calls if c.get('run') == str(child) and c['verb'] in ('assess', 'review')]
+        self.assertEqual(made.count('review') - sum(1 for c in self.calls if c.get('run') == str(child)
+                                                    and c.get('trigger') and c['verb'] == 'review'),
+                         state['rounds'])
+        self.assertEqual([h['phase'] for h in history], made)
         text = (child / 'threads.md').read_text()
         self.assertNotIn('## 1.', text)
         self.assertNotIn('## 2.', text)

@@ -73,6 +73,36 @@ revision 3):
   suite and 4 of 5 repetitions, so medium stays documented. The one failure was a
   self-contradictory answer the closure rule rejected. The coverage claims accept
   `executed` backed by captured execution, as well as `static`.
+- A disposition its own closure contradicts (withdrawn with an empty closure, or
+  retained with a supported closure) is rejected as a typed `closure-disposition`,
+  with its own fixed retry hint, on assessments and candidate reviews alike.
+  Unsupported closure values, relationship errors and mixed rejections keep the
+  broader `closure` hint. Acceptance, formats and archives are unchanged. The live
+  gates correct an assess/review once only for a singleton `prerequisite` or
+  `closure-disposition` rejection, and only when all of these hold:
+  - the call saved its own invalid answer and used no round;
+  - its own capture ledger is pin-verified and has no limitations;
+  - its hint is bound to the unchanged revision and registry;
+  - for `closure-disposition`, it made no additions and no unsupported
+    `executed` claim.
+
+  Each call records its run, attempt and trigger. The follow-up gate reconciles
+  rejected turns' ledgers in call order.
+- A disposition its own closure contradicts (withdrawn with an empty closure, or
+  retained with a supported closure) is rejected as a typed `closure-disposition`,
+  with its own fixed retry hint, on assessments and candidate reviews alike.
+  Unsupported closure values, relationship errors and mixed rejections keep the
+  broader `closure` hint. Acceptance, formats and archives are unchanged. The live
+  gates correct an assess/review once only for a singleton `prerequisite` or
+  `closure-disposition` rejection, and only when all of these hold:
+  - the call saved its own invalid answer and used no round;
+  - its own capture ledger is pin-verified and has no limitations;
+  - its hint is bound to the unchanged revision and registry;
+  - for `closure-disposition`, it made no additions and no unsupported
+    `executed` claim.
+
+  Each call records its run, attempt and trigger. The follow-up gate reconciles
+  rejected turns' ledgers in call order.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
   with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.

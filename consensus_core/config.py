@@ -545,6 +545,9 @@ RETRY_HINTS = {
     'coverage': 'it did not decide every listed ID exactly once',
     'revision': 'it named the wrong revision or digest; copy them from this prompt',
     'closure': 'a closure or duplicate_of was inconsistent with its disposition',
+    'closure-disposition': 'an item\'s disposition and closure contradicted each other: a withdrawn item '
+                           'needs a closure and a retained item an empty one; decide which disposition your '
+                           'own evidence supports, then make its closure, reason and thread agree with it',
     'recurrence': 'recurrence_of named an ineligible root; follow the recurrence rule in the checklist',
     'additions': 'an addition was malformed; follow the addition fields described above',
     'executed': 'it claimed check executed without a completed command in this turn; run the check, or '
@@ -557,7 +560,7 @@ RETRY_HINTS = {
                          'object with every required key and JSON arrays where the checklist says so',
     'invalid': 'it was rejected by the validator; recheck every required field',
 }
-ID_SPECIFIC_HINTS = {'coverage', 'closure', 'recurrence', 'executed', 'prerequisite'}
+ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'recurrence', 'executed', 'prerequisite'}
 
 RESOLUTION_GUIDANCE = """
 For every decision include closure, duplicate_of and recurrence_of (strings).
