@@ -7,9 +7,14 @@
    runs one harness's built-in review, stores it in `RUN/sources/<side>-review.md`, then
    resumes the same session to list its findings as JSON, which become numbered
    candidates in `RUN/candidates.json` (`origin`: `driver-review` or
-   `counterpart-review`). If the listing fails, run the same `findings` again: it
-   resumes that session and lists again, without reviewing again. A side whose
-   listing completed, empty or not, cannot be collected again.
+   `counterpart-review`). A listed path must name an entry in the worktree, the index,
+   HEAD or the old side of the reviewed diff (base and merge base), or be empty. If the
+   listing fails, run the same `findings` again: it resumes that session and lists
+   again, without reviewing again. A rejected listing is kept in
+   `sources/<side>-inventory-NNN.invalid.json` and uses no IDs; one rejected only for a
+   missing path gets a fixed `finding-location` hint on the retry, and three rejected
+   listings in a row for a side end the run as `failed` (provider and Git lookup failures
+   do not count). A side whose listing completed, empty or not, cannot be collected again.
 2. **Check the registry against both raw reports.** A listing can drop a finding.
    Read `sources/`, and `register` anything missing, weak candidates included:
 

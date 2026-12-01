@@ -32,6 +32,23 @@ class ClosureDisposition(Failed):
     hint = 'closure-disposition'
 
 
+class FindingLocation(Failed):
+    """A fresh finding (inventory candidate, addition or driver registration) whose path names no
+    entry in the reviewed checkout or the old side of its diff. Typed so the retry hint is chosen by
+    type; a malformed field or a path outside the repository is never this."""
+    hint = 'finding-location'
+
+
+class LookupFailed(Failed):
+    """Checking whether a fresh finding's path exists failed (Git or the filesystem): never a
+    rejection of the answer or listing, so it is never counted, saved or hinted as one."""
+
+
+class InvalidListing(Failed):
+    """An inventory listing the validator rejected (JSON, shape or candidate fields). Unlike a
+    provider or Git lookup failure, it counts toward the consecutive invalid-listing limit."""
+
+
 class TimedOut(Failed):
     """A provider process killed at CONSENSUS_TIMEOUT, inside the launch call."""
     in_call = True

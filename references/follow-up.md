@@ -267,6 +267,9 @@ ID still requires explicit decisions in the next proposal and answer.
 An addition whose resolved root is already active, including an earlier addition
 in the same answer, is invalid. Valid additions are still registered, the raw
 invalid answer is archived, and ordinary retry limits apply in assess and review.
+A new finding (empty `ref`, not a reopening) needs a path that names an entry in the
+worktree, index, HEAD, base, a merge base or the discovery start, or an empty path;
+supplied, source-bound and reopened findings keep their original anchors unchecked.
 
 Assess pins the initial driver proposal before exposing it to the counterpart.
 Discovery-enabled runs require both inventories before assess/register; ordinary

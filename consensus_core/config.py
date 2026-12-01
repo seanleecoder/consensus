@@ -367,9 +367,10 @@ if every item is "agree" and you have nothing material to add. Set "revision" to
 
 STRUCTURE = """List every finding that your review above reported, as JSON. Do not review again
 and add nothing new: this is an inventory of that review. For each finding: "claim", what is
-wrong and why, in one or two sentences; "path", the file relative to the repository root, or
-""; "line", "42", "42-45" or ""; "excerpt", the review's own words for it, shortened if
-long. "clean" is true exactly when the review reported no findings and "candidates" is empty.
+wrong and why, in one or two sentences; "path", the file relative to the repository root, which
+must name an existing file in this checkout or the old side of the reviewed diff (check it; a
+path outside the repository is not one), or "" if the review names no file; "line", "42",
+"42-45" or ""; "excerpt", the review's own words for it, shortened if long. "clean" is true exactly when the review reported no findings and "candidates" is empty.
 
 Your review, as stored:
 
@@ -558,6 +559,10 @@ RETRY_HINTS = {
                     'establishes; a blocked item is retained or withdrawn without fixed or refuted',
     'structured-output': 'it did not produce schema-valid structured output; return exactly the required '
                          'object with every required key and JSON arrays where the checklist says so',
+    'finding-location': 'a finding\'s path did not name a file in the reviewed checkout or the old side of '
+                        'its diff; give the repository-relative path of the file the finding concerns, verified '
+                        'against the checkout, or an empty path and line if the review does not identify one; '
+                        'keep every finding, its claim and excerpt',
     'invalid': 'it was rejected by the validator; recheck every required field',
 }
 ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'recurrence', 'executed', 'prerequisite'}

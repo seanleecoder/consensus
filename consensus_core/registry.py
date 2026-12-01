@@ -11,7 +11,7 @@ from .config import (
     PINNED, PROPOSAL_KEYS, RELATION_KEYS, RESPOND_ADDITION_KEYS, SIDES, SUPPLIED_KEYS, TAGS,
     THREAD_KEYS,
 )
-from .errors import Failed
+from .errors import Failed, FindingLocation, InvalidListing, LookupFailed
 from .integrity import changes, current_branch, dirty, entry, head, plan_digest, scope_digest, snapshot
 from .protocol import (
     by_root, closures_for, commit_id, coverage, fixed_history, merge_policy, resolution_problems, string_fields,
@@ -20,7 +20,7 @@ from .protocol import (
 from .providers import side_of
 from .readiness import completed_archive
 from .sources import (
-    excerpt_present, located, provenance, provider_key, reopening, risk_response, source_map, source_root,
+    excerpt_present, fresh_location, located, provenance, provider_key, reopening, risk_response, source_map, source_root,
 )
 from .storage import atomic, dumps, load, locked, save, sha256, sha256_text
 
@@ -410,14 +410,34 @@ def local_scope(run, state, starting=False):
             save(run, state)
 
 
-def added_candidate(state, source, raw, keys, what, registry, **fields):
-    """A counterpart addition or driver registration; source is the supplied raw text in respond."""
+def reviewed_commits(run, state):
+    """The commits whose trees a fresh finding may name: HEAD when born and, with a pinned base,
+    the base and every merge base of base and HEAD (the three-dot old side, which survives an
+    advanced base tip), plus a respond discovery manifest's start (a delta range's old side).
+    A deliberately conservative superset: it rejects nonexistent paths, not imprecise ones."""
+    repo, current = state['repo'], state.get('head')
+    commits = [current] if current else []
+    if state.get('base_sha'):
+        commits.append(state['base_sha'])
+        if current:
+            commits += discovery.merge_bases(repo, state['base_sha'], current)
+    data = discovery.manifest(run, state) if run is not None else None
+    if data and data.get('start'):
+        commits.append(data['start'])
+    return list(dict.fromkeys(commits))
+
+
+def added_candidate(state, source, raw, keys, what, registry, commits=(), **fields):
+    """A counterpart addition or driver registration; source is the supplied raw text in respond.
+    A fresh finding's path must name an entry in commits' trees, the index or the worktree."""
     if state['mode'] == 'respond':
-        return respond_addition(state, source, raw, keys, what, registry, **fields)
-    return candidate(state['repo'], raw, keys, what, **fields)
+        return respond_addition(state, source, raw, keys, what, registry, commits, **fields)
+    result = candidate(state['repo'], raw, keys, what, **fields)
+    fresh_location(state['repo'], result['path'], commits, what)
+    return result
 
 
-def respond_addition(state, source, raw, keys, what, registry, **fields):
+def respond_addition(state, source, raw, keys, what, registry, commits=(), **fields):
     """A respond-mode candidate: an omitted claim from source, the supplied raw text, or a new finding."""
     string_fields(raw, keys, what)
     ref, sid = raw['ref'], raw['source_id']
@@ -449,6 +469,8 @@ def respond_addition(state, source, raw, keys, what, registry, **fields):
     if reopened:
         result.update(reopened)
         result['location_status'] = location_status(state, result)
+    elif not ref:  # A new finding; source-bound and reopened ones may name a file that has gone.
+        fresh_location(state['repo'], result['path'], commits, what)
     bind_provider_key(result, sources[sid] if ref else None)
     return result
 
@@ -503,21 +525,42 @@ def candidate(repo, raw, keys, what, **fields):
             **fields}
 
 
-def inventory(text, state, side):
-    """The candidates a side's structuring turn listed, exactly as INVENTORY declares them."""
+def inventory(text, state, side, run=None):
+    """The candidates a side's structuring turn listed, exactly as INVENTORY declares them. The
+    whole listing is validated before anything is registered: every candidate's fields first, then
+    every path's existence, so a location-only rejection (FindingLocation) is never one that hides a
+    malformed candidate. Validator rejections are InvalidListing; a Git lookup failure is neither."""
     harness = side_of(state, side)[0]
     try:
         found = json.loads(text)
     except ValueError:
-        raise Failed(f'{harness} listed its findings as something other than JSON: {text[:300]}') from None
+        raise InvalidListing(f'{harness} listed its findings as something other than JSON: {text[:300]}') from None
     if not isinstance(found, dict) or set(found) != set(INVENTORY['required']) \
             or type(found['clean']) is not bool or not isinstance(found['candidates'], list):
-        raise Failed(f'{harness} listed its findings in the wrong shape: {text[:300]}')
+        raise InvalidListing(f'{harness} listed its findings in the wrong shape: {text[:300]}')
     if found['clean'] != (not found['candidates']):
-        raise Failed(f'{harness} said clean={found["clean"]} with {len(found["candidates"])} candidate(s)')
+        raise InvalidListing(f'{harness} said clean={found["clean"]} with {len(found["candidates"])} candidate(s)')
     sha = state['sides'][side]['source_sha']
-    return [candidate(state['repo'], c, CANDIDATE_KEYS, f'{harness} candidate {n}', origin=f'{side}-review',
-                      round=0, source_sha=sha) for n, c in enumerate(found['candidates'], 1)]
+    listed_, problems = [], []
+    for n, c in enumerate(found['candidates'], 1):
+        what = f'{harness} candidate {n}'
+        try:
+            listed_.append((what, candidate(state['repo'], c, CANDIDATE_KEYS, what, origin=f'{side}-review',
+                                            round=0, source_sha=sha)))
+        except Failed as error:
+            problems.append(str(error))
+    if problems:
+        raise InvalidListing('; '.join(problems))
+    commits = reviewed_commits(run, state) if any(c['path'] for _, c in listed_) else []
+    missing = []
+    for what, c in listed_:
+        try:
+            fresh_location(state['repo'], c['path'], commits, what)
+        except FindingLocation as error:
+            missing.append(str(error))
+    if missing:
+        raise FindingLocation('; '.join(missing))
+    return [c for _, c in listed_]
 
 
 def collected(state, assessing=False):
@@ -634,17 +677,21 @@ def addition_source(run):
 
 def additions(answer, state, round_, run=None, registry=()):
     """(registry entries, problems) for the answer's additions, each judged on its own:
-    one that validates is kept even when the rest of the answer does not."""
+    one that validates is kept even when the rest of the answer does not. Problems are the
+    Failed errors themselves."""
     raw = answer.get('additions') if isinstance(answer, dict) else None
     if not isinstance(raw, list):
         return [], []
     source = addition_source(run) if state['mode'] == 'respond' and raw else None
+    commits = reviewed_commits(run, state) if raw else []
     keys = RESPOND_ADDITION_KEYS if state['mode'] == 'respond' else ADDITION_KEYS
     kept, problems = [], []
     for n, addition in enumerate(raw, 1):
         try:
             kept.append(added_candidate(state, source, addition, keys, f'addition {n}', [*registry, *kept],
-                                        origin='counterpart-added', round=round_, source_sha=None))
-        except Failed as error:
-            problems.append(str(error))
+                                        commits, origin='counterpart-added', round=round_, source_sha=None))
+        except LookupFailed:  # Not a property of the answer: the command fails as it is.
+            raise
+        except Failed as error:  # Kept as the error itself, so a location-only rejection stays typed.
+            problems.append(error)
     return kept, problems

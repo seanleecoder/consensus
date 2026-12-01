@@ -29,7 +29,10 @@ from .config import (
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
     VERDICT, VERIFY,
 )
-from .errors import Aborted, Cancelled, ClosureDisposition, Exited, Failed, PrerequisiteMismatch, cancel, in_call
+from .errors import (
+    Aborted, Cancelled, ClosureDisposition, Exited, Failed, FindingLocation, InvalidListing, PrerequisiteMismatch,
+    cancel, in_call,
+)
 from .lifecycle import latest_failure, summaries
 from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
@@ -42,7 +45,7 @@ from .readiness import completed_archive, expected_format, open_or_fail, unusabl
 from .registry import (
     accepted_risk_sources, added_candidate, addition_source, additions, append, bind_provider_key, candidates, collected,
     growth_baseline, history_items, in_scope, inventory, load_parent, local_scope, location_status, next_ids,
-    pin_artifact, pinned_json, read_proposal, source_candidate, source_note, source_pins,
+    pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
     driver_note, earlier_note, listed, outcome, render, render_proposal, round_table, suggested,
@@ -71,7 +74,9 @@ def hint_codes(message, parsed, error=None):
     fixed fragments of the validator's own messages; the message text itself is never sent back."""
     if not parsed:
         return ['not-json']
-    if isinstance(error, (PrerequisiteMismatch, ClosureDisposition)):
+    if getattr(error, 'codes', None):  # A mixed rejection, classified by rejection().
+        return list(error.codes)
+    if isinstance(error, (PrerequisiteMismatch, ClosureDisposition, FindingLocation)):
         return [error.hint]
     fragments = (('recurrence_of', 'recurrence'), ('assessment additions', 'additions'),
                  ('invalid answer (addition', 'additions'), ('exactly once', 'coverage'), ('missing [', 'coverage'),
@@ -94,6 +99,47 @@ def remember_rejection(state, phase, codes, registry_sha):
                            'registry_sha': registry_sha}
 
 
+def rejection(error, malformed, wrap):
+    """An answer's rejection from its complete result: the item validators' error (or None) and
+    every addition problem. Additions rejected only for their location are typed (FindingLocation)
+    when nothing else is wrong; any mix is generic, so neither validator order masks the other."""
+    if not malformed:
+        return error
+    text = wrap('; '.join(map(str, malformed)))
+    if error is None:
+        return FindingLocation(text) if all(isinstance(m, FindingLocation) for m in malformed) else Failed(text)
+    mixed = Failed(f'{error}; {text}')
+    # The item error's own codes, then additions: the addition messages list field names, which
+    # would otherwise select unrelated fragment codes.
+    mixed.codes = list(dict.fromkeys([*hint_codes(str(error), True, error), 'additions']))
+    return mixed
+
+
+def hint_text(codes):
+    return ('\nYour previous answer to this step was rejected: ' + '; '.join(RETRY_HINTS[c] for c in codes)
+            + '. Answer again in full.\n')
+
+
+def inventory_binding(state, side):
+    """What a rejected listing's hint is bound to: the side, the raw review it lists, the frozen
+    scope, the registry as the listing turn started, and (filled in after the turn) the session
+    the next listing resumes and the rejected attempt."""
+    progress = state['sides'][side]
+    return {'phase': 'inventory', 'side': side, 'source_sha': progress['source_sha'], 'scope': state['scope'],
+            'registry_sha': state.get('registry_sha')}
+
+
+def inventory_note(state, side):
+    """The fixed hint for a side's next listing, only on the inputs its rejection was bound to."""
+    hint = state.get('retry_hint') or {}
+    _, holder, key = side_of(state, side)
+    current = {**inventory_binding(state, side), 'session': holder[key],
+               'attempt': state['sides'][side].get('inventory_attempts', 0)}
+    if any(hint.get(k) != v for k, v in current.items()) or not hint.get('codes'):
+        return ''
+    return hint_text([c for c in hint['codes'] if c in RETRY_HINTS])
+
+
 def retry_note(state, phase):
     """The retry hint for this phase, dropped when its revision changed, with ID-specific codes
     dropped when the candidate set changed (valid additions from the rejected answer)."""
@@ -104,8 +150,7 @@ def retry_note(state, phase):
              and not (c in ID_SPECIFIC_HINTS and hint.get('registry_sha') != state.get('registry_sha'))]
     if not codes:
         return ''
-    return ('\nYour previous answer to this step was rejected: ' + '; '.join(RETRY_HINTS[c] for c in codes)
-            + '. Answer again in full.\n')
+    return hint_text(codes)
 
 
 def retry_cause(invalid):
@@ -500,9 +545,36 @@ def findings(args, state, registry):
         save(run, state)
         log(run, f'{side} ({harness}) runs its own /review', text + notes)
         print(text + notes)
-    text, _ = turn(run, state, STRUCTURE.format(review=source.read_text().strip()), INVENTORY, side, brief=False)
-    added = append(run, state, registry, inventory(text, state, side))
+    binding = inventory_binding(state, side)
+    text, _ = turn(run, state, STRUCTURE.format(review=source.read_text().strip()) + inventory_note(state, side),
+                   INVENTORY, side, brief=False)
+    progress['inventory_attempts'] = attempt = progress.get('inventory_attempts', 0) + 1
+    try:
+        found = inventory(text, state, side, run)
+    except (InvalidListing, FindingLocation) as error:  # Never a provider or lookup failure.
+        saved = run / 'sources' / f'{side}-inventory-{attempt:03}.invalid.json'
+        atomic(saved, text)
+        progress['inventory_invalid'] = progress.get('inventory_invalid', 0) + 1
+        hint = state.get('retry_hint') or {}
+        if isinstance(error, FindingLocation):
+            _, holder, key = side_of(state, side)
+            state['retry_hint'] = {**binding, 'codes': [error.hint], 'session': holder[key], 'attempt': attempt}
+        elif hint.get('phase') == 'inventory' and hint.get('side') == side:
+            state.pop('retry_hint')
+        ended = progress['inventory_invalid'] >= INVALID_LIMIT
+        if ended:
+            state['status'] = 'failed'
+        save(run, state)
+        log(run, f'{side} ({harness}) listing {attempt} rejected', f'{error}\n\nSaved to {saved}.')
+        raise Failed(f'{error}. No IDs were used; the listing is in {saved}'
+                     + (f'. That is {INVALID_LIMIT} invalid listings in a row: the run has failed' if ended
+                        else '; findings may be retried and resumes the same session')) from None
+    added = append(run, state, registry, found)
     progress['phase'] = 'inventory-complete'
+    progress['inventory_invalid'] = 0
+    hint = state.get('retry_hint') or {}
+    if hint.get('phase') == 'inventory' and hint.get('side') == side:
+        state.pop('retry_hint')
     save(run, state)
     found = listed(added) or 'none: the review is clean'
     log(run, f'{side} ({harness}) lists its findings', found)
@@ -676,6 +748,7 @@ def cmd_assess(args):
         kept, malformed = additions(answer, state, 0, run, registry)
         added = append(run, state, registry, kept)  # turn() has just checked scope and repository.
         save(run, state)
+        error = None
         try:
             validate_assessment(answer, ids, prerequisite_required(state))
             resolution_errors = resolution_problems(answer['items'], registry, history_items(run),
@@ -683,12 +756,13 @@ def cmd_assess(args):
             if resolution_errors:
                 raise resolution_failure('invalid assessment: ', resolution_errors, answer['items'],
                                          closures_for(state))
-            if malformed:
-                raise Failed('invalid assessment additions: ' + '; '.join(malformed))
             if any(i['check'] == 'executed' for i in answer['items']) \
                     and not has_execution(execution_history(run, state)):
                 raise Failed('invalid assessment: executed claimed without recognized completed command')
-        except Failed as error:
+        except Failed as caught:
+            error = caught
+        error = rejection(error, malformed, lambda text: 'invalid assessment additions: ' + text)
+        if error is not None:
             remember_rejection(state, 'assess', hint_codes(str(error), answer is not None, error), asked)
             path = run / 'sources' / f'assessment-{state["assess_attempts"]:03}.invalid.json'
             atomic(path, text)
@@ -734,9 +808,10 @@ def register(args, state, registry):
         raise Failed(usage)
     entries = []
     source = addition_source(run) if state['mode'] == 'respond' else None
+    commits = reviewed_commits(run, state)
     for n, c in enumerate(given, 1):
         entries.append(added_candidate(state, source, c, keys, f'candidate {n}', [*registry, *entries],
-                                       origin='driver-added', round=state['rounds'], source_sha=None))
+                                       commits, origin='driver-added', round=state['rounds'], source_sha=None))
     with local_scope(run, state) if state['mode'] == 'respond' else nullcontext():
         added = append(run, state, registry, entries)
         save(run, state)
@@ -921,11 +996,13 @@ def review_candidates(run, state, registry):
     added = append(run, state, registry, kept)  # Even from an otherwise invalid answer.
     rounds_dir = run / 'rounds'
     rounds_dir.mkdir(exist_ok=True)
+    error = None
     try:
         check_review_answer(answer, state, ids, registry, history_items(run) if responding else [])
-        if malformed:
-            raise Failed(f'{state["with"]} returned an invalid answer ({"; ".join(malformed)})')
-    except Failed as error:
+    except Failed as caught:
+        error = caught
+    error = rejection(error, malformed, lambda text: f'{state["with"]} returned an invalid answer ({text})')
+    if error is not None:
         remember_rejection(state, 'review', hint_codes(str(error), answer is not None, error), asked)
         saved = rounds_dir / f'attempt-{state["attempts"]:03}.invalid.json'
         saved.write_text(text)

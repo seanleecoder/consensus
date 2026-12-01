@@ -292,6 +292,7 @@ class FixtureControls(unittest.TestCase):
         with mock.patch.object(VerificationGates, 'env', env, create=True), \
                 mock.patch.object(VerificationGates, 'state_of', return_value=rejected), \
                 mock.patch(f'{__name__}.correction_due', return_value=True), \
+                mock.patch(f'{__name__}.correction_credited', return_value=True), \
                 mock.patch.object(subprocess, 'run', side_effect=[done(1), done(0), done(1), done(1)]):
             gate.cli(Path('.'), 'assess', 'RUN')
             self.assertEqual([c['correction_of_previous'] for c in gate.calls], [False, True])
@@ -517,8 +518,7 @@ def correction_due(verb, before, state, run):
     attempt = counters(state, verb)['attempt']
     if attempt != before['attempt'] + 1 or state.get('rounds') != before['rounds']:
         return False
-    saved = (Path(run) / 'sources' / f'assessment-{attempt:03}.invalid.json' if verb == 'assess'
-             else Path(run) / 'rounds' / f'attempt-{attempt:03}.invalid.json')
+    saved = rejected_path(verb, run, attempt)
     hint = state.get('retry_hint') or {}
     if not (saved.exists() and hint.get('phase') == verb and hint.get('codes') in [[c] for c in CORRECTABLE]
             and hint.get('registry_sha') == state.get('registry_sha')
@@ -541,6 +541,150 @@ def correction_due(verb, before, state, run):
     return True
 
 
+def rejected_path(verb, run, attempt):
+    return (Path(run) / 'sources' / f'assessment-{attempt:03}.invalid.json' if verb == 'assess'
+            else Path(run) / 'rounds' / f'attempt-{attempt:03}.invalid.json')
+
+
+PREREQUISITE = 'unresolved_prerequisite'
+# Free text a repair may reword; every other field is a decision.
+TEXT_FIELDS = {'reason', 'evidence', 'suggestion', 'thread'}
+
+
+def protocol():
+    return sys.modules[f'{consult.__package__}.protocol']
+
+
+def flagged(code, item, closures):
+    """Whether the protocol's own validator flags this rejected item for code."""
+    try:
+        if code == 'closure-disposition':
+            return protocol().contradicts(item, closures)
+        return bool(protocol().prerequisite_problems([item]))
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def repair_allowed(code, old, new, closures):
+    """Whether a flagged item made exactly one repair its specific contradiction allows: nothing
+    but the repair's own fields and free text changes; wording only when a withdrawn item becomes
+    retained; check never becomes executed; duplicate_of and recurrence_of never change."""
+    if not isinstance(new, dict):
+        return False
+    changed = {k for k in {*old, *new} if old.get(k) != new.get(k)} - TEXT_FIELDS
+    to_retain = old.get('disposition') == 'withdraw' and new.get('disposition') == 'retain'
+
+    def only(*allowed):
+        return changed <= {*allowed, *(('wording',) if to_retain else ())}
+    named = lambda item: isinstance(item.get(PREREQUISITE), str) and bool(item[PREREQUISITE].strip())
+    keep, retain = new.get('disposition') == 'withdraw', new.get('disposition') == 'retain'
+    if code == 'closure-disposition':
+        if old.get('disposition') == 'withdraw':  # Withdrawn with an empty closure.
+            return (keep and new.get('closure') in closures and only('closure')) \
+                or (retain and new.get('closure') == '' and only('disposition'))
+        return (retain and new.get('closure') == '' and only('closure')) \
+            or (keep and new.get('closure') == old.get('closure') and only('disposition'))
+    if named(old) and old.get('check') != 'blocked':
+        return (not named(new) and only(PREREQUISITE)) \
+            or (new.get('check') == 'blocked' and named(new) and only('check', PREREQUISITE))
+    if old.get('check') == 'blocked' and not named(old):
+        return (new.get('check') == 'blocked' and named(new) and only(PREREQUISITE)) \
+            or (new.get('check') == 'static' and not named(new) and only('check'))
+    # Blocked and closed fixed/refuted.
+    return (retain and new.get('closure') == '' and only('disposition', 'closure')) \
+        or (keep and new.get('closure') not in ('', 'fixed', 'refuted') and only('disposition', 'closure'))
+
+
+def credited(code, rejected, corrected, closures):
+    """Whether a corrected answer changed only what the rejection concerned: additions and every
+    non-flagged item identical (reason and evidence included), each flagged item one allowed repair."""
+    if not isinstance(rejected, dict) or not isinstance(corrected, dict) \
+            or rejected.get('additions') != corrected.get('additions'):
+        return False
+    old_items, new_items = rejected.get('items'), corrected.get('items')
+    if not isinstance(old_items, list) or not isinstance(new_items, list):
+        return False
+    old = {i.get('id'): i for i in old_items if isinstance(i, dict)}
+    new = {i.get('id'): i for i in new_items if isinstance(i, dict)}
+    if set(old) != set(new) or len(old) != len(old_items) or len(new) != len(new_items):
+        return False
+    return all(repair_allowed(code, item, new[id_], closures) if flagged(code, item, closures)
+               else new[id_] == item for id_, item in old.items())
+
+
+def correction_credited(verb, run, state, attempt, code):
+    """The accepted answer after a correction, compared with this invocation's rejected one."""
+    try:
+        rejected = json.loads(rejected_path(verb, run, attempt).read_text())
+        if verb == 'assess':
+            corrected = json.loads((Path(run) / consult.PINNED['assessment']).read_text())['answer']
+        else:
+            corrected = json.loads((Path(run) / 'rounds' / f'{state["rounds"]:03}.json').read_text())['answer']
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return credited(code, rejected, corrected, consult.closures_for(state))
+
+
+def inventory_attempt(state, side):
+    return (((state or {}).get('sides') or {}).get(side) or {}).get('inventory_attempts', 0)
+
+
+def inventory_correction_due(side, before, state, run):
+    """Whether this findings invocation saved a new listing rejected only for missing paths (the
+    whole listing validated), bound to the session, raw review, scope and registry it is retried on,
+    with nothing appended and the run still open."""
+    state, before = state or {}, before or {}
+    progress = (state.get('sides') or {}).get(side) or {}
+    attempt = progress.get('inventory_attempts', 0)
+    if state.get('status') != 'open' or progress.get('phase') != 'raw-complete' \
+            or attempt != inventory_attempt(before, side) + 1 \
+            or state.get('registry_sha') != before.get('registry_sha') \
+            or not (Path(run) / 'sources' / f'{side}-inventory-{attempt:03}.invalid.json').exists():
+        return False
+    try:
+        _, holder, key = consult.side_of(state, side)
+        session = holder.get(key)
+    except (KeyError, TypeError):
+        return False
+    hint = state.get('retry_hint') or {}
+    bound = {'phase': 'inventory', 'side': side, 'codes': ['finding-location'], 'attempt': attempt,
+             'session': session, 'source_sha': progress.get('source_sha'), 'scope': state.get('scope'),
+             'registry_sha': state.get('registry_sha')}
+    return all(hint.get(k) == v for k, v in bound.items())
+
+
+def inventory_credited(run, state, side, attempt):
+    """After an inventory correction: the same findings in the same order with the same claims and
+    excerpts; accepted anchors identical (path_raw and line); only rejected anchors changed, each to a
+    nonempty path the protocol accepted. At least one anchor was repaired."""
+    try:
+        rejected = json.loads((Path(run) / 'sources' / f'{side}-inventory-{attempt:03}.invalid.json')
+                              .read_text())['candidates']
+        registered = [c for c in consult.candidates(Path(run), state) if c.get('origin') == f'{side}-review']
+        commits = consult.reviewed_commits(Path(run), state)
+    except (OSError, ValueError, KeyError, TypeError, consult.Failed):
+        return False
+    if not isinstance(rejected, list) or len(rejected) != len(registered):
+        return False
+    repaired = 0
+    for old, new in zip(rejected, registered):
+        if not isinstance(old, dict) or (old.get('claim'), old.get('excerpt')) != (new['claim'], new['excerpt']):
+            return False
+        try:
+            path = consult.sources.located(state['repo'], old['path'], old['line'], 'rejected candidate')
+            accepted = consult.sources.present(state['repo'], path, commits)
+        except (consult.Failed, KeyError, TypeError):
+            return False  # A malformed rejected candidate never qualified.
+        if accepted:
+            if (new['path_raw'], new['line']) != (old['path'], old['line']):
+                return False
+        elif not new['path']:
+            return False  # An empty repair discards the location: no credit.
+        else:
+            repaired += 1
+    return repaired > 0
+
+
 # Per-case prerequisites. Native discovery (workflow's findings from both sides) and the full
 # follow-up (a --discover child) need both harnesses; the rest call one counterpart only.
 REQUIRES = {
@@ -551,6 +695,133 @@ REQUIRES = {
     'test_debug_claude': ('claude',), 'test_debug_codex': ('codex',),
     'test_claude_foreground_heartbeat': ('claude',), 'test_claude_nonzero_and_stdout_controls': ('claude',),
 }
+
+
+class CorrectionCreditControls(unittest.TestCase):
+    """Offline: a correction earns credit only for the repair its rejection concerned."""
+    closures = ('fixed', 'refuted', 'duplicate', 'out-of-scope', 'non-blocking')
+
+    def item(self, id_, disposition='retain', closure='', check='static', prerequisite='', **fields):
+        return {'id': id_, 'disposition': disposition, 'reason': f'r{id_}', 'evidence': f'e{id_}',
+                'wording': 'approve', 'suggestion': '', 'check': check, PREREQUISITE: prerequisite,
+                'closure': closure, 'duplicate_of': '', 'recurrence_of': '', **fields}
+
+    def answer(self, *items, additions=()):
+        return {'items': list(items), 'additions': list(additions)}
+
+    def credit(self, code, old, new, others=()):
+        return credited(code, self.answer(old, *others), self.answer(new, *others), self.closures)
+
+    def test_each_allowed_repair_is_credited(self):
+        text = {'reason': 'reworded', 'evidence': 'new evidence', 'suggestion': 's', 'thread': {'title': 't'}}
+        cases = {
+            'closure-disposition': [
+                (self.item('1', 'withdraw'), self.item('1', 'withdraw', 'fixed', **text)),
+                (self.item('1', 'withdraw'), self.item('1', 'retain', wording='object')),
+                (self.item('1', 'retain', 'fixed'), self.item('1', 'retain')),
+                (self.item('1', 'retain', 'duplicate'), self.item('1', 'withdraw', 'duplicate'))],
+            'prerequisite': [
+                (self.item('1', prerequisite='svc'), self.item('1')),
+                (self.item('1', prerequisite='svc'), self.item('1', check='blocked', prerequisite='the svc')),
+                (self.item('1', check='blocked'), self.item('1', check='blocked', prerequisite='svc')),
+                (self.item('1', check='blocked'), self.item('1')),
+                (self.item('1', 'withdraw', 'fixed', 'blocked', 'svc'),
+                 self.item('1', 'retain', check='blocked', prerequisite='svc', wording='object')),
+                (self.item('1', 'withdraw', 'fixed', 'blocked', 'svc'),
+                 self.item('1', 'withdraw', 'non-blocking', 'blocked', 'svc'))]}
+        for code, pairs in cases.items():
+            for old, new in pairs:
+                with self.subTest(code=code, old=old, new=new):
+                    self.assertTrue(flagged(code, old, self.closures))
+                    self.assertTrue(self.credit(code, old, new, [self.item('2')]))
+
+    def test_any_other_change_earns_no_credit(self):
+        valid = self.item('2', 'retain')
+        withdraw = self.item('1', 'withdraw')
+        fixed = self.item('1', 'withdraw', 'fixed')
+        cases = [
+            # The live rep 5 pattern: the contradiction repaired, a valid item's judgement changed too.
+            ('closure-disposition', withdraw, fixed, valid, self.item('2', 'withdraw', 'fixed')),
+            ('closure-disposition', withdraw, fixed, valid, {**valid, 'wording': 'object'}),
+            ('closure-disposition', withdraw, fixed, {**valid, 'evidence': ''}, valid),  # Blank evidence filled.
+            ('closure-disposition', withdraw, fixed, valid, {**valid, 'reason': 'changed'}),
+            ('closure-disposition', withdraw, self.item('1', 'withdraw', 'fixed', 'executed'), valid, valid),
+            ('closure-disposition', self.item('1', 'retain', 'fixed'), self.item('1', 'retain', wording='object'),
+             valid, valid),
+            ('closure-disposition', self.item('1', 'retain', 'fixed'), self.item('1', 'withdraw', 'refuted'),
+             valid, valid),
+            ('closure-disposition', withdraw, self.item('1', 'withdraw', 'duplicate', duplicate_of='2'),
+             valid, valid),
+            ('prerequisite', self.item('1', prerequisite='svc'), self.item('1', 'withdraw', 'fixed'), valid, valid),
+            ('prerequisite', self.item('1', check='blocked'), self.item('1', check='executed'), valid, valid),
+            ('prerequisite', self.item('1', 'withdraw', 'fixed', 'blocked', 'svc'),
+             self.item('1', 'withdraw', 'non-blocking', 'static'), valid, valid)]
+        for code, old, new, before, after in cases:
+            with self.subTest(code=code, new=new, after=after):
+                self.assertFalse(credited(code, self.answer(old, before), self.answer(new, after), self.closures))
+        addition = {'claim': 'x', 'path': '', 'line': '', 'reason': '', 'evidence': ''}
+        self.assertFalse(credited('closure-disposition', self.answer(withdraw, valid),
+                                  self.answer(fixed, valid, additions=[addition]), self.closures))
+        self.assertFalse(credited('closure-disposition', self.answer(withdraw, valid), self.answer(fixed),
+                                  self.closures))  # A dropped item.
+
+
+class InventoryCorrectionControls(base.ConsultFixture, unittest.TestCase):
+    """Offline, on real review runs: an inventory correction is due only for this invocation's
+    location-only rejection, and credited only when nothing but the rejected anchors changed."""
+    queue, registry, review_run = base.Consult.queue, base.Consult.registry, base.Consult.review_run
+
+    def candidate(self, claim, path):
+        return {'claim': claim, 'path': path, 'line': '3', 'excerpt': claim}
+
+    def reject(self, first):
+        run = self.review_run()
+        self.queue('codex', {'text': 'raw review', 'thread': 'c-1'}, {'text': base.listing(first)})
+        before = consult.load(run)
+        self.assertEqual(self.consult('findings', str(run))[0], 1)
+        return run, before, consult.load(run)
+
+    def test_due_and_credit(self):
+        good, wrong = self.candidate('zero', 'tracked.txt'), self.candidate('order', 'bot/labels.py')
+        repairs = {'repaired': ([good, {**wrong, 'path': 'tracked.txt'}], True),
+                   'claim changed': ([good, {**wrong, 'path': 'tracked.txt', 'claim': 'other'}], False),
+                   'excerpt changed': ([good, {**wrong, 'path': 'tracked.txt', 'excerpt': 'other'}], False),
+                   'accepted anchor changed': ([{**good, 'line': '4'}, {**wrong, 'path': 'tracked.txt'}], False),
+                   'accepted path respelled': ([{**good, 'path': './tracked.txt'}, {**wrong, 'path': 'tracked.txt'}],
+                                               False),
+                   'empty repair': ([good, {**wrong, 'path': '', 'line': ''}], False),
+                   'finding dropped': ([good], False),
+                   'reordered': ([{**wrong, 'path': 'tracked.txt'}, good], False)}
+        for label, (second, expected) in repairs.items():
+            with self.subTest(label):
+                run, before, state = self.reject([good, wrong])
+                self.assertTrue(inventory_correction_due('counterpart', before, state, run))
+                self.assertFalse(inventory_correction_due('driver', before, state, run))
+                self.queue('codex', {'text': base.listing(second)})
+                self.assertEqual(self.consult('findings', str(run))[0], 0)
+                self.assertEqual(inventory_credited(run, consult.load(run), 'counterpart', 1), expected)
+
+    def test_other_rejections_and_stale_bindings_are_not_due(self):
+        wrong = self.candidate('order', 'bot/labels.py')
+        malformed = {**self.candidate('x', 'tracked.txt'), 'line': 'three'}
+        run, before, state = self.reject([wrong, malformed])
+        self.assertFalse(inventory_correction_due('counterpart', before, state, run))  # Mixed: generic.
+        run, before, state = self.reject([wrong])
+        self.assertTrue(inventory_correction_due('counterpart', before, state, run))
+        hint = state['retry_hint']
+        for label, changed in (('earlier attempt', ('before', {**before, 'sides': state['sides']})),
+                               ('registry changed', ('state', {**state, 'registry_sha': 'other'})),
+                               ('session changed', ('state', {**state, 'thread': 'c-2'})),
+                               ('raw review changed', ('state', {**state, 'retry_hint': {**hint, 'source_sha': 'x'}})),
+                               ('scope changed', ('state', {**state, 'scope': 'other'})),
+                               ('run failed', ('state', {**state, 'status': 'failed'})),
+                               ('hint code', ('state', {**state, 'retry_hint': {**hint, 'codes': ['invalid']}}))):
+            with self.subTest(label):
+                which, value = changed
+                args = (before, value) if which == 'state' else (value, state)
+                self.assertFalse(inventory_correction_due('counterpart', *args, run))
+        (run / 'sources/counterpart-inventory-001.invalid.json').unlink()
+        self.assertFalse(inventory_correction_due('counterpart', before, state, run))
 
 
 @unittest.skipUnless(os.environ.get('CONSENSUS_VERIFY') == '1', 'set CONSENSUS_VERIFY=1 for live CLI gates')
@@ -609,6 +880,8 @@ class VerificationGates(unittest.TestCase):
         trigger code and the first-pass, recovered or failed outcome are recorded."""
         self.phase = args[0]  # The consult verb in flight, for the attempt record.
         env = self.env if timeout is None else {**self.env, 'CONSENSUS_TIMEOUT': str(timeout)}
+        if args[0] == 'findings':
+            return self.findings(repo, args, stdin, env, expected)
         run = args[1] if len(args) > 1 and args[0] in ('assess', 'review') else None
         before = counters(self.state_of(run) if run else None, args[0])
         proc = self.invoke(repo, args, stdin, env)
@@ -616,10 +889,40 @@ class VerificationGates(unittest.TestCase):
             state = self.state_of(run) or {}
             self.calls[-1].update(run=run, attempt=counters(state, args[0])['attempt'])
             if proc.returncode == 1 and correction_due(args[0], before, state, run):
-                self.calls[-1]['trigger'] = state['retry_hint']['codes'][0]
+                code, attempt = state['retry_hint']['codes'][0], counters(state, args[0])['attempt']
+                self.calls[-1]['trigger'] = code
                 proc = self.invoke(repo, args, stdin, env, correction=True)
-                self.calls[-1].update(run=run, attempt=counters(self.state_of(run) or {}, args[0])['attempt'])
-                self.calls[-1]['correction'] = 'recovered' if proc.returncode in expected else 'failed'
+                after = self.state_of(run) or {}
+                self.calls[-1].update(run=run, attempt=counters(after, args[0])['attempt'])
+                self.settle(proc.returncode in expected
+                            and correction_credited(args[0], run, after, attempt, code), proc, expected)
+        self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
+        return proc
+
+    def settle(self, credited, proc, expected):
+        """Record a correction's outcome; one that changed more than its rejection concerned fails."""
+        outcome = 'failed' if proc.returncode not in expected else 'recovered' if credited else 'uncredited'
+        self.calls[-1]['correction'] = outcome
+        if outcome == 'uncredited':
+            self.fail('the correction changed more than its rejection concerned (no credit): '
+                      + proc.stdout[-2000:])
+
+    def findings(self, repo, args, stdin, env, expected):
+        """findings, corrected once only for a listing rejected only for missing paths."""
+        run = args[1]
+        side = args[args.index('--side') + 1] if '--side' in args else 'counterpart'
+        before = self.state_of(run)
+        proc = self.invoke(repo, args, stdin, env)
+        state = self.state_of(run) or {}
+        self.calls[-1].update(run=run, side=side, attempt=inventory_attempt(state, side))
+        if proc.returncode == 1 and inventory_correction_due(side, before, state, run):
+            attempt = inventory_attempt(state, side)
+            self.calls[-1]['trigger'] = 'finding-location'
+            proc = self.invoke(repo, args, stdin, env, correction=True)
+            after = self.state_of(run) or {}
+            self.calls[-1].update(run=run, side=side, attempt=inventory_attempt(after, side))
+            self.settle(proc.returncode in expected and inventory_credited(run, after, side, attempt),
+                        proc, expected)
         self.assertIn(proc.returncode, expected, proc.stdout + proc.stderr)
         return proc
 

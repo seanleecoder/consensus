@@ -18,7 +18,8 @@ both retain approved, and no additions. Both reviews clean (an empty proposal) a
 every candidate withdrawn by both are agreements too.
 
 An invalid review-mode answer (not JSON, the wrong revision, an ID missing, repeated or
-unknown, a malformed addition) is exit 1 and uses no round: its raw text is kept in
+unknown, a malformed addition, a fresh addition whose path names no entry in the worktree,
+index, HEAD or the reviewed diff's old side) is exit 1 and uses no round: its raw text is kept in
 `rounds/attempt-NNN.invalid.json`, its valid additions are registered, and `review` may
 be retried. Three invalid answers in a row end the run as `failed`. A counterpart
 round with a blank reason or evidence is not invalid: that ID is `incomplete`.

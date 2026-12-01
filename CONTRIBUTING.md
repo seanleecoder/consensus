@@ -191,6 +191,13 @@ token use, mean of the four complete repetitions: 585k uncached input, 32k outpu
 Codex low misses the bar again, by one case, this time on a new class: a wrong
 path in a native finding. Medium stays documented. Five repetitions are a small sample.
 
+Re-scored from the saved answers under the stricter correction credit adopted
+next: only flagged items may change, each by a repair its contradiction allows.
+Every other item, its reason and evidence included, and the additions must stay
+identical. The Claude correction is credited. The Codex one is not: it changed
+item 1's judgement and reworded the evidence of items 2 to 6. So the result is
+12/12 and 23/25. The measured counts above stand as recorded.
+
 On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock
 and can then time out mid-turn.

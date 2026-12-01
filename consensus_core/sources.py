@@ -2,10 +2,11 @@
 import json
 import os
 import re
+import stat
 
 from .config import LINE, RESPONSE_KEYS, SOURCE_KEYS
-from .errors import Failed
-from .integrity import entry
+from .errors import Failed, FindingLocation, LookupFailed
+from .integrity import entry, git, head
 from .protocol import commit_id, string_fields, validate_utf8
 
 
@@ -25,6 +26,61 @@ def located(repo, path, line, what):
         if relative != os.pardir and not relative.startswith(os.pardir + os.sep):
             return '' if relative == os.curdir else relative
     raise Failed(f'{what}: path {path!r} is outside the repository {repo}')
+
+
+def in_worktree(repo, path):
+    """Whether path names a worktree entry reached through real directories only: a symlinked
+    parent is not traversed, a symlink as the last component is an entry and is not followed."""
+    parts = path.split('/')
+    current = str(repo)
+    for n, part in enumerate(parts, 1):
+        current = os.path.join(current, part)
+        try:
+            mode = os.lstat(current).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as error:  # Unreadable is not absent.
+            raise Failed(f'cannot check {path!r} in {repo}: {error.strerror or error}') from None
+        if n < len(parts) and not stat.S_ISDIR(mode):
+            return False
+    return True
+
+
+def in_index(repo, path):
+    """Whether the index has path as an entry, or as a directory of indexed entries."""
+    target = os.fsencode(path)
+    listed = git(repo, 'ls-files', '-z', '--cached', '--', f':(literal){path}').split(b'\0')
+    return any(e == target or e.startswith(target + b'/') for e in listed if e)
+
+
+def in_commit(repo, commit, path):
+    """Whether commit's tree has path (resolved through tree objects, so no symlink is followed).
+    The commit is verified first: a missing commit is a failure, never an absent path."""
+    if not head(repo, commit):
+        raise Failed(f'commit {commit} is no longer in {repo}')
+    return bool(git(repo, 'rev-parse', '--verify', '--quiet', f'{commit}:{path}', quiet=True).strip())
+
+
+def present(repo, path, commits):
+    """Whether a normalized repository-relative path names an entry the review could have seen:
+    in the worktree, the index, or one of commits (HEAD and the old side of the reviewed diff).
+    Existence only makes it a possible anchor; its line and relevance stay with review."""
+    return not path or in_worktree(repo, path) or in_index(repo, path) \
+        or any(in_commit(repo, c, path) for c in commits)
+
+
+def fresh_location(repo, path, commits, what):
+    """A fresh finding's normalized path must name an entry (present); supplied, historical and
+    thread locations are never checked here, since they may name files that have since gone."""
+    try:
+        found = present(repo, path, commits)
+    except LookupFailed:
+        raise
+    except Failed as error:
+        raise LookupFailed(f'{what}: cannot check path {path!r}: {error}') from None
+    if not found:
+        raise FindingLocation(f'{what}: path {path!r} names no entry in the reviewed checkout '
+                              'or the old side of its diff')
 
 
 def normalize_bundle(data, state):

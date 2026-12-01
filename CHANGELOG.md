@@ -93,6 +93,27 @@ revision 3):
   a native-review finding with a path that does not exist (`bot/labels.py`), which the
   registry accepted because it only checks that a path stays inside the repository.
   Medium stays documented; see CONTRIBUTING.
+- A fresh finding's path must name an entry the review could have seen, or be empty.
+  Fresh findings are native-review inventory candidates, new additions and driver
+  registrations. The path is accepted from the worktree (never through a symlinked
+  parent), the index (literal pathspec), HEAD, and with a base, the base, every merge
+  base and a respond discovery start. Supplied, source-bound, reopened, inherited and
+  thread paths keep their original anchors unchecked; `path_raw` stays verbatim.
+  A listing is validated whole before anything is registered. One rejected only for a
+  missing path raises a typed `finding-location` rejection with a fixed hint. That hint
+  is bound to the side, session, attempt, raw review, scope and registry, and is sent
+  on the resumed listing. Rejected listings are saved as
+  `sources/<side>-inventory-NNN.invalid.json` and use no IDs. Three in a row for a side
+  fail the run; provider and Git lookup failures do not count. Additions keep each
+  problem's type, so a location-only rejection is typed. Any mix with another problem
+  is generic, carrying the item's own codes plus `additions`.
+  The live gates retry `findings` once for a location-only rejection of that
+  invocation, and credit it only when the claims, excerpts, order and accepted
+  anchors are unchanged and every repaired path is nonempty. Assess/review
+  corrections are now credited only when every non-flagged item (reason and evidence
+  included) and the additions are identical. Each flagged item must make one repair
+  its contradiction allows, and `wording` may change only when a withdrawn item
+  becomes retained.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
   with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.
