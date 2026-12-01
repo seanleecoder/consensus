@@ -33,7 +33,7 @@ Pure validators, command-event normalization and telemetry controls live in
 Profile the suite with agent-check's runner, from the repository root:
 
 ```sh
-agent-check --log "$TMPDIR/consensus-tests.log" -- python3 -B ../agent-check/check-unittest.py tests --durations 15
+agent-check --blocked-exit 125 --log "$TMPDIR/consensus-tests.log" -- python3 -B ../agent-check/check-unittest.py tests --durations 15
 ```
 
 Replay sanitized acceptance cases and matched retained runs with:

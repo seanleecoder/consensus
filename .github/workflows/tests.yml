@@ -47,7 +47,7 @@ jobs:
         run: |
           git config --global user.name ci
           git config --global user.email ci@example.invalid
-          agent-check --log "$RUNNER_TEMP/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --jobs 4
+          agent-check --blocked-exit 125 --log "$RUNNER_TEMP/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --jobs 4
       - name: Show failing tests
         if: failure()
         run: |

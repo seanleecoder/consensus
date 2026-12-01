@@ -12,7 +12,7 @@ Run it from the repository root through agent-check's wrapper, with agent-check
 linked by `tools/install.py`:
 
 ```bash
-agent-check --log "$TMPDIR/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --jobs 5
+agent-check --blocked-exit 125 --log "$TMPDIR/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --jobs 5
 ```
 
 An empty collection is a failure, and a missing prerequisite is reported as
