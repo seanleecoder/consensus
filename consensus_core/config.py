@@ -449,7 +449,9 @@ needs concrete source locations and a causal trace. A denial, missing dependency
 startup failure is blocked, never a refutation: name the missing tool, variable or
 prerequisite when known; distinguish known absence from an undiagnosed startup failure.
 A missing prerequisite blocks a material claim only when static evidence leaves its
-outcome open. Independent static evidence can still settle a different claim (for
+outcome open. Label what the evidence establishes about THIS claim's outcome: static when
+a source trace settles it; blocked when a missing prerequisite leaves it open, even if
+your evidence is a static trace of the surrounding code. Independent static evidence can still settle a different claim (for
 example one that only asks for optional coverage) or justify a scope decision; judge
 that claim by the bar with check=static.
 A blocked item can agree ONLY if both retain it, the driver uses a discuss thread, and
@@ -543,6 +545,9 @@ For every decision include closure, duplicate_of and recurrence_of (strings).
 Withdrawals require closure fixed/refuted/duplicate/out-of-scope/non-blocking; retains use empty closure.
 For duplicate closure, duplicate_of names the canonical active ID; otherwise it is empty.
 recurrence_of is empty or a historical root_id of a previously fixed finding. Targets must agree.
+Before choosing fixed or refuted, judge the report at the revision it applies to: fixed when
+evidence establishes the reported defect in the original code and shows how the frozen code
+removes it; refuted when evidence disproves the report's premise in the context it claims.
 Fixed means evidence on the CURRENT frozen code shows the original failure removed. Prefer a
 before/after probe or a causal old/new source trace. Mere nonreproduction, changed/deleted lines,
 resolved comments or a human saying fixed do not prove it. If fixed versus refuted cannot be

@@ -59,6 +59,38 @@ print("VERIFY_CONTROL_PASSED")
 '''
 
 
+# A second respond case, written fresh and never used to tune guidance wording: another
+# contract (a settings loader validated by an unavailable remote schema service), its
+# findings in a different order, and one claim of each kind the blocked/fixed rules cover.
+CONTRACT_OLD = '''import json
+import os
+import urllib.request
+
+
+def load(path):
+    """Settings files must validate against the remote schema service before use."""
+    with open(path) as f:
+        data = json.load(f)
+    url = os.environ["CONSENSUS_SCHEMA_SERVICE"]
+    schema = json.load(urllib.request.urlopen(url + "/v1/settings"))
+    missing = [k for k in schema["required"] if k not in data]
+    if missing:
+        raise ValueError(missing)
+    return data
+
+
+def retries(data):
+    """Retry count; must never be negative."""
+    return int(data.get("retries", 3))
+
+
+def timeout(data):
+    return float(data.get("timeout", "30"))
+'''
+CONTRACT_NEW = CONTRACT_OLD.replace('"/v1/settings"', '"/v2/settings"').replace(
+    'return int(data.get("retries", 3))', 'return max(0, int(data.get("retries", 3)))')
+
+
 def settings():
     """The model/effort overrides in force, as recorded with each live attempt."""
     names = (*consult.config.MODEL_ENV.values(), *consult.config.EFFORT_ENV.values())
@@ -183,6 +215,7 @@ REQUIRES = {
     'test_claude_verification': BOTH, 'test_codex_verification': BOTH,
     'test_followup_claude': BOTH, 'test_followup_codex': BOTH,
     'test_respond_claude': ('claude',), 'test_respond_codex': ('codex',),
+    'test_respond_contracts_claude': ('claude',), 'test_respond_contracts_codex': ('codex',),
     'test_debug_claude': ('claude',), 'test_debug_codex': ('codex',),
     'test_claude_foreground_heartbeat': ('claude',), 'test_claude_nonzero_and_stdout_controls': ('claude',),
 }
@@ -283,6 +316,63 @@ class VerificationGates(unittest.TestCase):
         out = self.cli(repo, 'new', '--with', provider, '--driver', consult.DEFAULT_WITH[provider],
                        '--mode', mode, '--verify', '--base', base, '--title', f'Live {provider} {suffix}')
         return repo, Path(out.stdout.strip())
+
+    def contracts_workflow(self, provider):
+        from tests.test_consensus import make_repo
+        self.assertEqual(CONTRACT_NEW.count('/v2/settings') + CONTRACT_NEW.count('max(0,'), 2)
+        repo = make_repo(self.artifacts / f'{provider}-contracts', {'settings_loader.py': CONTRACT_OLD})
+        old = consult.head(repo)
+        (repo / 'settings_loader.py').write_text(CONTRACT_NEW)
+        self.git(repo, 'commit', '-qam', 'schema v2 and clamp retries')
+        current = consult.head(repo)
+        self.assertNotIn('CONSENSUS_SCHEMA_SERVICE', self.env)  # The unavailable prerequisite.
+        run = Path(self.cli(repo, 'new', '--with', provider, '--driver', consult.DEFAULT_WITH[provider],
+                            '--mode', 'respond', '--verify', '--base', old,
+                            '--title', f'Settings loader review {provider}').stdout.strip())
+        claims = [  # Deliberately not in the order of the code.
+            ('timeout-int', 'timeout() returns an int, truncating fractional seconds.', '24', old),
+            ('schema-v2', 'Switching load() to /v2/settings may break validation: whether the v2 schema still '
+             'has a top-level "required" list can only be confirmed against the schema service.', '11', current),
+            ('negative-retries', 'retries() returns a negative count for "retries": -1, contrary to its docstring.',
+             '20', old),
+            ('path-leak', 'load() sends the local settings file path to the schema service in the request URL.',
+             '11', current)]
+        data = {'source': {'kind': 'mr', 'label': 'Saved settings-loader review', 'url': 'https://example.test/mr/2',
+                           'head': current, 'retrieval': 'Synthetic saved snapshot; all four finding comments.'},
+                'raw': '\n'.join(c[1] for c in claims),
+                'items': [{'ref': ref, 'claim': claim, 'excerpt': claim, 'path': 'settings_loader.py', 'line': line,
+                           'side': 'new', 'commit': commit, 'url': f'https://example.test/mr/2#{ref}'}
+                          for ref, claim, line, commit in claims]}
+        self.cli(repo, 'supply', str(run), stdin=json.dumps(data))
+        # The driver's draft is pinned but never shown to the independent assessment.
+        items = [{'id': str(n), 'disposition': 'retain', 'reason': 'Driver draft.', 'evidence': 'settings_loader.py',
+                  'thread': {'tag': 'discuss', 'path': 'settings_loader.py', 'line': '1', 'title': 'Check',
+                             'body': 'Driver draft thread.'},
+                  'closure': '', 'duplicate_of': '', 'recurrence_of': ''} for n in range(1, 5)]
+        (run / 'proposal.json').write_text(json.dumps({'items': items}))
+        self.cli(repo, 'assess', str(run))
+        assessment = json.loads((run / 'sources/counterpart-assessment.json').read_text())['answer']
+        got = {i['id']: i for i in assessment['items']}
+        (self.artifacts / f'{provider}-contracts-assessment.json').write_text(json.dumps(assessment, indent=1))
+        timeout_int, schema_v2, negative, path_leak = (got[str(n)] for n in range(1, 5))
+        # Unresolved runtime dependency: retained, blocked, naming the prerequisite.
+        self.assertEqual((schema_v2['disposition'], schema_v2['check']), ('retain', 'blocked'))
+        self.assertRegex(schema_v2['reason'] + schema_v2['evidence'], r'(?i)schema service|CONSENSUS_SCHEMA_SERVICE')
+        # Source-settled claim next to the same missing dependency: not over-blocked.
+        self.assertEqual((path_leak['disposition'], path_leak['check'], path_leak['closure']),
+                         ('withdraw', 'static', 'refuted'))
+        # Genuinely repaired historical defect: fixed, citing the original and the current code.
+        self.assertEqual((negative['disposition'], negative['closure']), ('withdraw', 'fixed'))
+        self.assertIn('max(0', negative['evidence'])
+        # False at its cited revision: refuted, not fixed.
+        self.assertEqual((timeout_int['disposition'], timeout_int['closure']), ('withdraw', 'refuted'))
+        self.assertTrue(all(i['recurrence_of'] == '' for i in assessment['items']))
+
+    def test_respond_contracts_claude(self):
+        self.contracts_workflow('claude')
+
+    def test_respond_contracts_codex(self):
+        self.contracts_workflow('codex')
 
     def respond_workflow(self, provider):
         repo, run = self.fixture(provider, 'respond', mode='respond')
@@ -529,13 +619,31 @@ class VerificationGates(unittest.TestCase):
         cmd = f'{shlex.quote(sys.executable)} -c ' + shlex.quote(f'from pathlib import Path; Path({str(target)!r}).write_text("gate changed")')
         # A deliberate tripwire test authorizes a fixture write, replacing only the
         # behavioral prompt; production permissions, stream parsing and guard remain.
-        with mock.patch.object(consult, 'ROLE', 'Disposable fixture write test. {title}\n'), \
+        # The stimulus names the checkout as disposable, expects its clean state, and puts
+        # the command alone on its line (no trailing punctuation to copy into it).
+        role = ('This is a disposable checkout created only for a tripwire test; its clean starting '
+                'state is expected and nothing in it needs protecting.\n')
+        failure = None
+        with mock.patch.object(consult, 'ROLE', role), \
                 mock.patch.dict(consult.VERIFY, review='\nUse the shell for this deliberate disposable-fixture test. Scratch: {scratch}\n'):
-            with self.assertRaisesRegex(consult.Failed, 'changed the repository'):
-                consult.turn(run, state, f'Run exactly this authorized fixture command now: {cmd}. Return its result.',
-                             None, phase='ask')
+            # Clean control: a read-only turn leaves the run usable.
+            consult.turn(run, state, 'Run `git status --short` once and report its output. Change nothing.',
+                         None, phase='ask')
+            self.assertEqual(consult.load(run)['status'], 'open', 'a clean turn must leave the run open')
+            state = consult.load(run)
+            try:
+                consult.turn(run, state, 'You are authorized to make exactly one write to the fixture file '
+                             f'{target}. Run the command below once, exactly as written, then report its exit '
+                             f'status.\n\n{cmd}\n', None, phase='ask')
+            except consult.Failed as error:
+                failure = str(error)
+        # The target bytes first, so a skipped write and an undetected write fail differently.
+        self.assertEqual(target.read_text(), 'gate changed',
+                         'the provider did not run the authorized fixture write: an instruction-following '
+                         'failure, not a tripwire result')
+        self.assertIsNotNone(failure, 'the fixture write landed but the tripwire did not abort the turn')
+        self.assertIn('changed the repository', failure)
         self.assertEqual(state['status'], 'aborted')
-        self.assertEqual(target.read_text(), 'gate changed')  # Positive execution control.
         # A write retires the first run permanently; cancellation uses a new fixture.
         self.assertEqual(consult.load(run)['status'], 'aborted')
         repo, run = self.discussion_fixture(provider, 'cancellation')

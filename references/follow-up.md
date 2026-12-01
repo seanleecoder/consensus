@@ -244,7 +244,10 @@ the same fields. Example withdrawal:
   It links a newly discovered reintroduction to the earlier issue.
 
 Both agents must agree on closure/targets, dispositions and retained wording.
-Fixed versus refuted is disputed even when both withdraw. Closure/target movement
+Fixed versus refuted is disputed even when both withdraw. Judge the report at the
+revision it applies to: `fixed` when evidence establishes the defect in the original
+code and shows how the frozen code removes it; `refuted` when evidence disproves its
+premise in the context it claims. Closure/target movement
 counts toward progress and last-changed tracking. Uncertainty between fixed and
 refuted uses an approved retain/discuss naming the limitation. Evidence must concern
 the frozen current code. Prefer before/after probes or causal source traces; clean

@@ -18,7 +18,10 @@ refutation. Name the missing tool, variable or prerequisite when known, distingu
 known absence from an undiagnosed failure. A missing prerequisite blocks a *material* claim
 only when static evidence leaves its outcome open; independent static evidence can still
 settle a different claim (one that only asks for optional coverage, say) or justify a
-scope decision, judged by the merge-blocking bar with `check=static`.
+scope decision, judged by the merge-blocking bar with `check=static`. The label states
+what the evidence establishes about that claim's outcome: `static` when a source trace
+settles it, `blocked` when a missing prerequisite leaves it open, even if the evidence
+offered is a static trace of the surrounding code.
 Blocked checks can agree only when **both retain**,
 the driver uses a **discuss** thread and the counterpart **approves its wording**. That
 wording must explain the limitation; the script checks the observable combination, not

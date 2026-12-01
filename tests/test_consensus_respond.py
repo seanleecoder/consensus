@@ -237,6 +237,9 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         for prompt in (first, second):
             self.assertIn('Output checklist: ' + consult.config.OUTPUT_SHAPE['assess'], prompt)
             self.assertIn(consult.config.NO_RECURRENCE, prompt)  # Empty pinned history.
+            # The blocked-label and fixed/refuted rules reach the independent assessment.
+            self.assertIn("Label what the evidence establishes about THIS claim's outcome", prompt)
+            self.assertIn('judge the report at the revision it applies to', prompt)
         self.assertNotIn('retry_hint', self.state(run))
 
     def test_invalid_assessment_additions_are_preserved_and_initial_is_not_repinned(self):
