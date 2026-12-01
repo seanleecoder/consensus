@@ -15,9 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS is Intel: hosted arm64 (macos-latest) runners were not acquired for this
-        # private repository on 2026-12-01 (three attempts) while Intel started in seconds.
-        os: [ubuntu-latest, macos-15-intel]
+        # macOS runs on Apple Silicon (macos-latest, arm64) only. If GitHub cannot provide
+        # those runners, macOS leaves CI and is tested on a real Apple Silicon Mac instead.
+        os: [ubuntu-latest, macos-latest]
         python: ['3.11', '3.13']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45

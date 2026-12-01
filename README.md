@@ -23,7 +23,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 
 - Python 3.11+ and Git on Linux, macOS or Android (Termux). Development and the
   live gates run on Termux; the offline suite also runs in CI on Linux and macOS
-  (Intel).
+  (Apple Silicon).
 - [agent-check](https://github.com/seanleecoder/agent-check), a separate
   repository: its `lib/` provides `check_env`, `harness_config` and `procgroup`,
   and its wrapper runs verification commands. It is a dependency, not vendored.
