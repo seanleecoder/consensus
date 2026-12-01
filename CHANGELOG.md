@@ -26,6 +26,14 @@ revision 3):
 - The Antigravity cancellation probe releases its child only after cancellation and
   classifies in-group survivors (failure) versus escaped children (recorded).
 - Verification gate cases declare their CLI prerequisites and record every attempt.
+- Nonzero Claude exits are named from the terminal result (e.g. structured-output
+  exhaustion) instead of an empty `claude exited 1:`. Answer prompts end with an
+  output checklist and a recurrence rule derived from pinned history. Retries after
+  a rejected answer get fixed, protocol-owned hint sentences bound to the phase,
+  revision and candidate set. The respond gate also checks closures.
+  At low effort Claude haiku now passes the full set (one repeat failure: it skipped
+  the authorized tripwire write); Codex gpt-6-luna low still mislabels blocked and
+  fixed. Medium remains the documented setting for both.
 - After these changes the cheapest settings that pass the live gates dropped from
   Claude `opus`/low to `haiku`/medium (about 30× lower reported cost); Codex passes
   with `gpt-6-luna`/medium. CONTRIBUTING lists the measurements.

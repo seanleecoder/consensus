@@ -52,9 +52,18 @@ export CONSENSUS_CODEX_MODEL=gpt-6-luna CONSENSUS_CODEX_EFFORT=medium
 | Codex `gpt-6-luna` low | fails `respond_codex`: an invalid assessment (bad `recurrence_of`) |
 | Codex `gpt-6-luna` medium | passes all four Codex cases and the repeat (Claude at `haiku` medium for the two-harness cases) |
 
-Before the materiality, blocked-fixture and heartbeat changes of the reliability
-release, `haiku` failed at every effort and only `opus` low passed reliably, so
-re-measure after changing guidance or gates. Model behaviour still varies run to
+After the output checklist, recurrence rule and retry hints (2026-12-01, same CLI
+versions; the other CLI held at medium; every attempt listed):
+
+| Setting | Full set | Repeat | Failures |
+|---|---|---|---|
+| Claude `haiku` low | 7/7 incl. smoke (and the formerly failing follow-up) | 3/4 | `claude_verification`: did not run the authorized fixture write, so the tripwire control had nothing to catch |
+| Codex `gpt-6-luna` low | 3/4 | 3/4 | `respond_codex` 3 of 3 attempts: valid answers, but claim 3 labelled `static` instead of `blocked` (twice) and item 4 closed `refuted` instead of `fixed` (once) |
+
+Both stay at medium. The format failures are gone; what remains is judgement and
+instruction-following at low effort. Before the materiality, blocked-fixture and
+heartbeat changes, `haiku` failed at every effort and only `opus` low passed
+reliably, so re-measure after changing guidance or gates. Model behaviour still varies run to
 run; a single failure of a model-sensitive case is evidence, not proof, and every
 attempt is reported.
 
