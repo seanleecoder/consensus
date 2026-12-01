@@ -9,7 +9,7 @@ import procgroup
 
 from . import metrics
 from .config import TIMEOUT
-from .errors import Cancelled, Failed, TimedOut
+from .errors import Cancelled, Exited, Failed, TimedOut
 
 
 def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
@@ -70,7 +70,7 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
     metrics.call(started, prompt, out, err, error=f'exit {code}' if code else None,
                  model=model, invocation_id=invocation)
     if code:
-        raise Failed(f'{argv[0]} exited {code}: {err.strip()[-600:]}')
+        raise Exited(f'{argv[0]} exited {code}: {err.strip()[-600:]}', code, out, err)
     return out, err
 
 

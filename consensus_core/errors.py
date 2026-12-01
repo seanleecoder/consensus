@@ -10,6 +10,15 @@ class Aborted(Failed):
     """A provider failure after which the run must not continue: turn() marks it aborted."""
 
 
+class Exited(Failed):
+    """A provider process that exited nonzero; its output is kept for diagnostics only.
+    hint names a protocol-owned retry hint for a recognized failure (engine.retry_note)."""
+
+    def __init__(self, message, code, stdout, stderr):
+        super().__init__(message)
+        self.code, self.stdout, self.stderr, self.hint = code, stdout, stderr, None
+
+
 class TimedOut(Failed):
     """A provider process killed at CONSENSUS_TIMEOUT, inside the launch call."""
     in_call = True

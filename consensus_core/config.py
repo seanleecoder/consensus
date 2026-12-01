@@ -505,6 +505,39 @@ duplicate (name the retained ID), out-of-scope or non-blocking claims, by the me
 A stale anchor alone never refutes a claim.
 """
 
+# A short output checklist, last in the prompt (engine.output_checklist). Shapes per phase.
+OUTPUT_SHAPE = {
+    'assess': 'one JSON object {"items": [...], "additions": [...]}; both are JSON arrays of objects, '
+              'and "additions" is present even when empty ("additions": [] after an audit finds nothing)',
+    'review': 'one JSON object with "revision" and "proposal_sha" copied from this prompt, and "items" and '
+              '"additions" as JSON arrays of objects ("additions": [] when nothing is missing)',
+    'plan': 'one JSON object {"revision": N, "verdict": "agree"|"object", "items": [...]}, with "items" a '
+            'JSON array of objects, one per plan item plus any "add" items',
+}
+NO_RECURRENCE = ('There is no eligible recurrence target: set "recurrence_of": "" on every item and addition.')
+SOME_RECURRENCE = ('Eligible recurrence targets (previously fixed roots): {roots}. Use one only when this '
+                   'finding is that fixed defect come back; otherwise "". A finding fixed now is closure '
+                   '"fixed" with "recurrence_of": "", and a candidate\'s own root_id is never its recurrence.')
+
+# Protocol-owned retry hints: fixed sentences chosen by code from the validator's own
+# messages, never the raw validator or provider text, which can echo answer or source content.
+RETRY_HINTS = {
+    'not-json': 'it was not a single JSON object; reply with the JSON object only',
+    'shape': 'its top-level shape was wrong; follow the output checklist exactly',
+    'fields': 'an item had missing, extra or mistyped fields, or an invalid disposition, position or check',
+    'coverage': 'it did not decide every listed ID exactly once',
+    'revision': 'it named the wrong revision or digest; copy them from this prompt',
+    'closure': 'a closure or duplicate_of was inconsistent with its disposition',
+    'recurrence': 'recurrence_of named an ineligible root; follow the recurrence rule in the checklist',
+    'additions': 'an addition was malformed; follow the addition fields described above',
+    'executed': 'it claimed check executed without a completed command in this turn; run the check, or '
+                'classify it static or blocked',
+    'structured-output': 'it did not produce schema-valid structured output; return exactly the required '
+                         'object with every required key and JSON arrays where the checklist says so',
+    'invalid': 'it was rejected by the validator; recheck every required field',
+}
+ID_SPECIFIC_HINTS = {'coverage', 'closure', 'recurrence', 'executed'}
+
 RESOLUTION_GUIDANCE = """
 For every decision include closure, duplicate_of and recurrence_of (strings).
 Withdrawals require closure fixed/refuted/duplicate/out-of-scope/non-blocking; retains use empty closure.

@@ -567,3 +567,48 @@ class Settings(unittest.TestCase):
             with self.subTest(name=name, bad=bad), mock.patch.dict('os.environ', {name: bad}), \
                     self.assertRaises(consult.Failed):
                 config.model_flags('claude' if 'CLAUDE' in name else 'codex')
+
+
+class RetryHints(unittest.TestCase):
+    def test_checklist_lists_exactly_the_roots_the_validator_accepts(self):
+        from consensus_core import engine, protocol
+        def entry(root, closed, closure):
+            return {'candidate': {'root_id': root}, 'closed': closed, 'decision': {'closure': closure}}
+        history = [entry('r-fixed', True, 'fixed'), entry('r-open', False, 'fixed'), entry('r-refuted', True, 'refuted')]
+        text = engine.output_checklist('assess', history)
+        self.assertIn('r-fixed', text)
+        self.assertNotIn('r-open', text)
+        self.assertNotIn('r-refuted', text)
+        registry = [{'id': '1'}]
+        for root in ('r-fixed', 'r-open', 'r-refuted'):
+            item = {'id': '1', 'disposition': 'retain', 'closure': '', 'duplicate_of': '', 'recurrence_of': root}
+            accepted = not protocol.resolution_problems([item], registry, history)
+            self.assertEqual(accepted, root in text, root)  # Same predicate as validation.
+        self.assertIn(consult.config.NO_RECURRENCE, engine.output_checklist('review', []))
+        self.assertNotIn('recurrence', engine.output_checklist('plan', None))
+
+    def test_hint_codes_come_from_validator_fragments_only(self):
+        from consensus_core import engine
+        cases = {"codex did not answer each plan item exactly once: missing ['2'], unknown or repeated []": ['coverage'],
+                 'invalid assessment: ID 4: recurrence_of must name a known fixed historical root': ['recurrence'],
+                 'invalid assessment: expected items and additions lists': ['shape'],
+                 'codex answered revision 1, not 2': ['revision'],
+                 'invalid assessment: executed claimed without recognized completed command': ['executed'],
+                 'something unforeseen': ['invalid']}
+        for message, codes in cases.items():
+            with self.subTest(message):
+                self.assertEqual(engine.hint_codes(message, True), codes)
+        self.assertEqual(engine.hint_codes('anything', False), ['not-json'])
+
+    def test_retry_note_binds_to_phase_revision_and_candidate_set(self):
+        from consensus_core import engine
+        state = {'revision': 3, 'registry_sha': 'a'}
+        engine.remember_rejection(state, 'review', ['coverage', 'shape'], 'a')
+        self.assertIn(consult.config.RETRY_HINTS['coverage'], engine.retry_note(state, 'review'))
+        self.assertEqual(engine.retry_note(state, 'assess'), '')
+        moved = {**state, 'registry_sha': 'b'}  # Valid additions changed the set: drop ID-specific codes.
+        note = engine.retry_note(moved, 'review')
+        self.assertNotIn(consult.config.RETRY_HINTS['coverage'], note)
+        self.assertIn(consult.config.RETRY_HINTS['shape'], note)
+        self.assertEqual(engine.retry_note({**state, 'revision': 4}, 'review'), '')
+        self.assertEqual(engine.retry_note({'revision': 1}, 'plan'), '')  # Older states have no hint.

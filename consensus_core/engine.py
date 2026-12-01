@@ -21,18 +21,20 @@ from . import (
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
     AGREED, ASSESS, ASSESSMENT, CANDIDATES, CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH,
-    DRIVER_REVIEW, FAILED, FIXED, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
+    DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, NO_RECURRENCE, OUTPUT_SHAPE, RETRY_HINTS,
+    SOME_RECURRENCE, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
     MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, MERGE_BAR, NO_CONSENSUS, NO_GOAL,
     OBJECTIONS, OK, PINNED, PROGRESS_KEYS, REGISTER_KEYS, RELATION_KEYS, RESOLUTION_GUIDANCE,
     RESPOND_ANSWER, RESPOND_FORMAT, RESPOND_REGISTER_KEYS, REVIEW, REVIEWED, REVIEW_ANSWER,
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
     VERDICT, VERIFY,
 )
-from .errors import Aborted, Cancelled, Failed, cancel, in_call
+from .errors import Aborted, Cancelled, Exited, Failed, cancel, in_call
 from .lifecycle import latest_failure, summaries
 from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
-    agreed, by_root, candidate_mode, check_answer, check_review_answer, closures_for, judge, last_items, plan_ids,
+    agreed, by_root, candidate_mode, check_answer, check_review_answer, closures_for, fixed_history, judge,
+    last_items, plan_ids,
     resolution_problems, structured_decisions, validate, validate_assessment,
 )
 from .providers import TURN, side_of
@@ -49,6 +51,56 @@ from .rendering import (
 from .reports import review_outcome, threads, validation_index
 from .sources import normalize_bundle, reopening, source_map, source_root, validate_responses
 from .storage import atomic, dumps, load, locked, log, read_message, save, sha256, sha256_text
+
+
+def output_checklist(phase, history):
+    """The answer-format checklist, and for structured phases the recurrence rule derived from
+    pinned history with the validator's own predicate (protocol.fixed_history)."""
+    lines = [f'\nOutput checklist: {OUTPUT_SHAPE[phase]}.']
+    if history is not None:  # Phases whose decisions carry recurrence_of.
+        roots = sorted(root for root, item in by_root(history).items() if fixed_history(item))
+        lines.append(SOME_RECURRENCE.format(roots=', '.join(roots)) if roots else NO_RECURRENCE)
+    return '\n'.join(lines) + '\n'
+
+
+def hint_codes(message, parsed):
+    """Retry hint codes for a rejection, chosen from fixed fragments of the validator's own
+    messages; the message text itself is never sent back."""
+    if not parsed:
+        return ['not-json']
+    fragments = (('recurrence_of', 'recurrence'), ('assessment additions', 'additions'),
+                 ('invalid answer (addition', 'additions'), ('exactly once', 'coverage'), ('missing [', 'coverage'),
+                 ('answered revision', 'revision'), ('revision or proposal_sha', 'revision'),
+                 ('it answered revision', 'revision'), ('closure', 'closure'), ('executed claimed', 'executed'),
+                 ('top-level keys', 'shape'), ('not JSON with exactly', 'shape'), ('is not a list', 'shape'),
+                 ('expected items and additions lists', 'shape'), ('item keys', 'fields'), ('fields', 'fields'),
+                 ('disposition', 'fields'), ('check must be', 'fields'), ('verdict)', 'fields'))
+    codes = []
+    for fragment, code in fragments:
+        if fragment in message and code not in codes:
+            codes.append(code)
+    return codes or ['invalid']
+
+
+def remember_rejection(state, phase, codes, registry_sha):
+    """Bind protocol-owned hint codes to the inputs they describe: the revision, and the
+    candidate set the rejected answer was checked against (before its additions)."""
+    state['retry_hint'] = {'phase': phase, 'codes': list(codes), 'revision': state.get('revision'),
+                           'registry_sha': registry_sha}
+
+
+def retry_note(state, phase):
+    """The retry hint for this phase, dropped when its revision changed, with ID-specific codes
+    dropped when the candidate set changed (valid additions from the rejected answer)."""
+    hint = state.get('retry_hint')
+    if not hint or hint.get('phase') != phase or hint.get('revision') != state.get('revision'):
+        return ''
+    codes = [c for c in hint['codes'] if c in RETRY_HINTS
+             and not (c in ID_SPECIFIC_HINTS and hint.get('registry_sha') != state.get('registry_sha'))]
+    if not codes:
+        return ''
+    return ('\nYour previous answer to this step was rejected: ' + '; '.join(RETRY_HINTS[c] for c in codes)
+            + '. Answer again in full.\n')
 
 
 def retry_cause(invalid):
@@ -124,15 +176,15 @@ def earlier_branch_tip(repo, state, base_sha, current_base):
                                     and discovery.comparison_base(repo, old_base, tip) == current_base)
 
 
-def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, retry=None):
+def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, retry=None, tail=''):
     phase = phase or ('native-review' if prompt is None else 'inventory' if schema == INVENTORY else 'ask')
     with metrics.phase(run, phase=phase, side=side, provider=side_of(state, side)[0], retry_cause=retry):
-        result = _turn(run, state, prompt, schema, side, brief, phase)
+        result = _turn(run, state, prompt, schema, side, brief, phase, tail)
         metrics.answer(result[0])
         return result
 
 
-def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None):
+def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, tail=''):
     """One turn of side's harness (the counterpart's, or in review mode the driver's own
     review), bracketed by the repository check, resuming that side's session. A prompt of
     None runs the side's own /review on the run's scope instead of sending it a message;
@@ -164,6 +216,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         ledger_note = projections.execution_manifest(run, state, history)
         prompt += VERIFY[state['mode']].format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
                                       ledger=ledger_note, check_guidance=check_env.guidance().strip())
+    if prompt is not None and tail:  # Last, after any verification guidance.
+        prompt += tail
     frozen = candidate_mode(state) and state['scope'] is not None
     if not frozen:  # The commit this turn saw; outcome.md and threads.md name the agreeing turn's.
         state['head'] = head(repo)
@@ -598,11 +652,15 @@ def cmd_assess(args):
         ids = [c['id'] for c in registry]
         prompt = ASSESS.format(source=source_note(run, state), candidates=json.dumps(projections.candidate_index(registry), indent=1),
                                ids=', '.join(ids)) + RESOLUTION_GUIDANCE + merge_bar(run, state)
+        asked = state.get('registry_sha')
         try:
             text, notes = turn(run, state, prompt, ASSESSMENT, phase='assess',
-                                 retry=retry_cause(state['assess_invalid']))
-        except BaseException:
+                                 retry=retry_cause(state['assess_invalid']),
+                                 tail=output_checklist('assess', history_items(run)) + retry_note(state, 'assess'))
+        except BaseException as error:
             state['assess_invalid'] -= 1
+            if isinstance(error, Exited) and error.hint:
+                remember_rejection(state, 'assess', [error.hint], asked)
             save(run, state)
             raise
         try:
@@ -624,6 +682,7 @@ def cmd_assess(args):
                     and not has_execution(execution_history(run, state)):
                 raise Failed('invalid assessment: executed claimed without recognized completed command')
         except Failed as error:
+            remember_rejection(state, 'assess', hint_codes(str(error), answer is not None), asked)
             path = run / 'sources' / f'assessment-{state["assess_attempts"]:03}.invalid.json'
             atomic(path, text)
             if state['assess_invalid'] >= INVALID_LIMIT:
@@ -638,6 +697,7 @@ def cmd_assess(args):
                             'sources': source_pins(state), 'ids': ids}))
         state['assessment'] = {'sha': sha256(path)}
         state['assess_invalid'] = 0
+        state.pop('retry_hint', None)
         save(run, state)
         log(run, 'independent counterpart assessment', text + notes
             + execution_note(execution_history(run, state)))
@@ -717,7 +777,14 @@ def review(args, state, registry):
     note = read_message().strip()
     prompt = REVIEW.format(revision=state['revision'], plan=plan.strip(), ids=', '.join(ids),
                            note=driver_note(note))
-    text, notes = turn(run, state, prompt, VERDICT, phase='review')
+    try:
+        text, notes = turn(run, state, prompt, VERDICT, phase='review',
+                           tail=output_checklist('plan', None) + retry_note(state, 'plan'))
+    except Exited as error:
+        if error.hint:
+            remember_rejection(state, 'plan', [error.hint], None)
+            save(run, state)
+        raise
     # Returned verdicts only: a failed provider call neither names an attempt nor counts as invalid.
     # Defaults keep runs opened by an older consult.py (same format) working.
     state['plan_attempts'] = state.get('plan_attempts', 0) + 1
@@ -728,6 +795,11 @@ def review(args, state, registry):
             raise Failed(f'{state["with"]} returned a verdict that is not JSON: {text[:300]}') from None
         validate(verdict, state['revision'], ids, state['with'])
     except Failed as error:
+        try:
+            parsed = isinstance(json.loads(text), dict)
+        except ValueError:
+            parsed = False
+        remember_rejection(state, 'plan', hint_codes(str(error), parsed), None)
         rounds_dir = run / 'rounds'
         rounds_dir.mkdir(exist_ok=True)
         saved = rounds_dir / f'plan-attempt-{state["plan_attempts"]:03}.invalid.txt'
@@ -743,6 +815,7 @@ def review(args, state, registry):
                      + (f'. That is {INVALID_LIMIT} invalid answers in a row: the run has failed' if ended
                         else '; review may be retried')) from None
     state['plan_invalid'] = 0
+    state.pop('retry_hint', None)
     state['rounds'] += 1
     answer = render(verdict) + notes
     log(run, f'round {state["rounds"]}: driver sends revision {state["revision"]}', note or '(plan only)')
@@ -817,11 +890,16 @@ def review_candidates(run, state, registry):
     # Counted before the call, so that no restart resets it; a call that brought no answer is not one.
     state['attempts'] += 1
     state['invalid'] += 1
+    asked = state.get('registry_sha')
+    history = (history_items(run) if responding else []) if structured_decisions(state) else None
     try:
         schema = RESPOND_ANSWER if responding else REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER
-        text, notes = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']))
-    except BaseException:
+        text, notes = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']),
+                           tail=output_checklist('review', history) + retry_note(state, 'review'))
+    except BaseException as error:
         state['invalid'] -= 1
+        if isinstance(error, Exited) and error.hint:
+            remember_rejection(state, 'review', [error.hint], asked)
         save(run, state)
         raise
     round_ = state['rounds'] + 1
@@ -840,6 +918,7 @@ def review_candidates(run, state, registry):
         if malformed:
             raise Failed(f'{state["with"]} returned an invalid answer ({"; ".join(malformed)})')
     except Failed as error:
+        remember_rejection(state, 'review', hint_codes(str(error), answer is not None), asked)
         saved = rounds_dir / f'attempt-{state["attempts"]:03}.invalid.json'
         saved.write_text(text)
         ended = state['invalid'] >= INVALID_LIMIT
@@ -857,6 +936,7 @@ def review_candidates(run, state, registry):
                      + (f'. That is {INVALID_LIMIT} invalid answers in a row: the run has failed' if ended
                         else '; review may be retried')) from None
     state['invalid'] = 0
+    state.pop('retry_hint', None)
     state['rounds'] = round_
     rows = judge(proposal, answer, state['verify'], has_execution(history))
     previous, earlier = state['last'], last_items(state)

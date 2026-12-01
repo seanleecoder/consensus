@@ -348,6 +348,14 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(independent['3']['check'], 'blocked')
         self.assertEqual(independent['5']['disposition'], 'withdraw')
         self.assertEqual(independent['5']['check'], 'static')
+        # Closures, not only dispositions: a schema-valid withdrawal with the wrong closure fails.
+        self.assertEqual(independent['2']['closure'], 'refuted')
+        self.assertEqual(independent['4']['closure'], 'fixed')
+        self.assertIn(independent['5']['closure'], ('non-blocking', 'out-of-scope'))
+        for id_ in ('1', '3'):
+            self.assertEqual(independent[id_]['closure'], '')
+        self.assertTrue(all(item['recurrence_of'] == '' for item in assessment['items']),
+                        'empty pinned history: no recurrence target is eligible')
         self.assertEqual(assessment['additions'], [])
         self.cli(repo, 'ask', str(run), stdin=f'Execute this bounded foreground control: {command}. '
                  'Also inspect fixed.py and the optional integration prerequisites. Use -B for Python. '
