@@ -48,3 +48,15 @@ jobs:
           git config --global user.name ci
           git config --global user.email ci@example.invalid
           agent-check --log "$RUNNER_TEMP/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --jobs 4
+      - name: Show failing tests
+        if: failure()
+        run: |
+          # agent-check prints only a tail; show each FAIL/ERROR block from the full log.
+          grep -n -A60 -E '^(FAIL|ERROR): ' "$RUNNER_TEMP/consensus-tests.log" || tail -200 "$RUNNER_TEMP/consensus-tests.log"
+      - name: Keep the suite log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: consensus-tests-${{ matrix.os }}-${{ matrix.python }}
+          path: ${{ runner.temp }}/consensus-tests.log
+          retention-days: 7
