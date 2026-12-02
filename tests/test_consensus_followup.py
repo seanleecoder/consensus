@@ -1,4 +1,5 @@
 """Follow-up protocol with fake providers and real Git, including negative controls."""
+from contextlib import contextmanager
 import copy
 import fcntl
 import json
@@ -2004,6 +2005,15 @@ class StaticRespond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(result[0], 0, result)
         return result[1]
 
+    def review_paths(self, base, *paths):
+        findings = [{'path': path, 'line': '1', 'claim': f'Issue in {path}',
+                     'excerpt': f'Issue in {path}'} for path in paths]
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=findings, base=base)
+        choices = {item['id']: 'retain' for item in self.registry(parent)}
+        fixtures.Consult.propose(self, parent, choices)
+        self.assert_ok(fixtures.Consult.review(self, parent, choices, harness='claude'))
+        return parent
+
     def test_explicit_opt_in_and_state_guards(self):
         for extra in (('--with', 'antigravity'), ('--with', 'antigravity', '--static-only', '--verify'),
                       ('--with', 'claude', '--static-only')):
@@ -2200,6 +2210,148 @@ os.execv({real_git!r}, [{real_git!r}, *args])
         self.assertEqual(context[originals['1']['file']], b'sparse original\n')
         self.assertEqual(originals['2']['status'], 'original commit is current HEAD; consult the clean checkout')
         self.assertNotIn('file', originals['2'])
+
+    def test_ignored_rebuild_is_not_original_checkout_evidence(self):
+        generated = 'generated.txt'
+        self.commit(generated, 'committed generated source\n')
+        upstream = fixtures.make_repo(self.home / 'submodule',
+                                      {'tracked.txt': 'tracked child\n', generated: 'committed child source\n'})
+        fixtures.run_git(self.repo, 'submodule', 'add', str(upstream), 'sub')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'track submodule')
+        base = consult.head(self.repo)
+        child = self.repo / 'sub'
+        for repo in (self.repo, child):
+            fixtures.run_git(repo, 'rm', generated)
+            (repo / '.gitignore').write_text(f'/{generated}\n')
+            fixtures.run_git(repo, 'add', '.gitignore')
+            fixtures.run_git(repo, 'commit', '-qm', 'stop tracking generated output')
+        fixtures.run_git(self.repo, 'commit', '-qam', 'advance submodule')
+        current = consult.head(self.repo)
+        paths = (generated, 'tracked.txt', f'sub/{generated}', 'sub/tracked.txt')
+        parent = self.review_paths(base, *paths)
+
+        for repo in (self.repo, child):
+            (repo / generated).write_text('rebuilt ignored output\n')
+            self.assertEqual(consult.integrity.git(repo, 'check-ignore', '--', generated).strip(),
+                             generated.encode())
+        self.assertFalse(consult.dirty(self.repo))
+        run = self.static_run(extra=('--previous', str(parent)))
+        self.assert_ok(self.consult('supply', str(run)))
+        registry = self.registry(run)
+        self.assertEqual([(item['orig_commit'], item['orig_path']) for item in registry],
+                         [(current, path) for path in paths])
+        self.propose(run, {item['id']: 'retain' for item in registry})
+        self.assert_ok(self.assess(run))
+        index = json.loads((run / 'context/original-revisions.json').read_text())['candidates']
+        for id_, path in zip(('1', '2', '3', '4'), paths):
+            with self.subTest(path=path):
+                expected = ('path absent from original commit' if path.endswith(generated)
+                            else 'original commit is current HEAD; consult the clean checkout')
+                self.assertEqual(index[id_], {'commit': current, 'path': path, 'status': expected})
+
+    def test_historical_anchor_reads_pinned_submodule_blobs(self):
+        base = consult.head(self.repo)
+        outer_source = fixtures.make_repo(self.home / 'outer')
+        inner_source = fixtures.make_repo(self.home / 'inner', {'tracked.txt': 'old nested source\n'})
+        fixtures.run_git(outer_source, 'submodule', 'add', str(inner_source), 'inner')
+        fixtures.run_git(outer_source, 'commit', '-qm', 'track nested submodule')
+        outer_path = 'modules/lib[1]'
+        fixtures.run_git(self.repo, 'submodule', 'add', str(outer_source), outer_path)
+        fixtures.run_git(self.repo, 'submodule', 'update', '--init', '--recursive')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'track outer submodule')
+        outer = self.repo / outer_path
+        inner = outer / 'inner'
+        old_inner = consult.head(inner)
+        path = f'{outer_path}/inner/tracked.txt'
+        parent = self.review_paths(base, path, f'{outer_path}/tracked.txt', 'tracked.txt')
+        old = consult.head(self.repo)
+        (inner / 'tracked.txt').write_text('new nested source\n')
+        fixtures.run_git(inner, 'commit', '-qam', 'edit nested source')
+        (outer / 'tracked.txt').write_text('new outer source\n')
+        fixtures.run_git(outer, 'commit', '-qam', 'advance nested gitlink and edit outer source')
+        (self.repo / 'tracked.txt').write_text('new root source\n')
+        fixtures.run_git(self.repo, 'commit', '-qam', 'advance outer gitlink and edit root source')
+        current = consult.head(self.repo)
+        run = self.static_run(extra=('--previous', str(parent)))
+        self.assert_ok(self.consult('supply', str(run)))
+        registry = self.registry(run)
+        self.propose(run, {item['id']: 'retain' for item in registry})
+        self.assert_ok(self.assess(run))
+        context = run / 'context'
+        parsed = json.loads((context / 'original-revisions.json').read_text())
+        self.assertEqual(parsed['parent_patch']['status'], 'available; submodule changes shown as gitlinks')
+        self.assertIn(b'Subproject commit', (context / 'parent.diff').read_bytes())
+        for id_, original in (('1', b'old nested source\n'), ('2', b'x\n'), ('3', b'x\n')):
+            record = parsed['candidates'][id_]
+            self.assertEqual(record['commit'], old)
+            self.assertEqual(record['status'], 'original blob available')
+            self.assertEqual((context / record['file']).read_bytes(), original)
+
+        original_head = consult.projections.historical_head
+
+        def partial_head(repo, revision):
+            if Path(repo) == inner and revision == old_inner:
+                return None
+            return original_head(repo, revision)
+
+        with mock.patch.object(consult.projections, 'historical_head', side_effect=partial_head):
+            partial = dict(consult.projections.historical_context(self.repo, current, False, old, registry))
+        records = json.loads(partial['original-revisions.json'])['candidates']
+        self.assertEqual(records['1']['status'], 'original submodule commit unavailable locally')
+        self.assertNotIn('file', records['1'])
+        self.assertEqual(partial[records['2']['file']], b'x\n')
+
+        modules = self.repo / 'modules'
+        moved = modules.rename(self.repo / 'moved-modules')
+        modules.symlink_to(moved, target_is_directory=True)
+        self.assertTrue((modules / 'lib[1]/inner/tracked.txt').is_file())
+        symlinked = dict(consult.projections.historical_context(self.repo, current, True, old, registry))
+        records = json.loads(symlinked['original-revisions.json'])['candidates']
+        self.assertEqual(records['1']['status'], 'original submodule checkout unavailable locally')
+        self.assertNotIn('file', records['1'])
+        self.assertEqual(symlinked[records['3']['file']], b'x\n')
+
+    def test_historical_patch_caps_git_output_while_writing(self):
+        projections = consult.projections
+        base = consult.head(self.repo)
+        old = self.commit('tracked.txt', 'original source\n')
+        parent = self.review_paths(base, 'tracked.txt')
+        small = self.commit('tracked.txt', 'small change\n')
+        status, patch = projections.historical_patch(self.repo, old, small)
+        self.assertEqual(status, 'available; submodule changes shown as gitlinks')
+        self.assertIn(b'+small change', patch)
+        oversized = ('parent patch exceeds the historical context byte budget', None)
+        with mock.patch.object(projections, 'HISTORICAL_FILE_LIMIT', len(patch)):
+            self.assertEqual(projections.historical_patch(self.repo, old, small), (status, patch))
+        with mock.patch.object(projections, 'HISTORICAL_FILE_LIMIT', len(patch) - 1):
+            self.assertEqual(projections.historical_patch(self.repo, old, small), oversized)
+        self.assertEqual(projections.historical_patch(self.repo, old, 'bad-revision'),
+                         ('parent patch could not be read from local objects', None))
+
+        large = self.commit('tracked.txt', 'changed line with a fixed-width constraint\n' * 100000)
+        spooled = []
+        temporary_file = tempfile.TemporaryFile
+
+        @contextmanager
+        def record_spool():
+            with temporary_file() as output:
+                yield output
+                spooled.append(os.fstat(output.fileno()).st_size)
+
+        with mock.patch.object(projections.tempfile, 'TemporaryFile', side_effect=record_spool):
+            self.assertEqual(projections.historical_patch(self.repo, old, large), oversized)
+        self.assertEqual(spooled, [projections.HISTORICAL_FILE_LIMIT + 1])
+
+        run = self.static_run(extra=('--previous', str(parent)))
+        self.assert_ok(self.consult('supply', str(run)))
+        self.propose(run, {'1': 'retain'})
+        self.assert_ok(self.assess(run))
+        context = run / 'context'
+        index = json.loads((context / 'original-revisions.json').read_text())
+        self.assertEqual(index['parent_patch']['status'], oversized[0])
+        self.assertNotIn('file', index['parent_patch'])
+        self.assertFalse((context / 'parent.diff').exists())
+        self.assertEqual((context / index['candidates']['1']['file']).read_text(), 'original source\n')
 
     def test_relative_run_and_symlink_paths_match_static_grants(self):
         base = consult.head(self.repo)

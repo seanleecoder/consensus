@@ -1,5 +1,5 @@
 """Phase-specific model views; full pinned artifacts remain the audit authority."""
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import json
 import os
 import stat
@@ -8,7 +8,7 @@ import tempfile
 from .config import COMMIT_ID, LOCAL_OBJECTS, NO_FILTERS, SUBMODULE_DIFF
 from .errors import Failed
 from .integrity import git, head
-from .sources import LITERAL_PATHSPECS, located, worktree_entries
+from .sources import LITERAL_PATHSPECS, located, worktree_entries, worktree_mode
 
 
 HISTORICAL_FILE_LIMIT = 1024 * 1024
@@ -22,27 +22,83 @@ def historical_head(repo, revision):
         return None
 
 
-def historical_blob(repo, commit, path, budget):
-    if not (resolved := historical_head(repo, commit)):
-        return 'original commit unavailable locally', None
-    try:
-        listing = git(repo, 'ls-tree', '-z', resolved, '--', path,
-                      extra_env={**LOCAL_OBJECTS, **LITERAL_PATHSPECS})
-    except Failed:
-        return 'original tree could not be read from local objects', None
+def tree_entry(repo, commit, path):
+    listing = git(repo, 'ls-tree', '-z', '--full-tree', commit, '--', path,
+                  extra_env={**LOCAL_OBJECTS, **LITERAL_PATHSPECS})
     target = os.fsencode(path)
-    entries = (entry.partition(b'\t') for entry in listing.split(b'\0') if entry)
-    metadata = next((fields for fields, _, name in entries if name == target), None)
-    if metadata is None:
-        return 'path absent from original commit', None
-    mode, kind, object_id = metadata.decode('ascii').split()
-    if kind != 'blob' or mode == '120000':
-        return 'original path is not a regular file', None
+    for entry in listing.split(b'\0'):
+        fields, _, name = entry.partition(b'\t')
+        if name == target:
+            return tuple(fields.decode('ascii').split())
+    return None
+
+
+def enclosing_gitlink(repo, commit, path):
+    for directory in reversed(PurePosixPath(path).parents[:-1]):
+        prefix = directory.as_posix()
+        entry = tree_entry(repo, commit, prefix)
+        if entry is None:
+            break
+        mode, kind, object_id = entry
+        if mode == '160000' and kind == 'commit':
+            return prefix, object_id
+        if kind != 'tree':
+            break
+    return None
+
+
+def historical_submodule(repo, path):
     try:
-        size = int(git(repo, 'cat-file', '-s', object_id, extra_env=LOCAL_OBJECTS))
+        if not any(name == path and stat.S_ISDIR(mode) for name, mode in worktree_entries(repo, path)):
+            return None
+        mode = worktree_mode(repo, f'{path}/.git') or 0
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            return None
+        child = os.path.join(repo, path)
+        top = os.fsdecode(git(child, 'rev-parse', '--show-toplevel', extra_env=LOCAL_OBJECTS).removesuffix(b'\n'))
+        return child if os.path.realpath(top) == os.path.realpath(child) else None
+    except Failed:
+        return None
+
+
+def historical_file(repo, commit, path, checkout):
+    """Find the cited blob's owner and whether its commit matches the clean checkout."""
+    missing_commit = 'original commit unavailable locally'
+    while True:
+        if not (resolved := historical_head(repo, commit)):
+            return missing_commit, None
+        try:
+            entry = tree_entry(repo, resolved, path)
+            if entry is not None:
+                mode, kind, object_id = entry
+                if kind != 'blob' or not stat.S_ISREG(int(mode, 8)):
+                    return 'original path is not a regular file', None
+                return 'original blob available', (repo, object_id, checkout)
+            gitlink = enclosing_gitlink(repo, resolved, path)
+        except Failed:
+            return 'original tree could not be read from local objects', None
+        if gitlink is None:
+            return 'path absent from original commit', None
+        prefix, commit = gitlink
+        if not (child := historical_submodule(repo, prefix)):
+            return 'original submodule checkout unavailable locally', None
+        repo, path = child, path[len(prefix) + 1:]
+        checkout = checkout and historical_head(repo, 'HEAD') == commit
+        missing_commit = 'original submodule commit unavailable locally'
+
+
+def historical_blob(repo, commit, path, budget, *, checkout=False):
+    status, target = historical_file(repo, commit, path, checkout)
+    if target is None:
+        return status, None
+    owner, object_id, checkout = target
+    if checkout and readable_checkout_file(repo, path):
+        return 'original commit is current HEAD; consult the clean checkout', None
+    try:
+        size = int(git(owner, 'cat-file', '-s', object_id, extra_env=LOCAL_OBJECTS))
         if size > min(budget, HISTORICAL_FILE_LIMIT):
             return 'original blob exceeds the historical context byte budget', None
-        data = git(repo, 'cat-file', 'blob', object_id, extra_env=LOCAL_OBJECTS)
+        data = git(owner, 'cat-file', 'blob', object_id, extra_env=LOCAL_OBJECTS)
     except Failed:
         return 'original blob could not be read from local objects', None
     if b'\x00' in data:
@@ -51,27 +107,39 @@ def historical_blob(repo, commit, path, budget):
         data.decode('utf-8')
     except UnicodeDecodeError:
         return 'original blob is not UTF-8', None
-    return 'original blob available', data
+    return status, data
 
 
 def historical_patch(repo, parent, current):
     if not (current and COMMIT_ID.fullmatch(parent) and historical_head(repo, parent)):
         return 'parent or current commit unavailable locally', None
-    with tempfile.TemporaryFile() as output:
-        try:
-            git(repo, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, parent, current, '--',
-                extra_env=LOCAL_OBJECTS, stdout_file=output)
-        except Failed:
-            return 'parent patch could not be read from local objects', None
-        output.seek(0)
-        data = output.read(HISTORICAL_FILE_LIMIT + 1)
+    limit = HISTORICAL_FILE_LIMIT + 1
+    succeeded = True
+    unavailable = 'parent patch could not be read from local objects', None
+    try:
+        with tempfile.TemporaryFile() as output:
+            try:
+                git(repo, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, parent, current, '--',
+                    extra_env=LOCAL_OBJECTS, stdout_file=output, stdout_limit=limit)
+            except Failed:
+                succeeded = False
+            output.seek(0)
+            data = output.read(limit)
+    except OSError:
+        return unavailable
+    # Git can fail on the first write past the cap. The extra byte proves overflow either way.
     if len(data) > HISTORICAL_FILE_LIMIT:
         return 'parent patch exceeds the historical context byte budget', None
+    if not succeeded:
+        return unavailable
     return 'available; submodule changes shown as gitlinks', data
 
 
 def readable_checkout_file(repo, path):
-    regular = any(name == path and stat.S_ISREG(mode) for name, mode in worktree_entries(repo, path))
+    try:
+        regular = any(name == path and stat.S_ISREG(mode) for name, mode in worktree_entries(repo, path))
+    except Failed:
+        return False
     return regular and os.access(Path(repo) / path, os.R_OK)
 
 
@@ -96,10 +164,7 @@ def historical_context(repo, current, dirty, parent, registry):
         if not path:
             record['status'] = 'no original file path'
             continue
-        if commit.lower() == current and not dirty and readable_checkout_file(repo, path):
-            record['status'] = 'original commit is current HEAD; consult the clean checkout'
-            continue
-        status, data = historical_blob(repo, commit, path, budget)
+        status, data = historical_blob(repo, commit, path, budget, checkout=commit.lower() == current and not dirty)
         record['status'] = status
         if data is not None:
             budget -= len(data)

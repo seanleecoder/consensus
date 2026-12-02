@@ -80,10 +80,15 @@ source files and relevant history. Both discovery turns use the blind context.
 The driver's initial proposal stays outside the assessment grants.
 
 `context/original-revisions.json` maps original anchors and the parent-to-current
-patch to bounded local Git views. Missing or oversized views are marked in that
-index. Source evidence can settle a claim as `static`. If a missing original
-revision or runtime check leaves the claim open, use `blocked` and name the
-prerequisite. The parties can agree to retain it as `discuss`.
+patch to bounded local Git views. The checkout can stand in for original source
+when the cited tree contains the file and the clean checkout matches that
+revision. Historical submodule anchors follow recorded gitlinks through local
+initialized checkouts. The optional parent patch shows gitlink changes and
+its 1 MiB budget is enforced while Git writes it. The index records missing
+or oversized views. Source evidence can settle a claim as `static`. If a
+missing original revision or runtime check leaves the claim open, use
+`blocked` and name the prerequisite. The parties can agree to retain it as
+`discuss`.
 
 A clean static-only agreement yields `CHECKED SCOPE CLEAR`. A static-only pass
 breaks inheritance of earlier native discovery, so a later candidate-only pass

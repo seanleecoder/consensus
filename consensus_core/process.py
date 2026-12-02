@@ -12,6 +12,26 @@ from .config import TIMEOUT
 from .errors import Cancelled, Exited, Failed, TimedOut
 
 
+FILE_SIZE_LIMIT_LAUNCHER = """\
+import os
+import resource
+import signal
+import sys
+
+limit = int(sys.argv[1])
+soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+if soft == resource.RLIM_INFINITY or soft > limit:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+
+def file_size_limited(argv, limit):
+    """Apply a write limit in the child before exec, leaving the caller's limit intact."""
+    return [sys.executable, '-I', '-B', '-c', FILE_SIZE_LIMIT_LAUNCHER, str(limit), *argv]
+
+
 def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
     """Existing tuple contract over shared process-group cleanup (see procgroup)."""
     try:
