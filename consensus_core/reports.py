@@ -55,13 +55,12 @@ def validation_index(run, state, registry, archived=False):
              'Agreement covers registered candidates, not the entire PR/MR or input completeness.',
              'Existing findings were already raised; this section contains no new-thread paste blocks.',
              lineage_note(run, state, archived)]
+    kind = 'discovery' if static_respond(state) else 'native discovery'
     if state['discover']:
-        label = 'Fresh discovery: ' if static_respond(state) else 'Fresh native discovery: '
-        lines.append(label + discovery.describe(run, state)
+        lines.append(f'Fresh {kind}: ' + discovery.describe(run, state)
                      + ' Both inventories required. Independent by session/prompt, not filesystem containment.')
     else:
-        label = 'No fresh discovery' if static_respond(state) else 'No fresh native discovery'
-        lines.append(label + ': candidate validation only, no regression all-clear.')
+        lines.append(f'No fresh {kind}: candidate validation only, no regression all-clear.')
     for s in bundle['sources']:
         lines += source_lines(f'Source {s["id"]}', s['source'], state)
     lines += ['', '| ID / root | Source ref / URL | Original anchor | Current location status | Previous | Current result |',

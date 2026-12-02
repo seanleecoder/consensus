@@ -227,12 +227,9 @@ def describe(run, state):
         return (f'Native discovery covered the full pinned current base...HEAD scope '
                 f'{state["base_sha"]}...{state["head"]}, with native working-tree coverage.')
     if data['effective'] == 'full':
-        if prompted_review(state):
-            return (f'The driver’s native review and Antigravity’s prompted review targeted the full pinned '
-                    f'base...HEAD scope {target(data)} ({data["full_stat"]}); full selected because {data["reason"]}.')
-        return (f'Native discovery covered the full pinned current base...HEAD scope '
-                f'{target(data)} ({data["full_stat"]}); full selected because '
-                f'{data["reason"]}.')
+        lead = ('The driver’s native review and Antigravity’s prompted review targeted the full pinned base...HEAD'
+                if prompted_review(state) else 'Native discovery covered the full pinned current base...HEAD')
+        return f'{lead} scope {target(data)} ({data["full_stat"]}); full selected because {data["reason"]}.'
     earlier = '; '.join(f'{c["scope"]} {c["range"]} (run {c["run"] or "unknown"})' for c in data['chain'][:-1])
     return (f'Native discovery targeted {target(data)} ({data["delta_stat"]}), the committed '
             f'changes since the previous review, not the full branch ({data["full_stat"]}). Earlier branch code '

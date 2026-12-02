@@ -11,6 +11,7 @@ from .config import (
     AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DEFAULT_WITH, INVENTORY,
     LOCAL_OBJECTS, NO_FILTERS, SIDES, SUBMODULE_DIFF, harness_env, model_flags, static_respond,
 )
+from .discovery import ran_discovery
 from .errors import Aborted, Failed
 from .integrity import dirty, git, head, initialized_gitlinks, repository_files, write_context
 from .process import bounded, bounded_result
@@ -355,7 +356,7 @@ def unsupported(state, session, prompt, capture):
         return 'antigravity requires static-only respond'
     if state.get('verify') or capture is not None:
         return 'antigravity has no shell or command capture, so it cannot verify'
-    if prompt is None and (session or not (state['mode'] == 'review' or state.get('discover'))):
+    if prompt is None and (session or not ran_discovery(state)):
         return 'antigravity runs its prompted review only as the first turn of a review thread'
     return None
 
@@ -401,7 +402,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     files = (path for path in paths if granted_read_target(path, grants) and not os.path.isdir(path))
     inventory = json.dumps(sorted(files), indent=2) + '\n'
     extra = [('files.txt', inventory.encode())]
-    reviewing = state['mode'] == 'review' or bool(state.get('discover'))
+    reviewing = ran_discovery(state)
     limits = None
     if prompt is None:  # The first blind turn generates the supplemental context for this frozen run.
         if scope:

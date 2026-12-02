@@ -152,7 +152,7 @@ def historical_context(repo, current, dirty, parent, registry):
         if data is not None:
             patch['file'] = 'parent.diff'
             extra.append((patch['file'], data))
-    budget = HISTORICAL_BLOB_BUDGET
+    budget, seen = HISTORICAL_BLOB_BUDGET, {}
     for candidate in registry:
         commit, path = candidate.get('orig_commit'), candidate.get('orig_path') or candidate.get('path')
         candidate_id = candidate['id']
@@ -164,13 +164,18 @@ def historical_context(repo, current, dirty, parent, registry):
         if not path:
             record['status'] = 'no original file path'
             continue
-        status, data = historical_blob(repo, commit, path, budget, checkout=commit.lower() == current and not dirty)
+        key = commit.lower(), path
+        if key in seen:  # Candidates citing one original share its file and its budget.
+            record.update(seen[key])
+            continue
+        status, data = historical_blob(repo, commit, path, budget, checkout=key[0] == current and not dirty)
         record['status'] = status
         if data is not None:
             budget -= len(data)
             name = f'original-{len(originals)}.txt'
             extra.append((name, data))
             record['file'] = name
+        seen[key] = {k: record[k] for k in ('status', 'file') if k in record}
     extra.append(('original-revisions.json', json.dumps({'parent_patch': patch, 'candidates': originals},
                                                        indent=2).encode() + b'\n'))
     return extra

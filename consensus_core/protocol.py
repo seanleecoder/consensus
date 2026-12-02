@@ -4,9 +4,8 @@ from collections import Counter
 from .config import (
     ANSWER, ANSWER_KEYS, ASSESS_KEYS, CANDIDATE_MODES, CHECKS, CLOSURES, COMMIT_ID, DISPOSITIONS,
     FEATURE_FORMATS, ITEM, ITEM_KEYS, LEGACY_CLOSURES, POSITIONS, PREREQUISITE, RELATION_KEYS,
-    RESPOND_VERIFY_KEYS, VERDICT, VERIFY_KEYS, WORDING,
+    RESPOND_VERIFY_KEYS, STATIC_CHECKS, VERDICT, VERIFY_KEYS, WORDING, static_respond,
 )
-from .config import STATIC_CHECKS, static_respond
 from .errors import ClosureDisposition, Failed, PrerequisiteMismatch, Rejected
 
 
@@ -254,10 +253,10 @@ def answer_prerequisite(answer, state, ids):
     return None
 
 
-def judge(proposal, answer, verify=False, observed=False):
+def judge(proposal, answer, checks=False, observed=False):
     """{id: decisions and status} for one valid answer. Incomplete: the counterpart left a
     reason or evidence blank. Disputed: the dispositions differ. Wording: both retain and
-    the counterpart objects to the thread's text."""
+    the counterpart objects to the thread's text. checks: items carry a check field."""
     theirs = {i['id']: i for i in answer['items']}
     rows = {}
     for mine in decisions(proposal):
@@ -274,7 +273,7 @@ def judge(proposal, answer, verify=False, observed=False):
         if responding and status == 'agreed' and any(mine[k] != other[k] for k in RELATION_KEYS):
             status = 'disputed'
         limitation = ''
-        if verify:
+        if checks:
             if other['check'] == 'executed' and not observed:
                 limitation = 'executed claimed without recognized completed command in cumulative history'
             if other['check'] == 'blocked' and not (
@@ -287,7 +286,7 @@ def judge(proposal, answer, verify=False, observed=False):
                             'driver_evidence': mine['evidence'], 'counterpart': other['disposition'],
                             'reason': other['reason'], 'evidence': other['evidence'], 'wording': other['wording'],
                             'suggestion': other['suggestion'], 'status': status}
-        if verify:
+        if checks:
             rows[mine['id']].update(check=other['check'], limitation=limitation)
             if other.get(PREREQUISITE):
                 rows[mine['id']][PREREQUISITE] = other[PREREQUISITE]

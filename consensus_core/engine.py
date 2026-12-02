@@ -28,7 +28,8 @@ from .config import (
     AGY_REVIEWED, AGY_REVIEW_GUIDANCE,
     RESPOND_ANSWER, RESPOND_FORMAT, RESPOND_REGISTER_KEYS, REVIEW, REVIEWED, REVIEW_ANSWER,
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
-    VERDICT, VERIFY,
+    VERDICT, VERIFY, STATIC_ASSESS, STATIC_ASSESSMENT, STATIC_EVIDENCE, STATIC_RESOLUTION_GUIDANCE,
+    STATIC_RESPOND_ANSWER, STATIC_RESPOND_FORMAT, STATIC_RESPOND_GUIDANCE, STATIC_ROLE, static_respond,
 )
 from .errors import (
     Aborted, Cancelled, Exited, Failed, FindingLocation, InvalidListing, Rejected,
@@ -37,13 +38,11 @@ from .errors import (
 from .lifecycle import latest_failure, summaries
 from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
-    agreed, by_root, candidate_mode, check_answer, check_assessment, check_review_answer, closures_for,
-    fixed_history, judge, last_items, plan_ids, prerequisite_required, resolution_problems, structured_decisions,
+    agreed, by_root, candidate_mode, check_answer, check_assessment, check_review_answer, checks_required,
+    closures_for, fixed_history, judge, last_items, plan_ids, prerequisite_required, resolution_problems, structured_decisions,
     validate,
 )
 from .providers import TURN, side_of
-from .config import STATIC_ASSESSMENT, STATIC_EVIDENCE, STATIC_RESPOND_ANSWER, static_respond
-from .protocol import checks_required
 from .readiness import completed_archive, expected_format, open_or_fail, unusable
 from .registry import (
     accepted_risk_sources, added_candidate, addition_source, additions, append, bind_provider_key, candidates, collected,
@@ -75,11 +74,7 @@ def output_checklist(phase, history, prerequisite=False, additions=True):
 
 
 def resolution_guidance(state):
-    if not static_respond(state):
-        return RESOLUTION_GUIDANCE
-    return RESOLUTION_GUIDANCE.replace(
-        'with a bounded\nlocal command (for example git show <commit>:<path>)',
-        'in the supplied historical context') + STATIC_EVIDENCE
+    return STATIC_RESOLUTION_GUIDANCE if static_respond(state) else RESOLUTION_GUIDANCE
 
 
 def hint_codes(error, parsed=True):
@@ -316,13 +311,10 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
     briefing = prompt is not None and brief and side == 'counterpart'
     if briefing and not holder['briefed']:
         prompted = prompted_review(state)
-        guidance = GUIDANCE[state['mode']]
-        role = ROLE
-        if static_respond(state):
-            guidance = guidance.replace('Native discovery', 'Branch discovery')
-            role = role.replace('Read, search and run read-only commands freely.', 'Read files by absolute path.')
-        elif prompted:
-            guidance = AGY_REVIEW_GUIDANCE
+        static = static_respond(state)
+        role = STATIC_ROLE if static else ROLE
+        guidance = (STATIC_RESPOND_GUIDANCE if static else AGY_REVIEW_GUIDANCE if prompted
+                    else GUIDANCE[state['mode']])
         reviewed = AGY_REVIEWED if prompted else REVIEWED
         prompt = role.format(mode=state['mode'], guidance=guidance, title=state['title'],
                              goal=goal_note(state)) \
@@ -460,7 +452,7 @@ def cmd_new(args):
         os.umask(previous_umask)
     run = Path(tempfile.mkdtemp(prefix=f'{dt.datetime.now():%Y%m%d-%H%M}-{slug}-', dir=STATE_ROOT))
     (run / 'lock').touch(exist_ok=False)
-    state = {'format': expected_format({'mode': args.mode}, static=args.static_only),
+    state = {'format': STATIC_RESPOND_FORMAT if args.static_only else expected_format({'mode': args.mode}),
              'with': args.counterpart, 'driver': args.driver, 'mode': args.mode,
              'verify': args.verify, 'executions': [], 'execution_attempts': 0,
              'title': args.title, 'repo': repo, 'base': args.base, 'base_sha': base_sha, 'head': None,
@@ -801,8 +793,7 @@ def cmd_assess(args):
             state['assess_invalid'] += 1
         ids = [c['id'] for c in registry]
         static = static_respond(state)
-        template = ASSESS.replace('check executed/static/blocked', 'check static/blocked') if static else ASSESS
-        prompt = template.format(source=source_note(run, state),
+        prompt = (STATIC_ASSESS if static else ASSESS).format(source=source_note(run, state),
                                  candidates=json.dumps(projections.candidate_index(registry), indent=1),
                                  ids=', '.join(ids)) + resolution_guidance(state) + merge_bar(run, state)
         asked = state.get('registry_sha')

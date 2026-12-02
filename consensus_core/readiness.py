@@ -33,8 +33,8 @@ def diagnostic_state(state):
             and isinstance(state.get('executions'), list))
 
 
-def expected_format(state, *, static=False):
-    if static or static_respond(state):
+def expected_format(state):
+    if static_respond(state):
         return STATIC_RESPOND_FORMAT
     return RESPOND_FORMAT if state['mode'] == 'respond' else REVIEW_FORMAT if state['mode'] == 'review' else FORMAT
 

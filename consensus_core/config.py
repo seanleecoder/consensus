@@ -74,6 +74,7 @@ STATIC_RESPOND_FORMAT = 13
 def static_respond(state):
     return state.get('mode') == 'respond' and state.get('format') == STATIC_RESPOND_FORMAT
 
+
 # The first format of each mode with a feature; a mode not listed never has it.
 # structured: decisions carry closures and relationships (respond always did).
 # pinned_scope: supply pins the follow-up discovery scope.
@@ -178,6 +179,11 @@ ANSWER = {
 CHECKS = ('executed', 'static', 'blocked')
 STATIC_CHECKS = ('static', 'blocked')
 
+
+def check_enum(checks):
+    return {'type': 'string', 'enum': list(checks)}
+
+
 VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 
 # The prerequisite that leaves this item's outcome open, or "": nonblank exactly when blocked.
@@ -185,7 +191,7 @@ VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 PREREQUISITE = 'unresolved_prerequisite'
 
 VERIFY_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'], 'items': objects(
-    (*VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check={'type': 'string', 'enum': list(CHECKS)})}}
+    (*VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check=check_enum(CHECKS))}}
 
 REGISTER_KEYS = {'claim', 'path', 'line', 'reason'}
 
@@ -217,36 +223,30 @@ RESPOND_VERIFY_KEYS = (*VERIFY_KEYS, *RELATION_KEYS)
 
 ASSESS_KEYS = ('id', 'disposition', 'reason', 'evidence', 'check', *RELATION_KEYS)
 
-ASSESSMENT = {
-    'type': 'object', 'additionalProperties': False, 'required': ['items', 'additions'],
-    'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_ENUMS['disposition'],
-                                   check={'type': 'string', 'enum': list(CHECKS)}),
-                   'additions': objects(RESPOND_ADDITION_KEYS)}}
 
-RESPOND_ANSWER = {**VERIFY_ANSWER, 'properties': {
-    **VERIFY_ANSWER['properties'], 'items': objects((*RESPOND_VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS,
-        check={'type': 'string', 'enum': list(CHECKS)}), 'additions': objects(RESPOND_ADDITION_KEYS)}}
+def assessment(checks):
+    return {'type': 'object', 'additionalProperties': False, 'required': ['items', 'additions'],
+            'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_ENUMS['disposition'],
+                                            check=check_enum(checks)),
+                           'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 
-def static_schema(schema):
-    properties = schema['properties']
-    items = properties['items']
-    item = items['items']
-    checks = {'type': 'string', 'enum': list(STATIC_CHECKS)}
-    return {**schema, 'properties': {**properties, 'items': {
-        **items, 'items': {**item, 'properties': {**item['properties'], 'check': checks}},
-    }}}
+def respond_answer(checks):
+    return {**VERIFY_ANSWER, 'properties': {
+        **VERIFY_ANSWER['properties'], 'items': objects((*RESPOND_VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS,
+            check=check_enum(checks)), 'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 
-STATIC_ASSESSMENT = static_schema(ASSESSMENT)
-STATIC_RESPOND_ANSWER = static_schema(RESPOND_ANSWER)
+# Static-only Antigravity respond cannot claim check=executed.
+ASSESSMENT, STATIC_ASSESSMENT = assessment(CHECKS), assessment(STATIC_CHECKS)
+RESPOND_ANSWER, STATIC_RESPOND_ANSWER = respond_answer(CHECKS), respond_answer(STATIC_CHECKS)
 
 REVIEW_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'],
     'items': objects((*ANSWER_KEYS, *RELATION_KEYS), **ITEM_ENUMS)}}
 
 REVIEW_VERIFY_ANSWER = {**VERIFY_ANSWER, 'properties': {**VERIFY_ANSWER['properties'],
     'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_ENUMS,
-                     check={'type': 'string', 'enum': list(CHECKS)})}}
+                     check=check_enum(CHECKS))}}
 
 CANDIDATE_MODES = ('review', 'respond')
 
@@ -687,6 +687,24 @@ without supplied responses cannot record risk acceptance. Blocked withdrawals re
 Parent decisions are recorded history, never execution credit or a substitute for current independent evidence.
 Audit all source files in full, including replies and omitted claims; unmapped replies stay visible.
 """
+
+
+def swapped(text, *swaps):
+    """A variant of a shared prompt. A reworded anchor fails at import, never silently."""
+    for old, new in swaps:
+        if text.count(old) != 1:
+            raise ValueError(f'prompt anchor must occur exactly once: {old!r}')
+        text = text.replace(old, new)
+    return text
+
+
+# Static-only Antigravity respond: the counterpart reads files and cannot run commands.
+STATIC_ROLE = swapped(ROLE, ('Read, search and run read-only commands freely.', 'Read files by absolute path.'))
+STATIC_RESPOND_GUIDANCE = swapped(GUIDANCE['respond'], ('Native discovery', 'Branch discovery'))
+STATIC_ASSESS = swapped(ASSESS, ('check executed/static/blocked', 'check static/blocked'))
+STATIC_RESOLUTION_GUIDANCE = swapped(RESOLUTION_GUIDANCE, (
+    'with a bounded\nlocal command (for example git show <commit>:<path>)',
+    'in the supplied historical context')) + STATIC_EVIDENCE
 
 ITEM = re.compile(r'^(\d+)\.\s', re.M)
 
