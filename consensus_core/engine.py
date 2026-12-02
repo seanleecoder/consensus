@@ -30,7 +30,7 @@ from .config import (
     VERDICT, VERIFY,
 )
 from .errors import (
-    Aborted, Cancelled, Exited, Failed, FindingLocation, InvalidListing,
+    Aborted, Cancelled, Exited, Failed, FindingLocation, InvalidListing, Rejected,
     cancel, in_call,
 )
 from .lifecycle import latest_failure, summaries
@@ -71,29 +71,17 @@ def output_checklist(phase, history, prerequisite=False, additions=True):
     return '\n'.join(lines) + '\n'
 
 
-def hint_codes(message, parsed, error=None):
-    """Retry hint codes for a rejection: by type for a typed rejection, otherwise chosen from
-    fixed fragments of the validator's own messages; the message text itself is never sent back."""
+def hint_codes(error, parsed=True):
+    """Retry codes are assigned by the validator and independent of diagnostic text."""
     if not parsed:
         return ['not-json']
-    if getattr(error, 'parts', None):  # Prerequisite and resolution problems together (protocol.combined).
-        return list(dict.fromkeys(c for part in error.parts for c in hint_codes(str(part), True, part)))
-    if getattr(error, 'codes', None):  # A mixed rejection, classified by rejection().
+    if getattr(error, 'parts', None):
+        return list(dict.fromkeys(code for part in error.parts for code in hint_codes(part)))
+    if getattr(error, 'codes', None):
         return list(error.codes)
-    if getattr(error, 'hint', None):  # A typed rejection.
+    if getattr(error, 'hint', None):
         return [error.hint]
-    fragments = (('recurrence_of', 'recurrence'), ('assessment additions', 'additions'),
-                 ('invalid answer (addition', 'additions'), ('exactly once', 'coverage'), ('missing [', 'coverage'),
-                 ('answered revision', 'revision'), ('revision or proposal_sha', 'revision'),
-                 ('closure', 'closure'), ('executed claimed', 'executed'),
-                 ('top-level keys', 'shape'), ('not JSON with exactly', 'shape'), ('is not a list', 'shape'),
-                 ('expected items and additions lists', 'shape'), ('item keys', 'fields'), ('fields', 'fields'),
-                 ('disposition', 'fields'), ('check must be', 'fields'), ('verdict)', 'fields'))
-    codes = []
-    for fragment, code in fragments:
-        if fragment in message and code not in codes:
-            codes.append(code)
-    return codes or ['invalid']
+    return ['invalid']
 
 
 def remember_rejection(state, phase, codes, registry_sha):
@@ -127,14 +115,8 @@ def rejection(error, malformed, wrap):
     if error is None:
         if all(isinstance(m, FindingLocation) for m in malformed):
             return FindingLocation(text)
-        generic = Failed(text)
-        generic.codes = ['additions']  # Never matched by fragment: addition text names item fields.
-        return generic
-    mixed = Failed(f'{error}; {text}')
-    # The item error's own codes, then additions: the addition messages list field names, which
-    # would otherwise select unrelated fragment codes.
-    mixed.codes = list(dict.fromkeys([*hint_codes(str(error), True, error), 'additions']))
-    return mixed
+        return Rejected(text, 'additions')
+    return Rejected(f'{error}; {text}', *dict.fromkeys([*hint_codes(error), 'additions']))
 
 
 def hint_text(codes):
@@ -162,17 +144,34 @@ def inventory_note(state, side):
     return hint_text([c for c in hint['codes'] if c in RETRY_HINTS])
 
 
-def retry_note(state, phase):
-    """The retry hint for this phase, dropped when its revision changed, with ID-specific codes
-    dropped when the candidate set changed (valid additions from the rejected answer)."""
+def appended_review_retry(run, state, hint, proposal, pins):
+    """Recognize the first revision whose only change was this rejection's valid additions."""
+    binding = hint.get('append')
+    if run is None or binding is None or state['revision'] != hint['revision'] + 1 \
+            or binding['registry_sha'] != state['registry_sha']:
+        return False
+    try:
+        archived = json.loads((run / f'proposal.r{hint["revision"]}.json').read_text())
+    except (OSError, ValueError):
+        return False
+    if plan_digest(archived, hint['registry_sha'], pins, state['scope']) != binding['proposal_sha']:
+        return False
+    current = {item['id']: item for item in proposal['items']}
+    return all(current.get(item['id']) == item for item in archived['items'])
+
+
+def retry_note(state, phase, *, run=None, proposal=None, pins=None):
+    """Keep general hints across the verified append and item hints on their original inputs."""
     hint = state.get('retry_hint')
-    if not hint or hint.get('phase') != phase or hint.get('revision') != state.get('revision'):
+    if not hint or hint.get('phase') != phase:
         return ''
-    codes = [c for c in hint['codes'] if c in RETRY_HINTS
-             and not (c in ID_SPECIFIC_HINTS and hint.get('registry_sha') != state.get('registry_sha'))]
-    if not codes:
+    same_revision = hint.get('revision') == state.get('revision')
+    if not same_revision and not (phase == 'review' and appended_review_retry(run, state, hint, proposal, pins)):
         return ''
-    return hint_text(codes)
+    same_inputs = same_revision and hint.get('registry_sha') == state.get('registry_sha')
+    codes = [code for code in hint['codes'] if code in RETRY_HINTS
+             and (same_inputs or code not in ID_SPECIFIC_HINTS)]
+    return hint_text(codes) if codes else ''
 
 
 def retry_cause(invalid):
@@ -542,6 +541,20 @@ def active_run(run):
             raise
 
 
+def archive_unchecked(run, directory, attempt, text, error):
+    """Keep an unchecked reply separate from the counted invalid-answer artifacts."""
+    folder = run / directory
+    try:
+        folder.mkdir(exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, prefix=f'{attempt}-',
+                                         suffix='.unchecked.json', delete=False) as out:
+            out.write(text)
+        print(f'consult: unchecked reply saved to {out.name}', file=sys.stderr)
+        log(run, f'{attempt}: lookup failed', f'{error}\n\nUnchecked reply: {out.name}')
+    except (OSError, UnicodeError) as archive_error:
+        print(f'consult: cannot archive unchecked reply ({attempt}): {archive_error}', file=sys.stderr)
+
+
 def cmd_findings(args):
     with active_run(args.run) as (state, registry):
         return findings(args, state, registry)
@@ -597,6 +610,9 @@ def findings(args, state, registry):
         raise Failed(f'{error}. No IDs were used; the listing is in {saved}'
                      + (f'. That is {INVALID_LIMIT} invalid listings in a row: the run has failed' if ended
                         else '; findings may be retried and resumes the same session')) from None
+    except Failed as error:  # Keep the listing attempt and retry binding as they were on disk.
+        archive_unchecked(run, 'sources', f'{side}-inventory-{attempt:03}', text, error)
+        raise
     added = append(run, state, registry, found)
     progress['phase'] = 'inventory-complete'
     progress['inventory_invalid'] = 0
@@ -772,24 +788,23 @@ def cmd_assess(args):
             answer = None
         try:
             kept, malformed = additions(answer, state, 0, run, registry)
-        except BaseException:  # A lookup failure, never the answer's: it uses no invalid attempt.
+        except BaseException as error:  # A lookup failure consumes no invalid attempt.
             state['assess_invalid'] -= 1
             save(run, state)
+            if isinstance(error, Failed):
+                archive_unchecked(run, 'sources', f'assessment-{state["assess_attempts"]:03}', text, error)
             raise
         added = append(run, state, registry, kept)  # turn() has just checked scope and repository.
         save(run, state)
         error = None
         try:
             check_assessment(answer, ids, prerequisite_required(state), registry, history_items(run),
-                             closures_for(state))
-            if any(i['check'] == 'executed' for i in answer['items']) \
-                    and not has_execution(execution_history(run, state)):
-                raise Failed('invalid assessment: executed claimed without recognized completed command')
+                             closures_for(state), lambda: has_execution(execution_history(run, state)))
         except Failed as caught:
             error = caught
         error = rejection(error, malformed, lambda text: 'invalid assessment additions: ' + text)
         if error is not None:
-            remember_rejection(state, 'assess', hint_codes(str(error), answer is not None, error), asked)
+            remember_rejection(state, 'assess', hint_codes(error, answer is not None), asked)
             path = run / 'sources' / f'assessment-{state["assess_attempts"]:03}.invalid.json'
             atomic(path, text)
             if state['assess_invalid'] >= INVALID_LIMIT:
@@ -903,7 +918,7 @@ def review(args, state, registry):
             raise Failed(f'{state["with"]} returned a verdict that is not JSON: {text[:300]}') from None
         validate(verdict, state['revision'], ids, state['with'])
     except Failed as error:
-        remember_rejection(state, 'plan', hint_codes(str(error), isinstance(verdict, dict)), None)
+        remember_rejection(state, 'plan', hint_codes(error, isinstance(verdict, dict)), None)
         rounds_dir = run / 'rounds'
         rounds_dir.mkdir(exist_ok=True)
         saved = rounds_dir / f'plan-attempt-{state["plan_attempts"]:03}.invalid.txt'
@@ -1001,7 +1016,7 @@ def review_candidates(run, state, registry):
         text, notes = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']),
                            tail=output_checklist('review', history, bool(state['verify']) and prerequisite_required(state),
                                                  additions=responding)
-                           + retry_note(state, 'review'))
+                           + retry_note(state, 'review', run=run, proposal=proposal, pins=pins))
     except BaseException as error:
         state['invalid'] -= 1
         remember_exit(state, 'review', error, asked)
@@ -1016,9 +1031,11 @@ def review_candidates(run, state, registry):
         answer = None
     try:
         kept, malformed = additions(answer, state, round_, run, registry)
-    except BaseException:  # A lookup failure, never the answer's: it uses no invalid attempt.
+    except BaseException as error:  # A lookup failure consumes no invalid attempt.
         state['invalid'] -= 1
         save(run, state)
+        if isinstance(error, Failed):
+            archive_unchecked(run, 'rounds', f'attempt-{state["attempts"]:03}', text, error)
         raise
     added = append(run, state, registry, kept)  # Even from an otherwise invalid answer.
     rounds_dir = run / 'rounds'
@@ -1030,7 +1047,9 @@ def review_candidates(run, state, registry):
         error = caught
     error = rejection(error, malformed, lambda text: f'{state["with"]} returned an invalid answer ({text})')
     if error is not None:
-        remember_rejection(state, 'review', hint_codes(str(error), answer is not None, error), asked)
+        remember_rejection(state, 'review', hint_codes(error, answer is not None), asked)
+        if added:
+            state['retry_hint']['append'] = {'registry_sha': state['registry_sha'], 'proposal_sha': state['plan_sha']}
         saved = rounds_dir / f'attempt-{state["attempts"]:03}.invalid.json'
         saved.write_text(text)
         ended = state['invalid'] >= INVALID_LIMIT

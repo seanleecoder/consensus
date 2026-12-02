@@ -2579,6 +2579,7 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         quota = consult.antigravity.quota_exhausted
         self.assertIsNone(quota('AGY_ERROR: []\nAGY_ERROR: "quota reached"'))
         self.assertEqual(quota('AGY_ERROR: [1]\nAGY_ERROR: 7\n' + self.QUOTA), ' (resets in 67h8m13s)')
+        self.assertEqual(quota(self.QUOTA.replace('Resets in', 'resets in')), ' (resets in 67h8m13s)')
 
     def test_a_read_boundary_violation_outranks_quota(self):
         run = self.new()

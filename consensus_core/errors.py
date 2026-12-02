@@ -6,6 +6,14 @@ class Failed(Exception):
     pass
 
 
+class Rejected(Failed):
+    """A validation failure with protocol-owned retry codes."""
+
+    def __init__(self, message, *codes):
+        super().__init__(message)
+        self.codes = codes
+
+
 class Aborted(Failed):
     """A provider failure after which the run must not continue: turn() marks it aborted."""
 
@@ -41,7 +49,7 @@ class FindingLocation(Failed):
 
 class LookupFailed(Failed):
     """Checking whether a fresh finding's path exists failed (Git or the filesystem): never a
-    rejection of the answer or listing, so it is never counted, saved or hinted as one."""
+    rejection of the answer or listing, so it is never counted, saved or hinted as invalid."""
 
 
 class InvalidListing(Failed):

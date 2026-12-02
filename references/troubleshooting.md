@@ -24,6 +24,17 @@ index, HEAD or the reviewed diff's old side) is exit 1 and uses no round: its ra
 be retried. Three invalid answers in a row end the run as `failed`. A counterpart
 round with a blank reason or evidence is not invalid: that ID is `incomplete`.
 
+A lookup failure after a provider returns from `findings`, `assess` or `review`
+keeps the reply in a separate attempt-scoped `*.unchecked.json` file. The
+diagnostic and transcript give its path. The current invalid budget, candidate
+registry and retry binding stay in place.
+
+Retry hints use validator-assigned codes. After a rejected review answer adds
+valid candidates, general hints can carry to the resulting revision when the
+pinned inputs and decisions for all previous IDs match and the registry
+contains exactly those additions. Item-specific hints stay bound to the
+original revision and registry.
+
 A round makes progress if the counterpart changed a disposition or wording, the set of
 unresolved IDs changed, or the registry grew. Rewording only your argument is not
 progress: the counterpart gets one round to answer it, and a second round without

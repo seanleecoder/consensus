@@ -244,7 +244,7 @@ def quota_exhausted(stderr):
             continue
         message = str(error.get('short_error', ''))
         if error.get('status') == 'RESOURCE_EXHAUSTED' and QUOTA_SIGNATURE.search(message):
-            reset = re.search(r'Resets in ([0-9hms]+)', message)
+            reset = re.search(r'(?i:resets in) ([0-9hms]+)', message)
             return f' (resets in {reset[1]})' if reset else ''
     return None
 

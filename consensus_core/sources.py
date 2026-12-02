@@ -1,4 +1,5 @@
 """Sources boundary for the consensus CLI."""
+import errno
 import json
 import os
 import re
@@ -30,47 +31,97 @@ def located(repo, path, line, what):
     raise Failed(f'{what}: path {path!r} is outside the repository {repo}')
 
 
-def in_worktree(repo, path):
-    """Whether path names a worktree entry reached through real directories only: a symlinked
-    parent is not traversed, a symlink as the last component is an entry and is not followed."""
-    parts = path.split('/')
-    current = str(repo)
-    for n, part in enumerate(parts, 1):
+LOCAL_OBJECTS = {'GIT_NO_LAZY_FETCH': '1'}
+LITERAL_PATHSPECS = {'GIT_LITERAL_PATHSPECS': '1', 'GIT_GLOB_PATHSPECS': '0',
+                     'GIT_NOGLOB_PATHSPECS': '0', 'GIT_ICASE_PATHSPECS': '0'}
+
+
+def worktree_mode(repo, path):
+    try:
+        return os.lstat(os.path.join(repo, path)).st_mode
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+            return None
+        raise Failed(f'cannot check {path!r} in {repo}: {error.strerror or error}') from None
+
+
+def worktree_entries(repo, path):
+    """Walk relative components in order, stopping at an absent entry or symlinked parent."""
+    current = ''
+    for part in path.split('/'):
         current = os.path.join(current, part)
-        try:
-            mode = os.lstat(current).st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            return False
-        except OSError as error:  # Unreadable is not absent.
-            raise Failed(f'cannot check {path!r} in {repo}: {error.strerror or error}') from None
-        if n < len(parts) and not stat.S_ISDIR(mode):
-            return False
-    return True
+        mode = worktree_mode(repo, current)
+        if mode is None:
+            return
+        yield current, mode
+        if not stat.S_ISDIR(mode):
+            return
+
+
+def in_worktree(repo, path):
+    """Whether path names a worktree entry reached through real directories only."""
+    return any(name == path for name, _ in worktree_entries(repo, path))
 
 
 def in_index(repo, path):
     """Whether the index has path as an entry, or as a directory of indexed entries."""
     target = os.fsencode(path)
-    # An inherited GIT_LITERAL_PATHSPECS=1 would read the ':(literal)' magic as part of the name.
-    listed = git(repo, 'ls-files', '-z', '--cached', '--', f':(literal){path}',
-                 extra_env={'GIT_LITERAL_PATHSPECS': '0'}).split(b'\0')
+    listed = git(repo, 'ls-files', '-z', '--cached', '--', path, extra_env=LITERAL_PATHSPECS).split(b'\0')
     return any(e == target or e.startswith(target + b'/') for e in listed if e)
 
 
 def in_commit(repo, commit, path):
     """Whether commit's tree has path (resolved through tree objects, so no symlink is followed).
     The commit is verified first: a missing commit is a failure, never an absent path."""
-    if not head(repo, commit):
+    if not head(repo, commit, extra_env=LOCAL_OBJECTS):
         raise Failed(f'commit {commit} is no longer in {repo}')
-    return bool(git(repo, 'rev-parse', '--verify', '--quiet', f'{commit}:{path}', quiet=True).strip())
+    return bool(git(repo, 'rev-parse', '--verify', '--quiet', f'{commit}:{path}',
+                    quiet=True, extra_env=LOCAL_OBJECTS).strip())
+
+
+def gitlink_ids(entries, path, *, staged=False):
+    """Read the exact gitlink's object IDs from NUL-delimited index or tree entries."""
+    target = os.fsencode(path)
+    for entry in entries.split(b'\0'):
+        metadata, _, name = entry.partition(b'\t')
+        if name == target and metadata.startswith(b'160000 '):
+            _, first, last = metadata.split()
+            yield (first if staged else last).decode('ascii')
+
+
+def in_submodule(repo, path, commits):
+    """Check the initialized gitlink enclosing path, using only eligible local revisions."""
+    parent, separator, _ = path.rpartition('/')
+    if not separator:
+        return False
+    for name, mode in worktree_entries(repo, parent):
+        if not stat.S_ISDIR(mode):
+            break
+        marker = worktree_mode(repo, f'{name}/.git') or 0
+        if not (stat.S_ISDIR(marker) or stat.S_ISREG(marker)):
+            continue
+        staged = git(repo, 'ls-files', '-z', '--stage', '--', name, extra_env=LITERAL_PATHSPECS)
+        revisions = list(gitlink_ids(staged, name, staged=True))
+        for commit in commits:
+            tree = git(repo, 'ls-tree', '-z', '--full-tree', commit, '--', name,
+                       extra_env={**LITERAL_PATHSPECS, **LOCAL_OBJECTS})
+            revisions.extend(gitlink_ids(tree, name))
+        if not revisions:
+            continue
+        child = os.path.join(repo, name)
+        root = os.fsdecode(git(child, 'rev-parse', '--show-toplevel').removesuffix(b'\n'))
+        if os.path.realpath(root) != os.path.realpath(child):
+            raise Failed(f'gitlink {name!r} in {repo} has no submodule worktree of its own')
+        available = [head(child, rev, extra_env=LOCAL_OBJECTS) for rev in dict.fromkeys(('HEAD', *revisions))]
+        return present(child, path[len(name) + 1:], list(dict.fromkeys(rev for rev in available if rev)))
+    return False
 
 
 def present(repo, path, commits):
-    """Whether a normalized repository-relative path names an entry the review could have seen:
-    in the worktree, the index, or one of commits (HEAD and the old side of the reviewed diff).
-    Existence only makes it a possible anchor; its line and relevance stay with review."""
-    return not path or in_worktree(repo, path) or in_index(repo, path) \
-        or any(in_commit(repo, c, path) for c in commits)
+    """Whether the path names an entry in the worktree, index or reviewed trees, including
+    initialized submodules. Existence makes it a possible anchor, with relevance left to review."""
+    return (not path or in_worktree(repo, path) or in_index(repo, path)
+        or any(in_commit(repo, c, path) for c in commits) or in_submodule(repo, path, commits))
 
 
 def fresh_location(repo, path, commits, what):

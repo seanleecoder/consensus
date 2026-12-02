@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased — PR 2 follow-up repair
+
+Implements the plan agreed with Claude in revision 1 of
+`20261202-0258-pr-2-follow-up-repair-plan-hvkwhrof`.
+
+- Assessment combines unsupported execution with prerequisite and resolution
+  problems. The live gate checks execution evidence before allowing either
+  kind of single-defect correction.
+- Fresh locations include initialized submodules' indexes and locally available
+  reviewed gitlink revisions. Overlong paths fall through to Git before an
+  absent anchor is rejected. Missing-file guidance is shared across prompts.
+- A post-turn lookup failure saves the unchecked reply separately and preserves
+  the retry budget. Validator-assigned codes determine retry hints. General
+  hints can carry to the next review revision after exactly the valid additions
+  from that rejection and an unchanged proposal for the existing candidates.
+- Failed provider version probes block only the live cases that need that CLI.
+  The Antigravity cancellation fixture writes only after release, and quota
+  diagnostics recognize the reset phrase regardless of case. An empty
+  `CONSENSUS_TIMEOUT` uses the default.
+
+Offline verification on Termux passed 601 tests and skipped 22 opt-in tests.
+The acceptance corpus and the completed follow-up archive replayed successfully.
+The live-gate measurements below apply to earlier revisions.
+
 ## Unreleased — fixes from the PR 2 review
 
 Implements the plan agreed with Codex (run `20261202-0046-fix-pr-2-review-findings-…`,

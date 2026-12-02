@@ -192,7 +192,8 @@ class FixtureControls(unittest.TestCase):
 
     def test_missing_cli_blocks_only_the_cases_that_need_it(self):
         with mock.patch.object(VerificationGates, 'runtime', {'claude': {'version': 'x'}, 'codex': None},
-                               create=True):
+                               create=True), \
+                mock.patch.object(VerificationGates, 'unavailable', {'codex': 'CLI is missing'}, create=True):
             VerificationGates('test_respond_claude').setUp()  # Single-counterpart: runs without codex.
             for name in ('test_respond_codex', 'test_followup_claude'):
                 with self.subTest(name), self.assertRaisesRegex(AssertionError, 'BLOCKED: codex'):
@@ -211,8 +212,16 @@ class FixtureControls(unittest.TestCase):
                     'registry_sha': 'r', 'retry_hint': hint, 'rounds': 0}
             one = {'attempt': 1, 'rounds': 0, 'executions': 0}
             self.assertFalse(correction_due('assess', one, good, run))  # No invalid answer from this call.
-            (run / 'sources/assessment-002.invalid.json').write_text('{}')
+            assessment = run / 'sources/assessment-002.invalid.json'
+            static = {'items': [{'check': 'static'}], 'additions': []}
+            assessment.write_text(json.dumps(static))
             self.assertTrue(correction_due('assess', one, good, run))
+            assessment.write_text(json.dumps({**static, 'items': [{'check': 'executed'}]}))
+            self.assertFalse(correction_due('assess', one, good, run))
+            ledger.return_value = [{'limitations': [], 'commands': [{'status': 'completed'}]}]
+            self.assertTrue(correction_due('assess', one, good, run))
+            assessment.write_text(json.dumps(static))
+            ledger.return_value = []
             for label, verb, before, state in (
                     ('stale hint, attempt not advanced', 'assess', {**one, 'attempt': 2}, good),
                     ('round consumed', 'assess', one, {**good, 'rounds': 1}),
@@ -251,6 +260,30 @@ class FixtureControls(unittest.TestCase):
                     self.assertEqual(correction_due('review', three, review, run), due)
             saved.write_text('not json')
             self.assertFalse(correction_due('review', three, review, run))
+
+    def test_unavailable_version_probe_blocks_only_dependent_cases(self):
+        class FixtureGates(VerificationGates):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for provider in BOTH:
+                (root / provider).write_text('fixture')
+            for failure, diagnostic in (
+                    ((3, '', 'broken'), 'exited 3: broken'),
+                    (subprocess.TimeoutExpired('claude', 20), 'timed out'),
+                    (OSError('unreadable executable'), 'unreadable executable')):
+                with self.subTest(diagnostic=diagnostic), \
+                        mock.patch.object(tempfile, 'mkdtemp', return_value=tmp), \
+                        mock.patch.object(shutil, 'which', side_effect=lambda name: str(root / name)), \
+                        mock.patch.object(consult.process, 'grouped', side_effect=[failure, (0, 'version', '')]):
+                    FixtureGates.setUpClass()
+                    self.assertIsNone(FixtureGates.runtime['claude'])
+                    self.assertEqual(FixtureGates.runtime['codex']['version'], 'version')
+                    self.assertIn(diagnostic, json.loads((root / 'runtime.json').read_text())['unavailable']['claude'])
+                    FixtureGates('test_respond_codex').setUp()
+                    with self.assertRaisesRegex(AssertionError, f'BLOCKED: claude .*{diagnostic}'):
+                        FixtureGates('test_respond_claude').setUp()
 
     def test_cli_deadline_reaches_the_subprocess_and_one_correction_is_recorded(self):
         import inspect
@@ -465,6 +498,26 @@ class CorrectionLedgerControls(base.ConsultFixture, unittest.TestCase):
                     self.assertEqual(state['retry_hint']['codes'], codes)
                     self.assertEqual(correction_due(verb, before, state, run), due)
 
+    def test_a_prerequisite_mismatch_and_unsupported_execution_earn_no_correction(self):
+        choices = {'1': 'retain', '2': 'withdraw'}
+        for checked in ('1', '2'):
+            for observed in (False, True):
+                with self.subTest(executed=checked, observed=observed):
+                    run = self.create()
+                    self.propose(run, choices)
+                    before = counters(consult.load(run), 'assess')
+                    events = base.execution_events('codex') if observed else []
+                    code, _, err = self.assess(run, choices, checks={checked: 'executed'},
+                                               prerequisites={'1': 'service down'}, events=events)
+                    self.assertEqual(code, 1, err)
+                    self.assertIn('unresolved_prerequisite must be named', err)
+                    self.assertEqual('executed claimed without recognized completed command' in err, not observed)
+                    state = consult.load(run)
+                    self.assertEqual(state['retry_hint']['codes'],
+                                     ['prerequisite'] if observed else ['prerequisite', 'executed'])
+                    self.assertEqual(state['rounds'], before['rounds'])
+                    self.assertEqual(correction_due('assess', before, state, run), observed)
+
     def test_only_a_clean_own_ledger_earns_a_correction(self):
         clean = base.execution_events('codex')
         limited = [*clean, {'type': 'error', 'message': 'Reconnecting... 2/5'}]
@@ -535,18 +588,15 @@ def correction_due(verb, before, state, run):
     history = own_ledger(run, state, verb, before)
     if history is None:
         return False
-    if hint['codes'] == ['closure-disposition']:
-        try:
-            answer = json.loads(saved.read_text())
-        except ValueError:
-            return False
-        items = answer.get('items') if isinstance(answer, dict) else None
-        if not isinstance(items, list) or answer.get('additions') != []:
-            return False
-        if any(isinstance(i, dict) and i.get('check') == 'executed' for i in items) \
-                and not consult.has_execution(history):
-            return False
-    return True
+    try:
+        answer = json.loads(saved.read_text())
+    except (OSError, ValueError):
+        return False
+    items = answer.get('items') if isinstance(answer, dict) else None
+    if not isinstance(items, list) or answer.get('additions') != []:
+        return False
+    return consult.has_execution(history) or all(isinstance(item, dict) and item.get('check') != 'executed'
+                                                 for item in items)
 
 
 def rejected_path(verb, run, attempt):
@@ -835,12 +885,32 @@ class InventoryCorrectionControls(base.ConsultFixture, unittest.TestCase):
         self.assertFalse(inventory_correction_due('counterpart', before, state, run))
 
 
+def provider_runtime(provider):
+    """Report one provider's metadata or the reason its dependent cases are blocked."""
+    executable = shutil.which(provider)
+    if not executable:
+        return None, 'CLI is missing from PATH'
+    try:
+        env = consult.providers.codex_env() if provider == 'codex' else consult.config.harness_env()
+        code, out, err = consult.process.grouped([executable, '--version'], timeout=20, text=True, env=env)
+        if code:
+            return None, f'version probe exited {code}: {err.strip()}'
+        path = Path(executable).resolve(strict=True)
+        digest = consult.sha256(path)
+        if digest is None:
+            return None, f'cannot read executable {path}'
+        return {'version': out.strip(), 'path': str(path), 'sha256': digest}, None
+    except (subprocess.TimeoutExpired, OSError, consult.Failed) as error:
+        return None, str(error)
+
+
 @unittest.skipUnless(os.environ.get('CONSENSUS_VERIFY') == '1', 'set CONSENSUS_VERIFY=1 for live CLI gates')
 class VerificationGates(unittest.TestCase):
     def setUp(self):
         missing = [p for p in REQUIRES[self._testMethodName] if not self.runtime.get(p)]
         if missing:  # Blocked, never passed or skipped: the case did not run.
-            self.fail(f'BLOCKED: {", ".join(missing)} required by {self._testMethodName}')
+            details = ', '.join(f'{provider} ({self.unavailable[provider]})' for provider in missing)
+            self.fail(f'BLOCKED: {details} required by {self._testMethodName}')
         self.phase = 'setup'
 
     def run(self, result=None):
@@ -869,21 +939,15 @@ class VerificationGates(unittest.TestCase):
                    'CONSENSUS_TIMEOUT': str(GATE_TIMEOUT), 'CONSENSUS_VERIFY_DRIVER_ONLY': 'nonsecret-fixture',
                    'PYTHONDONTWRITEBYTECODE': '1'}
         cls.env.pop('BUN_OPTIONS', None)
-        runtime = {}
-        for provider in BOTH:  # A missing CLI blocks only the cases that need it (REQUIRES).
-            executable = shutil.which(provider)
-            if not executable:
-                runtime[provider] = None
-                continue
-            code, out, err = consult.process.grouped([executable, '--version'], timeout=20, text=True,
-                                             env=consult.providers.codex_env() if provider == 'codex'
-                                             else consult.config.harness_env())
-            if code:
-                raise AssertionError(f'{provider} version failed: {err}')
-            runtime[provider] = {'version': out.strip(), 'path': str(Path(executable).resolve()),
-                                 'sha256': consult.sha256(Path(executable).resolve())}
-        cls.runtime = runtime
-        (cls.artifacts / 'runtime.json').write_text(json.dumps({**runtime, 'settings': settings()}, indent=2))
+        cls.runtime, cls.unavailable = {}, {}
+        for provider in BOTH:
+            metadata, reason = provider_runtime(provider)
+            cls.runtime[provider] = metadata
+            if reason is not None:
+                cls.unavailable[provider] = reason
+        (cls.artifacts / 'runtime.json').write_text(json.dumps({
+            **cls.runtime, 'unavailable': cls.unavailable, 'settings': settings(),
+        }, indent=2))
 
     def cli(self, repo, *args, stdin='', expected=(0,), timeout=None):
         """One consult call, recorded with its deadline, duration, run and attempt. An assess/review

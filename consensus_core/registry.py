@@ -636,7 +636,8 @@ def proposal_check(proposal, ids, repo, state, registry, history, responses=None
     """Every problem read_proposal refuses; replay's corpus uses the same rule."""
     problems = proposal_problems(proposal, ids, repo, structured_decisions(state))
     if structured_decisions(state) and not problems:
-        problems += resolution_problems(proposal['items'], registry, history, closures_for(state))
+        resolution = resolution_problems(proposal['items'], registry, history, closures_for(state))
+        problems.extend(message for _, message in resolution)
     if not problems:
         by_id = {c['id']: c for c in registry}
         for item in proposal['items']:

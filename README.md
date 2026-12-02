@@ -112,7 +112,7 @@ see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
 
 | Variable | Effect |
 |---|---|
-| `CONSENSUS_TIMEOUT` | Seconds per provider turn (default 900). |
+| `CONSENSUS_TIMEOUT` | Seconds per provider turn. Unset or empty uses 900. |
 | `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CODEX_MODEL`, `CONSENSUS_AGY_MODEL` | Optional model passed as `--model` to that CLI; unset uses the CLI's default. |
 | `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude `--effort`, Codex `model_reasoning_effort`. Antigravity encodes effort in its model names. |
 | `XDG_STATE_HOME` | Parent of the run archive (default `~/.local/state`). |

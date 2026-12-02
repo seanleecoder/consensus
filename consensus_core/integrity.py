@@ -31,9 +31,10 @@ def git(repo, *args, quiet=False, index=None, extra_env=None):
     return out
 
 
-def head(repo, rev='HEAD'):
+def head(repo, rev='HEAD', *, extra_env=None):
     """rev's commit, or None if it names none (for HEAD: a repository with no commits)."""
-    return git(repo, 'rev-parse', '-q', '--verify', f'{rev}^{{commit}}', quiet=True).strip().decode() or None
+    resolved = git(repo, 'rev-parse', '-q', '--verify', f'{rev}^{{commit}}', quiet=True, extra_env=extra_env)
+    return resolved.strip().decode() or None
 
 
 def current_branch(repo):

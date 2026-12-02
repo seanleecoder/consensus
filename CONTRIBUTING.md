@@ -244,8 +244,9 @@ On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock
 and can then time out mid-turn.
 
-A case whose CLI is missing fails as `BLOCKED` (never skipped or passed), and
-the verification gates append every attempt to `attempts.jsonl` in their
+A missing CLI or failed version probe makes its dependent cases fail as
+`BLOCKED`. Other cases start with their own prerequisites. The verification
+gates append every attempt to `attempts.jsonl` in their
 artifact directory; report all attempts, not just the passing rerun.
 
 Verification gates can exceed agent-check's default 900 s

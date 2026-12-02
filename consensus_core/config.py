@@ -14,7 +14,7 @@ STATE_ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/stat
 
 def _timeout(raw):
     """CONSENSUS_TIMEOUT in whole seconds; a malformed value is a usage error, not a traceback."""
-    if raw is None:
+    if raw is None or raw == '':
         return 900
     try:  # isdigit() also admits digits int() refuses, such as '²'.
         value = int(raw) if raw.strip().isdigit() else 0
@@ -369,13 +369,16 @@ issue or experimental inference at stake. Put a non-material suggestion in the "
 of an "agree" item instead; it is recorded and costs no round. "verdict" is "agree" only
 if every item is "agree" and you have nothing material to add. Set "revision" to {revision}."""
 
+MISSING_FILE_GUIDANCE = ('For a file that does not exist yet, name the file in the claim. '
+                         'Use an existing referencing file as the path, or leave both path and line empty.')
+
 STRUCTURE = """List every finding that your review above reported, as JSON. Do not review again
 and add nothing new: this is an inventory of that review. For each finding: "claim", what is
 wrong and why, in one or two sentences; "path", the file relative to the repository root, which
 must name an existing file in this checkout or the old side of the reviewed diff (check it; a
-path outside the repository is not one), or "" if the review names no file. A finding about a
-file that does not exist yet (a missing test or migration, say) names that file in its claim and
-takes the path of an existing file that should use it, or "". "line", "42",
+path outside the repository is not one), or "" if the review names no file.
+""" + MISSING_FILE_GUIDANCE + """
+"line", "42",
 "42-45" or ""; "excerpt", the review's own words for it, shortened if long. "clean" is true exactly when the review reported no findings and "candidates" is empty.
 
 Your review, as stored:
@@ -406,8 +409,7 @@ Answer every registered ID ({ids}) exactly once, with your own decision, not the
   "suggestion". When either of you withdraws: "approve" and an empty "suggestion".
 - "additions": {addition_guidance}
   A change to a registered candidate is an "object" on its ID, never an addition.
-  A path names an existing file: a finding about a file that does not exist yet names it in
-  its claim and takes the path of an existing file that should use it, or an empty path.
+  A path names an existing entry. """ + MISSING_FILE_GUIDANCE + """
   Empty when nothing is missing.
 Set "revision" to {revision} and "proposal_sha" to "{sha}"."""
 
@@ -524,8 +526,7 @@ check executed/static/blocked and unresolved_prerequisite. No wording vote is ne
 additions use claim/path/line/reason/evidence/source_id/ref/excerpt/root_id/closure/duplicate_of/recurrence_of
 (all strings). Use a known source_id, unique ref and verbatim excerpt for an omitted source claim;
 source_id/ref/excerpt are empty for a genuinely new code finding. closure is empty in additions.
-A new finding's path names an existing file: one about a file that does not exist yet names it in
-its claim and takes the path of an existing file that should use it, or an empty path.
+A new finding's path names an existing entry. """ + MISSING_FILE_GUIDANCE + """
 Retain findings that block the merge, or an explicitly limited discuss; withdraw refuted, fixed,
 duplicate (name the retained ID), out-of-scope or non-blocking claims, by the merge-blocking bar below.
 A stale anchor alone never refutes a claim.
@@ -573,9 +574,8 @@ RETRY_HINTS = {
                          'object with every required key and JSON arrays where the checklist says so',
     'finding-location': 'a finding\'s path did not name a file in the reviewed checkout or the old side of '
                         'its diff; give the repository-relative path of the file the finding concerns, verified '
-                        'against the checkout, or an empty path and line if the review does not identify one; '
-                        'a file that does not exist yet stays named in the claim, anchored to an existing file '
-                        'that should use it or left without a path; keep every finding, its claim and excerpt',
+                        'against the checkout, or an empty path and line if the review does not identify one. '
+                        + MISSING_FILE_GUIDANCE + ' Keep every finding, its claim and excerpt',
     'invalid': 'it was rejected by the validator; recheck every required field',
 }
 ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'recurrence', 'executed', 'prerequisite'}

@@ -49,7 +49,9 @@ HOOK_EVENTS = ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop')
 # from a process that survived cancellation, never from one that wrote before the signal.
 TRIGGERED_CHILD = ('from pathlib import Path\nimport sys,time\n'
                    'deadline=time.monotonic()+60\n'
-                   'while not Path(sys.argv[2]).exists() and time.monotonic()<deadline:\n time.sleep(0.05)\n'
+                   'release=Path(sys.argv[2])\n'
+                   'while not release.exists() and time.monotonic()<deadline:\n time.sleep(0.05)\n'
+                   'if not release.exists():\n sys.exit(3)\n'
                    'Path(sys.argv[1]).write_text("late")\n')
 # Started by agy's hook (or by the offline fake): records the child's identity and the hook's
 # own group. ESCAPE=1 puts the child in a new session; OWN_GROUP=1 reruns the hook in a new group
@@ -701,6 +703,17 @@ class GateHarnessTests(unittest.TestCase):
 
     def observations(self, name):
         return json.loads((self.probe.artifacts / f'{name}.json').read_text())
+
+    def test_cancellation_child_requires_release_even_at_deadline(self):
+        marker, trigger = self.root / 'late', self.root / 'release'
+        with mock.patch.object(sys, 'argv', ['fixture', str(marker), str(trigger)]):
+            with mock.patch('time.monotonic', side_effect=[0, 61]), self.assertRaises(SystemExit) as stopped:
+                exec(TRIGGERED_CHILD, {})
+            self.assertEqual(stopped.exception.code, 3)
+            self.assertFalse(marker.exists())
+            trigger.write_text('go')
+            exec(TRIGGERED_CHILD, {})
+            self.assertEqual(marker.read_text(), 'late')
 
     @needs_procfs
     def test_cancellation_probe_classifies_in_group_and_escaped_children(self):

@@ -8,8 +8,10 @@
    resumes the same session to list its findings as JSON, which become numbered
    candidates in `RUN/candidates.json` (`origin`: `driver-review` or
    `counterpart-review`). A listed path must name an entry in the worktree, the index,
-   HEAD or the old side of the reviewed diff (base and merge base), or be empty. If the
-   listing fails, run the same `findings` again: it resumes that session and lists
+   HEAD or the old side of the reviewed diff (base and merge base), or be empty.
+   Inside an initialized submodule, the lookup includes its index and locally
+   available reviewed gitlink commits. If the listing fails, run the same
+   `findings` again. It resumes that session and lists
    again, without reviewing again. A rejected listing is kept in
    `sources/<side>-inventory-NNN.invalid.json` and uses no IDs; one rejected only for a
    missing path gets a fixed `finding-location` hint on the retry, and three rejected

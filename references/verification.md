@@ -27,9 +27,11 @@ carries `unresolved_prerequisite`: the missing prerequisite that leaves that ite
 outcome open, or `""` when the evidence settles it. The script rejects an answer
 whose field and label disagree (named exactly when `check=blocked`) or that closes a
 blocked item `fixed` or `refuted`; the rejection uses no round, keeps the raw answer
-and sends a fixed retry hint. An answer that also has a closure or relationship problem
-gets both hints, never the prerequisite one alone; shape and coverage errors are still
-reported first. A consistent but wrong judgement is still possible.
+and sends a fixed retry hint. Shape and coverage errors are reported first.
+Assessment then collects prerequisite, closure or relationship problems and
+execution claims without a recognized completed command into one rejection
+with the applicable hints. The live gate excludes unsupported execution from
+either kind of single-defect correction.
 Blocked checks can agree only when **both retain**,
 the driver uses a **discuss** thread and the counterpart **approves its wording**. That
 wording must explain the limitation; the script checks the observable combination, not
