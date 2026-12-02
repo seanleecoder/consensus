@@ -539,7 +539,8 @@ class Settings(unittest.TestCase):
         from consensus_core import config
         self.assertEqual(config._timeout(None), 900)
         self.assertEqual(config._timeout('30'), 30)
-        for raw in ('oops', '0', '-5', '1.5', ''):
+        self.assertEqual(config._timeout('\u0665'), 5)  # A decimal int() accepts keeps working.
+        for raw in ('oops', '0', '-5', '1.5', '', '\u00b2'):  # isdigit() admits '²'; int() refuses it.
             with self.subTest(raw), contextlib.redirect_stderr(io.StringIO()) as err, \
                     self.assertRaises(SystemExit) as raised:
                 config._timeout(raw)
@@ -586,6 +587,13 @@ class RetryHints(unittest.TestCase):
             self.assertEqual(accepted, root in text, root)  # Same predicate as validation.
         self.assertIn(consult.config.NO_RECURRENCE, engine.output_checklist('review', []))
         self.assertNotIn('recurrence', engine.output_checklist('plan', None))
+        # The sentence follows the answer schema: ordinary review additions have no recurrence_of.
+        ordinary = engine.output_checklist('review', [], True, additions=False)
+        self.assertIn(consult.config.NO_RECURRENCE_ITEMS, ordinary)
+        self.assertNotIn('addition.', ordinary.split('recurrence target')[1])
+        self.assertNotIn('recurrence_of', str(consult.config.REVIEW_VERIFY_ANSWER['properties']['additions']))
+        for respond_or_assess in (engine.output_checklist('review', [], True), engine.output_checklist('assess', [])):
+            self.assertIn(consult.config.NO_RECURRENCE, respond_or_assess)
 
     def test_hint_codes_come_from_validator_fragments_only(self):
         from consensus_core import engine
@@ -599,6 +607,15 @@ class RetryHints(unittest.TestCase):
             with self.subTest(message):
                 self.assertEqual(engine.hint_codes(message, True), codes)
         self.assertEqual(engine.hint_codes('anything', False), ['not-json'])
+
+    def test_addition_only_rejections_get_only_the_additions_hint(self):
+        from consensus_core import engine
+        addition = consult.Failed('addition 1: an addition is undecided and needs empty closure')
+        error = engine.rejection(None, [addition], lambda text: 'invalid assessment additions: ' + text)
+        self.assertEqual(engine.hint_codes(str(error), True, error), ['additions'])
+        item = consult.Failed('invalid closure/relationships: ID 1: duplicate closure needs another active '
+                              'duplicate_of ID, otherwise empty')
+        self.assertEqual(engine.hint_codes(str(item), True, item), ['closure'])  # Item hints are kept.
 
     def test_retry_note_binds_to_phase_revision_and_candidate_set(self):
         from consensus_core import engine

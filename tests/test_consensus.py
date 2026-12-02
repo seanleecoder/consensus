@@ -2039,6 +2039,8 @@ class Verification(ConsultFixture, unittest.TestCase):
         self.assertIn('timed out after 1s', err)
         self.assertIn('run is retired', err)
         self.assertEqual(self.state(run)['status'], 'aborted')
+        failures = [json.loads(line) for line in (run / 'failures.jsonl').read_text().splitlines()]
+        self.assertFalse(failures[-1]['cancelled'])  # A timeout is not a cancellation.
         code, _, err = self.verify(run)
         self.assertEqual(code, 1, 'a retired run must refuse the next turn')
         self.assertIn('aborted', err)
@@ -2061,6 +2063,10 @@ class Verification(ConsultFixture, unittest.TestCase):
         self.assertIn('was cancelled (SIGTERM)', err)
         self.assertIn('run is retired', err)
         self.assertEqual(self.state(run)['status'], 'aborted')
+        # Retirement keeps the cancellation: main reports it and the failure record counts it.
+        self.assertIn('consult: cancelled (SIGTERM)', err)
+        failures = [json.loads(line) for line in (run / 'failures.jsonl').read_text().splitlines()]
+        self.assertEqual((failures[-1]['exception'], failures[-1]['cancelled']), ('Cancelled', True))
 
     def test_verification_interrupted_before_the_launch_call_keeps_the_run(self):
         for error in (consult.Cancelled('SIGTERM'), KeyboardInterrupt(), consult.Failed('provider failed')):
@@ -2071,6 +2077,21 @@ class Verification(ConsultFixture, unittest.TestCase):
                         self.assertRaises(type(error)):
                     consult.turn(run, state, 'check', None, phase='ask')
                 self.assertEqual(self.state(run)['status'], 'open')
+
+    def test_verification_interrupted_in_setup_git_keeps_the_run(self):
+        # A cancel inside a git command the turn runs before launching the provider (here
+        # dirty()'s status, through the real grouped() helper) is not a launch interruption.
+        def interrupted_dirty(repo):
+            with mock.patch.object(consult.process.procgroup, 'run', side_effect=KeyboardInterrupt()):
+                return consult.integrity.git(repo, 'status')
+        run = self.collect(mine=['x'])
+        state = consult.load(run)
+        provider = mock.Mock()
+        with mock.patch.object(consult, 'dirty', interrupted_dirty), \
+                mock.patch.dict(consult.TURN, {'codex': provider}), self.assertRaises(KeyboardInterrupt):
+            consult.turn(run, state, 'check', None, phase='ask')
+        provider.assert_not_called()
+        self.assertEqual(self.state(run)['status'], 'open')
 
     def test_background_launch_cannot_satisfy_executed_answer(self):
         run = self.collect('claude', mine=['x'])
@@ -2553,6 +2574,11 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                 self.assertEqual(code, 1, err)
                 self.assertIn('exited 3', err)
                 self.assertNotIn('quota exhausted', err)
+
+    def test_non_object_agy_errors_are_skipped(self):
+        quota = consult.antigravity.quota_exhausted
+        self.assertIsNone(quota('AGY_ERROR: []\nAGY_ERROR: "quota reached"'))
+        self.assertEqual(quota('AGY_ERROR: [1]\nAGY_ERROR: 7\n' + self.QUOTA), ' (resets in 67h8m13s)')
 
     def test_a_read_boundary_violation_outranks_quota(self):
         run = self.new()

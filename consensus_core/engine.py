@@ -21,7 +21,7 @@ from . import (
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
     AGREED, ASSESS, ASSESSMENT, CANDIDATES, CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH,
-    DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, NO_RECURRENCE, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
+    DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, NO_RECURRENCE, NO_RECURRENCE_ITEMS, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
     SOME_RECURRENCE, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
     MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, MERGE_BAR, NO_CONSENSUS, NO_GOAL,
     OBJECTIONS, OK, PINNED, PROGRESS_KEYS, REGISTER_KEYS, RELATION_KEYS, RESOLUTION_GUIDANCE,
@@ -36,9 +36,9 @@ from .errors import (
 from .lifecycle import latest_failure, summaries
 from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
-    agreed, by_root, candidate_mode, check_answer, check_review_answer, closures_for, fixed_history, judge,
-    last_items, plan_ids, prerequisite_required,
-    resolution_failure, resolution_problems, structured_decisions, validate, validate_assessment,
+    agreed, by_root, candidate_mode, check_answer, check_assessment, check_review_answer, closures_for,
+    fixed_history, judge, last_items, plan_ids, prerequisite_required, resolution_problems, structured_decisions,
+    validate,
 )
 from .providers import TURN, side_of
 from .readiness import completed_archive, expected_format, open_or_fail, unusable
@@ -56,16 +56,18 @@ from .sources import normalize_bundle, reopening, source_map, source_root, valid
 from .storage import atomic, dumps, load, locked, log, read_message, save, sha256, sha256_text
 
 
-def output_checklist(phase, history, prerequisite=False):
+def output_checklist(phase, history, prerequisite=False, additions=True):
     """The answer-format checklist, the prerequisite rule for verified items of a current format,
     and for structured phases the recurrence rule derived from pinned history with the
-    validator's own predicate (protocol.fixed_history)."""
+    validator's own predicate (protocol.fixed_history). additions: whether the answer's additions
+    carry recurrence_of (respond and assessment), which ordinary review additions never do."""
     lines = [f'\nOutput checklist: {OUTPUT_SHAPE[phase]}.']
     if prerequisite:
         lines.append(PREREQUISITE_RULE)
     if history is not None:  # Phases whose decisions carry recurrence_of.
         roots = sorted(root for root, item in by_root(history).items() if fixed_history(item))
-        lines.append(SOME_RECURRENCE.format(roots=', '.join(roots)) if roots else NO_RECURRENCE)
+        lines.append(SOME_RECURRENCE.format(roots=', '.join(roots)) if roots
+                     else NO_RECURRENCE if additions else NO_RECURRENCE_ITEMS)
     return '\n'.join(lines) + '\n'
 
 
@@ -74,6 +76,8 @@ def hint_codes(message, parsed, error=None):
     fixed fragments of the validator's own messages; the message text itself is never sent back."""
     if not parsed:
         return ['not-json']
+    if getattr(error, 'parts', None):  # Prerequisite and resolution problems together (protocol.combined).
+        return list(dict.fromkeys(c for part in error.parts for c in hint_codes(str(part), True, part)))
     if getattr(error, 'codes', None):  # A mixed rejection, classified by rejection().
         return list(error.codes)
     if getattr(error, 'hint', None):  # A typed rejection.
@@ -108,9 +112,9 @@ def remember_exit(state, phase, error, registry_sha):
 
 
 def drop_inventory_hint(state, side):
-    hint = state.get('retry_hint') or {}
-    if hint.get('phase') == 'inventory' and hint.get('side') == side:
-        state.pop('retry_hint')
+    """A side's listing hint lives with that side's progress, so the other side's rejection never
+    replaces it; assess, review and plan hints keep state['retry_hint']."""
+    state['sides'][side].pop('retry_hint', None)
 
 
 def rejection(error, malformed, wrap):
@@ -121,7 +125,11 @@ def rejection(error, malformed, wrap):
         return error
     text = wrap('; '.join(map(str, malformed)))
     if error is None:
-        return FindingLocation(text) if all(isinstance(m, FindingLocation) for m in malformed) else Failed(text)
+        if all(isinstance(m, FindingLocation) for m in malformed):
+            return FindingLocation(text)
+        generic = Failed(text)
+        generic.codes = ['additions']  # Never matched by fragment: addition text names item fields.
+        return generic
     mixed = Failed(f'{error}; {text}')
     # The item error's own codes, then additions: the addition messages list field names, which
     # would otherwise select unrelated fragment codes.
@@ -145,7 +153,7 @@ def inventory_binding(state, side):
 
 def inventory_note(state, side):
     """The fixed hint for a side's next listing, only on the inputs its rejection was bound to."""
-    hint = state.get('retry_hint') or {}
+    hint = state['sides'][side].get('retry_hint') or {}
     _, holder, key = side_of(state, side)
     current = {**inventory_binding(state, side), 'session': holder[key],
                'attempt': state['sides'][side].get('inventory_attempts', 0)}
@@ -311,7 +319,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         raise
     state['status'] = 'in-progress'
     save(run, state)
-    answered = boundary = interrupted = None
+    answered = boundary = interrupted = cancelled = None
     try:
         # Whether the turn sees uncommitted changes: every review reads the working tree, so
         # threads.md must not tie its locations to HEAD. Inside the bracket: `git status`
@@ -335,6 +343,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         if capture is not None and in_call(error):
             interrupted = f'timed out ({error})' if isinstance(error, Failed) else \
                 f'was cancelled ({error or "SIGINT"})'
+            cancelled = not isinstance(error, Failed)
         raise
     finally:  # A turn that failed, timed out or was cancelled may still have written.
         cleanup_warning = None
@@ -357,6 +366,9 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                     why = f'could not verify review artifacts after the turn; run aborted: {error}'
             if boundary:  # Both diagnostics when the turn also changed the repository.
                 why = f'{why} Also: {boundary}' if why else f'run aborted: {boundary}'
+            # A cancellation that alone retires the run stays a cancellation (main reports it
+            # and failures.jsonl counts it); any other reason is the primary failure.
+            still_cancelled = cancelled and not why
             if interrupted:  # A repository or boundary violation stays the primary failure.
                 retired = (f'the {harness} verification turn {interrupted} while its process was running; '
                            'commands it started may have left the guarded process group and can still write, '
@@ -365,24 +377,27 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
             if why:
                 state['status'] = 'aborted'
                 save(run, state)
-                raise Failed(why) from None
-            # Verified: only now is the run usable again, and only a validated thread is kept.
-            state['status'] = 'open'
-            if answered:
-                holder[key] = answered
-                holder['briefed'] = holder['briefed'] or briefing
-                if capture is not None:
-                    ledger = {'turn': state['execution_attempts'], 'phase': phase, 'provider': harness,
-                              'session': answered, 'scope': state['scope'],
-                              'artifact': str(root / 'commands.json'), 'commands': capture['commands'],
-                              'limitations': capture['limitations'], 'cwd': repo,
-                              'observed_at': dt.datetime.now(dt.timezone.utc).isoformat()}
-                    if state['mode'] == 'respond':
-                        ledger.update(source_sha=state['supplied']['sha'], initial_sha=state['initial']['sha'])
-                    atomic(root / 'commands.json', dumps(ledger))
-                    state['executions'].append({'turn': ledger['turn'], 'sha': sha256(root / 'commands.json'),
-                                                'raw_sha': sha256(root / 'raw.ndjson')})
-            save(run, state)
+                if not still_cancelled:
+                    raise Failed(why) from None
+                print(f'consult: {why}', file=sys.stderr)  # The cancellation propagates.
+            else:
+                # Verified: only now is the run usable again, and only a validated thread is kept.
+                state['status'] = 'open'
+                if answered:
+                    holder[key] = answered
+                    holder['briefed'] = holder['briefed'] or briefing
+                    if capture is not None:
+                        ledger = {'turn': state['execution_attempts'], 'phase': phase, 'provider': harness,
+                                  'session': answered, 'scope': state['scope'],
+                                  'artifact': str(root / 'commands.json'), 'commands': capture['commands'],
+                                  'limitations': capture['limitations'], 'cwd': repo,
+                                  'observed_at': dt.datetime.now(dt.timezone.utc).isoformat()}
+                        if state['mode'] == 'respond':
+                            ledger.update(source_sha=state['supplied']['sha'], initial_sha=state['initial']['sha'])
+                        atomic(root / 'commands.json', dumps(ledger))
+                        state['executions'].append({'turn': ledger['turn'], 'sha': sha256(root / 'commands.json'),
+                                                    'raw_sha': sha256(root / 'raw.ndjson')})
+                save(run, state)
         finally:
             if cleanup_warning:
                 print(f'consult: {cleanup_warning}', file=sys.stderr)
@@ -571,7 +586,7 @@ def findings(args, state, registry):
         progress['inventory_invalid'] = progress.get('inventory_invalid', 0) + 1
         if isinstance(error, FindingLocation):
             _, holder, key = side_of(state, side)
-            state['retry_hint'] = {**binding, 'codes': [error.hint], 'session': holder[key], 'attempt': attempt}
+            progress['retry_hint'] = {**binding, 'codes': [error.hint], 'session': holder[key], 'attempt': attempt}
         else:
             drop_inventory_hint(state, side)
         ended = progress['inventory_invalid'] >= INVALID_LIMIT
@@ -755,17 +770,18 @@ def cmd_assess(args):
             answer = json.loads(text)
         except ValueError:
             answer = None
-        kept, malformed = additions(answer, state, 0, run, registry)
+        try:
+            kept, malformed = additions(answer, state, 0, run, registry)
+        except BaseException:  # A lookup failure, never the answer's: it uses no invalid attempt.
+            state['assess_invalid'] -= 1
+            save(run, state)
+            raise
         added = append(run, state, registry, kept)  # turn() has just checked scope and repository.
         save(run, state)
         error = None
         try:
-            validate_assessment(answer, ids, prerequisite_required(state))
-            resolution_errors = resolution_problems(answer['items'], registry, history_items(run),
-                                                    closures_for(state))
-            if resolution_errors:
-                raise resolution_failure('invalid assessment: ', resolution_errors, answer['items'],
-                                         closures_for(state))
+            check_assessment(answer, ids, prerequisite_required(state), registry, history_items(run),
+                             closures_for(state))
             if any(i['check'] == 'executed' for i in answer['items']) \
                     and not has_execution(execution_history(run, state)):
                 raise Failed('invalid assessment: executed claimed without recognized completed command')
@@ -983,7 +999,8 @@ def review_candidates(run, state, registry):
     try:
         schema = RESPOND_ANSWER if responding else REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER
         text, notes = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']),
-                           tail=output_checklist('review', history, bool(state['verify']) and prerequisite_required(state))
+                           tail=output_checklist('review', history, bool(state['verify']) and prerequisite_required(state),
+                                                 additions=responding)
                            + retry_note(state, 'review'))
     except BaseException as error:
         state['invalid'] -= 1
@@ -997,7 +1014,12 @@ def review_candidates(run, state, registry):
         answer = json.loads(text)
     except ValueError:
         answer = None
-    kept, malformed = additions(answer, state, round_, run, registry)
+    try:
+        kept, malformed = additions(answer, state, round_, run, registry)
+    except BaseException:  # A lookup failure, never the answer's: it uses no invalid attempt.
+        state['invalid'] -= 1
+        save(run, state)
+        raise
     added = append(run, state, registry, kept)  # Even from an otherwise invalid answer.
     rounds_dir = run / 'rounds'
     rounds_dir.mkdir(exist_ok=True)

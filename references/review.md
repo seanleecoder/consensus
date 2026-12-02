@@ -24,6 +24,10 @@
    EOF
    ```
 
+   A registered path, like a listed one, must exist. For a finding about a file that does
+   not exist yet (a missing test or migration), name that file in the claim and use the
+   path of an existing file that should use it, or an empty path and line.
+
 3. **Investigate every candidate yourself**, against the code, running targeted behavior
    checks where useful. Keep exact commands, working directory/runtime, expected and observed
    results and exit status in your proposal's evidence. A clean result needs a positive

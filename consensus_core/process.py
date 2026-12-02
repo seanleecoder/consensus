@@ -24,9 +24,6 @@ def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
             **popen)
     except procgroup.CleanupError:
         raise Failed('process cleanup failed') from None
-    except (subprocess.TimeoutExpired, Cancelled, KeyboardInterrupt) as error:
-        error.in_call = True  # Interrupted inside the launch call: the child may have started.
-        raise
     return result.returncode, result.stdout, result.stderr
 
 
@@ -43,6 +40,11 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
             invocation = metrics.start(started, prompt, model=model)
             try:
                 code, out, err = grouped(argv, prompt, TIMEOUT, stdout_file=output, text=True, cwd=cwd, env=env)
+            except (Cancelled, KeyboardInterrupt) as error:
+                # Interrupted inside the provider launch: the child may have started. Git and
+                # other setup commands also use grouped(), but are never a launch.
+                error.in_call = True
+                raise
             except OSError as error:
                 # procgroup propagates Popen and communicate errors alike, so this does not
                 # claim the child never started; the telemetry invocation is still closed.

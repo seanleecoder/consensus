@@ -240,7 +240,9 @@ def quota_exhausted(stderr):
             error = json.loads(line.removeprefix('AGY_ERROR: '))
         except ValueError:
             continue
-        message = str(error.get('short_error', '')) if isinstance(error, dict) else ''
+        if not isinstance(error, dict):  # Not the observed record shape; keep scanning.
+            continue
+        message = str(error.get('short_error', ''))
         if error.get('status') == 'RESOURCE_EXHAUSTED' and QUOTA_SIGNATURE.search(message):
             reset = re.search(r'Resets in ([0-9hms]+)', message)
             return f' (resets in {reset[1]})' if reset else ''

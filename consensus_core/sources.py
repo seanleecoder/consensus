@@ -18,6 +18,8 @@ def located(repo, path, line, what):
         raise Failed(f'{what}: path and line must be strings')
     if line and not LINE.fullmatch(line):
         raise Failed(f'{what}: line {line!r} is not N or N-M')
+    if '\0' in path:  # Malformed, never a lookup: no filesystem or Git call accepts it.
+        raise Failed(f'{what}: path contains a NUL byte')
     if not path:
         return ''
     full = os.path.normpath(os.path.join(repo, path))  # An absolute path replaces repo.
@@ -49,7 +51,9 @@ def in_worktree(repo, path):
 def in_index(repo, path):
     """Whether the index has path as an entry, or as a directory of indexed entries."""
     target = os.fsencode(path)
-    listed = git(repo, 'ls-files', '-z', '--cached', '--', f':(literal){path}').split(b'\0')
+    # An inherited GIT_LITERAL_PATHSPECS=1 would read the ':(literal)' magic as part of the name.
+    listed = git(repo, 'ls-files', '-z', '--cached', '--', f':(literal){path}',
+                 extra_env={'GIT_LITERAL_PATHSPECS': '0'}).split(b'\0')
     return any(e == target or e.startswith(target + b'/') for e in listed if e)
 
 

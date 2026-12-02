@@ -1,5 +1,6 @@
 """Fresh finding locations: a model- or driver-written path must name an entry the review could
 have seen. Real Git and fake harnesses; no provider network."""
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,26 @@ consult = fixtures.consult
 sources = consult.sources
 registry_module = consult.registry
 run_git = fixtures.run_git
+
+# The agreed trigger for a lookup failure after an answer: an ignored build/ recreated without
+# search permission makes the worktree check of a deleted build/config.mk fail with EACCES.
+DENIED = "cannot check 'build/config.mk' in the repository: Permission denied"
+BUILD = {'claim': 'missed', 'path': 'build/config.mk', 'line': '3', 'reason': 'r', 'evidence': 'e'}
+
+
+def lookup_failures():
+    """Each way a fresh-path lookup can fail after the provider answered."""
+    return (('worktree EACCES', mock.patch.object(sources, 'in_worktree', side_effect=consult.Failed(DENIED))),
+            ('reviewed commits', mock.patch.object(registry_module, 'reviewed_commits',
+                                                   side_effect=consult.Failed('git merge-base failed'))))
+
+
+def in_process(test, command, run, patch):
+    """One consult command in this process, so that a lookup can be made to fail."""
+    args = type('Args', (), {'run': str(run)})
+    with patch, mock.patch.dict(os.environ, test.env, clear=True), mock.patch('sys.stdin', io.StringIO('')), \
+            test.assertRaises(consult.Failed):
+        command(args)
 
 
 def commit_all(repo, message='c'):
@@ -71,6 +92,14 @@ class Presence(unittest.TestCase):
         # An indexed directory has descendants, never a prefix of a longer name.
         self.assertTrue(sources.in_index(str(self.repo), 'pkg'))
         self.assertFalse(sources.in_index(str(self.repo), 'pk'))
+
+    def test_inherited_literal_pathspecs_do_not_hide_index_entries(self):
+        (self.repo / 'g[1].txt').write_text('s\n')
+        run_git(self.repo, 'add', '--', ':(literal)g[1].txt')
+        (self.repo / 'g[1].txt').unlink()  # Index only.
+        with mock.patch.dict(os.environ, {'GIT_LITERAL_PATHSPECS': '1'}):
+            self.assertTrue(sources.in_index(str(self.repo), 'g[1].txt'))
+            self.assertFalse(sources.in_index(str(self.repo), 'g[2].txt'))
 
     def test_symlinks_are_entries_never_traversed(self):
         outside = self.home / 'outside'
@@ -163,7 +192,8 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(self.registry(run), [])  # Neither candidate: no IDs used.
         saved = run / 'sources/counterpart-inventory-001.invalid.json'
         self.assertEqual(json.loads(saved.read_text())['candidates'][1]['path'], 'bot/labels.py')
-        hint = state['retry_hint']
+        hint = side['retry_hint']  # Kept with its side, never the shared slot.
+        self.assertNotIn('retry_hint', state)
         self.assertEqual((hint['phase'], hint['side'], hint['codes'], hint['session'], hint['attempt']),
                          ('inventory', 'counterpart', ['finding-location'], 'c-1', 1))
         source_sha = side['source_sha']
@@ -182,8 +212,40 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual((run / 'sources/counterpart-review.md').read_text(), 'raw review')
         self.assertEqual([(c['id'], c['claim']) for c in self.registry(run)],
                          [('1', 'zero accepted'), ('2', 'order lost')])
-        self.assertNotIn('retry_hint', state)
+        self.assertNotIn('retry_hint', state['sides']['counterpart'])
         self.assertEqual(state['sides']['counterpart']['inventory_invalid'], 0)
+
+    def test_a_finding_about_a_missing_file_keeps_its_claim_without_a_path(self):
+        run = self.review_run()
+        missing = {'claim': 'tests/test_parser.py is missing; add parser coverage', 'path': '', 'line': '',
+                   'excerpt': 'no parser tests'}
+        self.queue('codex', {'text': 'raw review', 'thread': 'c-1'}, {'text': fixtures.listing([missing])})
+        code, _, err = self.consult('findings', str(run))
+        self.assertEqual(code, 0, err)
+        self.assertIn('does not exist yet', self.calls('codex')[1]['stdin'])  # The listing prompt says how.
+        self.assertEqual([(c['claim'], c['path'], c['line']) for c in self.registry(run)],
+                         [(missing['claim'], '', '')])
+
+    def test_each_side_keeps_its_own_listing_hint(self):
+        # Both sides are rejected before either retries; the registry stays unchanged until both
+        # retried prompts are seen (the driver's retry is rejected again, generically).
+        run = self.review_run()
+        wrong, good = self.candidate('order lost', 'bot/labels.py'), self.candidate('zero', 'tracked.txt')
+        driver = consult.DEFAULT_WITH['codex']
+        self.queue(driver, {'text': 'driver raw review', 'thread': 'd-1'}, {'text': fixtures.listing([wrong])},
+                   {'text': fixtures.listing([{**good, 'line': 'three'}])})
+        self.queue('codex', {'text': 'raw review', 'thread': 'c-1'}, {'text': fixtures.listing([wrong])},
+                   {'text': fixtures.listing([good])})
+        self.assertEqual(self.consult('findings', str(run), '--side', 'driver')[0], 1)
+        self.assertEqual(self.consult('findings', str(run))[0], 1)
+        sides = self.state(run)['sides']
+        self.assertEqual((sides['driver']['retry_hint']['side'], sides['counterpart']['retry_hint']['side']),
+                         ('driver', 'counterpart'))
+        hinted = self.rejected + consult.config.RETRY_HINTS['finding-location']
+        self.assertEqual(self.consult('findings', str(run), '--side', 'driver')[0], 1)
+        self.assertIn(hinted, self.calls(driver)[-1]['stdin'])
+        self.assertEqual(self.consult('findings', str(run))[0], 0)
+        self.assertIn(hinted, self.calls('codex')[-1]['stdin'])
 
     def test_other_listing_rejections_are_generic_and_three_in_a_row_fail_the_run(self):
         run = self.review_run()
@@ -198,14 +260,14 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
         code, _, err = self.consult('findings', str(run))
         self.assertEqual(code, 1)
         self.assertIn("line 'three'", err)
-        self.assertNotIn('retry_hint', self.state(run))  # Not location-only.
+        self.assertNotIn('retry_hint', self.state(run)['sides']['counterpart'])  # Not location-only.
         self.assertEqual(self.consult('findings', str(run))[0], 1)
         self.assertEqual(self.state(run)['sides']['counterpart']['inventory_invalid'], 1)
         code, _, err = self.consult('findings', str(run))
         self.assertIn('outside the repository', err)
         self.assertIn('findings may be retried', err)
         state = self.state(run)
-        self.assertNotIn('retry_hint', state)
+        self.assertNotIn('retry_hint', state['sides']['counterpart'])
         self.assertEqual((state['status'], state['sides']['counterpart']['inventory_invalid']), ('open', 2))
         code, _, err = self.consult('findings', str(run))
         self.assertIn('That is 3 invalid listings in a row', err)
@@ -215,13 +277,25 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (run / 'sources').glob('*.invalid.json')),
                          [f'counterpart-inventory-00{n}.invalid.json' for n in (1, 2, 3)])
 
+    def test_a_nul_in_a_path_is_a_malformed_listing(self):
+        run = self.review_run()
+        self.queue('codex', {'text': 'raw review', 'thread': 'c-1'},
+                   {'text': fixtures.listing([self.candidate('nul', 'tracked\u0000.txt')])})
+        code, _, err = self.consult('findings', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('NUL byte', err)
+        self.assertNotIn('Traceback', err)
+        self.assertEqual(self.state(run)['sides']['counterpart']['inventory_invalid'], 1)
+        self.assertTrue((run / 'sources/counterpart-inventory-001.invalid.json').exists())
+        self.assertEqual(self.registry(run), [])
+
     def test_a_lookup_failure_is_not_a_rejected_listing(self):
         run = self.review_run()
         wrong = self.candidate('order lost', 'bot/labels.py')
         self.queue('codex', {'text': 'raw review', 'thread': 'c-1'}, {'text': fixtures.listing([wrong])},
                    {'text': fixtures.listing([wrong])})
         self.assertEqual(self.consult('findings', str(run))[0], 1)  # One location-only rejection.
-        hint = self.state(run)['retry_hint']
+        hint = self.state(run)['sides']['counterpart']['retry_hint']
         args = type('Args', (), {'run': str(run), 'side': 'counterpart'})
         broken = mock.patch.object(sources, 'present', side_effect=consult.Failed('git ls-files failed'))
         with broken, mock.patch.dict(os.environ, self.env, clear=True), \
@@ -229,21 +303,40 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
             consult.cmd_findings(args)
         state = self.state(run)
         self.assertEqual(state['sides']['counterpart']['inventory_invalid'], 1)  # Not counted.
-        self.assertEqual(state['retry_hint'], hint)  # Left as it was.
+        self.assertEqual(state['sides']['counterpart']['retry_hint'], hint)  # Left as it was.
         self.assertFalse((run / 'sources/counterpart-inventory-002.invalid.json').exists())
 
+    def test_a_lookup_failure_after_an_answer_uses_no_invalid_attempt(self):
+        run = self.collect(theirs=['a'])
+        self.propose(run, {'1': 'retain'})
+        for _ in range(2):
+            self.assertEqual(self.review(run, {})[0], 1)  # Two genuinely invalid answers (coverage).
+        self.assertEqual(self.state(run)['invalid'], 2)
+        for label, patch in lookup_failures():
+            with self.subTest(label):
+                self.queue('codex', fixtures.answer({'1': 'retain'}, additions=[BUILD]))
+                in_process(self, consult.cmd_review, run, patch)
+                state = self.state(run)
+                self.assertEqual((state['status'], state['invalid'], state['rounds']), ('open', 2, 0))
+                self.assertEqual(len(list((run / 'rounds').glob('*.invalid.json'))), 2)
+
     def test_the_hint_is_sent_only_on_its_bound_inputs(self):
-        state = {'sides': {'counterpart': {'source_sha': 's', 'inventory_attempts': 2}}, 'scope': 'scope',
+        progress = {'source_sha': 's', 'inventory_attempts': 2}
+        state = {'sides': {'counterpart': progress}, 'scope': 'scope',
                  'registry_sha': 'r', 'with': 'codex', 'thread': 'c-1'}
         hint = {'phase': 'inventory', 'side': 'counterpart', 'source_sha': 's', 'scope': 'scope',
                 'registry_sha': 'r', 'session': 'c-1', 'attempt': 2, 'codes': ['finding-location']}
+
+        def with_hint(value):
+            return {**state, 'sides': {'counterpart': {**progress, 'retry_hint': value}}}
         note = consult.inventory_note
-        self.assertIn(consult.config.RETRY_HINTS['finding-location'], note({**state, 'retry_hint': hint}, 'counterpart'))
+        self.assertIn(consult.config.RETRY_HINTS['finding-location'], note(with_hint(hint), 'counterpart'))
         for key, value in (('side', 'driver'), ('source_sha', 'other'), ('scope', 'other'), ('registry_sha', 'other'),
                            ('session', 'c-2'), ('attempt', 1), ('phase', 'review')):
             with self.subTest(key=key):
-                self.assertEqual(note({**state, 'retry_hint': {**hint, key: value}}, 'counterpart'), '')
+                self.assertEqual(note(with_hint({**hint, key: value}), 'counterpart'), '')
         self.assertEqual(note(state, 'counterpart'), '')
+        self.assertEqual(note({**state, 'retry_hint': hint}, 'counterpart'), '')  # The shared slot is never read.
 
     def test_review_additions_and_registrations_need_an_existing_path(self):
         run = self.collect(theirs=['a'])
@@ -293,6 +386,24 @@ class RespondLocations(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(code, 0, err)  # Registered; the driver decides it before review.
         self.assertEqual((self.registry(run)[-1]['claim'], self.registry(run)[-1]['path']),
                          ('omitted', 'since/removed.py'))
+
+    def test_a_lookup_failure_after_an_assessment_uses_no_invalid_attempt(self):
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        for _ in range(2):
+            self.assertEqual(self.assess(run, {'9': 'retain'})[0], 1)  # Two genuinely invalid answers.
+        self.assertEqual(self.state(run)['assess_invalid'], 2)
+        new = {**BUILD, 'source_id': '', 'ref': '', 'excerpt': '', 'root_id': '', 'closure': '',
+               'duplicate_of': '', 'recurrence_of': ''}
+        for label, patch in lookup_failures():
+            with self.subTest(label):
+                with mock.patch.object(self, 'consult', return_value=(None, '', '')):
+                    self.assess(run, additions=[new])  # Queues the answer only.
+                in_process(self, consult.cmd_assess, run, patch)
+                state = self.state(run)
+                self.assertEqual((state['status'], state['assess_invalid']), ('open', 2))
+                self.assertFalse(state['assessment'])
+                self.assertEqual(len(list((run / 'sources').glob('assessment-*.invalid.json'))), 2)
 
 
 if __name__ == '__main__':

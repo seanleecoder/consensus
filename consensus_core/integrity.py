@@ -14,11 +14,12 @@ from .process import grouped
 from .storage import record
 
 
-def git(repo, *args, quiet=False, index=None):
+def git(repo, *args, quiet=False, index=None, extra_env=None):
     """git's stdout; any failure raises. With quiet, exit 1 and no stderr is an empty
     answer, as for an unborn or detached HEAD, not a failure. Grouped like a counterpart
-    turn: `git status` and `git diff` run configured clean filters, which can fork."""
-    env = {**os.environ, **QUIET_GIT}
+    turn: `git status` and `git diff` run configured clean filters, which can fork.
+    extra_env overrides inherited variables for this one call."""
+    env = {**os.environ, **QUIET_GIT, **(extra_env or {})}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     try:

@@ -169,19 +169,42 @@ def structured_decisions(state):
     return since(state, 'structured')
 
 
+def combined(prerequisite, resolution):
+    """One rejection for an answer's semantic problems. A kind found alone keeps its own (possibly
+    typed) error; both together are generic, carrying both errors as parts so that each one's
+    hint is sent and neither validator order masks the other."""
+    if prerequisite is None or resolution is None:
+        return prerequisite or resolution
+    mixed = Failed(f'{prerequisite}; {resolution}')
+    mixed.parts = [prerequisite, resolution]
+    return mixed
+
+
 def check_review_answer(answer, state, ids, registry, history):
     """Every acceptance check a candidate round makes on the answer itself; the replay corpus shares it."""
-    check_answer(answer, state, ids)
+    prerequisite = answer_prerequisite(answer, state, ids)
+    resolution = None
     if structured_decisions(state):
         problems = resolution_problems(answer['items'], registry, history, closures_for(state))
         if problems:
-            raise resolution_failure('invalid closure/relationships: ', problems, answer['items'],
-                                     closures_for(state))
+            resolution = resolution_failure('invalid closure/relationships: ', problems, answer['items'],
+                                            closures_for(state))
+    error = combined(prerequisite, resolution)
+    if error is not None:
+        raise error
 
 
 def check_answer(answer, state, ids):
     """The answer exactly as ANSWER declares it, for this revision, deciding every
     registered ID once; its additions are checked one by one in additions()."""
+    error = answer_prerequisite(answer, state, ids)
+    if error is not None:
+        raise error
+
+
+def answer_prerequisite(answer, state, ids):
+    """check_answer's shape, field and coverage checks, which raise; then the prerequisite
+    mismatch, returned (or None) so that it can be classified with the resolution problems."""
     counterpart = state['with']
 
     def bad(why):
@@ -215,7 +238,8 @@ def check_answer(answer, state, ids):
         raise bad(f'not every registered ID exactly once: missing {missing}, unknown or repeated {extra}')
     problems = prerequisite_problems(answer['items']) if prerequisite else []
     if problems:
-        raise PrerequisiteMismatch(f'{counterpart} returned an invalid answer ({"; ".join(problems)})')
+        return PrerequisiteMismatch(f'{counterpart} returned an invalid answer ({"; ".join(problems)})')
+    return None
 
 
 def judge(proposal, answer, verify=False, observed=False):
@@ -260,6 +284,25 @@ def judge(proposal, answer, verify=False, observed=False):
 
 
 def validate_assessment(answer, ids, prerequisite=True):
+    error = assessment_prerequisite(answer, ids, prerequisite)
+    if error is not None:
+        raise error
+
+
+def check_assessment(answer, ids, prerequisite, registry, history, closures):
+    """Every acceptance check on an assessment's items: shape and coverage raise first, then the
+    prerequisite and resolution problems are classified together (combined)."""
+    mismatch = assessment_prerequisite(answer, ids, prerequisite)
+    problems = resolution_problems(answer['items'], registry, history, closures)
+    resolution = resolution_failure('invalid assessment: ', problems, answer['items'], closures) if problems else None
+    error = combined(mismatch, resolution)
+    if error is not None:
+        raise error
+
+
+def assessment_prerequisite(answer, ids, prerequisite=True):
+    """validate_assessment's shape and coverage checks, which raise; then the prerequisite
+    mismatch, returned (or None)."""
     if not isinstance(answer, dict) or set(answer) != {'items', 'additions'} \
             or not isinstance(answer['items'], list) or not isinstance(answer['additions'], list):
         raise Failed('invalid assessment: expected items and additions lists')
@@ -274,7 +317,8 @@ def validate_assessment(answer, ids, prerequisite=True):
         raise Failed(f'invalid assessment: missing {missing}, unknown or repeated {extra}')
     problems = prerequisite_problems(answer['items']) if prerequisite else []
     if problems:
-        raise PrerequisiteMismatch('invalid assessment: ' + '; '.join(problems))
+        return PrerequisiteMismatch('invalid assessment: ' + '; '.join(problems))
+    return None
 
 
 def decisions(proposal):

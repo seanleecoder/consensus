@@ -436,6 +436,35 @@ class CorrectionLedgerControls(base.ConsultFixture, unittest.TestCase):
         self.assertEqual(state['retry_hint']['codes'], ['closure-disposition'])
         return correction_due(verb, before, state, self.run_)
 
+    def test_a_mixed_prerequisite_and_closure_answer_earns_no_correction(self):
+        """Prerequisite mismatch on 2 and a closure contradiction on 1: both hints, no correction.
+        The prerequisite-only control has the same clean ledger and pins, and qualifies."""
+        clean = base.execution_events('codex')
+        choices = {'1': 'retain', '2': 'withdraw'}
+        named = {'prerequisites': {'2': 'service down'}}  # check static with a named prerequisite.
+        cases = (('prerequisite only', named, ['prerequisite'], True),
+                 ('mixed', {**named, 'closures': {'1': 'fixed'}}, ['prerequisite', 'closure-disposition'], False))
+        for verb in ('assess', 'review'):
+            for label, fields, codes, due in cases:
+                with self.subTest(verb=verb, case=label):
+                    run = self.run_ = self.create()
+                    self.propose(run, choices)
+                    if verb == 'assess':
+                        call = lambda: self.assess(run, choices, events=clean, **fields)
+                    else:
+                        self.assertEqual(self.assess(run, choices, events=clean)[0], 0)
+                        spec = base.answer(choices, checks={id_: 'static' for id_ in choices}, **fields)
+                        self.queue(self.counterpart, {**spec, 'events': clean})
+                        call = lambda: self.consult('review', str(run))
+                    before = counters(consult.load(run), verb)
+                    code, _, err = call()
+                    self.assertEqual(code, 1, err)
+                    self.assertIn('unresolved_prerequisite must be named', err)
+                    self.assertEqual('withdraw needs a closure' in err, label == 'mixed')
+                    state = consult.load(run)
+                    self.assertEqual(state['retry_hint']['codes'], codes)
+                    self.assertEqual(correction_due(verb, before, state, run), due)
+
     def test_only_a_clean_own_ledger_earns_a_correction(self):
         clean = base.execution_events('codex')
         limited = [*clean, {'type': 'error', 'message': 'Reconnecting... 2/5'}]
@@ -625,7 +654,7 @@ def inventory_correction_due(side, before, state, run):
         session = holder.get(key)
     except (KeyError, TypeError):
         return False
-    hint = state.get('retry_hint') or {}
+    hint = progress.get('retry_hint') or {}
     bound = {'phase': 'inventory', 'side': side, 'codes': ['finding-location'], 'attempt': attempt,
              'session': session, 'source_sha': progress.get('source_sha'), 'scope': state.get('scope'),
              'registry_sha': state.get('registry_sha')}
@@ -786,14 +815,18 @@ class InventoryCorrectionControls(base.ConsultFixture, unittest.TestCase):
         self.assertFalse(inventory_correction_due('counterpart', before, state, run))  # Mixed: generic.
         run, before, state = self.reject([wrong])
         self.assertTrue(inventory_correction_due('counterpart', before, state, run))
-        hint = state['retry_hint']
+        hint = state['sides']['counterpart']['retry_hint']
+
+        def rehinted(value):
+            return {**state, 'sides': {**state['sides'], 'counterpart': {**state['sides']['counterpart'],
+                                                                          'retry_hint': value}}}
         for label, changed in (('earlier attempt', ('before', {**before, 'sides': state['sides']})),
                                ('registry changed', ('state', {**state, 'registry_sha': 'other'})),
                                ('session changed', ('state', {**state, 'thread': 'c-2'})),
-                               ('raw review changed', ('state', {**state, 'retry_hint': {**hint, 'source_sha': 'x'}})),
+                               ('raw review changed', ('state', rehinted({**hint, 'source_sha': 'x'}))),
                                ('scope changed', ('state', {**state, 'scope': 'other'})),
                                ('run failed', ('state', {**state, 'status': 'failed'})),
-                               ('hint code', ('state', {**state, 'retry_hint': {**hint, 'codes': ['invalid']}}))):
+                               ('hint code', ('state', rehinted({**hint, 'codes': ['invalid']})))):
             with self.subTest(label):
                 which, value = changed
                 args = (before, value) if which == 'state' else (value, state)

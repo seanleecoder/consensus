@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased — fixes from the PR 2 review
+
+Implements the plan agreed with Codex (run `20261202-0046-fix-pr-2-review-findings-…`,
+revision 2) for the findings of the agreed review `20261201-2027-review-pr-2-…`.
+Blocking:
+
+- A path lookup that fails after an answer arrived (for example EACCES under an ignored,
+  unreadable `build/`) no longer uses one of the three invalid attempts in review or
+  assessment. Such a lookup still fails the command each time; the run stays retryable.
+- Only an interrupted provider launch retires a verified run: a cancel during the git
+  commands a turn runs before launching (status, context diff) leaves it usable.
+- Ordinary review checklists ask for `recurrence_of` on items only, matching the review
+  addition schema; respond and assessment still ask for it on additions.
+- An answer with both a prerequisite mismatch and a closure or relationship problem gets
+  both retry hints; the live gate's single-defect correction no longer admits it.
+
+Non-blocking:
+
+- A cancel that retires a run is still reported and recorded as a cancellation.
+- `CONSENSUS_TIMEOUT` values that `isdigit()` admits but `int()` refuses (`²`) are a usage
+  error, not a traceback.
+- A NUL byte in a finding's path is a malformed listing or addition, not a traceback.
+- Non-object `AGY_ERROR` records are skipped when looking for agy's quota error.
+- A rejection caused only by additions gets only the additions hint.
+- Each side keeps its own listing retry hint; one side's rejection no longer replaces the
+  other's.
+- The index lookup ignores an inherited `GIT_LITERAL_PATHSPECS=1`.
+- Listing, addition and retry guidance, and `references/review.md`, say how to report a
+  file that does not exist yet: named in the claim, anchored to an existing file or not at all.
+
+The live-gate results in CONTRIBUTING and the PR predate these fixes, which change prompts
+and validators the gates exercise; only the offline suite and replay corpora were rerun.
+
 ## Unreleased — reliability fixes from the live-gate runs
 
 Implements the plan agreed with Codex (run `20261130-1922-improve-consensus-reliability-…`,

@@ -55,8 +55,9 @@ class TimedOut(Failed):
 
 
 def in_call(error):
-    """Whether a timeout or cancellation interrupted the provider launch call (process.grouped).
-    procgroup exposes no launch callback, so inside the call the launch is uncertain."""
+    """Whether a timeout or cancellation interrupted the provider launch call
+    (process.bounded_result), never a setup command such as git. procgroup exposes no launch
+    callback, so inside the call the launch is uncertain."""
     return bool(getattr(error, 'in_call', False))
 
 
