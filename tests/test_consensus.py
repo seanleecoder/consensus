@@ -852,6 +852,31 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         self.assertEqual((run / 'context/log.txt').read_text(), 'no commits yet\n')
         self.assertIn('first', (run / 'context/diff.txt').read_text())
 
+    def test_claude_context_suppresses_submodule_diff_drivers(self):
+        upstream = make_repo(self.home / 'upstream', {'logic.txt': 'before\n', '.gitattributes': '*.txt diff=probe\n'})
+        run_git(self.repo, 'submodule', 'add', str(upstream), 'sub')
+        run_git(self.repo, 'commit', '-qm', 'add submodule')
+        (upstream / 'logic.txt').write_text('after\n')
+        run_git(upstream, 'commit', '-qam', 'change logic')
+        submodule = self.repo / 'sub'
+        run_git(submodule, 'fetch', '-q', 'origin')
+        run_git(submodule, 'checkout', '-q', '--detach', consult.head(upstream))
+        run_git(self.repo, 'config', 'diff.submodule', 'diff')
+        run_git(submodule, 'config', 'diff.probe.textconv', 'cat')
+        run_git(submodule, 'config', 'diff.probe.cachetextconv', 'true')
+        run = self.new(counterpart='claude')
+        before = consult.snapshot(str(self.repo))
+        self.script('claude', {'text': 'view'})
+        result = self.consult('ask', str(run), stdin='q')
+        self.assertEqual(result[0], 0, result)
+        diff = (run / 'context/diff.txt').read_text()
+        self.assertIn('Subproject commit ', diff)
+        self.assertNotIn('+after', diff)
+        self.assertEqual(consult.snapshot(str(self.repo)), before)
+        # Failure control: Git's inline submodule diff runs the cached textconv and writes objects.
+        consult.git(self.repo, 'diff', 'HEAD')
+        self.assertNotEqual(consult.snapshot(str(self.repo)), before)
+
     def test_usage_errors(self):
         self.assertEqual(self.consult('new', '--with', 'agy', '--mode', 'plan', '--title', 'T')[0], 2)
         self.assertEqual(self.consult('new', '--with', 'codex', '--mode', 'plan', '--title', 'T',
@@ -3179,6 +3204,84 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
         self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', result[1])
         for artifact in ('outcome.md', 'threads.md'):
             self.assertIn(limits[0], (run / artifact).read_text())
+
+    def test_ignored_nested_submodule_worktree_edit_records_coverage_limit(self):
+        nested = make_repo(self.home / 'nested', {'leaf.txt': 'leaf\n'})
+        middle = make_repo(self.home / 'middle', {'middle.txt': 'middle\n'})
+        run_git(middle, 'submodule', 'add', str(nested), 'nested')
+        run_git(middle, 'config', '-f', '.gitmodules', 'submodule.nested.ignore', 'all')
+        run_git(middle, 'commit', '-qam', 'ignore nested changes')
+        run_git(self.repo, 'submodule', 'add', str(middle), 'mid')
+        run_git(self.repo, 'submodule', 'update', '--init', '--recursive')
+        run_git(self.repo, 'commit', '-qm', 'add mid')
+        base = consult.head(self.repo)
+        (self.repo / 'tracked.txt').write_text('branch change\n')
+        run_git(self.repo, 'commit', '-qam', 'branch change')
+        self.assertFalse(consult.dirty(self.repo))
+        (self.repo / 'mid/nested/leaf.txt').write_text('hidden edit\n')
+        # Probe: Git hides the leaf edit from the top-level diff, while dirty() still sees it.
+        hidden = consult.git(self.repo, 'diff', '--raw', *consult.antigravity.SUBMODULE_DIFF, 'HEAD')
+        self.assertEqual(hidden, b'')
+        self.assertTrue(consult.dirty(self.repo))
+
+        run = self.review_new(base=base)
+        self.collect_both(run, 'codex', ('driver', 'counterpart'), mine=(), theirs=())
+        limits = self.state(run)['sides']['counterpart']['coverage_limits']
+        self.assertEqual(limits, ['"mid" (working tree): deeper or hidden submodule changes lack patches'])
+        status = self.consult('status', str(run))
+        self.assertIn(limits[0], status[1])
+        self.propose(run, {})
+        result = self.review(run, {}, harness='agy')
+        self.assertEqual(result[0], 0, result)
+        self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', result[1])
+        self.assertIn(limits[0], (run / 'outcome.md').read_text())
+
+    def test_worktree_review_prompt_matches_context(self):
+        shutil.rmtree(self.repo)
+        self.repo.mkdir()
+        run_git(self.repo, 'init', '-q')
+        (self.repo / 'staged.txt').write_text('first\n')
+        run_git(self.repo, 'add', 'staged.txt')
+        (self.repo / 'staged.txt').write_text('first\nsecond\n')
+        run = self.review_new()
+        self.collect_both(run, 'codex', ('counterpart', 'driver'), mine=(), theirs=())
+        self.assertFalse((run / 'context/base.files.json').exists())
+        diff = (run / 'context/diff.txt').read_text()
+        self.assertIn('+first', diff)
+        self.assertIn('+second', diff)
+        prompt = self.prompt(self.calls('agy')[0])
+        self.assertIn('Start from base.files.json (when present) and status.txt', prompt)
+        self.assertIn('the staged diff followed by the unstaged diff in a repository with no commits', prompt)
+        self.assertNotIn('Start from the file map', prompt)
+        self.assertIn('base.files.json lists the exact', consult.config.AGY_REVIEW_SCOPES['base'])
+
+    def test_status_tolerates_corrupted_runtime_fields(self):
+        archive = self.review_new()
+        self.collect_both(archive, 'codex', ('driver', 'counterpart'), mine=(), theirs=())
+        self.propose(archive, {})
+        self.assertEqual(self.review(archive, {}, harness='agy')[0], 0)
+        interrupted = self.review_new()
+        for run in (archive, interrupted):
+            state = self.state(run)
+            state['antigravity_runtime'] = {**state['antigravity_runtime'], 'version': 'x', 'sha256': 'ab' * 32}
+            (run / 'state.json').write_text(json.dumps(state))
+            self.assertIn('agy x (sha256 abababababab) has not passed', self.consult('status', str(run))[1])
+        for broken in ({'sha256': None}, {'sha256': 123}, {'version': None}):
+            for run, expected in ((archive, 'Completed archive; outcome: '),
+                                  (interrupted, "the repository is unverified")):
+                with self.subTest(broken=broken, run=run.name):
+                    state = self.state(run)
+                    state['antigravity_runtime'] = {**state['antigravity_runtime'], **broken}
+                    if run == interrupted:
+                        state['status'] = 'in-progress'
+                    (run / 'state.json').write_text(json.dumps(state))
+                    before = tree(run)
+                    code, out, err = self.consult('status', str(run))
+                    self.assertEqual(code, 0, err)
+                    self.assertNotIn('Traceback', err)
+                    self.assertIn(expected, out)
+                    self.assertNotIn('has not passed', out)
+                    self.assertEqual(tree(run), before)
 
 
 class TempRoot:

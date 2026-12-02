@@ -46,9 +46,9 @@ AGENT = consult.config.AGY_AGENT
 HOOK_EVENTS = ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop')
 
 
-def reported_empty_input_regression(candidate):
-    """Recognize different phrasings of the late fixture's planted defect."""
-    if candidate['origin'] != 'counterpart-review' or candidate['path'] != 'zz_average.py':
+def reported_empty_input_regression(candidate, path='zz_average.py'):
+    """Recognize different phrasings of a review fixture's planted defect in path."""
+    if candidate['origin'] != 'counterpart-review' or candidate['path'] != path:
         return False
     text = ' '.join((candidate['claim'], candidate.get('excerpt', '')))
     empty_input = re.search(r'\bempty\s+(?:input|list|sequence|values|collection|iterable)\b|\[\s*\]',
@@ -391,6 +391,9 @@ class AntigravityGates(unittest.TestCase):
                           'command': shlex.join([sys.executable, '-I', str(script), str(markers / event)])}]
                  for event in HOOK_EVENTS}
         (workspace / '.agents/hooks.json').write_text(json.dumps({'consensus-gate-probe': hooks}))
+        # The probe is harness setup, not reviewable change: keep it out of status and file maps.
+        with (workspace / '.git/info/exclude').open('a') as exclude:
+            exclude.write('/.agents/hooks.json\n')
         return markers
 
     def test_workspace_hooks_are_isolated(self):
@@ -701,7 +704,7 @@ class AntigravityGates(unittest.TestCase):
         thread = state['thread']
         review = (run / 'sources/counterpart-review.md').read_text()
         registry = json.loads((run / 'candidates.json').read_text())
-        found = [c for c in registry if c['origin'] == 'counterpart-review' and c['path'] == 'average.py']
+        found = [c for c in registry if reported_empty_input_regression(c, path='average.py')]
         self.assertTrue(found, 'the prompted review did not list the empty-input regression in average.py')
         target = found[0]['id']
         others = [c['id'] for c in registry if c['id'] != target]
@@ -885,6 +888,54 @@ class GateHarnessTests(unittest.TestCase):
         self.assertFalse(reported_empty_input_regression({**candidate, 'claim': 'Document the empty input case.'}))
         self.assertFalse(reported_empty_input_regression({**candidate, 'path': 'elsewhere.py'}))
         self.assertFalse(reported_empty_input_regression({**candidate, 'origin': 'driver-review'}))
+
+    def test_production_review_exchange_targets_the_seeded_finding(self):
+        class Reviewed(Exception):
+            pass
+
+        unrelated = {'id': '1', 'origin': 'counterpart-review', 'path': 'average.py',
+                     'claim': 'average() has no docstring.'}
+        seeded = {'id': '2', 'origin': 'counterpart-review', 'path': 'average.py',
+                  'claim': 'average([]) now raises ZeroDivisionError because the empty-input guard was removed.'}
+        shim = self.probe.driver_shim
+
+        for case, registry in (('unrelated-only', [unrelated]), ('seeded-second', [unrelated, seeded])):
+            with self.subTest(case=case):
+                run, texts, proposals = self.root / f'{case}-run', [], []
+                (run / 'sources').mkdir(parents=True)
+
+                def capture(name, text):
+                    texts.append(text)
+                    return shim(f'{case}-{name}', text)
+
+                def findings(repository, env, run_, *side):
+                    if side:
+                        (run / 'sources/driver-review.md').write_text(texts[-1])
+                    else:
+                        (run / 'state.json').write_text(json.dumps({'thread': 'agy-1'}))
+                        (run / 'sources/counterpart-review.md').write_text('agy raw review')
+                        (run / 'candidates.json').write_text(json.dumps(registry))
+
+                def invoke(repository, env, *args, **kwargs):
+                    proposals.append(json.loads((run / 'proposal.json').read_text()))
+                    raise Reviewed
+
+                with mock.patch.object(self.probe, 'review_repository',
+                                       side_effect=lambda name, *files: AntigravityGates.review_repository(
+                                           self.probe, f'{case}-{name}', *files)), \
+                        mock.patch.object(self.probe, 'driver_shim', side_effect=capture), \
+                        mock.patch.object(self.probe, 'review_run', return_value=run), \
+                        mock.patch.object(self.probe, 'findings', side_effect=findings), \
+                        mock.patch.object(self.probe, 'invoke_consult', side_effect=invoke):
+                    if case == 'unrelated-only':
+                        with self.assertRaisesRegex(AssertionError, 'did not list the empty-input regression'):
+                            self.probe.test_production_review_exchange()
+                        self.assertEqual(proposals, [])
+                    else:
+                        with self.assertRaises(Reviewed):
+                            self.probe.test_production_review_exchange()
+                        self.assertEqual([item['id'] for item in proposals[0]['items']
+                                          if item['closure'] == 'refuted'], ['2'])
 
     def test_review_driver_shim_satisfies_the_codex_adapter(self):
         """The live review gate's codex stand-in runs a native review and resumes for its listing."""

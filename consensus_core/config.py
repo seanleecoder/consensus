@@ -110,6 +110,9 @@ QUIET_GIT = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_CONFIG_COUNT': '2',
 
 NO_FILTERS = ('--no-ext-diff', '--no-textconv')
 
+# Git's inline submodule diff (diff.submodule=diff) starts a nested diff without NO_FILTERS.
+SUBMODULE_DIFF = ('--submodule=short', '--ignore-submodules=none')
+
 LOCAL_OBJECTS = {'GIT_NO_LAZY_FETCH': '1'}  # Read local objects only; never fetch a missing one.
 
 POSITIONS = ('agree', 'object', 'add')
@@ -331,9 +334,9 @@ review: nobody else's findings are shown to you, and you decide what to read.
 {scope}{range_note}
 
 How to review:
-- Start from the file map, then read every changed hunk. read_file returns a bounded window of a
-  large file: page through long diffs and files with its line-range parameters until you have
-  covered every changed file.
+- Start from base.files.json (when present) and status.txt, then read every changed hunk. read_file
+  returns a bounded window of a large file: page through long diffs and files with its line-range
+  parameters until you have covered every changed file.
 - Read the changed files where it matters in full, and the callers, tests and configuration they
   touch. You cannot search or list directories: choose files from files.txt.
 - Report defects introduced or exposed by these changes that matter to the author: incorrect
@@ -354,7 +357,8 @@ AGY_REVIEW_SCOPES = {
             'base.diff holds that diff, diff.txt holds the uncommitted changes against HEAD, and '
             'status.txt lists untracked files, which are part of the change: read them directly.',
     'worktree': 'Scope: the uncommitted changes in the working tree; this run has no base. In the context '
-                'directory, diff.txt holds the changes against HEAD and status.txt lists untracked files, '
+                'directory, diff.txt holds the changes against HEAD, or the staged diff followed by the '
+                'unstaged diff in a repository with no commits, and status.txt lists untracked files, '
                 'which are part of the change: read them directly.',
 }
 

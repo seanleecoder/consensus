@@ -49,11 +49,15 @@ the template, comparable across runs). The transcript, `outcome.md`,
 shell or search, so its coverage can be narrower than a native review's. A
 blocker fix after an agy review is followed up by the Claude ↔ Codex pair, and a
 prompted parent never narrows follow-up discovery (`--discovery-scope auto`
-falls back to the full branch).
+falls back to the full branch). A prompted review supports only its own merge
+verdict: it never anchors a candidate-only follow-up, so reaching `READY TO
+MERGE` after one needs fresh native discovery.
 
 `base.files.json` contains exact repository-relative paths, including both sides
 of a rename. `submodules.diff`, when present, contains patches generated from
-local submodule objects and working trees. The review reports any missing
+local submodule objects and working trees. A changed initialized submodule
+that a nested `ignore` setting hides from the top-level diff is checked
+directly and reported as missing coverage. The review reports any missing
 submodule coverage and a clean agreement with missing coverage yields
 `CHECKED SCOPE CLEAR`.
 

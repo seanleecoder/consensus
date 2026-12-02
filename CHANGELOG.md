@@ -23,6 +23,22 @@ Implements the plan agreed with Antigravity in revision 1 of
   parent makes `--discovery-scope auto` fall back to full discovery.
 - No run-format change; aggregate telemetry keeps the `native-review` phase.
 
+Follow-up fixes from `20261202-1120-pr-3-full-branch-follow-up-q4toipbg`, per the
+plan agreed with Antigravity in revision 2 of
+`20261202-1259-plan-fixes-for-pr-3-consensus-findings-odn2b91b`:
+
+- A submodule change hidden by a nested `ignore` setting, which `dirty()` still
+  sees, now records an Antigravity coverage limit instead of a clean verdict.
+- Every context writer, including Claude's turns and agy plan/debug turns, shows
+  submodules as short gitlinks from local objects, so configured nested diff
+  drivers and text conversions never run.
+- A prompted review supports only its own merge verdict: it never anchors a
+  candidate-only follow-up, and it covers the branch only with its submodule
+  coverage recorded.
+- The production review live gate targets the seeded empty-input finding.
+- The prompted review names the context files its scope actually has.
+- `status` tolerates non-string agy runtime fields in a damaged record.
+
 ## Unreleased — PR 2 follow-up repair
 
 Implements the plan agreed with Claude in revision 1 of

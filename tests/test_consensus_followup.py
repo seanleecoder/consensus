@@ -1116,6 +1116,36 @@ registry.append = append
         self.assertEqual(consult.discovery.comparison_base(self.repo, base, 'HEAD'), base)
         verify_child(False)
 
+    def test_prompted_parent_does_not_anchor_candidate_only_readiness(self):
+        base = consult.head(self.repo)
+        self.commit('earlier.txt', 'earlier branch work\n')
+        # The native parent is the positive control; the prompted (agy) one covers only its own verdict.
+        for counterpart, driver, provider, covered in (('codex', 'claude', 'codex', True),
+                                                       ('antigravity', 'codex', 'agy', False)):
+            with self.subTest(counterpart=counterpart):
+                parent = self.new(counterpart, None, None, 'review', ('--base', base), driver=driver)
+                self.queue(driver, {'text': 'driver raw review', 'thread': 'd-1'}, {'text': fixtures.listing(())})
+                self.queue(provider, {'text': 'counterpart raw review'},
+                           {'text': fixtures.listing(('old boundary failure',))})
+                for side in ('driver', 'counterpart'):
+                    result = self.consult('findings', str(parent), '--side', side)
+                    self.assertEqual(result[0], 0, result)
+                fixtures.Consult.propose(self, parent, {'1': 'retain'})
+                result = fixtures.Consult.review(self, parent, {'1': 'retain'}, harness=provider)
+                self.assertEqual(result[0], 0, result)
+                state = self.state(parent)
+                self.assertTrue(consult.discovery.based_discovery(state))
+                if provider == 'agy':  # A record from before coverage limits were saved covers nothing.
+                    legacy = copy.deepcopy(state)
+                    del legacy['sides']['counterpart']['coverage_limits']
+                    self.assertFalse(consult.discovery.based_discovery(legacy))
+                self.commit('fix.txt', f'fixed after the {counterpart} review\n')
+                child = self.child(parent)
+                self.assertIs(self.state(child)['branch_discovery'], covered)
+                self.agree(child, {'1': 'withdraw'}, closures={'1': 'fixed'})
+                verdict = 'READY TO MERGE' if covered else 'CHECKED SCOPE CLEAR'
+                self.assertIn(f'## Merge verdict: {verdict}\n', (child / 'outcome.md').read_text())
+
     def test_merge_ready_requires_based_branch_discovery(self):
         base = consult.head(self.repo)
         self.commit('feature.txt')

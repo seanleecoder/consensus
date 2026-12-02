@@ -52,10 +52,17 @@ def ran_discovery(state):
 
 
 def based_discovery(state):
-    """Whether both inventories cover the pinned branch range."""
+    """Whether both inventories cover the pinned branch range. A prompted review covers it only
+    with its submodule coverage recorded and complete."""
     return bool(state.get('base_sha') and state.get('head') and ran_discovery(state)
                 and all((record := side_record(state, side)).get('phase') == 'inventory-complete'
-                        and not record.get('coverage_limits') for side in SIDES))
+                        and (record.get('coverage_limits') == [] if prompted_review(state, side)
+                             else not record.get('coverage_limits')) for side in SIDES))
+
+
+def native_discovery(state):
+    """Whether a based discovery came from two native reviews: only those anchor later runs."""
+    return based_discovery(state) and not any(prompted_review(state, side) for side in SIDES)
 
 
 def inherited_branch_discovery(repo, anchor, current_head, current_base):

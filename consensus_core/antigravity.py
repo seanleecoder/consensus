@@ -9,10 +9,10 @@ import tempfile
 from .capture import lenient_events, stream_events
 from .config import (
     AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DEFAULT_WITH, LOCAL_OBJECTS,
-    NO_FILTERS, harness_env, model_flags,
+    NO_FILTERS, SUBMODULE_DIFF, harness_env, model_flags,
 )
 from .errors import Aborted, Failed
-from .integrity import git, head, repository_files, write_context
+from .integrity import dirty, git, head, initialized_gitlinks, repository_files, write_context
 from .process import bounded, bounded_result
 from .rendering import denied_note, review_coverage_note
 from .storage import sha256, sha256_text
@@ -46,8 +46,6 @@ HOME_REFUSAL = 'grant specific files or directories, not the home directory or i
 
 STATE_REFUSAL = ('a grant that covers the consensus state directory would expose the run\'s own driver '
                  'review and proposal; grant specific files instead')
-
-SUBMODULE_DIFF = ('--submodule=short', '--ignore-submodules=none')
 
 # Identifies the consensus-owned review instructions, independently of run paths and range.
 REVIEW_PROMPT_SHA = sha256_text(json.dumps([AGY_REVIEW, AGY_REVIEW_SCOPES], sort_keys=True))
@@ -130,12 +128,18 @@ def review_submodule_patch(repo, path, old_id, new_id, worktree):
         raise Uncovered('submodule checkout is unavailable')
     revisions = (old_id,) if worktree else (old_id, new_id)
     deeper = next(review_gitlinks(submodule, revisions), None)
+    if worktree and not deeper:  # A nested ignore setting can hide a deeper gitlink from this diff.
+        deeper = any(dirty(submodule / child, root=repo) for child in staged_gitlinks(submodule))
     untracked = worktree and git(submodule, 'ls-files', '-z', '--others', '--exclude-standard',
                                  extra_env=LOCAL_OBJECTS)
-    # Git's inline submodule display starts a nested diff without NO_FILTERS.
     patch = git(submodule, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, f'--src-prefix=a/{path}/',
                 f'--dst-prefix=b/{path}/', *revisions, '--', extra_env=LOCAL_OBJECTS)
     return patch, deeper, untracked
+
+
+def staged_gitlinks(repo):
+    """Initialized submodule paths of repo's index."""
+    return initialized_gitlinks(repo, git(repo, 'ls-files', '--stage', '-z', extra_env=LOCAL_OBJECTS))
 
 
 def review_submodules(repo, scope):
@@ -147,7 +151,9 @@ def review_submodules(repo, scope):
         scopes.extend([('index', ('--cached',), False), ('working tree', (), True)])
     patches, limits = [], []
     for label, revisions, worktree in scopes:
+        emitted = set()
         for path, old_id, new_id in review_gitlinks(repo, revisions):
+            emitted.add(path)
             name = json.dumps(path)
             try:
                 patch, deeper, untracked = review_submodule_patch(repo, path, old_id, new_id, worktree)
@@ -163,6 +169,18 @@ def review_submodules(repo, scope):
                 limits.append(f'{name} ({label}): deeper submodule changes lack patches')
             if untracked:
                 limits.append(f'{name} ({label}): untracked submodule content is outside the patch')
+        if worktree:  # A nested ignore setting can hide a changed submodule from the top-level diff.
+            for path in staged_gitlinks(repo):
+                if path in emitted:
+                    continue
+                name = json.dumps(path)
+                try:
+                    changed = dirty(repo / path, root=repo)
+                except (Failed, OSError, RuntimeError):
+                    limits.append(f'{name} ({label}): could not check submodule working tree')
+                    continue
+                if changed:
+                    limits.append(f'{name} ({label}): deeper or hidden submodule changes lack patches')
     return b'\n'.join(patches), limits
 
 
@@ -383,8 +401,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
         if patches:
             extra.append(('submodules.diff', patches))
         prompt = review_prompt(scope)
-    preamble = write_context(repo, context, scope, extra=extra, diff_options=SUBMODULE_DIFF if reviewing else (),
-                             extra_env=LOCAL_OBJECTS if reviewing else None)
+    preamble = write_context(repo, context, scope, extra=extra)
     if reviewing:
         if (context / 'submodules.diff').is_file():
             preamble += f'Read {context / "submodules.diff"} for the local submodule patches.\n'

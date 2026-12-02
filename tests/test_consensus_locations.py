@@ -222,8 +222,10 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
         consult.integrity.write_context(self.repo, context, f'{base}...{new}')
         diff = (context / 'base.diff').read_text()
         anchor = f'{name}/gone.py'
-        self.assertIn(f'diff --git a/{anchor} b/{anchor}', diff)
-        self.assertIn('deleted file mode', diff)
+        # Context diffs never run Git's inline submodule diff: a short gitlink, yet the anchor registers.
+        self.assertIn(f'diff --git a/{name} b/{name}', diff)
+        self.assertIn('Subproject commit ', diff)
+        self.assertNotIn(f'diff --git a/{anchor} b/{anchor}', diff)
 
         run = self.review_run(base=base)
         entries = [self.candidate('unrelated', 'tracked.txt'), self.candidate('deleted API', anchor)]
