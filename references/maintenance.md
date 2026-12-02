@@ -4,7 +4,8 @@
 graph. Configuration and errors feed the process, storage, integrity and
 protocol layers. Provider modules use those layers and capture, sources and
 rendering. Registry, reports and orchestration sit above provider dispatch.
-`antigravity.py` owns the live Antigravity implementation. `providers.py`
+`antigravity.py` owns the live Antigravity implementation, including the prompted
+review that replaces a native review command for agy. `providers.py`
 owns counterpart dispatch and the Claude and Codex adapters. Shared helpers
 (`check_env`, `harness_config`, `procgroup`) live in agent-check's `lib/`, linked
 as `agent-check` at this repository's root and put on `sys.path` by
@@ -78,6 +79,9 @@ metadata does not establish that discovery was disabled. Missing all applicable
 timings still means `unknown`. Its
 golden output is `tests/fixtures/consensus/aggregate.golden.json`;
 regenerate it with `UPDATE_GOLDEN=1` only for an intended format change.
+The `native_review_*` columns also count Antigravity's prompted review: its
+metrics keep the `native-review` phase with `provider: antigravity`, and the
+side's `review_kind` (`prompted` or `native`) in state.json tells them apart.
 
 Replay accepts supported completed review/respond archives, including legacy
 format-5 respond records, through the shared completed-archive eligibility rule.

@@ -104,6 +104,11 @@ class Protocol(unittest.TestCase):
                 self.assertIn('Then run a full-branch follow-up', line)
                 self.assertIn(f'for example {other} driving with {driver} as counterpart', line)
                 self.assertIn('no new gates or hardening beyond it', line)
+        for driver, other in (('claude', 'codex'), ('codex', 'claude')):
+            with self.subTest(driver=driver, counterpart='antigravity'):  # agy cannot run respond.
+                line = next_line(chain_depth=1, discovery_runs=1, driver=driver, **{'with': 'antigravity'})
+                self.assertIn(f'for example {other} driving with {driver} as counterpart: antigravity cannot '
+                              'run respond', line)
         bare = next_line(chain_depth=1, discovery_runs=1)  # Synthetic states may lack harness fields.
         self.assertIn('preferably from the other harness:', bare)
         limit = next_line(chain_depth=2, discovery_runs=2, driver='claude', **{'with': 'codex'})

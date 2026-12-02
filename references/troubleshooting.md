@@ -108,8 +108,11 @@ movement ends the run as `stalled`.
   `git diff|log|show|status|blame|merge-base|rev-parse|ls-files` and `ls`. A
   `git diff --output=FILE` outside the repository would go unseen there, an exposure
   Codex's shell has on every turn. Denied calls are listed under the answer.
-- **Antigravity** supports plan/debug with read-only access to the checkout,
-  generated context and explicit grants. A reported out-of-scope read retires
+- **Antigravity** supports plan/debug and unverified review with read-only access
+  to the checkout, generated context and explicit grants. It has no native review
+  command: its review is the consensus review prompt (`AGY_REVIEW`), and it cannot
+  `--verify` or run respond. A grant covering the state directory is refused, since
+  it would expose the run's driver review. A reported out-of-scope read retires
   the run. See the [adapter](../docs/antigravity.md#consensus-provider)
   for grant recovery, stream diagnostics, executable verification and the
   isolation limits.

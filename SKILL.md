@@ -1,12 +1,12 @@
 ---
 name: consensus
-description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart for plan/debug.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart for plan/debug and unverified review.
 ---
 
 # Consensus
 
 You are the driver, Claude Code or Codex. The counterpart defaults to the other
-harness; Antigravity is an optional plan/debug counterpart. Exchange through
+harness; Antigravity is an optional plan/debug/review counterpart. Exchange through
 `consult.py`; the user is not a relay.
 
 **Stop at a report.** Agreement never authorizes implementation, posting,
@@ -63,7 +63,9 @@ plan/debug at 5. Old in-flight review/respond runs require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID. Pass `--driver claude|codex`
 when both or neither are set. `--with` overrides the other-harness default;
-driver and counterpart must differ. Antigravity supports plan/debug only. Use
+driver and counterpart must differ. Antigravity supports plan/debug and review
+without `--verify`: it has no native review command, so `findings` runs the
+consensus-owned prompted blind review in its place (reports say so). Use
 narrow `new --read PATH` grants for required external files or directories and
 keep credentials and history out of the grants. See the
 [Antigravity adapter](docs/antigravity.md#consensus-provider).

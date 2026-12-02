@@ -1,8 +1,8 @@
 # Antigravity (Gemini) as a consensus counterpart
 
-**Experimental.** Antigravity is supported only as a plan/debug counterpart
-that Claude Code or Codex calls with `--with antigravity`. It cannot drive a run
-and has no review/respond mode. Letting `agy` itself discover the skill is an
+**Experimental.** Antigravity is supported only as a plan, debug or unverified
+review counterpart that Claude Code or Codex calls with `--with antigravity`. It
+cannot drive a run, cannot `--verify`, and has no respond mode. Letting `agy` itself discover the skill is an
 optional route that needs agent-config's Antigravity plugin
 ([upgrading from agent-config](upgrading-from-agent-config.md)); the public
 install does not set it up. Set `CONSENSUS_AGY_MODEL` to choose the model.
@@ -28,7 +28,33 @@ For a file or directory outside the checkout, pass `--read PATH` at `new`.
 Repeat the flag for each path. Prefer exact file grants and keep credentials
 out of the evidence. The grants stay fixed for the run. Antigravity can read
 files by absolute path and return a structured answer. It has no shell, list
-or search tool, or native consensus review phase.
+or search tool, or native review command.
+
+### Review counterpart
+
+`new --mode review --with antigravity` (without `--verify`) runs the ordinary
+review protocol. Claude and Codex each run a built-in review at `findings`;
+agy has none, so its side runs the **prompted blind review**: the fixed
+consensus-owned `AGY_REVIEW` prompt in
+[`consensus_core/config.py`](../consensus_core/config.py), with the scope
+(`base.stat.txt`, `base.diff`, `diff.txt`, `status.txt`, `files.txt` in
+`RUN/context/`) and the committed range. It is the conversation's first turn
+and carries no role brief, title, goal, merge bar or driver view, like a native
+review. The listing resumes the same conversation; the rounds then see the
+driver's review inline and use the agy variants of the review brief.
+
+The side records `review_kind: prompted` and `review_prompt_sha` (the digest of
+the template, comparable across runs). The transcript, `outcome.md`,
+`threads.md` and `status` say the review was prompted, read-only and without a
+shell or search, so its coverage can be narrower than a native review's. A
+blocker fix after an agy review is followed up by the Claude ↔ Codex pair, and a
+prompted parent never narrows follow-up discovery (`--discovery-scope auto`
+falls back to the full branch).
+
+`--verify` and respond are refused at `new`: verification needs a shell and
+command capture that agy lacks. A `--read` grant that is, or contains, the
+consensus state directory is refused in every mode, since it would cover the
+run's own `sources/driver-review.md`.
 
 ### Read scope and run recovery
 
@@ -98,6 +124,12 @@ or malicious binaries.
 ```sh
 CONSENSUS_AGY=1 agent-check -- python3 -B -m unittest tests.test_antigravity_gates -v
 ```
+
+The review gates prove the larger INVENTORY and REVIEW_ANSWER schemas, a full
+production review (prompted review, listing and two rounds on one conversation,
+with a local codex stand-in for the driver's native review), that a marker in
+the run's driver review never reaches agy and a direct read of it is denied, and
+that a defect past read_file's first window of a large diff is still found.
 
 The opt-in tests make real model calls using the existing login and save
 sanitized observations in the printed artifact directory. An exhausted account

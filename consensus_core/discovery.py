@@ -17,6 +17,7 @@ from .config import NO_FILTERS, PINNED, SIDES
 from .errors import Failed
 from .integrity import git, head
 from .protocol import since
+from .rendering import prompted_review
 
 POLICY = 1
 REQUESTED = ('auto', 'full')
@@ -128,6 +129,9 @@ def ineligible(state, parent):
         return 'the previous run validated findings without fresh discovery'
     if any(previous.get('sides', {}).get(side, {}).get('phase') != 'inventory-complete' for side in SIDES):
         return "the previous run's discovery did not complete both inventories"
+    if any(prompted_review(previous, side) for side in SIDES):
+        return ("the previous run's counterpart review was a prompted review without a native review command, "
+                'so two native reviews did not cover the earlier branch')
     if previous.get('dirty') is not False:
         return 'the previous run reviewed uncommitted changes (or did not record whether it did)'
     if state['dirty']:

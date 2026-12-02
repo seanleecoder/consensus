@@ -25,6 +25,7 @@ from .config import (
     SOME_RECURRENCE, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
     MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, MERGE_BAR, NO_CONSENSUS, NO_GOAL,
     OBJECTIONS, OK, PINNED, PROGRESS_KEYS, REGISTER_KEYS, RELATION_KEYS, RESOLUTION_GUIDANCE,
+    AGY_REVIEWED, AGY_REVIEW_GUIDANCE,
     RESPOND_ANSWER, RESPOND_FORMAT, RESPOND_REGISTER_KEYS, REVIEW, REVIEWED, REVIEW_ANSWER,
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
     VERDICT, VERIFY,
@@ -48,8 +49,8 @@ from .registry import (
     pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    driver_note, earlier_note, listed, outcome, render, render_proposal, round_table, suggested,
-    unverified_note, where, wording_objected,
+    driver_note, earlier_note, listed, outcome, prompted_review, render, render_proposal, review_provenance,
+    round_table, suggested, unverified_note, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
 from .sources import normalize_bundle, reopening, source_map, source_root, validate_responses
@@ -304,9 +305,12 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                                   fixed=FIXED[state['mode']]) + prompt
     briefing = prompt is not None and brief and side == 'counterpart'
     if briefing and not holder['briefed']:
-        prompt = ROLE.format(mode=state['mode'], guidance=GUIDANCE[state['mode']], title=state['title'],
+        prompted = state['mode'] == 'review' and prompted_review(state)
+        guidance = AGY_REVIEW_GUIDANCE if prompted else GUIDANCE[state['mode']]
+        reviewed = AGY_REVIEWED if prompted else REVIEWED
+        prompt = ROLE.format(mode=state['mode'], guidance=guidance, title=state['title'],
                              goal=goal_note(state)) \
-            + (REVIEWED if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
+            + (reviewed if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
     try:
         before = snapshot(repo)
     except BaseException:
@@ -583,9 +587,13 @@ def findings(args, state, registry):
         text, notes = turn(run, state, None, None, side)
         source.parent.mkdir(exist_ok=True)
         atomic(source, text)
-        progress.update(phase='raw-complete', source_sha=sha256(source))
+        prompted = harness == 'antigravity'  # It has no native review command.
+        progress.update(phase='raw-complete', source_sha=sha256(source),
+                        review_kind='prompted' if prompted else 'native',
+                        **({'review_prompt_sha': antigravity.REVIEW_PROMPT_SHA} if prompted else {}))
         save(run, state)
-        log(run, f'{side} ({harness}) runs its own /review', text + notes)
+        log(run, f'{side} ({harness}) runs a prompted blind review (no native review command)' if prompted
+            else f'{side} ({harness}) runs its own /review', text + notes)
         print(text + notes)
     binding = inventory_binding(state, side)
     text, _ = turn(run, state, STRUCTURE.format(review=source.read_text().strip()) + inventory_note(state, side),
@@ -1132,6 +1140,11 @@ def cmd_status(args):
         print('Last recorded failure: ' + failure)
     archive = readiness.completed_archive(state)
     problem = None if archive else unusable(state)
+    runtime = state.get('antigravity_runtime')
+    readable_runtime = runtime is None or (isinstance(runtime, dict) and {'version', 'sha256'} <= set(runtime))
+    for note in (review_provenance(state), unverified_note(state) if readable_runtime else ''):
+        if note:
+            print(f'Note: {note}')
     if archive:
         print(f'Completed archive; outcome: {Path(args.run) / "outcome.md"}; '
               f'transcript: {Path(args.run) / "transcript.md"}')
@@ -1253,12 +1266,17 @@ def main(argv=None):
             args.counterpart = args.counterpart or DEFAULT_WITH[args.driver]
             if args.counterpart == args.driver:
                 parser.error('driver and counterpart must be different harnesses')
-            if args.counterpart == 'antigravity' and args.mode in CANDIDATE_MODES:
-                parser.error('antigravity review is unsupported: its native review workflow is unverified; use plan or debug')
+            if args.counterpart == 'antigravity' and args.mode == 'respond':
+                parser.error('antigravity cannot be a respond counterpart: respond always verifies, and agy has '
+                             'no shell or command capture; use claude or codex')
+            if args.counterpart == 'antigravity' and args.verify:
+                parser.error('antigravity review cannot --verify: agy has no shell or command capture; drop '
+                             '--verify or use claude or codex')
             if args.read and args.counterpart != 'antigravity':
                 parser.error('--read applies only to an antigravity counterpart')
             try:
-                args.read = [str(antigravity.antigravity_read_path(path)) for path in args.read]
+                args.read = [str(antigravity.antigravity_read_path(path, state_root=STATE_ROOT))
+                             for path in args.read]
             except Failed as error:
                 parser.error(str(error))
     except SystemExit as exit_:

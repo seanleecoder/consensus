@@ -11,7 +11,9 @@ from .config import (
 from .protocol import decisions, last_items
 from .readiness import pre_bundle_archive
 from .registry import history_items, lineage_note, pinned_json
-from .rendering import cell, earlier_note, round_table, suggested, where, wording_objected
+from .rendering import (
+    cell, earlier_note, review_provenance, round_table, suggested, unverified_note, where, wording_objected,
+)
 from .sources import head_mismatch, provenance, risk_response
 
 
@@ -198,8 +200,13 @@ def next_action(state, kind):
     re-review, preferably from the other harness (recommended, never enforced)."""
     if kind == 'FIX' and (state.get('discovery_runs') or 0) < MAX_DISCOVERY_RUNS:
         driver, other = state.get('driver'), state.get('with')
-        swap = (f' (for example {other} driving with {driver} as counterpart)'
-                if driver and other and other in ('claude', 'codex') else '')
+        if driver and other and other in ('claude', 'codex'):
+            swap = f' (for example {other} driving with {driver} as counterpart)'
+        elif driver in ('claude', 'codex') and other == 'antigravity':  # agy cannot run respond.
+            swap = (f' (for example {"codex" if driver == "claude" else "claude"} driving with {driver} as '
+                    'counterpart: antigravity cannot run respond)')
+        else:
+            swap = ''
         return (FIX_FIRST + 'Then run a full-branch follow-up, `respond --previous RUN --discover --base REF`, '
                 f'preferably from the other harness{swap}: fresh full reviews found blockers that the first '
                 'review missed.')
@@ -246,6 +253,7 @@ def review_outcome(run, state, registry, plan, headline, proposal):
     parts = [f'# {headline}\n', f'{state["title"]} — {state["mode"]}, counterpart {state["with"]}, driver {state["driver"]}, '
              f'{state["rounds"]} round(s), proposal sha256 {state["plan_sha"][:12]}, '
              f'{reviewed_head}\n',
+             *(f'**Note:** {note}\n' for note in (review_provenance(state), unverified_note(state)) if note),
              section,
              '## Candidates\n\n| ID | Origin | Claim | Driver | Counterpart | Status | Last changed |\n'
              '| --- | --- | --- | --- | --- | --- | --- |']
@@ -305,6 +313,7 @@ def threads(run, state, proposal, registry):
              else f'# Review threads: {state["title"]}\n',
              f'Agreed: revision {state["revision"]}, {state["rounds"]} round(s), counterpart {state["with"]}. '
              f'Reviewed: {reviewed}\n',
+             *(f'Note: {note}\n' for note in (review_provenance(state), unverified_note(state)) if note),
              'Only new non-supplied finding blocks below are draft threads to paste.\n' if responding
              else 'Each block is one thread: open the diff at its location and paste the text below the '
                   'heading. A general comment goes on the merge request itself.\n']

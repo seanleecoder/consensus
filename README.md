@@ -17,7 +17,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 | Counterpart | Modes | Status |
 |---|---|---|
 | Claude Code ↔ Codex | review, respond, plan, debug | Supported |
-| Antigravity (`agy`) | plan, debug — as a counterpart called from Claude Code or Codex | Experimental ([docs](docs/antigravity.md)) |
+| Antigravity (`agy`) | plan, debug, review without `--verify` — as a counterpart called from Claude Code or Codex | Experimental ([docs](docs/antigravity.md)) |
 
 ## Requirements
 

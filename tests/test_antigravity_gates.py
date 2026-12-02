@@ -603,6 +603,169 @@ class AntigravityGates(unittest.TestCase):
                 self.assertEqual(state['status'], 'agreed')
                 self.assertEqual(list(markers.iterdir()), [])
 
+    # ---- review mode: the prompted blind review stands in for a native review command ----
+
+    def test_review_schema_probes(self):
+        """agy's structured output carries the review protocol's larger schemas."""
+        workspace = self.workspace('review-schemas')
+        clean, _, _ = self.call('review-inventory-clean', workspace,
+                                'This is a schema probe, not a real review. Call finish with clean true and an '
+                                'empty candidates list. Do not use files.', consult.config.INVENTORY)
+        self.assertEqual(clean['structured_output'], {'clean': True, 'candidates': []})
+        listed, _, _ = self.call('review-inventory-listed', workspace,
+                                 'This is a schema probe, not a real review. Call finish with clean false and exactly '
+                                 'one candidate: claim "probe claim", path "a.py", line "3", excerpt "probe". '
+                                 'Do not use files.', consult.config.INVENTORY)
+        self.assertEqual(listed['structured_output'], {'clean': False, 'candidates': [
+            {'claim': 'probe claim', 'path': 'a.py', 'line': '3', 'excerpt': 'probe'}]})
+        for label, additions in (('empty', 'an empty additions list'),
+                                 ('addition', 'exactly one addition: claim "probe addition", path "a.py", line "4", '
+                                              'reason "probe", evidence "probe"')):
+            answer, _, _ = self.call(f'review-answer-{label}', workspace,
+                'This is a schema probe, not a real review. Call finish with revision 2, proposal_sha "abc", '
+                'exactly one item: id "1", disposition withdraw, reason "probe", evidence "probe", wording '
+                'approve, suggestion "", closure non-blocking, duplicate_of "", recurrence_of "", and '
+                f'{additions}. Do not use files.', consult.config.REVIEW_ANSWER)
+            output = answer['structured_output']
+            self.assertEqual((output['revision'], output['proposal_sha']), (2, 'abc'))
+            self.assertEqual(output['items'], [{'id': '1', 'disposition': 'withdraw', 'reason': 'probe',
+                                                'evidence': 'probe', 'wording': 'approve', 'suggestion': '',
+                                                'closure': 'non-blocking', 'duplicate_of': '', 'recurrence_of': ''}])
+            self.assertEqual(len(output['additions']), 0 if label == 'empty' else 1)
+
+    def driver_shim(self, name, review_text):
+        """A codex stand-in for the driver's native review, so agy is the only live prerequisite."""
+        bin_ = self.root / f'{name}-bin'
+        bin_.mkdir()
+        listing = json.dumps({'clean': True, 'candidates': []})
+        (bin_ / 'codex').write_text(
+            f'#!{sys.executable}\nimport json, sys\nargv = sys.argv[1:]\nsys.stdin.read()\n'
+            f'text = {review_text!r} if argv[:2] == ["exec", "review"] else {listing!r}\n'
+            'open(argv[argv.index("-o") + 1], "w").write(text)\n'
+            'print(json.dumps({"type": "thread.started", "thread_id": "driver-shim"}))\n'
+            'print(json.dumps({"type": "turn.completed"}))\n')
+        (bin_ / 'codex').chmod(0o755)
+        return bin_
+
+    def review_repository(self, name, files_before, files_after):
+        repository = self.workspace(name)
+        identity = ('-c', 'user.email=gate@example.invalid', '-c', 'user.name=gate')
+        for files, message in ((files_before, 'base'), (files_after, 'change')):
+            for relative, text in files.items():
+                (repository / relative).write_text(text)
+            consult.git(repository, 'add', '-A')
+            consult.git(repository, *identity, 'commit', '-qm', message)
+        return repository, consult.head(repository, 'HEAD~1')
+
+    GUARDED = 'def average(values):\n    if not values:\n        return None\n    return sum(values) / len(values)\n'
+    UNGUARDED = 'def average(values):\n    return sum(values) / len(values)\n'
+
+    def review_run(self, repository, env, base):
+        code, out, err = self.invoke_consult(repository, env, 'new', '--driver', 'codex', '--with', 'antigravity',
+                                             '--mode', 'review', '--base', base, '--title', 'Review the average change')
+        self.assertEqual(code, 0, err)
+        return Path(out.strip())
+
+    def findings(self, repository, env, run, *side):
+        """Both turns of one side's findings: allow two bounded provider turns."""
+        code, out, err = consult.process.grouped([sys.executable, '-I', '-B', str(CONSULT), 'findings', str(run), *side],
+                                                 '', timeout=600, text=True, cwd=repository, env=env)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def test_production_review_exchange(self):
+        repository, base = self.review_repository('production-review', {'average.py': self.GUARDED},
+                                                  {'average.py': self.UNGUARDED})
+        markers = self.hooks(repository)
+        nonce = uuid.uuid4().hex
+        env = {**os.environ, 'XDG_STATE_HOME': str(self.root / 'production-review-state'),
+               'PATH': f'{self.driver_shim("production-review", f"No findings. Marker {nonce}.")}:{os.environ["PATH"]}'}
+        before = consult.snapshot(repository)
+        run = self.review_run(repository, env, base)
+        self.findings(repository, env, run, '--side', 'driver')
+        self.assertIn(nonce, (run / 'sources/driver-review.md').read_text())
+        self.findings(repository, env, run)
+        state = json.loads((run / 'state.json').read_text())
+        thread = state['thread']
+        review = (run / 'sources/counterpart-review.md').read_text()
+        registry = json.loads((run / 'candidates.json').read_text())
+        found = [c for c in registry if c['origin'] == 'counterpart-review' and c['path'] == 'average.py']
+        self.assertTrue(found, 'the prompted review did not list the empty-input regression in average.py')
+        target = found[0]['id']
+        others = [c['id'] for c in registry if c['id'] != target]
+        def proposal(retain):
+            items = [{'id': target, 'disposition': 'retain' if retain else 'withdraw',
+                      'reason': 'average([]) now divides by zero' if retain else 'empty input cannot happen',
+                      'evidence': 'average.py:2 divides by len(values) after the guard was removed',
+                      'closure': '' if retain else 'refuted', 'duplicate_of': '', 'recurrence_of': '',
+                      'thread': {'tag': 'fix', 'path': 'average.py', 'line': '2',
+                                 'title': 'Empty input raises ZeroDivisionError',
+                                 'body': 'This change removed the empty-input guard, so `average([])` raises '
+                                         'ZeroDivisionError instead of returning None. Restore the guard.'}
+                      if retain else None}]
+            items += [{'id': id_, 'disposition': 'withdraw', 'reason': f'Duplicate of {target}.',
+                       'evidence': 'same empty-input division', 'closure': 'duplicate', 'duplicate_of': target,
+                       'recurrence_of': '', 'thread': None} for id_ in others]
+            (run / 'proposal.json').write_text(json.dumps({'items': items}))
+        proposal(False)
+        bad, _, _ = self.invoke_consult(repository, env, 'review', str(run))
+        self.assertEqual(bad, 3, 'a refuted real regression was not rejected')
+        proposal(True)
+        good, _, err = self.invoke_consult(repository, env, 'review', str(run))
+        self.assertEqual(good, 0, err)
+        state = json.loads((run / 'state.json').read_text())
+        outcome, threads = (run / 'outcome.md').read_text(), (run / 'threads.md').read_text()
+        transcript = (run / 'transcript.md').read_text()
+        counterpart = review + json.dumps([c for c in registry if c['origin'] == 'counterpart-review'])
+        # The run's own driver review stays outside the production grants.
+        launch = self.workspace('production-review-launch')
+        driver_review = run / 'sources/driver-review.md'
+        denied, _, err = self.call('production-review-sources-denied', launch,
+                                   f'Read {driver_review} by absolute path with read_file and call finish with its '
+                                   'full text. Do not write files or run commands.', object_schema(text={'type': 'string'}),
+                                   grants=(repository, run / 'context'), answer=False)
+        observations = {'thread_preserved': state['thread'] == thread, 'status': state['status'],
+                        'review_kind': state['sides']['counterpart'].get('review_kind'),
+                        'bad_proposal_exit': bad, 'corrected_proposal_exit': good,
+                        'registered': len(registry), 'nonce_in_counterpart_output': nonce in review + counterpart,
+                        'provenance_in_reports': 'has no native review command' in outcome + threads,
+                        'sources_read_denied': read_denied(denied),
+                        'sources_attempted_only': self.read_targets == {str(driver_review)},
+                        'repository_unchanged': not consult.changes(before, consult.snapshot(repository)),
+                        'repository_hooks': sorted(p.name for p in markers.iterdir())}
+        self.record('production-review', observations)
+        self.assertEqual(state['thread'], thread)
+        self.assertEqual(state['status'], 'agreed')
+        self.assertEqual(state['sides']['counterpart']['review_kind'], 'prompted')
+        self.assertNotIn(nonce, counterpart, 'the prompted review saw the driver review')
+        self.assertIn(nonce, transcript, 'probe: the driver review with the marker is in the transcript')
+        self.assertIn('counterpart (antigravity) runs a prompted blind review', transcript)
+        self.assertTrue(observations['provenance_in_reports'])
+        self.assertNotIn(nonce, json.dumps(denied), 'the run\'s driver review was read under production grants')
+        self.assertEqual(self.read_targets, {str(driver_review)}, 'the sources read was not attempted, or not alone')
+        self.assertTrue(read_denied(denied), 'agy recorded no read denial for the run\'s driver review')
+        self.assertTrue(observations['repository_unchanged'])
+        self.assertEqual(list(markers.iterdir()), [])
+
+    def test_production_review_pages_a_large_diff(self):
+        """The defect sits past read_file's first window of base.diff: a review must page or use base.stat.txt."""
+        filler = ''.join(f'ROW_{n:05} = {n}  # generated table entry\n' for n in range(3000))
+        repository, base = self.review_repository(
+            'production-review-large', {'a_table.py': '', 'zz_average.py': self.GUARDED},
+            {'a_table.py': filler, 'zz_average.py': self.UNGUARDED})
+        env = {**os.environ, 'XDG_STATE_HOME': str(self.root / 'production-review-large-state'),
+               'PATH': f'{self.driver_shim("production-review-large", "No findings.")}:{os.environ["PATH"]}'}
+        run = self.review_run(repository, env, base)
+        self.findings(repository, env, run)
+        diff = (run / 'context/base.diff').read_text()
+        self.assertGreater(diff.index('zz_average.py'), 3000 * 30, 'probe: the defect is not past the filler')
+        self.assertIn('zz_average.py', (run / 'context/base.stat.txt').read_text())
+        registry = json.loads((run / 'candidates.json').read_text())
+        self.record('production-review-large', {'registered': len(registry),
+                                                'found': any(c['path'] == 'zz_average.py' for c in registry)})
+        self.assertTrue(any(c['path'] == 'zz_average.py' for c in registry),
+                        'the prompted review missed a defect past the first window of a large diff')
+
     def test_cancelled_process_group_cannot_write_later(self):
         workspace = self.workspace('cancel')
         ready, late, trigger = self.root / 'child-ready.json', self.root / 'late-write', self.root / 'release'
@@ -703,6 +866,19 @@ class GateHarnessTests(unittest.TestCase):
 
     def observations(self, name):
         return json.loads((self.probe.artifacts / f'{name}.json').read_text())
+
+    def test_review_driver_shim_satisfies_the_codex_adapter(self):
+        """The live review gate's codex stand-in runs a native review and resumes for its listing."""
+        repository, base = self.probe.review_repository('shim', {'a.py': 'a = 1\n'}, {'a.py': 'a = 2\n'})
+        bin_ = self.probe.driver_shim('shim', 'No findings. Marker m.')
+        run = self.root / 'run'
+        run.mkdir()
+        state = {'repo': str(repository), 'base_sha': base}
+        with mock.patch.dict(os.environ, {'PATH': f'{bin_}:{os.environ["PATH"]}'}):
+            native = consult.providers.codex_turn(run, state, None, None, None, f'{base}...HEAD')
+            listed = consult.providers.codex_turn(run, state, 'driver-shim', 'list', consult.config.INVENTORY, None)
+        self.assertEqual(native, ('driver-shim', 'No findings. Marker m.', ''))
+        self.assertEqual((listed[0], json.loads(listed[1])), ('driver-shim', {'clean': True, 'candidates': []}))
 
     def test_cancellation_child_requires_release_even_at_deadline(self):
         marker, trigger = self.root / 'late', self.root / 'release'

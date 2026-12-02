@@ -1826,6 +1826,34 @@ registry.append = append
                     self.assertIsNone(self.state(run)['diff_stat'])
                 fixtures.run_git(self.repo, 'checkout', '-q', '--', '.')
 
+    def test_prompted_review_parent_falls_back_to_full_discovery(self):
+        # A review whose counterpart was Antigravity's prompted review is a valid parent for a
+        # Claude <-> Codex follow-up, but never one that narrows fresh discovery.
+        base = consult.head(self.repo)
+        self.commit('earlier.txt', 'earlier branch work\n')
+        parent = self.new(counterpart='antigravity', rounds=1, plan=None, mode='review', extra=('--base', base))
+        self.assertEqual(self.state(parent)['driver'], 'codex')
+        self.queue('codex', {'text': 'driver raw review', 'thread': 'd-1'}, {'text': fixtures.listing([])})
+        self.queue('agy', {'text': 'agy raw review'}, {'text': fixtures.listing(['old boundary failure'])})
+        for side in ('driver', 'counterpart'):
+            result = self.consult('findings', str(parent), '--side', side)
+            self.assertEqual(result[0], 0, result)
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        result = fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='agy')
+        self.assertEqual(result[0], 0, result)
+        result = self.consult('roots', str(parent))
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(json.loads(result[1])['findings'][0]['claim'], 'old boundary failure')
+        self.commit('new.txt', 'latest fix\n')
+        run = self.followup(parent, base, scope='auto')
+        self.assertEqual(self.state(run)['with'], self.counterpart)  # A Claude <-> Codex follow-up.
+        self.assertIn(self.state(run)['driver'], ('claude', 'codex'))
+        selected = self.selected(run)
+        self.assertEqual(selected['effective'], 'full', selected)
+        self.assertIn('counterpart review was a prompted review', selected['reason'])
+        self.assertEqual([c['scope'] for c in selected['chain']], ['full'])
+        # Control: the same follow-up shape from a native parent narrows (test_linear_followup...).
+
     def side_merge(self):
         fixtures.run_git(self.repo, 'checkout', '-q', '-b', 'side-work')
         self.commit('side.txt')

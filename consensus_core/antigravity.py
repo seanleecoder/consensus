@@ -1,5 +1,6 @@
-"""Antigravity's live plan and debug counterpart."""
+"""Antigravity's live plan, debug and unverified review counterpart."""
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
@@ -7,7 +8,10 @@ import shutil
 import tempfile
 
 from .capture import lenient_events, stream_events
-from .config import AGY_AGENT, AGY_AGENT_NAME, AGY_TEXT, DEFAULT_WITH, harness_env, model_flags
+from .config import (
+    AGY_AGENT, AGY_AGENT_NAME, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DEFAULT_WITH, NO_FILTERS, harness_env,
+    model_flags,
+)
 from .errors import Aborted, Failed
 from .integrity import git, repository_files, write_context
 from .process import bounded, bounded_result
@@ -41,9 +45,18 @@ GRANT_SYNTAX = frozenset('*?[]{}()\\,')
 
 HOME_REFUSAL = 'grant specific files or directories, not the home directory or its parents'
 
+STATE_REFUSAL = ('a grant that covers the consensus state directory would expose the run\'s own driver '
+                 'review and proposal; grant specific files instead')
 
-def antigravity_read_path(path, label='--read', *, strict=True, home_refusal=HOME_REFUSAL):
-    """Resolve and validate a read grant before recording it."""
+MODES = ('plan', 'debug', 'review')
+
+# Identifies the consensus-owned review instructions, independently of run paths and range.
+REVIEW_PROMPT_SHA = hashlib.sha256(json.dumps([AGY_REVIEW, AGY_REVIEW_SCOPES], sort_keys=True).encode()).hexdigest()
+
+
+def antigravity_read_path(path, label='--read', *, strict=True, home_refusal=HOME_REFUSAL, state_root=None):
+    """Resolve and validate a read grant before recording it. With state_root, also refuse a
+    grant that is that directory or one of its parents: it would cover the new run's sources."""
     description = f'{label} {path}'
     try:
         resolved = Path(path).expanduser().resolve(strict=strict)
@@ -54,6 +67,13 @@ def antigravity_read_path(path, label='--read', *, strict=True, home_refusal=HOM
         raise Failed(f'{description}: {getattr(error, "strerror", None) or error}') from None
     if home.is_relative_to(resolved):
         raise Failed(f'{description}: {home_refusal}')
+    if state_root is not None:
+        try:
+            state = Path(state_root).expanduser().resolve()
+        except (OSError, RuntimeError) as error:
+            raise Failed(f'{description}: {getattr(error, "strerror", None) or error}') from None
+        if state.is_relative_to(resolved):
+            raise Failed(f'{description}: {STATE_REFUSAL}')
     if any(resolved.is_relative_to(path) or path.is_relative_to(resolved) for path in (gemini, login)):
         raise Failed(f'{description}: the Antigravity login directory is never granted')
     if syntax := sorted(GRANT_SYNTAX.intersection(str(resolved))):
@@ -249,9 +269,27 @@ def quota_exhausted(stderr):
     return None
 
 
+def unsupported(state, session, prompt, capture):
+    """Why this turn is outside what Antigravity supports, or None. It never verifies, never runs
+    respond, and runs its prompted review (prompt None) only as a review thread's first turn."""
+    if state.get('mode') not in MODES or state.get('driver') not in DEFAULT_WITH:
+        return 'antigravity supports only a Claude or Codex driver in plan, debug or review mode'
+    if state.get('verify') or capture is not None:
+        return 'antigravity has no shell or command capture, so it cannot verify'
+    if prompt is None and (state['mode'] != 'review' or session):
+        return 'antigravity runs its prompted review only as the first turn of a review thread'
+    return None
+
+
+def review_prompt(scope):
+    """The prompted blind review: what replaces a native review command for agy."""
+    return AGY_REVIEW.format(scope=AGY_REVIEW_SCOPES['base' if scope else 'worktree'],
+                             range_note=f'\nThe committed range is `git diff {scope}`.' if scope else '')
+
+
 def antigravity_turn(run, state, session, prompt, schema, scope, capture=None):  # Never verifies.
-    if state['mode'] not in ('plan', 'debug') or state['driver'] not in DEFAULT_WITH or prompt is None:
-        raise Failed('antigravity supports only a Claude or Codex driver in plan/debug mode; native review is unverified')
+    if reason := unsupported(state, session, prompt, capture):
+        raise Failed(reason)
     run = Path(run).resolve()
     repo, context = Path(state['repo']), context_grant(run)
     grants = [repo, context, *explicit_reads(state)]
@@ -263,7 +301,12 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
     paths = (str(repo / name) for name in repository_files(repo))
     files = (path for path in paths if granted_read_target(path, grants) and not os.path.isdir(path))
     inventory = json.dumps(sorted(files), indent=2) + '\n'
-    preamble = write_context(repo, context, scope, extra=[('files.txt', inventory.encode())])
+    extra = [('files.txt', inventory.encode())]
+    if state['mode'] == 'review' and scope:  # A file map that survives read_file's window on a large diff.
+        extra.append(('base.stat.txt', git(repo, 'diff', '--stat=1000', scope, *NO_FILTERS)))
+    preamble = write_context(repo, context, scope, extra=extra)
+    if prompt is None:
+        prompt = review_prompt(scope)
     prompt = (f'The repository to investigate is {repo}. Read files by absolute path. '
               f'You cannot list directories or search. {context / "files.txt"} is a JSON array of '
               'absolute paths of tracked and non-ignored untracked files within the read grants, '

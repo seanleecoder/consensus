@@ -2767,12 +2767,20 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                                             env={**self.env, **markers})
                 self.assertEqual(code, 2)
                 self.assertIn('pass --driver', err)
-        for extra in (('--driver', 'codex', '--with', 'codex', '--mode', 'plan'),
-                      ('--driver', 'antigravity', '--with', 'claude', '--mode', 'plan'),
-                      ('--driver', 'codex', '--with', 'antigravity', '--mode', 'review')):
-            self.assertEqual(self.consult('new', *extra, '--title', 'T')[0], 2)
+        for extra, message in ((('--driver', 'codex', '--with', 'codex', '--mode', 'plan'), 'must be different'),
+                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'plan'), 'invalid choice'),
+                               (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond'),
+                                'cannot be a respond counterpart'),
+                               (('--driver', 'codex', '--with', 'antigravity', '--mode', 'review', '--verify'),
+                                'cannot --verify')):
+            code, _, err = self.consult('new', *extra, '--title', 'T')
+            self.assertEqual(code, 2)
+            self.assertIn(message, err)
         self.assertFalse((self.home / 'state').exists())
         self.assertEqual(self.calls('agy'), [])
+        # Positive control: an unverified review with the same pair is accepted.
+        self.assertEqual(self.consult('new', '--driver', 'codex', '--with', 'antigravity', '--mode', 'review',
+                                      '--title', 'T')[0], 0)
 
     def test_non_antigravity_runs_need_no_antigravity_metadata(self):
         run = self.new(counterpart='claude')
@@ -2894,8 +2902,198 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         self.assertNotEqual(self.state(run)['status'], 'agreed')
 
     def test_unsupported_state_cannot_call_native_review(self):
-        with self.assertRaisesRegex(consult.Failed, 'native review is unverified'):
-            consult.antigravity.antigravity_turn(self.home, {'mode': 'review', 'driver': 'codex'}, None, None, None, None)
+        turn = consult.antigravity.antigravity_turn
+        review = {'mode': 'review', 'driver': 'codex', 'verify': False}
+        cases = [({'mode': 'respond', 'driver': 'codex', 'verify': True}, None, 'q', None, 'plan, debug or review'),
+                 ({'mode': 'plan', 'driver': 'antigravity'}, None, 'q', None, 'Claude or Codex driver'),
+                 ({**review, 'verify': True}, None, 'q', None, 'cannot verify'),
+                 (review, None, 'q', {}, 'cannot verify'),
+                 ({'mode': 'plan', 'driver': 'codex'}, None, None, None, 'first turn of a review thread'),
+                 (review, 'agy-1', None, None, 'first turn of a review thread')]
+        for state, session, prompt, capture, message in cases:
+            with self.subTest(state=state, session=session, prompt=prompt, capture=capture):
+                with self.assertRaisesRegex(consult.Failed, message):
+                    turn(self.home, state, session, prompt, None, None, capture=capture)
+        # Positive control: the supported first review turn gets past the guard to the runtime check.
+        with self.assertRaisesRegex(consult.Failed, 'runtime is missing'):
+            turn(self.home, {**review, 'repo': str(self.repo)}, None, None, None, None)
+
+
+class AntigravityReview(ConsultFixture, unittest.TestCase):
+    """Review mode with Antigravity as counterpart: a prompted blind review stands in for the
+    native review command agy lacks; the rest is the ordinary review protocol."""
+    counterpart, fake = 'antigravity', 'agy'
+    queue, propose, review, registry, branch, review_run = (
+        Consult.queue, Consult.propose, Consult.review, Consult.registry, Consult.branch, Consult.review_run)
+    prompt, settings = staticmethod(Antigravity.prompt), staticmethod(Antigravity.settings)
+    TITLE, GOAL = 'Distinctive review title', 'Distinctive stated goal'
+    REVIEW_START = 'Run a code review of the changes in scope'
+
+    def review_new(self, driver='codex', base=None, extra=()):
+        code, out, err = self.consult('new', '--with', 'antigravity', '--driver', driver, '--mode', 'review',
+                                      '--title', self.TITLE, '--goal', self.GOAL,
+                                      *(('--base', base) if base else ()), *extra)
+        self.assertEqual(code, 0, err)
+        return Path(out.strip())
+
+    def collect_both(self, run, driver, order, mine=('driver bug',), theirs=('agy bug',)):
+        self.queue(driver, {'text': 'driver raw review', 'thread': 'd-1'}, {'text': listing(mine)})
+        self.queue('agy', {'text': 'agy raw review'}, {'text': listing(theirs)})
+        for side in order:
+            code, out, err = self.consult('findings', str(run), '--side', side)
+            self.assertEqual(code, 0, err)
+
+    def test_prompted_review_from_both_drivers_with_and_without_base_agrees(self):
+        cases = [('claude', True, ('counterpart', 'driver')), ('codex', True, ('driver', 'counterpart')),
+                 ('claude', False, ('driver', 'counterpart')), ('codex', False, ('counterpart', 'driver'))]
+        base, head = self.branch()
+        for driver, based, order in cases:
+            with self.subTest(driver=driver, based=based, order=order):
+                for name in ('agy', 'claude', 'codex'):
+                    (self.home / 'fake' / f'{name}.log').unlink(missing_ok=True)
+                run = self.review_new(driver, base if based else None)
+                self.collect_both(run, driver, order)
+                review_call, listing_call = self.calls('agy')
+                # The prompted review: the thread's first turn, blind, with only repository grants.
+                self.assertNotIn('--conversation', review_call['argv'])
+                first = self.prompt(review_call)
+                self.assertIn(self.REVIEW_START, first)
+                for hidden in ('You are the counterpart in a consensus protocol', self.TITLE, self.GOAL,
+                               'driver raw review', 'driver bug'):
+                    self.assertNotIn(hidden, first)
+                self.assertEqual(self.settings(review_call)['permissions']['allow'],
+                                 [f'read_file({self.repo.resolve()})', f'read_file({(run / "context").resolve()})'])
+                if based:
+                    self.assertIn(consult.config.AGY_REVIEW_SCOPES['base'], first)
+                    self.assertIn(f'`git diff {base}...{head}`', first)
+                    self.assertIn('feature.txt', (run / 'context/base.stat.txt').read_text())
+                    self.assertIn('feature.txt', (run / 'context/base.diff').read_text())
+                else:
+                    self.assertIn(consult.config.AGY_REVIEW_SCOPES['worktree'], first)
+                    self.assertFalse((run / 'context/base.stat.txt').exists())
+                # The inventory resumes the same conversation, still without the brief.
+                self.assertEqual(listing_call['argv'][listing_call['argv'].index('--conversation') + 1], 'agy-1')
+                self.assertEqual(json.loads(listing_call['argv'][listing_call['argv'].index('--json-schema') + 1]),
+                                 consult.config.INVENTORY)
+                second = self.prompt(listing_call)
+                self.assertIn('List every finding that your review above reported', second)
+                self.assertIn('agy raw review', second)
+                for hidden in ('You are the counterpart in a consensus protocol', self.GOAL, 'driver raw review'):
+                    self.assertNotIn(hidden, second)
+                state = self.state(run)
+                self.assertEqual(state['sides']['counterpart']['review_kind'], 'prompted')
+                self.assertEqual(state['sides']['counterpart']['review_prompt_sha'],
+                                 consult.antigravity.REVIEW_PROMPT_SHA)
+                self.assertEqual(state['sides']['driver']['review_kind'], 'native')
+                self.assertNotIn('review_prompt_sha', state['sides']['driver'])
+                self.assertEqual((run / 'sources/counterpart-review.md').read_text(), 'agy raw review')
+                self.assertIn('counterpart (antigravity) runs a prompted blind review', (run / 'transcript.md').read_text())
+                # Rounds: an objection, then agreement, on the ordinary format-11 review answers.
+                ids = {c['origin']: c['id'] for c in self.registry(run)}
+                decisions = {ids['driver-review']: 'retain', ids['counterpart-review']: 'withdraw'}
+                self.propose(run, decisions)
+                disputed = {**decisions, ids['counterpart-review']: 'retain'}
+                code, _, err = self.review(run, disputed, harness='agy')
+                self.assertEqual(code, 3, err)
+                round_one = self.prompt(self.calls('agy')[-1])
+                self.assertIn(consult.config.AGY_REVIEW_GUIDANCE, round_one)
+                self.assertIn(consult.config.AGY_REVIEWED, round_one)
+                self.assertNotIn('Both of you have run your own built-in code review', round_one)
+                self.assertIn('driver raw review', round_one)  # DRIVER_REVIEW inline, never a grant.
+                for shown in (self.GOAL, self.TITLE, 'You are the counterpart in a consensus protocol'):
+                    self.assertIn(shown, round_one)  # The probe for the blind turns' absences.
+                code, out, err = self.review(run, decisions, harness='agy')
+                self.assertEqual(code, 0, err)
+                self.assertIn('CONSENSUS: agreed', out)
+                for artifact in ('outcome.md', 'threads.md'):
+                    self.assertIn('has no native review command', (run / artifact).read_text())
+                code, out, _ = self.consult('status', str(run))
+                self.assertEqual(code, 0)
+                self.assertIn('has no native review command', out)
+                self.assertEqual({c['argv'][c['argv'].index('--conversation') + 1]
+                                  for c in self.calls('agy')[1:]}, {'agy-1'})
+
+    def test_claude_and_codex_reviews_keep_their_brief_and_native_provenance(self):
+        run = Consult.collect(self, counterpart='codex', theirs=['a bug'])
+        state = self.state(run)
+        self.assertEqual([state['sides'][s]['review_kind'] for s in SIDES_ORDER], ['native', 'native'])
+        Consult.propose(self, run, {'1': 'withdraw'})
+        self.assertEqual(Consult.review(self, run, {'1': 'withdraw'})[0], 0)
+        round_one = self.calls('codex')[-1]['stdin']
+        self.assertIn('Both of you have run your own built-in code review', round_one)
+        self.assertNotIn(consult.config.AGY_REVIEWED, round_one)
+        for artifact in ('outcome.md', 'threads.md'):
+            self.assertNotIn('has no native review command', (run / artifact).read_text())
+
+    def test_rejected_listing_retries_in_the_same_conversation_without_reviewing_again(self):
+        run = self.review_new()
+        missing = {'claim': 'c', 'path': 'nowhere.txt', 'line': '1', 'excerpt': 'c'}
+        self.queue('agy', {'text': 'agy raw review'}, {'text': listing([missing])}, {'text': listing(['found'])})
+        code, _, err = self.consult('findings', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('findings may be retried', err)
+        code, _, err = self.consult('findings', str(run))
+        self.assertEqual(code, 0, err)
+        calls = self.calls('agy')
+        self.assertEqual(len(calls), 3)
+        self.assertIn(self.REVIEW_START, self.prompt(calls[0]))
+        for call in calls[1:]:
+            self.assertNotIn(self.REVIEW_START, self.prompt(call))
+            self.assertIn('List every finding', self.prompt(call))
+            self.assertEqual(call['argv'][call['argv'].index('--conversation') + 1], 'agy-1')
+        self.assertEqual([c['claim'] for c in self.registry(run)], ['found'])
+
+    def test_out_of_grant_read_during_the_prompted_review_aborts_the_run(self):
+        run = self.review_new()
+        driver_review = run / 'sources/driver-review.md'
+        result = {'status': 'SUCCESS', 'conversation_id': 'agy-1', 'structured_output': {'answer': 'leaked'},
+                  'denied_actions': []}
+        events = [{'event': 'init', 'conversation_id': 'agy-1'},
+                  {'event': 'step_update', 'step_update': {'tool_name': 'read_file', 'tool_info': {
+                      'parameters': {'Path': str(driver_review)}, 'output': '1 line'}}},
+                  {'event': 'result', 'result': result}]
+        self.script('agy', {'text': 'unused', 'events': events})
+        code, _, err = self.consult('findings', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn(f'attempted reads outside the grants at {json.dumps(str(driver_review))}', err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
+        self.assertFalse((run / 'sources/counterpart-review.md').exists())
+        # Positive control: the same review without that read is stored.
+        run = self.review_new()
+        self.script('agy', {'text': 'agy raw review'}, {'text': listing([])})
+        self.assertEqual(self.consult('findings', str(run))[0], 0)
+        self.assertEqual((run / 'sources/counterpart-review.md').read_text(), 'agy raw review')
+
+    def test_read_grants_covering_the_state_directory_are_refused(self):
+        root = self.home / 'state/agent-config/consensus'
+        older = root / 'older-run'
+        older.mkdir(parents=True)
+        (older / 'outcome.md').write_text('earlier outcome\n')
+        base = ('new', '--with', 'antigravity', '--driver', 'codex', '--title', 'T')
+        for mode in ('plan', 'review'):
+            for grant in (self.home / 'state', self.home / 'state/agent-config', root):
+                with self.subTest(mode=mode, grant=grant):
+                    code, _, err = self.consult(*base, '--mode', mode, '--read', str(grant))
+                    self.assertEqual(code, 2, err)
+                    self.assertIn('would expose the run\'s own driver review', err)
+        self.assertEqual(list(root.iterdir()), [older])
+        # A specific file inside an older run stays grantable.
+        code, out, err = self.consult(*base, '--mode', 'review', '--read', str(older / 'outcome.md'))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.state(Path(out.strip()))['antigravity_reads'], [str((older / 'outcome.md').resolve())])
+
+    def test_tampered_verify_state_is_refused_before_any_call(self):
+        run = self.review_new()
+        state = self.state(run)
+        state['verify'] = True
+        consult.save(run, state)
+        code, _, err = self.consult('findings', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('invalid or missing verify state', err)
+        self.assertEqual(self.calls('agy'), [])
+
+
+SIDES_ORDER = ('driver', 'counterpart')
 
 
 class TempRoot:

@@ -21,7 +21,7 @@ def diagnostic_state(state):
             and state['driver'] in DEFAULT_WITH
             and state['with'] in (*DEFAULT_WITH, 'antigravity')
             and state['driver'] != state['with']
-            and (state['with'] != 'antigravity' or state['mode'] in ('plan', 'debug'))
+            and (state['with'] != 'antigravity' or state['mode'] in ('plan', 'debug', 'review'))
             and all(type(state.get(k)) is int and state[k] >= 0 for k in counters)
             and state['max_rounds'] > 0
             and all(k in state and (state[k] is None or isinstance(state[k], str)) for k in nullable)
@@ -55,7 +55,8 @@ def unusable(state):
             or state.get('format') != expected_format(state):
         return 'run created by an older consult.py; start a new run with `new`'
     if (type(state.get('verify')) is not bool or (state['verify'] and not candidate_mode(state))
-            or (state['mode'] == 'respond' and not state['verify'])):
+            or (state['mode'] == 'respond' and not state['verify'])
+            or (state['verify'] and state.get('with') == 'antigravity')):  # agy has no shell to verify with.
         return 'run has invalid or missing verify state; start a new run with `new`'
     if state['status'] == 'in-progress':
         return ('a turn ended before its repository check finished; the repository is unverified: '

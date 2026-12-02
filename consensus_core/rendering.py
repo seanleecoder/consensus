@@ -17,6 +17,32 @@ def unverified_note(state):
             'its read-only isolation is unverified.')
 
 
+def side_record(state, side):
+    """state['sides'][side], or {} when absent or malformed (status also reads broken records)."""
+    sides = state.get('sides')
+    record = sides.get(side) if isinstance(sides, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def prompted_review(state, side='counterpart'):
+    """Whether side's discovery review was the consensus-owned prompted review rather than a
+    native review command. Antigravity has none; a record without review_kind is native."""
+    recorded = side_record(state, side).get('review_kind')
+    if recorded is not None:
+        return recorded == 'prompted'
+    return side == 'counterpart' and state.get('with') == 'antigravity' and state.get('mode') == 'review'
+
+
+def review_provenance(state):
+    """The report line naming a prompted counterpart review, or ''."""
+    if not prompted_review(state):
+        return ''
+    digest = str(side_record(state, 'counterpart').get('review_prompt_sha') or 'unrecorded')
+    return (f'The counterpart ({state.get("with")}) has no native review command: its review was the consensus '
+            f'review prompt (sha256 {digest[:12]}), run blind and read-only with read_file alone, without a '
+            'shell, search or directory listing. Its coverage can be narrower than a native review.')
+
+
 def driver_note(note):
     return f'\nThe driver adds:\n\n{note}\n' if note else ''
 
