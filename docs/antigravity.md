@@ -85,10 +85,13 @@ index. Source evidence can settle a claim as `static`. If a missing original
 revision or runtime check leaves the claim open, use `blocked` and name the
 prerequisite. The parties can agree to retain it as `discuss`.
 
-A clean static-only agreement yields `CHECKED SCOPE CLEAR`. Discovery targets
-the full branch, including with `--discovery-scope auto`, and uses one of the
-chain's discovery slots. Choose verified Claude/Codex follow-up before spending
-the last discovery slot if you need a merge-readiness decision.
+A clean static-only agreement yields `CHECKED SCOPE CLEAR`. A static-only pass
+breaks inheritance of earlier native discovery, so a later candidate-only pass
+also stays scoped until fresh native full-branch discovery establishes coverage.
+Static discovery targets the full branch, including with `--discovery-scope auto`,
+and uses one of the chain's discovery slots. Choose verified Claude/Codex
+follow-up before spending the last discovery slot if you need a merge-readiness
+decision.
 
 ### Read scope and run recovery
 

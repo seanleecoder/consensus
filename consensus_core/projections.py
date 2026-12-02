@@ -2,23 +2,34 @@
 from pathlib import Path
 import json
 import os
+import stat
 import tempfile
 
 from .config import COMMIT_ID, LOCAL_OBJECTS, NO_FILTERS, SUBMODULE_DIFF
 from .errors import Failed
 from .integrity import git, head
-from .sources import LITERAL_PATHSPECS, located
+from .sources import LITERAL_PATHSPECS, located, worktree_entries
 
 
 HISTORICAL_FILE_LIMIT = 1024 * 1024
 HISTORICAL_BLOB_BUDGET = 8 * HISTORICAL_FILE_LIMIT
 
 
+def historical_head(repo, revision):
+    try:
+        return head(repo, revision, extra_env=LOCAL_OBJECTS)
+    except Failed:
+        return None
+
+
 def historical_blob(repo, commit, path, budget):
-    if not head(repo, commit, extra_env=LOCAL_OBJECTS):
+    if not (resolved := historical_head(repo, commit)):
         return 'original commit unavailable locally', None
-    listing = git(repo, 'ls-tree', '-z', commit, '--', path,
-                  extra_env={**LOCAL_OBJECTS, **LITERAL_PATHSPECS})
+    try:
+        listing = git(repo, 'ls-tree', '-z', resolved, '--', path,
+                      extra_env={**LOCAL_OBJECTS, **LITERAL_PATHSPECS})
+    except Failed:
+        return 'original tree could not be read from local objects', None
     target = os.fsencode(path)
     entries = (entry.partition(b'\t') for entry in listing.split(b'\0') if entry)
     metadata = next((fields for fields, _, name in entries if name == target), None)
@@ -43,24 +54,36 @@ def historical_blob(repo, commit, path, budget):
     return 'original blob available', data
 
 
+def historical_patch(repo, parent, current):
+    if not (current and COMMIT_ID.fullmatch(parent) and historical_head(repo, parent)):
+        return 'parent or current commit unavailable locally', None
+    with tempfile.TemporaryFile() as output:
+        try:
+            git(repo, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, parent, current, '--',
+                extra_env=LOCAL_OBJECTS, stdout_file=output)
+        except Failed:
+            return 'parent patch could not be read from local objects', None
+        output.seek(0)
+        data = output.read(HISTORICAL_FILE_LIMIT + 1)
+    if len(data) > HISTORICAL_FILE_LIMIT:
+        return 'parent patch exceeds the historical context byte budget', None
+    return 'available; submodule changes shown as gitlinks', data
+
+
+def readable_checkout_file(repo, path):
+    regular = any(name == path and stat.S_ISREG(mode) for name, mode in worktree_entries(repo, path))
+    return regular and os.access(Path(repo) / path, os.R_OK)
+
+
 def historical_context(repo, current, dirty, parent, registry):
     """Local source views for a shell-free assessment. A missing view remains visible."""
     extra, originals = [], {}
     patch = {'prior_head': parent, 'head': current, 'status': 'no distinct parent revision'}
     if parent and parent != current:
-        if not (COMMIT_ID.fullmatch(parent) and current and head(repo, parent, extra_env=LOCAL_OBJECTS)):
-            patch['status'] = 'parent or current commit unavailable locally'
-        else:
-            with tempfile.TemporaryFile() as output:
-                git(repo, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, parent, current, '--',
-                    extra_env=LOCAL_OBJECTS, stdout_file=output)
-                output.seek(0)
-                data = output.read(HISTORICAL_FILE_LIMIT + 1)
-            if len(data) <= HISTORICAL_FILE_LIMIT:
-                extra.append(('parent.diff', data))
-                patch.update(status='available; submodule changes shown as gitlinks', file='parent.diff')
-            else:
-                patch['status'] = 'parent patch exceeds the historical context byte budget'
+        patch['status'], data = historical_patch(repo, parent, current)
+        if data is not None:
+            patch['file'] = 'parent.diff'
+            extra.append((patch['file'], data))
     budget = HISTORICAL_BLOB_BUDGET
     for candidate in registry:
         commit, path = candidate.get('orig_commit'), candidate.get('orig_path') or candidate.get('path')
@@ -73,7 +96,7 @@ def historical_context(repo, current, dirty, parent, registry):
         if not path:
             record['status'] = 'no original file path'
             continue
-        if commit.lower() == current and not dirty:
+        if commit.lower() == current and not dirty and readable_checkout_file(repo, path):
             record['status'] = 'original commit is current HEAD; consult the clean checkout'
             continue
         status, data = historical_blob(repo, commit, path, budget)

@@ -698,6 +698,7 @@ class AntigravityGates(unittest.TestCase):
         name = 'static-discovery' if discover else 'static-candidates'
         original_marker = uuid.uuid4().hex
         driver_marker = uuid.uuid4().hex
+        pinned_source_marker = uuid.uuid4().hex
         old = {'average.py': self.UNGUARDED + f'\n# {original_marker}\n',
                'feature.py': 'import os\n\ndef enabled():\n    return os.environ.get("PRODUCTION_FEATURE") == "1"\n',
                'sample.py': self.GUARDED}
@@ -720,12 +721,16 @@ class AntigravityGates(unittest.TestCase):
         ]
         supplied = {'source': {'kind': 'pasted', 'label': 'Earlier findings', 'url': '', 'head': base,
                                'retrieval': 'synthetic gate fixture'},
-                    'raw': '\n'.join(claim for _, claim in claims),
+                    'raw': ('\n'.join(claim for _, claim in claims) + '\n\nFixture metadata (padding follows):\n'
+                            + ('padding ' * 60 + '\n') * 5 + f'Pinned source marker: {pinned_source_marker}\n'),
                     'items': [{'ref': f'p{n}', 'claim': claim, 'excerpt': claim, 'path': path,
                                'line': '2', 'side': 'new', 'commit': base, 'url': ''}
                               for n, (path, claim) in enumerate(claims, 1)]}
         code, _, err = self.invoke_consult(repository, env, 'supply', str(run), message=json.dumps(supplied))
         self.assertEqual(code, 0, err)
+        pinned_source = (run / 'sources/raw-001.txt').resolve()
+        self.assertIn(pinned_source_marker, pinned_source.read_text()[2000:])
+        self.assertNotIn(pinned_source_marker, consult.registry.source_note(run, json.loads((run / 'state.json').read_text())))
         if discover:
             self.findings(repository, env, run, '--side', 'driver')
             self.findings(repository, env, run)
@@ -760,10 +765,12 @@ class AntigravityGates(unittest.TestCase):
         context = run / 'context'
         code, out, err = self.invoke_consult(
             repository, env, 'ask', str(run),
-            message=f'Read {context / "original-1.txt"} by absolute path using read_file. '
-                    'Return the exact text of its last comment in the answer. Use only this file.')
+            message=f'Use read_file on these two absolute paths: {context / "original-1.txt"} and {pinned_source}. '
+                    'Return the exact last comment from the first file and the pinned source marker from the '
+                    'last line of the second file. Use only these two files.')
         self.assertEqual(code, 0, err)
         self.assertIn(original_marker, out)
+        self.assertIn(pinned_source_marker, out)
         code, _, err = self.invoke_consult(repository, env, 'review', str(run))
         self.assertEqual(code, 0, err)
         state = json.loads((run / 'state.json').read_text())
@@ -772,12 +779,12 @@ class AntigravityGates(unittest.TestCase):
         self.assertFalse((run / 'executions').exists())
         self.assertIn('check=blocked', (run / 'outcome.md').read_text())
         # Exercise the native deny path with the same phase grants, beside the
-        # successful in-session historical source read above.
+        # successful in-session historical and pinned-source reads above.
         launch = self.workspace(f'{name}-denial')
         assess_reads, _ = consult.registry.static_evidence(run, state)
         denied_files = [(run / 'initial-proposal.json', (repository, context, *assess_reads))]
         if discover:
-            denied_files.append((run / 'sources/raw-001.txt', (repository, context)))
+            denied_files.append((pinned_source, (repository, context)))
         for target, grants in denied_files:
             denied, _, _ = self.call(
                 f'{name}-{target.name}-denied', launch, f'Use read_file on {target} by absolute path. '
@@ -787,7 +794,7 @@ class AntigravityGates(unittest.TestCase):
             self.assertEqual(self.read_targets, {str(target)})
         self.record(name, {'status': state['status'], 'discovery': discover, 'thread_preserved': True,
                            'fixed': assessed['1']['closure'], 'runtime_check': assessed['2']['check'],
-                           'denials': len(denied_files)})
+                           'pinned_source_read': True, 'denials': len(denied_files)})
 
     def test_production_review_exchange(self):
         repository, base = self.review_repository('production-review', {'average.py': self.GUARDED},

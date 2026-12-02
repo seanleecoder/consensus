@@ -2,8 +2,10 @@
 import copy
 import fcntl
 import json
+import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2073,7 +2075,167 @@ class StaticRespond(fixtures.ConsultFixture, unittest.TestCase):
                 self.assertEqual(tree(run), before)
                 child = self.new(counterpart='claude', mode='respond', plan=None, extra=('--previous', str(run)))
                 self.assert_ok(self.consult('supply', str(child)))
+                self.assertFalse(self.state(child)['branch_discovery'])
+                self.assertEqual(self.state(child)['chain_depth'], 3)
+                self.assertEqual(self.state(child)['discovery_runs'], 1)
+                self.assertEqual(self.registry(child), [])
+                self.propose(child, {})
+                with mock.patch.object(self, 'counterpart', 'claude'):
+                    self.assert_ok(self.assess(child))
+                    out = self.assert_ok(self.review(child))
+                self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', out)
+                if not have_edits:
+                    native = self.new(counterpart='claude', mode='respond', plan=None,
+                                      extra=('--previous', str(run), '--discover', '--base', base))
+                    self.assert_ok(self.consult('supply', str(native)))
+                    self.propose(native, {})
+                    with mock.patch.object(self, 'counterpart', 'claude'):
+                        FollowUp.discover(self, native)
+                        self.assert_ok(self.assess(native))
+                        out = self.assert_ok(self.review(native))
+                    self.assertIn('MERGE VERDICT: READY TO MERGE', out)
+                    anchor = consult.registry.load_parent(native, self.repo)['discovery_anchor']
+                    self.assertEqual(anchor['head'], consult.head(self.repo))
                 self.assertEqual(tree(run), before)
+
+    def test_limited_static_discovery_does_not_inherit_older_native_coverage(self):
+        base = consult.head(self.repo)
+        self.commit('tracked.txt', 'original change\n')
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=['old issue'], base=base)
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        self.assert_ok(fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='claude'))
+        submodule = fixtures.make_repo(self.home / 'submodule')
+        fixtures.run_git(self.repo, 'submodule', 'add', str(submodule), 'nested')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'add submodule')
+        run = self.static_run(extra=('--previous', str(parent), '--discover', '--base', base))
+        self.assert_ok(self.consult('supply', str(run)))
+        FollowUp.discover(self, run)
+        self.assertEqual(self.state(run)['sides']['counterpart']['coverage_limits'],
+                         ['"nested" (committed range): submodule was added, removed or replaced'])
+        self.propose(run, {'1': 'retain'})
+        self.assert_ok(self.assess(run))
+        self.assert_ok(self.review(run))
+        before = tree(run)
+
+        for counterpart in ('claude', 'agy'):
+            with self.subTest(counterpart=counterpart), mock.patch.object(self, 'counterpart', counterpart):
+                extra = ('--previous', str(run))
+                if counterpart == 'agy':
+                    child = self.static_run(extra=extra)
+                else:
+                    child = self.new(mode='respond', plan=None, extra=extra)
+                self.assert_ok(self.consult('supply', str(child)))
+                state = self.state(child)
+                self.assertFalse(state['branch_discovery'])
+                self.assertEqual((state['chain_depth'], state['discovery_runs']), (3, 2))
+                self.propose(child, {'1': 'withdraw'}, closures={'1': 'fixed'})
+                self.assert_ok(self.assess(child, {'1': 'withdraw'}, closures={'1': 'fixed'}))
+                out = self.assert_ok(self.review(child, {'1': 'withdraw'}, closures={'1': 'fixed'}))
+                self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', out)
+                outcome = (child / 'outcome.md').read_text()
+                self.assertIn('CHECKED SCOPE CLEAR', outcome)
+                self.assertNotIn('Earlier native reviews cover the branch range.', outcome)
+        self.assertEqual(tree(run), before)
+
+    def test_historical_read_failures_leave_other_evidence_available(self):
+        old = self.commit('tracked.txt', 'original marker\n')
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=['old issue'])
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        self.assert_ok(fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='claude'))
+        sibling = self.commit('tracked.txt', 'sibling marker\n')
+        current = self.commit('tracked.txt', 'current marker\n')
+        run = self.static_run(extra=('--previous', str(parent)))
+        bundle = self.envelope(claims=('independent historical claim',))
+        bundle['items'][0]['commit'] = sibling
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(bundle)))
+        registry = self.registry(run)
+        control = dict(consult.projections.historical_context(self.repo, current, False, old, registry))
+        self.assertIn(b'original marker', control['parent.diff'])
+        self.assertEqual(control['original-1.txt'], b'original marker\n')
+        self.assertEqual(control['original-2.txt'], b'sibling marker\n')
+
+        # Fail only the old revision's optional local reads, as a partial clone would.
+        real_git = shutil.which('git')
+        self.assertIsNotNone(real_git)
+        git = self.home / 'bin/git'
+        git.write_text(f'''#!{sys.executable}
+import os
+import sys
+
+args = sys.argv[1:]
+command = args[2:]  # git -C REPO COMMAND ...
+if os.environ.get('GIT_NO_LAZY_FETCH') == '1' and command and {old!r} in command:
+    if command[0] == 'ls-tree' or (command[0] == 'diff' and {current!r} in command):
+        sys.exit('fixture: historical object unavailable locally')
+os.execv({real_git!r}, [{real_git!r}, *args])
+''')
+        git.chmod(0o755)
+        before = consult.snapshot(self.repo)
+        choices = {'1': 'retain', '2': 'retain'}
+        self.propose(run, choices, tags={'1': 'discuss'})
+        self.assert_ok(self.assess(run, choices, checks={'1': 'blocked'}))
+        self.assertEqual(len(self.calls('agy')), 1)
+        context = run / 'context'
+        index = json.loads((context / 'original-revisions.json').read_text())
+        self.assertEqual(index['parent_patch']['status'], 'parent patch could not be read from local objects')
+        self.assertEqual(index['candidates']['1']['status'], 'original tree could not be read from local objects')
+        self.assertNotIn('file', index['parent_patch'])
+        self.assertNotIn('file', index['candidates']['1'])
+        self.assertFalse((context / 'parent.diff').exists())
+        self.assertFalse((context / 'original-1.txt').exists())
+        self.assertEqual((context / index['candidates']['2']['file']).read_bytes(), b'sibling marker\n')
+        self.assertEqual(consult.snapshot(self.repo), before)
+
+    def test_sparse_checkout_exports_omitted_head_anchor(self):
+        (self.repo / 'optional').mkdir()
+        current = self.commit('optional/anchor.txt', 'sparse original\n')
+        fixtures.run_git(self.repo, 'sparse-checkout', 'set', 'included')
+        self.assertFalse(consult.dirty(self.repo))
+        self.assertFalse((self.repo / 'optional/anchor.txt').exists())
+        self.assertTrue((self.repo / 'tracked.txt').is_file())
+        registry = [{'id': '1', 'orig_commit': current, 'orig_path': 'optional/anchor.txt'},
+                    {'id': '2', 'orig_commit': current, 'orig_path': 'tracked.txt'}]
+        context = dict(consult.projections.historical_context(self.repo, current, False, None, registry))
+        originals = json.loads(context['original-revisions.json'])['candidates']
+        self.assertEqual(context[originals['1']['file']], b'sparse original\n')
+        self.assertEqual(originals['2']['status'], 'original commit is current HEAD; consult the clean checkout')
+        self.assertNotIn('file', originals['2'])
+
+    def test_relative_run_and_symlink_paths_match_static_grants(self):
+        base = consult.head(self.repo)
+        self.commit('tracked.txt', 'original change\n')
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=['old issue'], base=base)
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        self.assert_ok(fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='claude'))
+        run = self.static_run(extra=('--previous', str(parent), '--discover', '--base', base))
+        bundle = self.envelope(claims=('supplied claim',))
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(bundle)))
+        FollowUp.discover(self, run)
+        choices = {'1': 'retain', '2': 'retain'}
+        self.propose(run, choices)
+        sources = [run.resolve() / 'sources' / name for name in (
+            'raw-001.txt', 'parent-snapshot.json', 'history.json', 'driver-review.md', 'counterpart-review.md')]
+        context = run.resolve() / 'context'
+        index = context / 'original-revisions.json'
+        reads = [fixtures.Antigravity.read_step(path) for path in (*sources, index)]
+        relative = os.path.relpath(run, self.repo)
+        self.assert_ok(self.assess(relative, choices, early_events=reads))
+        alias = self.home / 'alias'
+        alias.symlink_to(run, target_is_directory=True)
+        spec = fixtures.answer(choices, checks={id_: 'static' for id_ in choices}, structured=True)
+        self.queue('agy', {**spec, 'early_events': reads})
+        self.assert_ok(self.consult('review', str(alias)))
+        for call in self.calls('agy')[-2:]:
+            prompt = fixtures.Antigravity.prompt(call)
+            grants = self.grants(call)
+            for path in sources:
+                self.assertIn(f'read_file({path})', grants)
+                # The path appears in the source listing as well as in the grant preamble.
+                self.assertGreaterEqual(prompt.count(str(path)), 2, path)
+            self.assertIn(f'Read {index}', prompt)
+            self.assertIn(f'read_file({context})', grants)
+            self.assertNotIn(f'{relative}/sources/', prompt)
+            self.assertNotIn(f'{alias}/sources/', prompt)
 
     def test_discovery_blindness_full_fallback_and_blocked_report(self):
         base = consult.head(self.repo)
