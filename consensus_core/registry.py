@@ -201,13 +201,18 @@ def accepted_risk_sources(parent, taken):
 def lineage(saved, files):
     """Chain counts, based discovery and the chain's root state from pinned parent snapshots."""
     depth = discoveries = 0
-    discovery_anchor = None
+    discovery_anchor, anchored = None, False
     for snapshot, _, _ in ancestry(saved, files):
         state = snapshot['state']
         depth += 1
         discoveries += discovery.ran_discovery(state)
-        if discovery_anchor is None and discovery.based_discovery(state):
-            discovery_anchor = {'base_sha': state['base_sha'], 'head': state['head'], 'dirty': state.get('dirty')}
+        if not anchored and discovery.based_discovery(state):
+            # The latest based discovery decides: a prompted one covers only its own verdict,
+            # and an older native one never vouches for commits only the prompted review saw.
+            anchored = True
+            if discovery.native_discovery(state):
+                discovery_anchor = {'base_sha': state['base_sha'], 'head': state['head'],
+                                    'dirty': state.get('dirty')}
     return {'chain_depth': depth, 'discovery_runs': discoveries, 'discovery_anchor': discovery_anchor,
             'root_state': state}
 

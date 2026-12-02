@@ -1,4 +1,4 @@
-"""Antigravity's live plan and debug counterpart."""
+"""Antigravity's live plan, debug and unverified review counterpart."""
 from pathlib import Path
 import json
 import os
@@ -7,12 +7,15 @@ import shutil
 import tempfile
 
 from .capture import lenient_events, stream_events
-from .config import AGY_AGENT, AGY_AGENT_NAME, AGY_TEXT, DEFAULT_WITH, harness_env, model_flags
+from .config import (
+    AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DEFAULT_WITH, LOCAL_OBJECTS,
+    NO_FILTERS, SUBMODULE_DIFF, harness_env, model_flags,
+)
 from .errors import Aborted, Failed
-from .integrity import git, repository_files, write_context
+from .integrity import dirty, git, head, initialized_gitlinks, repository_files, write_context
 from .process import bounded, bounded_result
-from .rendering import denied_note
-from .storage import sha256
+from .rendering import denied_note, review_coverage_note
+from .storage import sha256, sha256_text
 
 
 def antigravity_env(**extra):
@@ -41,19 +44,33 @@ GRANT_SYNTAX = frozenset('*?[]{}()\\,')
 
 HOME_REFUSAL = 'grant specific files or directories, not the home directory or its parents'
 
+STATE_REFUSAL = ('a grant that covers the consensus state directory would expose the run\'s own driver '
+                 'review and proposal; grant specific files instead')
 
-def antigravity_read_path(path, label='--read', *, strict=True, home_refusal=HOME_REFUSAL):
-    """Resolve and validate a read grant before recording it."""
+# Identifies the consensus-owned review instructions, independently of run paths and range.
+REVIEW_PROMPT_SHA = sha256_text(json.dumps([AGY_REVIEW, AGY_REVIEW_SCOPES], sort_keys=True))
+
+
+class Uncovered(Failed):
+    """A changed submodule whose local patch cannot be produced; its message is the coverage limit."""
+
+
+def antigravity_read_path(path, label='--read', *, strict=True, home_refusal=HOME_REFUSAL, state_root=None):
+    """Resolve and validate a read grant before recording it. With state_root, also refuse a
+    grant that is that directory or one of its parents: it would cover the new run's sources."""
     description = f'{label} {path}'
     try:
         resolved = Path(path).expanduser().resolve(strict=strict)
         home = Path.home().resolve()
         gemini = (home / '.gemini').resolve()
         login = (gemini / 'antigravity-cli').resolve()
+        state = None if state_root is None else Path(state_root).expanduser().resolve()
     except (OSError, RuntimeError) as error:  # RuntimeError: a symlink loop on Python < 3.13.
         raise Failed(f'{description}: {getattr(error, "strerror", None) or error}') from None
     if home.is_relative_to(resolved):
         raise Failed(f'{description}: {home_refusal}')
+    if state is not None and state.is_relative_to(resolved):
+        raise Failed(f'{description}: {STATE_REFUSAL}')
     if any(resolved.is_relative_to(path) or path.is_relative_to(resolved) for path in (gemini, login)):
         raise Failed(f'{description}: the Antigravity login directory is never granted')
     if syntax := sorted(GRANT_SYNTAX.intersection(str(resolved))):
@@ -84,6 +101,87 @@ def explicit_reads(state):
     if not isinstance(reads, list) or not all(isinstance(path, str) and path.startswith('/') for path in reads):
         raise Failed('antigravity read grants are malformed; start a new run')
     return [Path(path) for path in reads]
+
+
+def review_gitlinks(repo, revisions):
+    """Changed gitlinks with literal paths and the object IDs of their gitlink sides."""
+    raw = git(repo, 'diff', '--raw', '-z', '--no-abbrev', '--no-renames', *SUBMODULE_DIFF,
+              *NO_FILTERS, *revisions, '--', extra_env=LOCAL_OBJECTS)
+    entries = iter(raw.split(b'\0')[:-1])
+    for metadata, path in zip(entries, entries, strict=True):
+        before, after, old_id, new_id, _ = metadata.removeprefix(b':').split()
+        old = old_id.decode() if before == b'160000' else None
+        new = new_id.decode() if after == b'160000' else None
+        if old or new:
+            yield os.fsdecode(path), old, new
+
+
+def review_submodule_patch(repo, path, old_id, new_id, worktree):
+    """Produce a local patch and say whether deeper changes need coverage."""
+    if not old_id or not new_id:
+        raise Uncovered('submodule was added, removed or replaced')
+    submodule = repo / path
+    if submodule.resolve() != submodule or not submodule.is_dir():
+        raise Uncovered('submodule checkout is unavailable')
+    top = git(submodule, 'rev-parse', '--show-toplevel', extra_env=LOCAL_OBJECTS)
+    if Path(os.fsdecode(top.removesuffix(b'\n'))).resolve() != submodule:
+        raise Uncovered('submodule checkout is unavailable')
+    revisions = (old_id,) if worktree else (old_id, new_id)
+    deeper = next(review_gitlinks(submodule, revisions), None)
+    if worktree and not deeper:  # A nested ignore setting can hide a deeper gitlink from this diff.
+        deeper = any(dirty(submodule / child, root=repo) for child in staged_gitlinks(submodule))
+    untracked = worktree and git(submodule, 'ls-files', '-z', '--others', '--exclude-standard',
+                                 extra_env=LOCAL_OBJECTS)
+    patch = git(submodule, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, f'--src-prefix=a/{path}/',
+                f'--dst-prefix=b/{path}/', *revisions, '--', extra_env=LOCAL_OBJECTS)
+    return patch, deeper, untracked
+
+
+def staged_gitlinks(repo):
+    """Initialized submodule paths of repo's index."""
+    return initialized_gitlinks(repo, git(repo, 'ls-files', '--stage', '-z', extra_env=LOCAL_OBJECTS))
+
+
+def review_submodules(repo, scope):
+    """Build patches and explicit coverage limits for the same scopes as write_context."""
+    scopes = [('committed range', (scope,), False)] if scope else []
+    if head(repo):
+        scopes.append(('working tree', ('HEAD',), True))
+    else:
+        scopes.extend([('index', ('--cached',), False), ('working tree', (), True)])
+    patches, limits = [], []
+    for label, revisions, worktree in scopes:
+        emitted = set()
+        for path, old_id, new_id in review_gitlinks(repo, revisions):
+            emitted.add(path)
+            name = json.dumps(path)
+            try:
+                patch, deeper, untracked = review_submodule_patch(repo, path, old_id, new_id, worktree)
+            except Uncovered as error:
+                limits.append(f'{name} ({label}): {error}')
+                continue
+            except (Failed, OSError, RuntimeError):
+                limits.append(f'{name} ({label}): could not generate a local patch')
+                continue
+            if patch:
+                patches.append(f'Submodule {name} ({label})\n'.encode() + patch)
+            if deeper:
+                limits.append(f'{name} ({label}): deeper submodule changes lack patches')
+            if untracked:
+                limits.append(f'{name} ({label}): untracked submodule content is outside the patch')
+        if worktree:  # A nested ignore setting can hide a changed submodule from the top-level diff.
+            for path in staged_gitlinks(repo):
+                if path in emitted:
+                    continue
+                name = json.dumps(path)
+                try:
+                    changed = dirty(repo / path, root=repo)
+                except (Failed, OSError, RuntimeError):
+                    limits.append(f'{name} ({label}): could not check submodule working tree')
+                    continue
+                if changed:
+                    limits.append(f'{name} ({label}): deeper or hidden submodule changes lack patches')
+    return b'\n'.join(patches), limits
 
 
 def read_targets(events):
@@ -249,12 +347,39 @@ def quota_exhausted(stderr):
     return None
 
 
+def unsupported(state, session, prompt, capture):
+    """Why this turn is outside what Antigravity supports, or None. It never verifies, never runs
+    respond, and runs its prompted review (prompt None) only as a review thread's first turn."""
+    if state.get('mode') not in AGY_MODES or state.get('driver') not in DEFAULT_WITH:
+        return 'antigravity supports only a Claude or Codex driver in plan, debug or review mode'
+    if state.get('verify') or capture is not None:
+        return 'antigravity has no shell or command capture, so it cannot verify'
+    if prompt is None and (state['mode'] != 'review' or session):
+        return 'antigravity runs its prompted review only as the first turn of a review thread'
+    return None
+
+
+def review_prompt(scope):
+    """The prompted blind review: what replaces a native review command for agy."""
+    return AGY_REVIEW.format(scope=AGY_REVIEW_SCOPES['base' if scope else 'worktree'],
+                             range_note=f'\nThe committed range is `git diff {scope}`.' if scope else '')
+
+
 def antigravity_turn(run, state, session, prompt, schema, scope, capture=None):  # Never verifies.
-    if state['mode'] not in ('plan', 'debug') or state['driver'] not in DEFAULT_WITH or prompt is None:
-        raise Failed('antigravity supports only a Claude or Codex driver in plan/debug mode; native review is unverified')
+    if reason := unsupported(state, session, prompt, capture):
+        raise Failed(reason)
     run = Path(run).resolve()
     repo, context = Path(state['repo']), context_grant(run)
-    grants = [repo, context, *explicit_reads(state)]
+    reads = explicit_reads(state)
+    for grant in reads:
+        try:
+            covers_run = run.is_relative_to(grant.resolve())
+        except (OSError, RuntimeError) as error:
+            raise Failed(f'cannot resolve saved Antigravity read grant {grant}: {error}') from None
+        if covers_run:
+            raise Failed(f'saved Antigravity read grant {grant} covers the active run directory; '
+                         'move the run outside the grant or start a new run with narrower grants')
+    grants = [repo, context, *reads]
     runtime = state.get('antigravity_runtime')
     if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
         raise Failed('antigravity runtime is missing or changed; start a new verified run')
@@ -263,7 +388,25 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
     paths = (str(repo / name) for name in repository_files(repo))
     files = (path for path in paths if granted_read_target(path, grants) and not os.path.isdir(path))
     inventory = json.dumps(sorted(files), indent=2) + '\n'
-    preamble = write_context(repo, context, scope, extra=[('files.txt', inventory.encode())])
+    extra = [('files.txt', inventory.encode())]
+    reviewing = state['mode'] == 'review'
+    limits = None
+    if prompt is None:  # The first blind turn generates the supplemental context for this frozen run.
+        if scope:
+            raw_paths = git(repo, 'diff', '--name-only', '-z', '--no-renames', *SUBMODULE_DIFF, *NO_FILTERS,
+                            scope, '--', extra_env=LOCAL_OBJECTS)
+            changed = [os.fsdecode(path) for path in raw_paths.split(b'\0') if path]
+            extra.append(('base.files.json', (json.dumps(changed, indent=2) + '\n').encode()))
+        patches, limits = review_submodules(repo, scope)
+        if patches:
+            extra.append(('submodules.diff', patches))
+        prompt = review_prompt(scope)
+    preamble = write_context(repo, context, scope, extra=extra)
+    if reviewing:
+        if (context / 'submodules.diff').is_file():
+            preamble += f'Read {context / "submodules.diff"} for the local submodule patches.\n'
+        if limitation := review_coverage_note(state, limits):
+            preamble += limitation + '\n'
     prompt = (f'The repository to investigate is {repo}. Read files by absolute path. '
               f'You cannot list directories or search. {context / "files.txt"} is a JSON array of '
               'absolute paths of tracked and non-ignored untracked files within the read grants, '
@@ -319,4 +462,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
     if antigravity_runtime() != runtime:
         raise Failed('antigravity runtime changed during the turn; answer refused')
     antigravity_workspace(run, create=False)
-    return antigravity_result(out, err, session, schema)
+    answer = antigravity_result(out, err, session, schema)
+    if limits is not None:
+        state['sides']['counterpart']['coverage_limits'] = limits
+    return answer

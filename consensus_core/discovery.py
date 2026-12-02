@@ -17,6 +17,7 @@ from .config import NO_FILTERS, PINNED, SIDES
 from .errors import Failed
 from .integrity import git, head
 from .protocol import since
+from .rendering import prompted_review, side_record
 
 POLICY = 1
 REQUESTED = ('auto', 'full')
@@ -51,10 +52,17 @@ def ran_discovery(state):
 
 
 def based_discovery(state):
-    """Whether this run completed both native inventories for a pinned branch range."""
-    sides = state.get('sides', {})
+    """Whether both inventories cover the pinned branch range. A prompted review covers it only
+    with its submodule coverage recorded and complete."""
     return bool(state.get('base_sha') and state.get('head') and ran_discovery(state)
-                and all(sides.get(side, {}).get('phase') == 'inventory-complete' for side in SIDES))
+                and all((record := side_record(state, side)).get('phase') == 'inventory-complete'
+                        and (record.get('coverage_limits') == [] if prompted_review(state, side)
+                             else not record.get('coverage_limits')) for side in SIDES))
+
+
+def native_discovery(state):
+    """Whether a based discovery came from two native reviews: only those anchor later runs."""
+    return based_discovery(state) and not any(prompted_review(state, side) for side in SIDES)
 
 
 def inherited_branch_discovery(repo, anchor, current_head, current_base):
@@ -128,6 +136,9 @@ def ineligible(state, parent):
         return 'the previous run validated findings without fresh discovery'
     if any(previous.get('sides', {}).get(side, {}).get('phase') != 'inventory-complete' for side in SIDES):
         return "the previous run's discovery did not complete both inventories"
+    if any(prompted_review(previous, side) for side in SIDES):
+        return ("the previous run's counterpart review was a prompted review without a native review command, "
+                'so two native reviews did not cover the earlier branch')
     if previous.get('dirty') is not False:
         return 'the previous run reviewed uncommitted changes (or did not record whether it did)'
     if state['dirty']:

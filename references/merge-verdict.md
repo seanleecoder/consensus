@@ -94,7 +94,9 @@ Never start one, or pass `--allow-extra-followup`, unless the user asked.
 1. `review --verify --base REF --goal …`. If READY TO MERGE, merge.
 2. Fix only the blockers. Then run `respond --previous RUN1 --discover --base REF`,
    a full-branch re-review, preferably from the other harness: swap `--driver` and
-   `--with`. This is recommended, not enforced. If READY TO MERGE, merge.
+   `--with`. After an Antigravity review, use the Claude ↔ Codex pair: agy cannot run
+   respond, and its prompted review never narrows follow-up discovery. This is
+   recommended, not enforced. If READY TO MERGE, merge.
 3. Only if blockers remain: fix them, then run a candidate-only
    `respond --previous RUN2` (no `--discover`). Then merge, or the user decides.
 

@@ -5,7 +5,8 @@
 After both inventories, `--verify` explicitly starts a checking phase in the existing
 counterpart session, superseding the native review's finder/no-verify instructions.
 Respond uses this same contract from its first independent `assess` onward.
-Claude receives Bash plus Read/Grep/Glob; Codex keeps its shell. Each counterpart answer
+Claude receives Bash plus Read/Grep/Glob; Codex keeps its shell. Antigravity has neither a
+shell nor command capture, so `--verify` and respond refuse it at `new`. Each counterpart answer
 must add `check`: `executed`, `static` or `blocked`, for every registered ID, including
 later additions. Inspect runtime/platform support, reachable inputs/callers, changed-code
 causation, intentional behavior and duplicates. Prefer a bounded probe for runtime claims;

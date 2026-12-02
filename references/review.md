@@ -4,7 +4,9 @@
 
 1. **Collect both reviews.** `findings RUN --side driver </dev/null` and
    `findings RUN </dev/null`, in either order; neither session sees the other. Each
-   runs one harness's built-in review, stores it in `RUN/sources/<side>-review.md`, then
+   runs one harness's built-in review (Antigravity has none: its counterpart side runs
+   the consensus-owned prompted blind review, `AGY_REVIEW`, recorded as
+   `review_kind: prompted`), stores it in `RUN/sources/<side>-review.md`, then
    resumes the same session to list its findings as JSON, which become numbered
    candidates in `RUN/candidates.json` (`origin`: `driver-review` or
    `counterpart-review`). A listed path must name an entry in the worktree, the index,

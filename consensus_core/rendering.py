@@ -10,11 +10,54 @@ def unverified_note(state):
     """A run's warning when its agy is not the executable the live gates last passed on:
     the version alone would also vouch for a different build that prints it."""
     runtime = state.get('antigravity_runtime')
-    if not runtime or (runtime['version'], runtime['sha256']) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256):
-        return ''
-    return (f'agy {runtime["version"]} (sha256 {runtime["sha256"][:12]}) has not passed the Antigravity live '
+    version, digest = (runtime.get('version'), runtime.get('sha256')) if isinstance(runtime, dict) else (None, None)
+    if (not isinstance(version, str) or not isinstance(digest, str)
+            or (version, digest) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256)):
+        return ''  # None, malformed (status also reads broken records) or verified.
+    return (f'agy {version} (sha256 {digest[:12]}) has not passed the Antigravity live '
             f'gates (last passed on {AGY_VERIFIED_VERSION}, sha256 {AGY_VERIFIED_SHA256[:12]}); '
             'its read-only isolation is unverified.')
+
+
+def side_record(state, side):
+    """state['sides'][side], or {} when absent or malformed (status also reads broken records)."""
+    sides = state.get('sides')
+    record = sides.get(side) if isinstance(sides, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def prompted_review(state, side='counterpart'):
+    """Whether side's discovery review was the consensus-owned prompted review rather than a
+    native review command. Antigravity has none; a record without review_kind is native."""
+    recorded = side_record(state, side).get('review_kind')
+    if recorded is not None:
+        return recorded == 'prompted'
+    return side == 'counterpart' and state.get('with') == 'antigravity' and state.get('mode') == 'review'
+
+
+def review_provenance(state):
+    """The report line naming a prompted counterpart review, or ''."""
+    record = side_record(state, 'counterpart')
+    if not prompted_review(state) or record.get('phase') not in ('raw-complete', 'inventory-complete'):
+        return ''
+    digest = str(record.get('review_prompt_sha') or 'unrecorded')
+    return (f'The counterpart ({state.get("with")}) has no native review command: its review was the consensus '
+            f'review prompt (sha256 {digest[:12]}), run blind and read-only with read_file alone, without a '
+            'shell, search or directory listing. Its coverage can be narrower than a native review.')
+
+
+def review_coverage_note(state, limits=None):
+    """Coverage limits recorded by the prompted review or prepared for its first turn."""
+    if limits is None:
+        limits = side_record(state, 'counterpart').get('coverage_limits')
+    if not isinstance(limits, list) or not limits or not all(isinstance(limit, str) for limit in limits):
+        return ''
+    return 'Antigravity review has incomplete submodule coverage. ' + '. '.join(limits) + '.'
+
+
+def run_notes(state):
+    """The non-empty provenance, coverage and verification notes every report surface shows."""
+    return [note for note in (review_provenance(state), review_coverage_note(state), unverified_note(state)) if note]
 
 
 def driver_note(note):

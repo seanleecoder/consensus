@@ -6,7 +6,8 @@ checks supplied claims. `CHECKED SCOPE CLEAR` reports agreement with no open
 blockers when there is no confirmed discovery for the current branch range.
 A linked candidate-only pass can reach `READY TO MERGE` by verifying the remaining
 fixes after compatible discovery. The most recent pinned based discovery must
-have reviewed a clean checkout. Its tip must be an ancestor of the current HEAD
+come from two native reviews (a prompted Antigravity review supports only its own
+verdict) and must have reviewed a clean checkout. Its tip must be an ancestor of the current HEAD
 with the same unique merge base and no intervening merges. A dirty current
 checkout qualifies readiness with the requirement to publish the reviewed edits.
 
@@ -70,7 +71,8 @@ decided once at supply and pinned as `sources/discovery.json`. Narrowing needs a
 
 Otherwise both reviews get the full current `base...HEAD`, with the reason recorded:
 a rebase or rewrite, a changed or ambiguous merge base, merges, uncommitted changes,
-unavailable commits, a candidate-only parent or no parent. A broken parent import or
+unavailable commits, a candidate-only parent, a parent whose counterpart ran
+Antigravity's prompted review rather than a native one, or no parent. A broken parent import or
 an unexpected Git failure is still an error, never a silent widening.
 With `auto`, an empty delta still runs both native reviews and is reported as
 empty. A delta follow-up and a candidate-only follow-up use the stricter follow-up

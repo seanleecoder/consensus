@@ -8,7 +8,7 @@ import tempfile
 
 import check_env
 
-from .config import CLAUDE_BASE, CLAUDE_CONTEXT, CLAUDE_DELTA, NO_FILTERS, QUIET_GIT
+from .config import CLAUDE_BASE, CLAUDE_CONTEXT, CLAUDE_DELTA, LOCAL_OBJECTS, NO_FILTERS, QUIET_GIT, SUBMODULE_DIFF
 from .errors import Failed
 from .process import grouped
 from .storage import record
@@ -177,20 +177,24 @@ def write_context(repo, directory, scope=None, shell='You have no shell.', delta
     no shell to ask. With a scope range, also the committed changes in it, which a branch
     review needs and an uncommitted diff lacks. With a follow-up's narrowed discovery
     range, also delta.diff: the changes since the previous review. extra holds further
-    (name, bytes) files."""
+    (name, bytes) files. Submodules show as short gitlinks, read from local objects only."""
     directory.mkdir(exist_ok=True)
+
+    def patch(*revisions):
+        return git(repo, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, *revisions, '--', extra_env=LOCAL_OBJECTS)
+
     if scope:
-        (directory / 'base.diff').write_bytes(git(repo, 'diff', scope, *NO_FILTERS))
+        (directory / 'base.diff').write_bytes(patch(scope))
     if delta:
-        (directory / 'delta.diff').write_bytes(git(repo, 'diff', delta, *NO_FILTERS))
+        (directory / 'delta.diff').write_bytes(patch(delta))
     else:
         (directory / 'delta.diff').unlink(missing_ok=True)
-    status = git(repo, 'status', '--untracked-files=all')
-    if head(repo):
-        diff = git(repo, 'diff', 'HEAD', *NO_FILTERS)
-        log = git(repo, 'log', '-20', '--format=%h %ad %an%n    %s', '--date=short')
+    status = git(repo, 'status', '--untracked-files=all', extra_env=LOCAL_OBJECTS)
+    if head(repo, extra_env=LOCAL_OBJECTS):
+        diff = patch('HEAD')
+        log = git(repo, 'log', '-20', '--format=%h %ad %an%n    %s', '--date=short', extra_env=LOCAL_OBJECTS)
     else:
-        diff = git(repo, 'diff', '--cached', *NO_FILTERS) + git(repo, 'diff', *NO_FILTERS)
+        diff = patch('--cached') + patch()
         log = b'no commits yet\n'
     for name, data in (('status.txt', status), ('diff.txt', diff), ('log.txt', log), *extra):
         (directory / name).write_bytes(data)

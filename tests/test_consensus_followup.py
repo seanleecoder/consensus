@@ -1116,6 +1116,36 @@ registry.append = append
         self.assertEqual(consult.discovery.comparison_base(self.repo, base, 'HEAD'), base)
         verify_child(False)
 
+    def test_prompted_parent_does_not_anchor_candidate_only_readiness(self):
+        base = consult.head(self.repo)
+        self.commit('earlier.txt', 'earlier branch work\n')
+        # The native parent is the positive control; the prompted (agy) one covers only its own verdict.
+        for counterpart, driver, provider, covered in (('codex', 'claude', 'codex', True),
+                                                       ('antigravity', 'codex', 'agy', False)):
+            with self.subTest(counterpart=counterpart):
+                parent = self.new(counterpart, None, None, 'review', ('--base', base), driver=driver)
+                self.queue(driver, {'text': 'driver raw review', 'thread': 'd-1'}, {'text': fixtures.listing(())})
+                self.queue(provider, {'text': 'counterpart raw review'},
+                           {'text': fixtures.listing(('old boundary failure',))})
+                for side in ('driver', 'counterpart'):
+                    result = self.consult('findings', str(parent), '--side', side)
+                    self.assertEqual(result[0], 0, result)
+                fixtures.Consult.propose(self, parent, {'1': 'retain'})
+                result = fixtures.Consult.review(self, parent, {'1': 'retain'}, harness=provider)
+                self.assertEqual(result[0], 0, result)
+                state = self.state(parent)
+                self.assertTrue(consult.discovery.based_discovery(state))
+                if provider == 'agy':  # A record from before coverage limits were saved covers nothing.
+                    legacy = copy.deepcopy(state)
+                    del legacy['sides']['counterpart']['coverage_limits']
+                    self.assertFalse(consult.discovery.based_discovery(legacy))
+                self.commit('fix.txt', f'fixed after the {counterpart} review\n')
+                child = self.child(parent)
+                self.assertIs(self.state(child)['branch_discovery'], covered)
+                self.agree(child, {'1': 'withdraw'}, closures={'1': 'fixed'})
+                verdict = 'READY TO MERGE' if covered else 'CHECKED SCOPE CLEAR'
+                self.assertIn(f'## Merge verdict: {verdict}\n', (child / 'outcome.md').read_text())
+
     def test_merge_ready_requires_based_branch_discovery(self):
         base = consult.head(self.repo)
         self.commit('feature.txt')
@@ -1825,6 +1855,34 @@ registry.append = append
                 if name == 'upstream-merge':
                     self.assertIsNone(self.state(run)['diff_stat'])
                 fixtures.run_git(self.repo, 'checkout', '-q', '--', '.')
+
+    def test_prompted_review_parent_falls_back_to_full_discovery(self):
+        # A review whose counterpart was Antigravity's prompted review is a valid parent for a
+        # Claude <-> Codex follow-up, but never one that narrows fresh discovery.
+        base = consult.head(self.repo)
+        self.commit('earlier.txt', 'earlier branch work\n')
+        parent = self.new(counterpart='antigravity', rounds=1, plan=None, mode='review', extra=('--base', base))
+        self.assertEqual(self.state(parent)['driver'], 'codex')
+        self.queue('codex', {'text': 'driver raw review', 'thread': 'd-1'}, {'text': fixtures.listing([])})
+        self.queue('agy', {'text': 'agy raw review'}, {'text': fixtures.listing(['old boundary failure'])})
+        for side in ('driver', 'counterpart'):
+            result = self.consult('findings', str(parent), '--side', side)
+            self.assertEqual(result[0], 0, result)
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        result = fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='agy')
+        self.assertEqual(result[0], 0, result)
+        result = self.consult('roots', str(parent))
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(json.loads(result[1])['findings'][0]['claim'], 'old boundary failure')
+        self.commit('new.txt', 'latest fix\n')
+        run = self.followup(parent, base, scope='auto')
+        self.assertEqual(self.state(run)['with'], self.counterpart)  # A Claude <-> Codex follow-up.
+        self.assertIn(self.state(run)['driver'], ('claude', 'codex'))
+        selected = self.selected(run)
+        self.assertEqual(selected['effective'], 'full', selected)
+        self.assertIn('counterpart review was a prompted review', selected['reason'])
+        self.assertEqual([c['scope'] for c in selected['chain']], ['full'])
+        # Control: the same follow-up shape from a native parent narrows (test_linear_followup...).
 
     def side_merge(self):
         fixtures.run_git(self.repo, 'checkout', '-q', '-b', 'side-work')
