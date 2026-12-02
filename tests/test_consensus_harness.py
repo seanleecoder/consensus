@@ -92,18 +92,19 @@ class PolicyMutation(unittest.TestCase):
                     verb = command[4]
                     run = Path(kwargs['env']['XDG_STATE_HOME']) / 'fake-run'
                     run.mkdir(parents=True, exist_ok=True)
-                    state = {'thread': 'same-session', 'status': 'agreed' if verb == 'review' else 'open'}
+                    state = {'thread': 'same-session', 'status': 'agreed' if verb == 'review' else 'open',
+                             'rounds': 1 if verb == 'review' else 0}
                     (run / 'state.json').write_text(json.dumps(state))
-                    if verb == 'ask':
+                    output = str(run) if verb == 'new' else 'acknowledged'
+                    if verb == 'ask' and token is None:
                         token = kwargs['input'].split(': ', 1)[1].split('.', 1)[0]
-                    evidence = token if remembers else 'No remembered context.'
-                    (run / 'outcome.md').write_text('## Last verdict\n\nverdict: agree (revision 1)\n'
-                                                  f'- [agree] 1: fine\n    evidence: {evidence}\n')
-                    output = str(run) if verb == 'new' else f'outcome: {run / "outcome.md"}'
+                    elif verb == 'ask':
+                        self.assertNotIn(token, kwargs['input'], 'the recall prompt must not contain the nonce')
+                        output = token if remembers else 'No remembered context.'
                     return subprocess.CompletedProcess(command, 0, output + '\n', '')
 
                 result = unittest.TestResult()
-                with mock.patch.object(ClaudePlanLive, '__unittest_skip__', False), \
+                with mock.patch.object(ClaudePlanLive, '__unittest_skip__', False, create=True), \
                         mock.patch.object(subprocess, 'run', fake_run):
                     ClaudePlanLive('test_plan_resumes_the_blind_session_with_shared_defaults').run(result)
                 self.assertEqual(result.errors, [], 'acceptance check failed for an unrelated reason')
@@ -115,12 +116,12 @@ class PolicyMutation(unittest.TestCase):
     def test_project_settings_guard_rejects_a_user_only_consensus(self):
         from tests.test_consensus import read_consult_sources, source_count, mutate_source
         source = read_consult_sources()
-        anchor = "*harness_config.CLAUDE_FLAGS,\n            '--tools', tools"
+        anchor = "*harness_config.CLAUDE_FLAGS, *model_flags('claude'),\n            '--tools', tools"
         self.assertEqual(source_count(source, anchor), 1)
         from tests.test_consensus import copy_consult
         with tempfile.TemporaryDirectory() as directory:
             path = copy_consult(Path(directory), mutate_source(source,
-                anchor, "*harness_config.CLAUDE_FLAGS, '--setting-sources', 'user',\n            '--tools', tools"))
+                anchor, "*harness_config.CLAUDE_FLAGS, *model_flags('claude'), '--setting-sources', 'user',\n            '--tools', tools"))
             from tests.test_consensus import load_consult
             mutated = load_consult(path)
             with mock.patch.dict(globals(), consult=mutated):
@@ -141,11 +142,11 @@ class ClaudePlanLive(unittest.TestCase):
             env = {**consult.providers.codex_env(), 'XDG_STATE_HOME': str(root / 'state'),
                    'CONSENSUS_TIMEOUT': '180'}
 
-            def cli(*args, message=''):
+            def cli(*args, message='', expected=(0,)):
                 result = subprocess.run([sys.executable, '-B', '-I', str(REPO / 'consult.py'),
                                          *args], cwd=repo, env=env, input=message,
                                         capture_output=True, text=True, timeout=240)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(result.returncode, expected, result.stdout + result.stderr)
                 return result.stdout
 
             run = Path(cli('new', '--mode', 'plan', '--driver', 'codex', '--with', 'claude',
@@ -155,16 +156,19 @@ class ClaudePlanLive(unittest.TestCase):
                 'Only acknowledge it; no investigation or file changes are needed.')
             thread = consult.load(run)['thread']
             self.assertTrue(thread)
+            # Session memory, proven without the nonce in the prompt: the resumed turn must recall it.
+            recalled = cli('ask', str(run), message='Repeat, exactly, the context token from your first turn in '
+                           'this session. Do not read files or infer it; answer with the token alone.')
+            self.assertIn(token, recalled)
+            self.assertEqual(consult.load(run)['thread'], thread)
+            # A structured review on the same session with the shared defaults. Whether a model
+            # agrees in round 1 is its judgement, not this gate's subject: exit 0 or 3, never 1.
             (run / 'plan.md').write_text('1. Preserve the repository unchanged; this is a context-resume acceptance check.\n')
-            cli('review', str(run), message='In your evidence repeat the context token from the blind turn '
-                'exactly, to demonstrate session memory. Do not infer it from paths or reread artifacts.')
-            verdict = (run / 'outcome.md').read_text().split('## Last verdict\n\n', 1)[1]
-            evidence = '\n'.join(line.removeprefix('    evidence: ') for line in verdict.splitlines()
-                                 if line.startswith('    evidence: '))
-            self.assertIn(token, evidence)
+            cli('review', str(run), message='Judge the plan.', expected=(0, 3))
             state = consult.load(run)
             self.assertEqual(state['thread'], thread)
-            self.assertEqual(state['status'], 'agreed')
+            self.assertEqual(state['rounds'], 1)
+            self.assertIn(state['status'], ('agreed', 'open'))
 
 
 if __name__ == '__main__':

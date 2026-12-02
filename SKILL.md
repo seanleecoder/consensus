@@ -57,8 +57,8 @@ python3 -I -B consult.py list </dev/null
 use `RUN/proposal.json`; the script renders plan.md. Registry, sources, answers,
 transcript and final outcome remain saved. Agreed reviews add `threads.md`.
 `--rounds` defaults to six for review/respond, three otherwise.
-New ordinary reviews use format 9 with explicit closure/relationship fields;
-read [ordinary closures](references/ordinary-closures.md). Respond uses format 10,
+New ordinary reviews use format 11 with explicit closure/relationship fields;
+read [ordinary closures](references/ordinary-closures.md). Respond uses format 12,
 plan/debug at 5. Old in-flight review/respond runs require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID. Pass `--driver claude|codex`
@@ -121,7 +121,9 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
   credit. Do not relabel failed executed assessment as static to bypass capture.
 - Freeze code in review/respond. Do not edit during turns or between frozen calls.
   Changed source needs a new run. Interrupted `in-progress` runs remain refused;
-  inspect the repository and restart. Completed archives are never rewritten.
+  inspect the repository and restart. A verified turn that times out or is
+  cancelled during its provider call retires the run; start a new one.
+  Completed archives are never rewritten.
 - Tripwires hash tracked/non-ignored content and Git metadata; they detect changes,
   not containment. Ignored/external files and escaped process groups remain outside
   their protection. Codex's Termux read-only sandbox is not enforced.

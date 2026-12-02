@@ -18,10 +18,22 @@ both retain approved, and no additions. Both reviews clean (an empty proposal) a
 every candidate withdrawn by both are agreements too.
 
 An invalid review-mode answer (not JSON, the wrong revision, an ID missing, repeated or
-unknown, a malformed addition) is exit 1 and uses no round: its raw text is kept in
+unknown, a malformed addition, a fresh addition whose path names no entry in the worktree,
+index, HEAD or the reviewed diff's old side) is exit 1 and uses no round: its raw text is kept in
 `rounds/attempt-NNN.invalid.json`, its valid additions are registered, and `review` may
 be retried. Three invalid answers in a row end the run as `failed`. A counterpart
 round with a blank reason or evidence is not invalid: that ID is `incomplete`.
+
+A lookup failure after a provider returns from `findings`, `assess` or `review`
+keeps the reply in a separate attempt-scoped `*.unchecked.json` file. The
+diagnostic and transcript give its path. The current invalid budget, candidate
+registry and retry binding stay in place.
+
+Retry hints use validator-assigned codes. After a rejected review answer adds
+valid candidates, general hints can carry to the resulting revision when the
+pinned inputs and decisions for all previous IDs match and the registry
+contains exactly those additions. Item-specific hints stay bound to the
+original revision and registry.
 
 A round makes progress if the counterpart changed a disposition or wording, the set of
 unresolved IDs changed, or the registry grew. Rewording only your argument is not
@@ -48,6 +60,11 @@ movement ends the run as `stalled`.
   the group with `setsid()` or `setpgid()` survives the kill. The live verification
   cancellation probe observed both Claude and Codex shell children doing this; fixture
   children are cleaned explicitly by the gate. Cancelling the harness does not guarantee its commands stopped.
+  Therefore a verified (shell-capable) turn that times out or is cancelled while its
+  provider process call is running retires the run (`aborted`, raw evidence kept, no
+  execution credit): an escaped command could still write after the post-turn check.
+  Start a new run. An interruption before that call, and every non-verified turn, keep
+  the run usable as before.
   The kill is agent-check's `lib/procgroup.py`; its docstrings state the remaining limits.
 - **Review/respond scope check** is a second hash, taken inside that bracket before every
   call: the pinned base, each repository's HEAD and staged entries, and the contents of

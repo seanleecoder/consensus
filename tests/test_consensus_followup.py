@@ -389,7 +389,7 @@ registry.append = append
 
     def test_legacy_withdrawal_has_unknown_closure_and_is_reassessed(self):
         source = fixtures.read_consult_sources()
-        source = fixtures.mutate_source(source, 'REVIEW_FORMAT = 9', 'REVIEW_FORMAT = 5')
+        source = fixtures.mutate_source(source, 'REVIEW_FORMAT = 11', 'REVIEW_FORMAT = 5')
         source = fixtures.mutate_source(source, "return since(state, 'structured')",
                                         "return state.get('mode') == 'respond'")
         # The historical counterpart schema did not carry relationship fields either.
@@ -963,9 +963,33 @@ registry.append = append
         self.assertIn('older consult.py', self.consult('assess', str(run))[2])
         for mode in ('review', 'plan', 'debug'):
             old = self.new(mode=mode, plan=None)
-            self.assertEqual(self.state(old)['format'], 9 if mode == 'review' else 5)
+            self.assertEqual(self.state(old)['format'], consult.REVIEW_FORMAT if mode == 'review' else 5)
             self.assertIsNone(consult.unusable(self.state(old)))
 
+
+    def test_format_nine_and_ten_archives_stay_readable_parents_and_open_ones_are_refused(self):
+        # Completed records from before unresolved_prerequisite: status, roots and follow-up
+        # import still work, and nothing in the archive is rewritten.
+        for parent, old in ((self.review_parent(), 9), (self.parent(), 10)):  # Each retains a finding.
+            with self.subTest(format=old):
+                state = self.state(parent)
+                state['format'] = old
+                consult.save(parent, state)
+                before = tree(parent)
+                for verb in ('status', 'roots'):
+                    result = self.consult(verb, str(parent))
+                    self.assertEqual(result[0], 0, result)
+                child = self.child(parent)
+                self.assertEqual(self.state(child)['format'], consult.RESPOND_FORMAT)
+                self.assertGreaterEqual(len(self.registry(child)), 1)
+                self.assertEqual(tree(parent), before)
+        for mode, old, verb in (('respond', 10, 'assess'), ('review', 9, 'review')):
+            with self.subTest(mode=mode):
+                run = self.create() if mode == 'respond' else self.new(mode='review', plan=None)
+                state = self.state(run)
+                state['format'] = old
+                consult.save(run, state)
+                self.assertIn('older consult.py', self.consult(verb, str(run))[2])
 
     # Merge verdict and chain budget (references/merge-verdict.md).
     def test_chain_depth_budget_refuses_a_fourth_run_unless_the_user_authorizes_it(self):

@@ -244,7 +244,13 @@ the same fields. Example withdrawal:
   It links a newly discovered reintroduction to the earlier issue.
 
 Both agents must agree on closure/targets, dispositions and retained wording.
-Fixed versus refuted is disputed even when both withdraw. Closure/target movement
+Fixed versus refuted is disputed even when both withdraw. For a claim tied to a
+supplied original commit, read that revision first with a bounded local command
+(`git show <commit>:<path>`); a stale or unavailable location is a reason to check
+the original, never evidence for `refuted`. Judge the report at the
+revision it applies to: `fixed` when evidence establishes the defect in the original
+code and shows how the frozen code removes it; `refuted` when evidence disproves its
+premise in the context it claims. Closure/target movement
 counts toward progress and last-changed tracking. Uncertainty between fixed and
 refuted uses an approved retain/discuss naming the limitation. Evidence must concern
 the frozen current code. Prefer before/after probes or causal source traces; clean
@@ -261,6 +267,9 @@ ID still requires explicit decisions in the next proposal and answer.
 An addition whose resolved root is already active, including an earlier addition
 in the same answer, is invalid. Valid additions are still registered, the raw
 invalid answer is archived, and ordinary retry limits apply in assess and review.
+A new finding (empty `ref`, not a reopening) needs a path that names an entry in the
+worktree, index, HEAD, base, a merge base or the discovery start, or an empty path;
+supplied, source-bound and reopened findings keep their original anchors unchecked.
 
 Assess pins the initial driver proposal before exposing it to the counterpart.
 Discovery-enabled runs require both inventories before assess/register; ordinary
@@ -274,10 +283,11 @@ identities and discovery scope. Accepted risk, duplication or out-of-scope is no
 findings are validation results; only new findings produce approved new-thread
 blocks. No replies or remote resolutions are drafted by this change.
 
-New respond runs use format 10 (non-blocking closure, merge verdict and chain
-budget; 8 pinned discovery scope, 6 added closures). Old binaries refuse them, and
+New respond runs use format 12 (`unresolved_prerequisite` in verified answers; 10
+added the non-blocking closure, merge verdict and chain budget, 8 pinned discovery
+scope, 6 added closures). Old binaries refuse them, and
 the new loader refuses old in-flight respond runs before calling a provider.
-Completed format-5 to 10 respond reports can be imported as recorded history; format-5/6
+Completed format-5 to 12 respond reports can be imported as recorded history; format-5/6
 discovery counts as full, and their chain position is counted from pinned parents.
 Direct import closes a format 9/10 `won't fix` finding only when the agreed
 proposal cites a pinned user decision. Unproven tags stay active. Accepted risk
@@ -293,7 +303,7 @@ withdraw the fresh ID as its `duplicate`, and retain the reopened ID as `won't f
 citing `{"source_id": "ancestor-N", "ref": …}`. Both sides judge whether the
 acceptance still applies; a citation on the fresh root is refused, as is any
 reply that is not pinned. Children supplied before this change keep their pins.
-Ordinary reviews use format 9; plan/debug retain format 5.
+Ordinary reviews use format 11; plan/debug retain format 5.
 
 Example request:
 

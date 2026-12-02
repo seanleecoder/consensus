@@ -9,7 +9,7 @@ import procgroup
 
 from . import metrics
 from .config import TIMEOUT
-from .errors import Failed
+from .errors import Cancelled, Exited, Failed, TimedOut
 
 
 def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
@@ -40,6 +40,11 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
             invocation = metrics.start(started, prompt, model=model)
             try:
                 code, out, err = grouped(argv, prompt, TIMEOUT, stdout_file=output, text=True, cwd=cwd, env=env)
+            except (Cancelled, KeyboardInterrupt) as error:
+                # Interrupted inside the provider launch: the child may have started. Git and
+                # other setup commands also use grouped(), but are never a launch.
+                error.in_call = True
+                raise
             except OSError as error:
                 # procgroup propagates Popen and communicate errors alike, so this does not
                 # claim the child never started; the telemetry invocation is still closed.
@@ -59,7 +64,7 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
                          model=model, invocation_id=invocation)
         if diagnostics:
             diagnostics.write_text(decoded(error.stderr))
-        raise Failed(f'{argv[0]} timed out after {TIMEOUT}s (CONSENSUS_TIMEOUT)') from None
+        raise TimedOut(f'{argv[0]} timed out after {TIMEOUT}s (CONSENSUS_TIMEOUT)') from None
     if diagnostics:
         diagnostics.write_text(err)
     if raw:
@@ -67,7 +72,7 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
     metrics.call(started, prompt, out, err, error=f'exit {code}' if code else None,
                  model=model, invocation_id=invocation)
     if code:
-        raise Failed(f'{argv[0]} exited {code}: {err.strip()[-600:]}')
+        raise Exited(f'{argv[0]} exited {code}: {err.strip()[-600:]}', code, out, err)
     return out, err
 
 

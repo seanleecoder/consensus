@@ -2,13 +2,56 @@
 from pathlib import Path
 import os
 import re
+import sys
 
 import harness_config
+
+from .errors import Failed
 
 
 STATE_ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'agent-config/consensus'
 
-TIMEOUT = int(os.environ.get('CONSENSUS_TIMEOUT', '900'))
+
+def _timeout(raw):
+    """CONSENSUS_TIMEOUT in whole seconds; a malformed value is a usage error, not a traceback."""
+    if raw is None or raw == '':
+        return 900
+    try:  # isdigit() also admits digits int() refuses, such as '²'.
+        value = int(raw) if raw.strip().isdigit() else 0
+    except ValueError:
+        value = 0
+    if value > 0:
+        return value
+    print(f'consult: CONSENSUS_TIMEOUT must be a positive whole number of seconds, not {raw!r}', file=sys.stderr)
+    raise SystemExit(2)
+
+
+TIMEOUT = _timeout(os.environ.get('CONSENSUS_TIMEOUT'))
+
+# Opt-in per-provider model and effort overrides, read at each call: without one the
+# provider CLI's own default is used. Meant for cheaper live gates, or by choice.
+# Antigravity encodes effort in its model names.
+MODEL_ENV = {'claude': 'CONSENSUS_CLAUDE_MODEL', 'codex': 'CONSENSUS_CODEX_MODEL',
+             'antigravity': 'CONSENSUS_AGY_MODEL'}
+EFFORT_ENV = {'claude': 'CONSENSUS_CLAUDE_EFFORT', 'codex': 'CONSENSUS_CODEX_EFFORT'}
+
+
+def _setting(name, pattern, what):
+    value = os.environ.get(name, '')
+    if value and not re.fullmatch(pattern, value):
+        raise Failed(f'{name} must be {what}, not {value!r}')
+    return value
+
+
+def model_flags(provider):
+    model = _setting(MODEL_ENV[provider], r'[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}',
+                     'a model name (letters, digits and ._:/@[]-)')
+    effort = _setting(EFFORT_ENV[provider], r'[a-z]{1,16}', 'an effort level such as low, medium or high') \
+        if provider in EFFORT_ENV else ''
+    flags = ['--model', model] if model else []
+    if effort:
+        flags += ['-c', f'model_reasoning_effort="{effort}"'] if provider == 'codex' else ['--effort', effort]
+    return flags
 
 OK = AGREED = 0  # Agreement is review's success; every other verb's is plain OK.
 
@@ -16,28 +59,33 @@ OBJECTIONS, NO_CONSENSUS, FAILED, USAGE = 3, 4, 1, 2
 
 FORMAT = 5
 
-# 7 added explicit structured closure decisions in ordinary reviews; 9 adds the
-# non-blocking closure, the merge verdict and the chain budget.
-REVIEW_FORMAT = 9
+# 7 added explicit structured closure decisions in ordinary reviews; 9 added the
+# non-blocking closure, the merge verdict and the chain budget; 11 adds
+# unresolved_prerequisite to verified answers (10 is respond's, so numbers stay unique).
+REVIEW_FORMAT = 11
 
-# 6 added the closure/source protocol; 8 pinned the follow-up discovery scope; 10 adds the
-# non-blocking closure, the merge verdict and the chain budget.
-RESPOND_FORMAT = 10  # Older binaries must reject a run whose closures they would misread.
+# 6 added the closure/source protocol; 8 pinned the follow-up discovery scope; 10 added the
+# non-blocking closure, the merge verdict and the chain budget; 12 adds
+# unresolved_prerequisite to assessments and verified answers.
+RESPOND_FORMAT = 12  # Older binaries must reject a run whose closures they would misread.
 
 # The first format of each mode with a feature; a mode not listed never has it.
 # structured: decisions carry closures and relationships (respond always did).
 # pinned_scope: supply pins the follow-up discovery scope.
 # merge: non-blocking closures, the merge verdict and accepted-risk citations.
+# prerequisite: verified items carry unresolved_prerequisite, nonblank exactly when blocked.
 FEATURE_FORMATS = {
     'structured': {'review': 7, 'respond': 0},
     'pinned_scope': {'respond': 8},
-    'merge': {'review': REVIEW_FORMAT, 'respond': RESPOND_FORMAT},
+    'merge': {'review': 9, 'respond': 10},
+    'prerequisite': {'review': REVIEW_FORMAT, 'respond': RESPOND_FORMAT},
 }
 
 # Completed review/respond records stay readable: 5 predates all bumps above; 6 is the
 # respond format before pinned discovery scope, whose discovery was always the full branch;
-# 7 and 8 are review and respond before non-blocking closures.
-ARCHIVE_FORMATS = (5, 6, 7, 8, REVIEW_FORMAT, RESPOND_FORMAT)
+# 7 and 8 are review and respond before non-blocking closures; 9 and 10 before
+# unresolved_prerequisite.
+ARCHIVE_FORMATS = (5, 6, 7, 8, 9, 10, REVIEW_FORMAT, RESPOND_FORMAT)
 
 # A review -> fix -> follow-up chain: at most this many linked runs, and at most this many
 # of them with fresh native discovery (the first review counts as one). A further run needs
@@ -119,8 +167,12 @@ CHECKS = ('executed', 'static', 'blocked')
 
 VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 
+# The prerequisite that leaves this item's outcome open, or "": nonblank exactly when blocked.
+# Current schemas carry it; validation requires it from FEATURE_FORMATS['prerequisite'] on.
+PREREQUISITE = 'unresolved_prerequisite'
+
 VERIFY_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'], 'items': objects(
-    VERIFY_KEYS, **ITEM_ENUMS, check={'type': 'string', 'enum': list(CHECKS)})}}
+    (*VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check={'type': 'string', 'enum': list(CHECKS)})}}
 
 REGISTER_KEYS = {'claim', 'path', 'line', 'reason'}
 
@@ -154,19 +206,19 @@ ASSESS_KEYS = ('id', 'disposition', 'reason', 'evidence', 'check', *RELATION_KEY
 
 ASSESSMENT = {
     'type': 'object', 'additionalProperties': False, 'required': ['items', 'additions'],
-    'properties': {'items': objects(ASSESS_KEYS, disposition=ITEM_ENUMS['disposition'],
+    'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_ENUMS['disposition'],
                                    check={'type': 'string', 'enum': list(CHECKS)}),
                    'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 RESPOND_ANSWER = {**VERIFY_ANSWER, 'properties': {
-    **VERIFY_ANSWER['properties'], 'items': objects(RESPOND_VERIFY_KEYS, **ITEM_ENUMS,
+    **VERIFY_ANSWER['properties'], 'items': objects((*RESPOND_VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS,
         check={'type': 'string', 'enum': list(CHECKS)}), 'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 REVIEW_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'],
     'items': objects((*ANSWER_KEYS, *RELATION_KEYS), **ITEM_ENUMS)}}
 
 REVIEW_VERIFY_ANSWER = {**VERIFY_ANSWER, 'properties': {**VERIFY_ANSWER['properties'],
-    'items': objects((*VERIFY_KEYS, *RELATION_KEYS), **ITEM_ENUMS,
+    'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_ENUMS,
                      check={'type': 'string', 'enum': list(CHECKS)})}}
 
 CANDIDATE_MODES = ('review', 'respond')
@@ -206,9 +258,9 @@ CODEX_DISABLED = ('apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_us
 # The agy executable on which the opt-in live gates last passed. Not a gate: another
 # build still runs, and its runs are labelled unverified. Update both only after
 # CONSENSUS_AGY=1 passes on the new executable, from the version and digest it prints.
-AGY_VERIFIED_VERSION = '1.5.13'
+AGY_VERIFIED_VERSION = '1.5.21'
 
-AGY_VERIFIED_SHA256 = '9eb98c2b808b6e5d0fc5c3e184de66394c2a6c21dd88bfe0bcb9e0762003f1c5'
+AGY_VERIFIED_SHA256 = 'eeb60b097a8c9932b9c41c02e6e89b71560abb8b8d8ca5e7251593103f59c641'
 
 AGY_AGENT_NAME = 'consensus-counterpart'
 
@@ -311,14 +363,23 @@ REVIEW = """Plan revision {revision}:
 </plan>
 {note}
 Reply with exactly one item per plan item ({ids}), its id being the number alone, and an
-"add" item, with an id of your choosing, for each thing the plan is missing. "verdict" is
-"agree" only if every item is "agree" and you have nothing to add. Set "revision" to {revision}."""
+"add" item, with an id of your choosing, for each material omission. Object to an item or
+add one only for something material: name in "comment" the user requirement, correctness
+issue or experimental inference at stake. Put a non-material suggestion in the "comment"
+of an "agree" item instead; it is recorded and costs no round. "verdict" is "agree" only
+if every item is "agree" and you have nothing material to add. Set "revision" to {revision}."""
+
+MISSING_FILE_GUIDANCE = ('For a file that does not exist yet, name the file in the claim. '
+                         'Use an existing referencing file as the path, or leave both path and line empty.')
 
 STRUCTURE = """List every finding that your review above reported, as JSON. Do not review again
 and add nothing new: this is an inventory of that review. For each finding: "claim", what is
-wrong and why, in one or two sentences; "path", the file relative to the repository root, or
-""; "line", "42", "42-45" or ""; "excerpt", the review's own words for it, shortened if
-long. "clean" is true exactly when the review reported no findings and "candidates" is empty.
+wrong and why, in one or two sentences; "path", the file relative to the repository root, which
+must name an existing file in this checkout or the old side of the reviewed diff (check it; a
+path outside the repository is not one), or "" if the review names no file.
+""" + MISSING_FILE_GUIDANCE + """
+"line", "42",
+"42-45" or ""; "excerpt", the review's own words for it, shortened if long. "clean" is true exactly when the review reported no findings and "candidates" is empty.
 
 Your review, as stored:
 
@@ -348,6 +409,7 @@ Answer every registered ID ({ids}) exactly once, with your own decision, not the
   "suggestion". When either of you withdraws: "approve" and an empty "suggestion".
 - "additions": {addition_guidance}
   A change to a registered candidate is an "object" on its ID, never an addition.
+  A path names an existing entry. """ + MISSING_FILE_GUIDANCE + """
   Empty when nothing is missing.
 Set "revision" to {revision} and "proposal_sha" to "{sha}"."""
 
@@ -406,6 +468,16 @@ status. A clean/absence claim needs a control that detects a failure. Static evi
 needs concrete source locations and a causal trace. A denial, missing dependency or
 startup failure is blocked, never a refutation: name the missing tool, variable or
 prerequisite when known; distinguish known absence from an undiagnosed startup failure.
+A missing prerequisite blocks a material claim only when static evidence leaves its
+outcome open. Label what the evidence establishes about THIS claim's outcome: static when
+a source trace settles it; blocked when a missing prerequisite leaves it open, even if
+your evidence is a static trace of the surrounding code. Independent static evidence can still settle a different claim (for
+example one that only asks for optional coverage) or justify a scope decision; judge
+that claim by the bar with check=static.
+Every item also carries unresolved_prerequisite: name the missing prerequisite (tool,
+service, variable, data or access) that leaves THAT item's outcome open, or "" when your
+evidence settles it. It is nonblank exactly when check is blocked, and a blocked item is
+never closed fixed or refuted.
 A blocked item can agree ONLY if both retain it, the driver uses a discuss thread, and
 you approve wording that explains the limitation. Blocked withdrawal is incomplete;
 duplicate/out-of-scope withdrawals need independent static evidence and check=static.
@@ -449,21 +521,76 @@ This is candidate validation, not a native review or a fresh repository-wide fin
 {candidates}
 </candidates>
 
-Return items for exactly IDs {ids}, each with disposition retain/withdraw, reason, evidence and
-check executed/static/blocked. No wording vote is needed yet. Audit raw source for omitted claims;
+Return items for exactly IDs {ids}, each with disposition retain/withdraw, reason, evidence,
+check executed/static/blocked and unresolved_prerequisite. No wording vote is needed yet. Audit raw source for omitted claims;
 additions use claim/path/line/reason/evidence/source_id/ref/excerpt/root_id/closure/duplicate_of/recurrence_of
 (all strings). Use a known source_id, unique ref and verbatim excerpt for an omitted source claim;
 source_id/ref/excerpt are empty for a genuinely new code finding. closure is empty in additions.
+A new finding's path names an existing entry. """ + MISSING_FILE_GUIDANCE + """
 Retain findings that block the merge, or an explicitly limited discuss; withdraw refuted, fixed,
 duplicate (name the retained ID), out-of-scope or non-blocking claims, by the merge-blocking bar below.
 A stale anchor alone never refutes a claim.
 """
+
+# A short output checklist, last in the prompt (engine.output_checklist). Shapes per phase.
+OUTPUT_SHAPE = {
+    'assess': 'one JSON object {"items": [...], "additions": [...]}; both are JSON arrays of objects, '
+              'and "additions" is present even when empty ("additions": [] after an audit finds nothing)',
+    'review': 'one JSON object with "revision" and "proposal_sha" copied from this prompt, and "items" and '
+              '"additions" as JSON arrays of objects ("additions": [] when nothing is missing)',
+    'plan': 'one JSON object {"revision": N, "verdict": "agree"|"object", "items": [...]}, with "items" a '
+            'JSON array of objects, one per plan item plus any "add" items',
+}
+PREREQUISITE_RULE = ('Every item has "unresolved_prerequisite": the missing prerequisite that leaves that '
+                     'item\'s outcome open, nonblank exactly when "check" is "blocked"; otherwise "".')
+NO_RECURRENCE = ('There is no eligible recurrence target: set "recurrence_of": "" on every item and addition.')
+# Ordinary review additions have no relation keys (ADDITION_KEYS), so only items carry the field.
+NO_RECURRENCE_ITEMS = ('There is no eligible recurrence target: set "recurrence_of": "" on every item.')
+SOME_RECURRENCE = ('Eligible recurrence targets (previously fixed roots): {roots}. Use one only when this '
+                   'finding is that fixed defect come back; otherwise "". A finding fixed now is closure '
+                   '"fixed" with "recurrence_of": "", and a candidate\'s own root_id is never its recurrence.')
+
+# Protocol-owned retry hints: fixed sentences chosen by code from the validator's own
+# messages, never the raw validator or provider text, which can echo answer or source content.
+RETRY_HINTS = {
+    'not-json': 'it was not a single JSON object; reply with the JSON object only',
+    'shape': 'its top-level shape was wrong; follow the output checklist exactly',
+    'fields': 'an item had missing, extra or mistyped fields, or an invalid disposition, position or check',
+    'coverage': 'it did not decide every listed ID exactly once',
+    'revision': 'it named the wrong revision or digest; copy them from this prompt',
+    'closure': 'a closure or duplicate_of was inconsistent with its disposition',
+    'closure-disposition': 'an item\'s disposition and closure contradicted each other: a withdrawn item '
+                           'needs a closure and a retained item an empty one; decide which disposition your '
+                           'own evidence supports, then make its closure, reason and thread agree with it',
+    'recurrence': 'recurrence_of named an ineligible root; follow the recurrence rule in the checklist',
+    'additions': 'an addition was malformed; follow the addition fields described above',
+    'executed': 'it claimed check executed without a completed command in this turn; run the check, or '
+                'classify it static or blocked',
+    'prerequisite': 'an item\'s unresolved_prerequisite disagreed with its check, or a blocked item was '
+                    'closed fixed or refuted; name the missing prerequisite and use check blocked only when '
+                    'it leaves that item\'s outcome open, otherwise leave it "" and label what your evidence '
+                    'establishes; a blocked item is retained or withdrawn without fixed or refuted',
+    'structured-output': 'it did not produce schema-valid structured output; return exactly the required '
+                         'object with every required key and JSON arrays where the checklist says so',
+    'finding-location': 'a finding\'s path did not name a file in the reviewed checkout or the old side of '
+                        'its diff; give the repository-relative path of the file the finding concerns, verified '
+                        'against the checkout, or an empty path and line if the review does not identify one. '
+                        + MISSING_FILE_GUIDANCE + ' Keep every finding, its claim and excerpt',
+    'invalid': 'it was rejected by the validator; recheck every required field',
+}
+ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'recurrence', 'executed', 'prerequisite'}
 
 RESOLUTION_GUIDANCE = """
 For every decision include closure, duplicate_of and recurrence_of (strings).
 Withdrawals require closure fixed/refuted/duplicate/out-of-scope/non-blocking; retains use empty closure.
 For duplicate closure, duplicate_of names the canonical active ID; otherwise it is empty.
 recurrence_of is empty or a historical root_id of a previously fixed finding. Targets must agree.
+Before deciding a claim tied to a supplied original commit, read that revision with a bounded
+local command (for example git show <commit>:<path>); a stale or unavailable location is a
+reason to check the original, never evidence for refuted.
+Before choosing fixed or refuted, judge the report at the revision it applies to: fixed when
+evidence establishes the reported defect in the original code and shows how the frozen code
+removes it; refuted when evidence disproves the report's premise in the context it claims.
 Fixed means evidence on the CURRENT frozen code shows the original failure removed. Prefer a
 before/after probe or a causal old/new source trace. Mere nonreproduction, changed/deleted lines,
 resolved comments or a human saying fixed do not prove it. If fixed versus refuted cannot be

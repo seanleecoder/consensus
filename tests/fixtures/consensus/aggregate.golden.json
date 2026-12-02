@@ -3,7 +3,7 @@
  "runs_refused": [
   {
    "run": "open",
-   "reason": "not a completed run (status open, format 9)"
+   "reason": "not a completed run (status open, format 11)"
   },
   {
    "run": "unlocked",

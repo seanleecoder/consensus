@@ -7,7 +7,7 @@ import shutil
 import tempfile
 
 from .capture import lenient_events, stream_events
-from .config import AGY_AGENT, AGY_AGENT_NAME, AGY_TEXT, DEFAULT_WITH, harness_env
+from .config import AGY_AGENT, AGY_AGENT_NAME, AGY_TEXT, DEFAULT_WITH, harness_env, model_flags
 from .errors import Aborted, Failed
 from .integrity import git, repository_files, write_context
 from .process import bounded, bounded_result
@@ -224,6 +224,31 @@ def antigravity_workspace(run, create=True):
     return workspace
 
 
+QUOTA_SIGNATURE = re.compile(r'quota reached', re.IGNORECASE)
+
+
+def quota_exhausted(stderr):
+    """' (resets in …)' or '' for agy's account-quota error, else None.
+
+    Only the observed signature: an AGY_ERROR line whose status is RESOURCE_EXHAUSTED and
+    whose message says the quota was reached. A transient 429 (rate limit) or any other
+    failure is left alone, and retryable=true is not taken as a reason to retry."""
+    for line in stderr.splitlines():
+        if not line.startswith('AGY_ERROR: '):
+            continue
+        try:
+            error = json.loads(line.removeprefix('AGY_ERROR: '))
+        except ValueError:
+            continue
+        if not isinstance(error, dict):  # Not the observed record shape; keep scanning.
+            continue
+        message = str(error.get('short_error', ''))
+        if error.get('status') == 'RESOURCE_EXHAUSTED' and QUOTA_SIGNATURE.search(message):
+            reset = re.search(r'(?i:resets in) ([0-9hms]+)', message)
+            return f' (resets in {reset[1]})' if reset else ''
+    return None
+
+
 def antigravity_turn(run, state, session, prompt, schema, scope, capture=None):  # Never verifies.
     if state['mode'] not in ('plan', 'debug') or state['driver'] not in DEFAULT_WITH or prompt is None:
         raise Failed('antigravity supports only a Claude or Codex driver in plan/debug mode; native review is unverified')
@@ -260,7 +285,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
         private_tmp.mkdir(mode=0o700)
         argv = [runtime['path'], *antigravity_config(gemini), '--agent', AGY_AGENT_NAME,
                 '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
-                '--print-timeout=0', '--json-schema', json.dumps(schema or AGY_TEXT),
+                '--print-timeout=0', *model_flags('antigravity'), '--json-schema', json.dumps(schema or AGY_TEXT),
                 *antigravity_permissions(*grants)]
         if session:
             argv += ['--conversation', session]
@@ -278,8 +303,13 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
             except OSError:
                 err = ''
             violation = boundary_violation(out, err, grants)
-            if violation is not None:
+            if violation is not None:  # A read-boundary violation takes precedence over quota.
                 raise Aborted(f'{violation}\nOriginal process failure: {failure}') from None
+            exhausted = quota_exhausted(err)
+            if exhausted is not None:
+                raise Failed(f'antigravity quota exhausted{exhausted}: the provider returned no verdict and '
+                             f'no round was consumed; retry after the reset.\nOriginal process failure: {failure}'
+                             ) from None
             raise
         violation = boundary_violation(out, err, grants)  # Before cleanup, which could raise.
         if violation is not None:

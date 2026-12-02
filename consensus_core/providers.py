@@ -10,16 +10,17 @@ from . import antigravity, discovery
 from .capture import claude_denials, command_events, lenient_events, stream_events
 from .config import (
     CLAUDE_REVIEW_ALLOWED, CLAUDE_REVIEW_TOOLS, CLAUDE_TOOLS, CLAUDE_VERIFY_TOOLS,
-    CODEX_DISABLED, QUIET_GIT, harness_env,
+    CODEX_DISABLED, QUIET_GIT, harness_env, model_flags,
 )
-from .errors import Failed
+from .errors import Exited, Failed
 from .integrity import write_context
 from .process import bounded_result
 from .rendering import denied_note
 
 
 def codex_flags(last):
-    return ['--ignore-user-config', '--ignore-rules', *[arg for feature in CODEX_DISABLED for arg in ('--disable', feature)],
+    return ['--ignore-user-config', '--ignore-rules', *model_flags('codex'),
+            *[arg for feature in CODEX_DISABLED for arg in ('--disable', feature)],
             '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '--json', '-o', str(last)]
 
 
@@ -71,6 +72,38 @@ def codex_turn(run, state, session, prompt, schema, scope, capture=None):
         return thread, last.read_text() if last.exists() else '', ''
 
 
+def claude_result(stdout):
+    """Claude's single terminal result from JSON or stream-JSON stdout, or None when it is
+    missing, malformed or ambiguous. Used for diagnostics only, never to accept an answer."""
+    candidates = [e for e in lenient_events(stdout or '') if e.get('type') == 'result']
+    if not candidates:
+        try:
+            event = json.loads(stdout or '')
+        except ValueError:
+            return None
+        candidates = [event] if isinstance(event, dict) and event.get('type') == 'result' else []
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def claude_exit(failure):
+    """A nonzero Claude exit, named from its terminal result where possible (the CLI reports
+    structured-output exhaustion on stdout with an empty stderr). The turn still fails."""
+    result = claude_result(failure.stdout)
+    if result is None:
+        detail = failure.stderr.strip()[-600:] or 'no terminal result on stdout and nothing on stderr'
+    elif result.get('is_error') is False and result.get('subtype') == 'success':
+        detail = 'it reported success, but a nonzero exit is a failure'
+    else:
+        errors = result.get('errors')
+        named = [str(result.get(k)) for k in ('subtype', 'terminal_reason') if result.get(k)]
+        texts = [str(e) for e in errors] if isinstance(errors, list) else []
+        detail = '; '.join(named + texts)[:600] or failure.stderr.strip()[-600:] or 'an error result without detail'
+    error = Exited(f'claude exited {failure.code}: {detail}', failure.code, failure.stdout, failure.stderr)
+    if result is not None and result.get('subtype') == 'error_max_structured_output_retries':
+        error.hint = 'structured-output'
+    return error
+
+
 def claude_turn(run, state, session, prompt, schema, scope, capture=None):
     if prompt is None:  # Its /review (code-review) on the run's scope; without a base, the current diff.
         tools, allowed, extra = CLAUDE_REVIEW_TOOLS, CLAUDE_REVIEW_ALLOWED, []
@@ -89,7 +122,7 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
         else:
             prompt = write_context(state['repo'], context, scope, delta=delta) + prompt
     argv = ['claude', '-p', '--output-format', 'stream-json' if capture is not None else 'json',
-            *(['--verbose'] if capture is not None else []), *harness_config.CLAUDE_FLAGS,
+            *(['--verbose'] if capture is not None else []), *harness_config.CLAUDE_FLAGS, *model_flags('claude'),
             '--tools', tools, '--allowedTools', allowed, '--disallowedTools', 'mcp__*',
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', *extra,
             '--settings', json.dumps(harness_config.claude_settings())]
@@ -97,8 +130,11 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
     argv += ['--json-schema', json.dumps(schema)] if schema else []
     env = harness_env(harness_config.claude_env, ENABLE_CLAUDEAI_MCP_SERVERS='false',
                       **({'PYTHONDONTWRITEBYTECODE': '1'} if capture is not None else {}))
-    out, _ = bounded_result(argv, prompt, state['repo'], env,
-                            raw=capture['raw'] if capture is not None else None)
+    try:
+        out, _ = bounded_result(argv, prompt, state['repo'], env,
+                                raw=capture['raw'] if capture is not None else None)
+    except Exited as failure:
+        raise claude_exit(failure) from None
     try:
         if capture is not None:
             events = stream_events(out, 'claude')

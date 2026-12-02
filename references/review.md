@@ -7,9 +7,16 @@
    runs one harness's built-in review, stores it in `RUN/sources/<side>-review.md`, then
    resumes the same session to list its findings as JSON, which become numbered
    candidates in `RUN/candidates.json` (`origin`: `driver-review` or
-   `counterpart-review`). If the listing fails, run the same `findings` again: it
-   resumes that session and lists again, without reviewing again. A side whose
-   listing completed, empty or not, cannot be collected again.
+   `counterpart-review`). A listed path must name an entry in the worktree, the index,
+   HEAD or the old side of the reviewed diff (base and merge base), or be empty.
+   Inside an initialized submodule, the lookup includes its index and locally
+   available reviewed gitlink commits. If the listing fails, run the same
+   `findings` again. It resumes that session and lists
+   again, without reviewing again. A rejected listing is kept in
+   `sources/<side>-inventory-NNN.invalid.json` and uses no IDs; one rejected only for a
+   missing path gets a fixed `finding-location` hint on the retry, and three rejected
+   listings in a row for a side end the run as `failed` (provider and Git lookup failures
+   do not count). A side whose listing completed, empty or not, cannot be collected again.
 2. **Check the registry against both raw reports.** A listing can drop a finding.
    Read `sources/`, and `register` anything missing, weak candidates included:
 
@@ -18,6 +25,10 @@
    [{"claim": "average() divides by zero for []", "path": "src/a.py", "line": "42", "reason": "in the counterpart's review, not listed"}]
    EOF
    ```
+
+   A registered path, like a listed one, must exist. For a finding about a file that does
+   not exist yet (a missing test or migration), name that file in the claim and use the
+   path of an existing file that should use it, or an empty path and line.
 
 3. **Investigate every candidate yourself**, against the code, running targeted behavior
    checks where useful. Keep exact commands, working directory/runtime, expected and observed
@@ -41,7 +52,7 @@
    `withdraw` with a reason and evidence instead of leaving a candidate out: `review`
    refuses a proposal that misses, repeats or invents an ID, or has a blank reason or
    evidence, before anything is sent. A duplicate is withdrawn, naming the ID that stays.
-   New ordinary reviews use [format 9 closures](ordinary-closures.md): both agents
+   New ordinary reviews use [format 11 closures](ordinary-closures.md): both agents
    must also agree on fixed/refuted/duplicate/out-of-scope/non-blocking and relationship
    targets. Judge each against the [merge-blocking bar](merge-verdict.md): a valid
    finding that does not block the merge is withdrawn as non-blocking.

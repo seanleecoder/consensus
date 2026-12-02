@@ -530,3 +530,276 @@ class InterruptedTelemetry(unittest.TestCase):
             with mock.patch.object(Path, 'write_text', side_effect=OSError('unwritable')), \
                     contextlib.redirect_stderr(io.StringIO()):
                 metrics.write_runtime(tmp, Path(fixtures.CONSULT).parent)
+
+
+class Settings(unittest.TestCase):
+    """Environment settings: malformed values are usage errors; model overrides are opt-in."""
+
+    def test_timeout_parses_positive_seconds_and_refuses_the_rest(self):
+        from consensus_core import config
+        self.assertEqual(config._timeout(None), 900)
+        self.assertEqual(config._timeout(''), 900)
+        self.assertEqual(config._timeout('30'), 30)
+        self.assertEqual(config._timeout('\u0665'), 5)  # A decimal int() accepts keeps working.
+        for raw in ('oops', '0', '-5', '1.5', ' ', '\u00b2'):  # isdigit() admits '²'; int() refuses it.
+            with self.subTest(raw), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as raised:
+                config._timeout(raw)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn('CONSENSUS_TIMEOUT', err.getvalue())
+
+    def test_model_overrides_reach_each_adapter_only_when_set(self):
+        from consensus_core import config, providers
+        unset = dict.fromkeys([*config.MODEL_ENV.values(), *config.EFFORT_ENV.values()], '')
+        with mock.patch.dict('os.environ', unset):
+            self.assertEqual(config.model_flags('claude'), [])
+            self.assertNotIn('--model', providers.codex_flags('last'))
+        with mock.patch.dict('os.environ', {'CONSENSUS_CODEX_MODEL': 'gpt-6-luna',
+                                            'CONSENSUS_CLAUDE_MODEL': 'haiku',
+                                            'CONSENSUS_AGY_MODEL': 'gemini-3.8-flash-low'}):
+            flags = providers.codex_flags('last')
+            self.assertEqual(flags[flags.index('--model') + 1], 'gpt-6-luna')
+            self.assertEqual(config.model_flags('claude'), ['--model', 'haiku'])
+            self.assertEqual(config.model_flags('antigravity'), ['--model', 'gemini-3.8-flash-low'])
+        with mock.patch.dict('os.environ', {**unset, 'CONSENSUS_CLAUDE_EFFORT': 'low', 'CONSENSUS_CODEX_EFFORT': 'low'}):
+            self.assertEqual(config.model_flags('claude'), ['--effort', 'low'])
+            self.assertEqual(config.model_flags('codex'), ['-c', 'model_reasoning_effort="low"'])
+        for name, bad in [*(('CONSENSUS_CLAUDE_MODEL', bad) for bad in ('-x', 'a b', '--dangerously', 'x' * 200)),
+                          ('CONSENSUS_CLAUDE_EFFORT', '--x'), ('CONSENSUS_CODEX_EFFORT', 'low" x="1')]:
+            with self.subTest(name=name, bad=bad), mock.patch.dict('os.environ', {name: bad}), \
+                    self.assertRaises(consult.Failed):
+                config.model_flags('claude' if 'CLAUDE' in name else 'codex')
+
+
+class RetryHints(unittest.TestCase):
+    def test_checklist_lists_exactly_the_roots_the_validator_accepts(self):
+        from consensus_core import engine, protocol
+        def entry(root, closed, closure):
+            return {'candidate': {'root_id': root}, 'closed': closed, 'decision': {'closure': closure}}
+        history = [entry('r-fixed', True, 'fixed'), entry('r-open', False, 'fixed'), entry('r-refuted', True, 'refuted')]
+        text = engine.output_checklist('assess', history)
+        self.assertIn('r-fixed', text)
+        self.assertNotIn('r-open', text)
+        self.assertNotIn('r-refuted', text)
+        registry = [{'id': '1'}]
+        for root in ('r-fixed', 'r-open', 'r-refuted'):
+            item = {'id': '1', 'disposition': 'retain', 'closure': '', 'duplicate_of': '', 'recurrence_of': root}
+            accepted = not protocol.resolution_problems([item], registry, history)
+            self.assertEqual(accepted, root in text, root)  # Same predicate as validation.
+        self.assertIn(consult.config.NO_RECURRENCE, engine.output_checklist('review', []))
+        self.assertNotIn('recurrence', engine.output_checklist('plan', None))
+        # The sentence follows the answer schema: ordinary review additions have no recurrence_of.
+        ordinary = engine.output_checklist('review', [], True, additions=False)
+        self.assertIn(consult.config.NO_RECURRENCE_ITEMS, ordinary)
+        self.assertNotIn('addition.', ordinary.split('recurrence target')[1])
+        self.assertNotIn('recurrence_of', str(consult.config.REVIEW_VERIFY_ANSWER['properties']['additions']))
+        for respond_or_assess in (engine.output_checklist('review', [], True), engine.output_checklist('assess', [])):
+            self.assertIn(consult.config.NO_RECURRENCE, respond_or_assess)
+
+    def test_hint_codes_come_from_validators(self):
+        from consensus_core import engine, protocol
+        state = {'with': 'codex', 'mode': 'review', 'verify': False,
+                 'format': 11, 'revision': 1, 'plan_sha': 'sha'}
+        registry = [{'id': '1'}]
+        review = fixtures.answer({'1': 'retain'})['text']
+        review.update(revision=1, proposal_sha='sha')
+        item = review['items'][0]
+        assessment = {key: item[key] for key in consult.config.ASSESS_KEYS if key != 'check'}
+        assessment['check'] = 'static'
+        plan = {'revision': 1, 'verdict': 'agree',
+                'items': [{'id': '1', 'position': 'agree', 'comment': '', 'evidence': 'r'}]}
+
+        def review_check(**overrides):
+            protocol.check_review_answer({**review, 'items': [{**item, **overrides}]},
+                                         state, ['1'], registry, [])
+
+        def assessment_check(row):
+            protocol.check_assessment({'items': [row], 'additions': []}, ['1'], True, registry, [],
+                                      consult.config.CLOSURES, lambda: False)
+
+        def plan_check(**overrides):
+            protocol.validate({**plan, **overrides}, 1, ['1'], 'codex')
+
+        review_check()
+        assessment_check({**assessment, 'unresolved_prerequisite': ''})
+        plan_check()
+        cases = [
+            ('recurrence', lambda: review_check(recurrence_of='unknown'), ['recurrence']),
+            ('duplicate target', lambda: review_check(duplicate_of='9'), ['closure']),
+            ('missing assessment field', lambda: assessment_check(assessment), ['fields']),
+            ('unsupported execution', lambda: assessment_check({
+                **assessment, 'check': 'executed', 'unresolved_prerequisite': '',
+            }), ['executed']),
+            ('plan coverage', lambda: plan_check(items=[]), ['coverage']),
+            ('plan revision', lambda: plan_check(revision='1'), ['revision']),
+        ]
+        for item_id in ('1', 'closure-1', 'recurrence_of', 'exactly once'):
+            cases.append((f'review item {item_id}', lambda id_=item_id: review_check(id=id_, wording='bad'),
+                          ['fields']))
+            cases.append((f'plan item {item_id}', lambda id_=item_id: plan_check(
+                items=[{**plan['items'][0], 'id': id_, 'position': 'bad'}]), ['fields']))
+        for label, call, codes in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(consult.Failed) as raised:
+                    call()
+                self.assertEqual(engine.hint_codes(raised.exception), codes)
+        self.assertEqual(engine.hint_codes(consult.Failed('closure recurrence_of')), ['invalid'])
+        self.assertEqual(engine.hint_codes(None, parsed=False), ['not-json'])
+
+    def test_addition_only_rejections_get_only_the_additions_hint(self):
+        from consensus_core import engine
+        addition = consult.Failed('addition 1: an addition is undecided and needs empty closure')
+        error = engine.rejection(None, [addition], lambda text: 'invalid assessment additions: ' + text)
+        self.assertEqual(engine.hint_codes(error), ['additions'])
+        item = consult.Rejected('invalid closure/relationships: duplicate closure target', 'closure')
+        mixed = engine.rejection(item, [addition], str)
+        self.assertEqual(engine.hint_codes(mixed), ['closure', 'additions'])
+
+    def test_retry_note_binds_to_phase_revision_and_candidate_set(self):
+        from consensus_core import engine
+        state = {'revision': 3, 'registry_sha': 'a'}
+        engine.remember_rejection(state, 'review', ['coverage', 'shape'], 'a')
+        self.assertIn(consult.config.RETRY_HINTS['coverage'], engine.retry_note(state, 'review'))
+        self.assertEqual(engine.retry_note(state, 'assess'), '')
+        moved = {**state, 'registry_sha': 'b'}  # Valid additions changed the set: drop ID-specific codes.
+        note = engine.retry_note(moved, 'review')
+        self.assertNotIn(consult.config.RETRY_HINTS['coverage'], note)
+        self.assertIn(consult.config.RETRY_HINTS['shape'], note)
+        self.assertEqual(engine.retry_note({**state, 'revision': 4}, 'review'), '')
+        self.assertEqual(engine.retry_note({'revision': 1}, 'plan'), '')  # Older states have no hint.
+
+
+class ClosureDispositionRejection(unittest.TestCase):
+    """Only a disposition its own closure contradicts is typed closure-disposition; unsupported
+    values, relationship errors and mixed rejections keep the broader closure hint."""
+
+    def items(self, *rows):
+        return [{'id': id_, 'disposition': disposition, 'closure': closure, 'duplicate_of': duplicate,
+                 'recurrence_of': ''} for id_, disposition, closure, duplicate in rows]
+
+    def failure(self, *rows, closures=consult.config.CLOSURES):
+        from consensus_core import protocol
+        items = self.items(*rows)
+        problems = protocol.resolution_problems(items, [{'id': r[0]} for r in rows], [], closures)
+        self.assertTrue(problems)
+        return protocol.resolution_failure('invalid closure/relationships: ', problems)
+
+    def test_only_contradictions_are_typed(self):
+        from consensus_core.errors import ClosureDisposition
+        ok = ('3', 'retain', '', '')
+        typed = {'withdraw without closure (saved Codex review)': [('4', 'withdraw', '', ''), ok],
+                 'retain closed fixed (saved Claude assessment)': [('4', 'retain', 'fixed', ''), ok],
+                 'two contradictions': [('4', 'withdraw', '', ''), ('5', 'retain', 'non-blocking', '')]}
+        for label, rows in typed.items():
+            with self.subTest(label):
+                error = self.failure(*rows)
+                self.assertIsInstance(error, ClosureDisposition)
+                self.assertIn('withdraw needs a closure; retain needs empty closure', str(error))
+                self.assertEqual(consult.hint_codes(error), ['closure-disposition'])
+        broad = {'unsupported withdraw value': [('4', 'withdraw', 'typo', ''), ok],
+                 'unsupported retain value': [('4', 'retain', 'typo', ''), ok],
+                 'legacy set lacks non-blocking': None,
+                 'duplicate cycle': [('4', 'withdraw', 'duplicate', '5'), ('5', 'withdraw', 'duplicate', '4')],
+                 'duplicate target missing': [('4', 'withdraw', 'duplicate', ''), ok],
+                 'contradiction mixed with a relationship error':
+                     [('4', 'withdraw', '', ''), ('5', 'withdraw', 'duplicate', '9')]}
+        for label, rows in broad.items():
+            with self.subTest(label):
+                if rows is None:
+                    error = self.failure(('4', 'retain', 'non-blocking', ''), ok,
+                                         closures=consult.config.LEGACY_CLOSURES)
+                else:
+                    error = self.failure(*rows)
+                self.assertNotIsInstance(error, ClosureDisposition)
+                self.assertEqual(consult.hint_codes(error), ['closure'])
+
+    def test_hint_is_fixed_text_and_id_specific(self):
+        hint = consult.config.RETRY_HINTS['closure-disposition']
+        self.assertIn('closure-disposition', consult.config.ID_SPECIFIC_HINTS)
+        self.assertNotIn('ID 4', hint)
+
+
+class Prerequisite(unittest.TestCase):
+    """unresolved_prerequisite is nonblank exactly when check is blocked, from review format 11
+    and respond format 12; blocked never supports fixed/refuted; older formats are untouched."""
+
+    def items(self, rows, closure=True):
+        return [{'id': id_, 'disposition': disposition, 'reason': 'r', 'evidence': 'e', 'wording': 'approve',
+                 'suggestion': '', 'check': check, 'unresolved_prerequisite': prerequisite,
+                 **({'closure': closing, 'duplicate_of': '', 'recurrence_of': ''} if closure else {})}
+                for id_, disposition, check, prerequisite, closing in rows]
+
+    def check(self, state, rows, legacy=False):
+        items = self.items(rows)
+        if legacy:
+            for item in items:
+                del item['unresolved_prerequisite']
+        answer = {'revision': 1, 'proposal_sha': 'a' * 64, 'items': items, 'additions': []}
+        consult.check_answer(answer, {'with': 'codex', 'revision': 1, 'plan_sha': 'a' * 64, 'verify': True, **state},
+                             [r[0] for r in rows])
+
+    def test_answer_rule_applies_from_the_new_formats_only(self):
+        from consensus_core.errors import PrerequisiteMismatch
+        settled = ('2', 'withdraw', 'static', '', 'refuted')  # Source-settled claim beside the dependency.
+        consistent = [('1', 'retain', 'blocked', 'schema service unavailable', ''), settled]
+        for state in ({'mode': 'review', 'format': consult.REVIEW_FORMAT},
+                      {'mode': 'respond', 'format': consult.RESPOND_FORMAT}):
+            with self.subTest(state=state):
+                self.check(state, consistent)
+                bad = {'named but static': [('1', 'retain', 'static', 'schema service unavailable', ''), settled],
+                       'blocked but unnamed': [('1', 'retain', 'blocked', ' ', ''), settled],
+                       'blocked and refuted': [('1', 'withdraw', 'blocked', 'service down', 'refuted'), settled],
+                       'blocked and fixed': [('1', 'withdraw', 'blocked', 'service down', 'fixed'), settled]}
+                for label, rows in bad.items():
+                    with self.subTest(label):
+                        with self.assertRaises(PrerequisiteMismatch):
+                            self.check(state, rows)
+                # A blocked withdrawal with a scope closure is valid here (agreement marks it incomplete).
+                self.check(state, [('1', 'withdraw', 'blocked', 'service down', 'out-of-scope'), settled])
+                with self.assertRaisesRegex(consult.Failed, 'item keys'):
+                    self.check(state, consistent, legacy=True)
+        for state in ({'mode': 'review', 'format': 9}, {'mode': 'respond', 'format': 10}):
+            with self.subTest(state=state):
+                # Archived answers have no field, and their mislabels stay what they were.
+                self.check(state, [('1', 'retain', 'static', '', ''), settled], legacy=True)
+                self.check(state, [('1', 'withdraw', 'blocked', '', 'refuted'), settled], legacy=True)
+                with self.assertRaisesRegex(consult.Failed, 'item keys'):
+                    self.check(state, consistent)
+
+    def test_assessment_rule_and_feature_floors(self):
+        from consensus_core import protocol
+        from consensus_core.errors import PrerequisiteMismatch
+        rows = [('1', 'retain', 'blocked', 'schema service unavailable', ''), ('2', 'withdraw', 'static', '', 'fixed')]
+        items = [{k: v for k, v in item.items() if k not in ('wording', 'suggestion')} for item in self.items(rows)]
+        protocol.validate_assessment({'items': items, 'additions': []}, ['1', '2'])
+        items[0]['check'] = 'static'
+        with self.assertRaises(PrerequisiteMismatch):
+            protocol.validate_assessment({'items': items, 'additions': []}, ['1', '2'])
+        legacy = [{k: v for k, v in item.items() if k != 'unresolved_prerequisite'} for item in items]
+        protocol.validate_assessment({'items': legacy, 'additions': []}, ['1', '2'], prerequisite=False)
+        for state, merge, prerequisite in (({'mode': 'review', 'format': 9}, True, False),
+                                            ({'mode': 'respond', 'format': 10}, True, False),
+                                            ({'mode': 'review', 'format': 11}, True, True),
+                                            ({'mode': 'respond', 'format': 12}, True, True),
+                                            ({'mode': 'plan', 'format': 5}, False, False)):
+            with self.subTest(state=state):
+                self.assertEqual(protocol.merge_policy(state), merge)
+                self.assertEqual(protocol.prerequisite_required(state), prerequisite)
+        self.assertTrue({9, 10, 11, 12} <= set(consult.config.ARCHIVE_FORMATS))
+
+    def test_hint_is_chosen_by_type_never_by_text(self):
+        from consensus_core import engine
+        from consensus_core.errors import PrerequisiteMismatch
+        text = "invalid assessment: ID 1: unresolved_prerequisite must be named exactly when check is blocked"
+        self.assertEqual(engine.hint_codes(consult.Failed(text)), ['invalid'])
+        error = PrerequisiteMismatch('anything')
+        self.assertEqual(engine.hint_codes(error), ['prerequisite'])
+        self.assertEqual(engine.hint_codes(error, parsed=False), ['not-json'])
+        state = {'revision': 3, 'registry_sha': 'a'}
+        engine.remember_rejection(state, 'assess', ['prerequisite'], 'a')
+        self.assertIn(consult.config.RETRY_HINTS['prerequisite'], engine.retry_note(state, 'assess'))
+        for moved in ({**state, 'registry_sha': 'b'}, {**state, 'revision': 4}):
+            self.assertEqual(engine.retry_note(moved, 'assess'), '')
+        self.assertEqual(engine.retry_note(state, 'review'), '')
+        self.assertIn(consult.config.PREREQUISITE_RULE, engine.output_checklist('assess', [], True))
+        self.assertNotIn(consult.config.PREREQUISITE_RULE, engine.output_checklist('review', [], False))
