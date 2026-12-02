@@ -102,11 +102,15 @@ ROUNDS = {'review': 6, 'respond': 6, 'plan': 3, 'debug': 3}  # Default --rounds.
 
 DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}
 
+AGY_MODES = ('plan', 'debug', 'review')  # Antigravity cannot verify, so it never runs respond.
+
 QUIET_GIT = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_CONFIG_COUNT': '2',
              'GIT_CONFIG_KEY_0': 'core.fsmonitor', 'GIT_CONFIG_VALUE_0': 'false',
              'GIT_CONFIG_KEY_1': 'diff.autoRefreshIndex', 'GIT_CONFIG_VALUE_1': 'false'}
 
 NO_FILTERS = ('--no-ext-diff', '--no-textconv')
+
+LOCAL_OBJECTS = {'GIT_NO_LAZY_FETCH': '1'}  # Read local objects only; never fetch a missing one.
 
 POSITIONS = ('agree', 'object', 'add')
 
@@ -376,13 +380,12 @@ FIXED = {'review': 'The base, HEAD and the uncommitted changes are fixed for thi
          'respond': 'Local HEAD and working tree were frozen when findings were supplied.',
          'plan': AS_OF, 'debug': AS_OF}
 
-REVIEW_GUIDANCE = ("Every candidate "
-                   "finding from either review is in a registry under a numbered ID, and the driver's "
-                   "proposal decides each one: retain it as a merge request review thread, with its exact "
-                   "tag, location, title and body, or withdraw it with a reason and closure. Judge every ID "
-                   "against the merge-blocking bar below: a valid finding that does not block the merge is "
-                   "withdrawn as non-blocking, not retained. Decide every ID yourself, check the wording of "
-                   "each thread you would also retain, and add any finding the registry is missing.")
+REVIEW_GUIDANCE = ("Every candidate finding from either review is in a registry under a numbered ID, and "
+                   "the driver's proposal decides each one: retain it as a merge request review thread, with "
+                   "its exact tag, location, title and body, or withdraw it with a reason and closure. Judge "
+                   "every ID against the merge-blocking bar below: a valid finding that does not block the "
+                   "merge is withdrawn as non-blocking, not retained. Decide every ID yourself, check the "
+                   "wording of each thread you would also retain, and add any finding the registry is missing.")
 
 AGY_REVIEW_GUIDANCE = ("The driver ran its own built-in code review and you ran an independent read-only review "
                        "of the same changes from the consensus review prompt. " + REVIEW_GUIDANCE)

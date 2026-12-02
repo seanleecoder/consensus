@@ -2923,7 +2923,7 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
     """Review mode with Antigravity as counterpart: a prompted blind review stands in for the
     native review command agy lacks; the rest is the ordinary review protocol."""
     counterpart, fake = 'antigravity', 'agy'
-    queue, propose, review, registry, branch, review_run = (
+    queue, propose, review, registry, branch, review_run = (  # review_run: Consult.collect calls it.
         Consult.queue, Consult.propose, Consult.review, Consult.registry, Consult.branch, Consult.review_run)
     prompt, settings = staticmethod(Antigravity.prompt), staticmethod(Antigravity.settings)
     TITLE, GOAL = 'Distinctive review title', 'Distinctive stated goal'
@@ -3019,7 +3019,7 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
     def test_claude_and_codex_reviews_keep_their_brief_and_native_provenance(self):
         run = Consult.collect(self, counterpart='codex', theirs=['a bug'])
         state = self.state(run)
-        self.assertEqual([state['sides'][s]['review_kind'] for s in SIDES_ORDER], ['native', 'native'])
+        self.assertEqual([state['sides'][s]['review_kind'] for s in consult.SIDES], ['native', 'native'])
         Consult.propose(self, run, {'1': 'withdraw'})
         self.assertEqual(Consult.review(self, run, {'1': 'withdraw'})[0], 0)
         round_one = self.calls('codex')[-1]['stdin']
@@ -3179,9 +3179,6 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
         self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', result[1])
         for artifact in ('outcome.md', 'threads.md'):
             self.assertIn(limits[0], (run / artifact).read_text())
-
-
-SIDES_ORDER = ('driver', 'counterpart')
 
 
 class TempRoot:

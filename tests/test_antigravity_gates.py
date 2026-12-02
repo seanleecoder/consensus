@@ -535,9 +535,9 @@ class AntigravityGates(unittest.TestCase):
     def test_production_plan_and_debug_exchanges(self):
         self.production_exchanges((('codex', 'plan'), ('claude', 'debug')))
 
-    def invoke_consult(self, repository, env, *args, message=''):
+    def invoke_consult(self, repository, env, *args, message='', timeout=240):
         return consult.process.grouped([sys.executable, '-I', '-B', str(CONSULT), *args], message,
-                                       timeout=240, text=True, cwd=repository, env=env)
+                                       timeout=timeout, text=True, cwd=repository, env=env)
 
     def test_production_private_tmpdir_denies_caller_file_until_granted(self):
         repository = self.workspace('private-tmpdir')
@@ -681,8 +681,7 @@ class AntigravityGates(unittest.TestCase):
 
     def findings(self, repository, env, run, *side):
         """Both turns of one side's findings: allow two bounded provider turns."""
-        code, out, err = consult.process.grouped([sys.executable, '-I', '-B', str(CONSULT), 'findings', str(run), *side],
-                                                 '', timeout=600, text=True, cwd=repository, env=env)
+        code, out, err = self.invoke_consult(repository, env, 'findings', str(run), *side, timeout=600)
         self.assertEqual(code, 0, err)
         return out
 

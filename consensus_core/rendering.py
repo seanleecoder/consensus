@@ -10,8 +10,9 @@ def unverified_note(state):
     """A run's warning when its agy is not the executable the live gates last passed on:
     the version alone would also vouch for a different build that prints it."""
     runtime = state.get('antigravity_runtime')
-    if not runtime or (runtime['version'], runtime['sha256']) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256):
-        return ''
+    if (not isinstance(runtime, dict) or not {'version', 'sha256'} <= runtime.keys()
+            or (runtime['version'], runtime['sha256']) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256)):
+        return ''  # None, malformed (status also reads broken records) or verified.
     return (f'agy {runtime["version"]} (sha256 {runtime["sha256"][:12]}) has not passed the Antigravity live '
             f'gates (last passed on {AGY_VERIFIED_VERSION}, sha256 {AGY_VERIFIED_SHA256[:12]}); '
             'its read-only isolation is unverified.')
@@ -51,6 +52,11 @@ def review_coverage_note(state, limits=None):
     if not isinstance(limits, list) or not limits or not all(isinstance(limit, str) for limit in limits):
         return ''
     return 'Antigravity review has incomplete submodule coverage. ' + '. '.join(limits) + '.'
+
+
+def run_notes(state):
+    """The non-empty provenance, coverage and verification notes every report surface shows."""
+    return [note for note in (review_provenance(state), review_coverage_note(state), unverified_note(state)) if note]
 
 
 def driver_note(note):

@@ -1,7 +1,7 @@
 """Readiness boundary for the consensus CLI."""
 from pathlib import Path
 
-from .config import ARCHIVE_FORMATS, DEFAULT_WITH, FORMAT, GUIDANCE, RESPOND_FORMAT, REVIEW_FORMAT, TERMINAL
+from .config import AGY_MODES, ARCHIVE_FORMATS, DEFAULT_WITH, FORMAT, GUIDANCE, RESPOND_FORMAT, REVIEW_FORMAT, TERMINAL
 from .errors import Failed
 from .protocol import candidate_mode
 
@@ -21,7 +21,7 @@ def diagnostic_state(state):
             and state['driver'] in DEFAULT_WITH
             and state['with'] in (*DEFAULT_WITH, 'antigravity')
             and state['driver'] != state['with']
-            and (state['with'] != 'antigravity' or state['mode'] in ('plan', 'debug', 'review'))
+            and (state['with'] != 'antigravity' or state['mode'] in AGY_MODES)
             and all(type(state.get(k)) is int and state[k] >= 0 for k in counters)
             and state['max_rounds'] > 0
             and all(k in state and (state[k] is None or isinstance(state[k], str)) for k in nullable)

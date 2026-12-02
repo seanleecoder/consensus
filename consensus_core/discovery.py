@@ -54,8 +54,8 @@ def ran_discovery(state):
 def based_discovery(state):
     """Whether both inventories cover the pinned branch range."""
     return bool(state.get('base_sha') and state.get('head') and ran_discovery(state)
-                and all(side_record(state, side).get('phase') == 'inventory-complete'
-                        and not side_record(state, side).get('coverage_limits') for side in SIDES))
+                and all((record := side_record(state, side)).get('phase') == 'inventory-complete'
+                        and not record.get('coverage_limits') for side in SIDES))
 
 
 def inherited_branch_discovery(repo, anchor, current_head, current_base):

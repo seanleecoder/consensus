@@ -5,7 +5,7 @@ import os
 import re
 import stat
 
-from .config import LINE, RESPONSE_KEYS, SOURCE_KEYS
+from .config import LINE, LOCAL_OBJECTS, RESPONSE_KEYS, SOURCE_KEYS
 from .errors import Failed, FindingLocation, LookupFailed
 from .integrity import entry, git, head
 from .protocol import commit_id, string_fields, validate_utf8
@@ -31,7 +31,6 @@ def located(repo, path, line, what):
     raise Failed(f'{what}: path {path!r} is outside the repository {repo}')
 
 
-LOCAL_OBJECTS = {'GIT_NO_LAZY_FETCH': '1'}
 LITERAL_PATHSPECS = {'GIT_LITERAL_PATHSPECS': '1', 'GIT_GLOB_PATHSPECS': '0',
                      'GIT_NOGLOB_PATHSPECS': '0', 'GIT_ICASE_PATHSPECS': '0'}
 

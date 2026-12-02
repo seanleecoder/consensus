@@ -25,7 +25,7 @@ from .config import (
     SOME_RECURRENCE, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
     MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, MERGE_BAR, NO_CONSENSUS, NO_GOAL,
     OBJECTIONS, OK, PINNED, PROGRESS_KEYS, REGISTER_KEYS, RELATION_KEYS, RESOLUTION_GUIDANCE,
-    AGY_REVIEWED, AGY_REVIEW_GUIDANCE,
+    AGY_MODES, AGY_REVIEWED, AGY_REVIEW_GUIDANCE,
     RESPOND_ANSWER, RESPOND_FORMAT, RESPOND_REGISTER_KEYS, REVIEW, REVIEWED, REVIEW_ANSWER,
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
     VERDICT, VERIFY,
@@ -49,9 +49,8 @@ from .registry import (
     pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    driver_note, earlier_note, listed, outcome, prompted_review, render, render_proposal, review_coverage_note,
-    review_provenance,
-    round_table, suggested, unverified_note, where, wording_objected,
+    driver_note, earlier_note, listed, outcome, prompted_review, render, render_proposal, round_table,
+    run_notes, suggested, unverified_note, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
 from .sources import normalize_bundle, reopening, source_map, source_root, validate_responses
@@ -306,7 +305,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                                   fixed=FIXED[state['mode']]) + prompt
     briefing = prompt is not None and brief and side == 'counterpart'
     if briefing and not holder['briefed']:
-        prompted = state['mode'] == 'review' and prompted_review(state)
+        prompted = prompted_review(state)  # Recorded only by a review run's agy counterpart.
         guidance = AGY_REVIEW_GUIDANCE if prompted else GUIDANCE[state['mode']]
         reviewed = AGY_REVIEWED if prompted else REVIEWED
         prompt = ROLE.format(mode=state['mode'], guidance=guidance, title=state['title'],
@@ -590,8 +589,9 @@ def findings(args, state, registry):
         atomic(source, text)
         prompted = harness == 'antigravity'  # It has no native review command.
         progress.update(phase='raw-complete', source_sha=sha256(source),
-                        review_kind='prompted' if prompted else 'native',
-                        **({'review_prompt_sha': antigravity.REVIEW_PROMPT_SHA} if prompted else {}))
+                        review_kind='prompted' if prompted else 'native')
+        if prompted:
+            progress['review_prompt_sha'] = antigravity.REVIEW_PROMPT_SHA
         save(run, state)
         log(run, f'{side} ({harness}) runs a prompted blind review (no native review command)' if prompted
             else f'{side} ({harness}) runs its own /review', text + notes)
@@ -1141,11 +1141,8 @@ def cmd_status(args):
         print('Last recorded failure: ' + failure)
     archive = readiness.completed_archive(state)
     problem = None if archive else unusable(state)
-    runtime = state.get('antigravity_runtime')
-    readable_runtime = runtime is None or (isinstance(runtime, dict) and {'version', 'sha256'} <= set(runtime))
-    for note in (review_provenance(state), review_coverage_note(state), unverified_note(state) if readable_runtime else ''):
-        if note:
-            print(f'Note: {note}')
+    for note in run_notes(state):
+        print(f'Note: {note}')
     if archive:
         print(f'Completed archive; outcome: {Path(args.run) / "outcome.md"}; '
               f'transcript: {Path(args.run) / "transcript.md"}')
@@ -1267,7 +1264,7 @@ def main(argv=None):
             args.counterpart = args.counterpart or DEFAULT_WITH[args.driver]
             if args.counterpart == args.driver:
                 parser.error('driver and counterpart must be different harnesses')
-            if args.counterpart == 'antigravity' and args.mode == 'respond':
+            if args.counterpart == 'antigravity' and args.mode not in AGY_MODES:
                 parser.error('antigravity cannot be a respond counterpart: respond always verifies, and agy has '
                              'no shell or command capture; use claude or codex')
             if args.counterpart == 'antigravity' and args.verify:
