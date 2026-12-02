@@ -17,7 +17,7 @@ from .config import NO_FILTERS, PINNED, SIDES
 from .errors import Failed
 from .integrity import git, head
 from .protocol import since
-from .rendering import prompted_review
+from .rendering import prompted_review, side_record
 
 POLICY = 1
 REQUESTED = ('auto', 'full')
@@ -52,10 +52,10 @@ def ran_discovery(state):
 
 
 def based_discovery(state):
-    """Whether this run completed both native inventories for a pinned branch range."""
-    sides = state.get('sides', {})
+    """Whether both inventories cover the pinned branch range."""
     return bool(state.get('base_sha') and state.get('head') and ran_discovery(state)
-                and all(sides.get(side, {}).get('phase') == 'inventory-complete' for side in SIDES))
+                and all(side_record(state, side).get('phase') == 'inventory-complete'
+                        and not side_record(state, side).get('coverage_limits') for side in SIDES))
 
 
 def inherited_branch_discovery(repo, anchor, current_head, current_base):

@@ -35,12 +35,22 @@ def prompted_review(state, side='counterpart'):
 
 def review_provenance(state):
     """The report line naming a prompted counterpart review, or ''."""
-    if not prompted_review(state):
+    record = side_record(state, 'counterpart')
+    if not prompted_review(state) or record.get('phase') not in ('raw-complete', 'inventory-complete'):
         return ''
-    digest = str(side_record(state, 'counterpart').get('review_prompt_sha') or 'unrecorded')
+    digest = str(record.get('review_prompt_sha') or 'unrecorded')
     return (f'The counterpart ({state.get("with")}) has no native review command: its review was the consensus '
             f'review prompt (sha256 {digest[:12]}), run blind and read-only with read_file alone, without a '
             'shell, search or directory listing. Its coverage can be narrower than a native review.')
+
+
+def review_coverage_note(state, limits=None):
+    """Coverage limits recorded by the prompted review or prepared for its first turn."""
+    if limits is None:
+        limits = side_record(state, 'counterpart').get('coverage_limits')
+    if not isinstance(limits, list) or not limits or not all(isinstance(limit, str) for limit in limits):
+        return ''
+    return 'Antigravity review has incomplete submodule coverage. ' + '. '.join(limits) + '.'
 
 
 def driver_note(note):

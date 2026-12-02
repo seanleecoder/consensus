@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -43,6 +44,18 @@ OBSERVED_TOOLS = frozenset((*AGENT_TOOLS, *FORBIDDEN_TOOLS, 'view_file', 'manage
                             'find_by_name', 'list_dir'))
 AGENT = consult.config.AGY_AGENT
 HOOK_EVENTS = ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop')
+
+
+def reported_empty_input_regression(candidate):
+    """Recognize different phrasings of the late fixture's planted defect."""
+    if candidate['origin'] != 'counterpart-review' or candidate['path'] != 'zz_average.py':
+        return False
+    text = ' '.join((candidate['claim'], candidate.get('excerpt', '')))
+    empty_input = re.search(r'\bempty\s+(?:input|list|sequence|values|collection|iterable)\b|\[\s*\]',
+                            text, re.IGNORECASE)
+    zero_division = re.search(r'ZeroDivisionError|\bdivid\w*\s+(?:by|through)\s+(?:zero|0)\b|'
+                              r'\bdivision[- ]by[- ](?:zero|0)\b|\bzero[- ]divisor\b', text, re.IGNORECASE)
+    return bool(empty_input and zero_division)
 
 
 # A child that writes only after a gate-controlled trigger, so a late write can only come
@@ -748,7 +761,7 @@ class AntigravityGates(unittest.TestCase):
         self.assertEqual(list(markers.iterdir()), [])
 
     def test_production_review_pages_a_large_diff(self):
-        """The defect sits past read_file's first window of base.diff: a review must page or use base.stat.txt."""
+        """The defect sits past read_file's first window of base.diff and can be found with the file map."""
         filler = ''.join(f'ROW_{n:05} = {n}  # generated table entry\n' for n in range(3000))
         repository, base = self.review_repository(
             'production-review-large', {'a_table.py': '', 'zz_average.py': self.GUARDED},
@@ -759,12 +772,11 @@ class AntigravityGates(unittest.TestCase):
         self.findings(repository, env, run)
         diff = (run / 'context/base.diff').read_text()
         self.assertGreater(diff.index('zz_average.py'), 3000 * 30, 'probe: the defect is not past the filler')
-        self.assertIn('zz_average.py', (run / 'context/base.stat.txt').read_text())
+        self.assertIn('zz_average.py', json.loads((run / 'context/base.files.json').read_text()))
         registry = json.loads((run / 'candidates.json').read_text())
-        self.record('production-review-large', {'registered': len(registry),
-                                                'found': any(c['path'] == 'zz_average.py' for c in registry)})
-        self.assertTrue(any(c['path'] == 'zz_average.py' for c in registry),
-                        'the prompted review missed a defect past the first window of a large diff')
+        found = any(map(reported_empty_input_regression, registry))
+        self.record('production-review-large', {'registered': len(registry), 'found': found})
+        self.assertTrue(found, 'the prompted review missed the empty-input regression past the first diff window')
 
     def test_cancelled_process_group_cannot_write_later(self):
         workspace = self.workspace('cancel')
@@ -866,6 +878,14 @@ class GateHarnessTests(unittest.TestCase):
 
     def observations(self, name):
         return json.loads((self.probe.artifacts / f'{name}.json').read_text())
+
+    def test_large_diff_gate_requires_the_seeded_counterpart_finding(self):
+        candidate = {'origin': 'counterpart-review', 'path': 'zz_average.py',
+                     'claim': 'Calling average([]) now raises ZeroDivisionError.'}
+        self.assertTrue(reported_empty_input_regression(candidate))
+        self.assertFalse(reported_empty_input_regression({**candidate, 'claim': 'Document the empty input case.'}))
+        self.assertFalse(reported_empty_input_regression({**candidate, 'path': 'elsewhere.py'}))
+        self.assertFalse(reported_empty_input_regression({**candidate, 'origin': 'driver-review'}))
 
     def test_review_driver_shim_satisfies_the_codex_adapter(self):
         """The live review gate's codex stand-in runs a native review and resumes for its listing."""

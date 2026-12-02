@@ -8,12 +8,17 @@ Implements the plan agreed with Antigravity in revision 1 of
 - `new --mode review --with antigravity` runs the ordinary format-11 review.
   agy has no native review command, so `findings` runs the consensus-owned
   prompted blind review (`AGY_REVIEW`) on the counterpart side, with a new
-  `base.stat.txt` file map, then lists it in the same conversation.
+  `base.files.json` file map of exact paths, then lists it in the same conversation.
 - `--verify` and respond stay refused for agy, now with specific usage errors;
   readiness also refuses a verify state on an agy run.
-- A `--read` grant covering the consensus state directory is refused.
+- A `--read` grant covering the consensus state directory is refused. Each turn
+  also checks saved grants against the active run directory.
+- Antigravity review context includes local submodule patches. A clean agreement with
+  incomplete submodule coverage reports a scoped verdict. The large-diff live
+  gate requires a finding for the seeded regression.
 - Sides record `review_kind` and, for agy, `review_prompt_sha`. Reports and
-  `status` name a prompted review and the unverified-agy warning. The FIX next
+  `status` name a prompted review once its raw answer is saved and report the
+  unverified-agy warning. The FIX next
   step suggests the Claude ↔ Codex pair after an agy review, and a prompted
   parent makes `--discovery-scope auto` fall back to full discovery.
 - No run-format change; aggregate telemetry keeps the `native-review` phase.

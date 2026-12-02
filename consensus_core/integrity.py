@@ -172,25 +172,30 @@ def changes(before, after):
                   for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
-def write_context(repo, directory, scope=None, shell='You have no shell.', delta=None, extra=()):
+def write_context(repo, directory, scope=None, shell='You have no shell.', delta=None, extra=(),
+                  *, diff_options=(), extra_env=None):
     """A counterpart's view of git state, as files, and the preamble: a shell-free one has
     no shell to ask. With a scope range, also the committed changes in it, which a branch
     review needs and an uncommitted diff lacks. With a follow-up's narrowed discovery
     range, also delta.diff: the changes since the previous review. extra holds further
     (name, bytes) files."""
     directory.mkdir(exist_ok=True)
+
+    def patch(*revisions):
+        return git(repo, 'diff', *diff_options, *NO_FILTERS, *revisions, extra_env=extra_env)
+
     if scope:
-        (directory / 'base.diff').write_bytes(git(repo, 'diff', scope, *NO_FILTERS))
+        (directory / 'base.diff').write_bytes(patch(scope))
     if delta:
-        (directory / 'delta.diff').write_bytes(git(repo, 'diff', delta, *NO_FILTERS))
+        (directory / 'delta.diff').write_bytes(patch(delta))
     else:
         (directory / 'delta.diff').unlink(missing_ok=True)
-    status = git(repo, 'status', '--untracked-files=all')
+    status = git(repo, 'status', '--untracked-files=all', extra_env=extra_env)
     if head(repo):
-        diff = git(repo, 'diff', 'HEAD', *NO_FILTERS)
+        diff = patch('HEAD')
         log = git(repo, 'log', '-20', '--format=%h %ad %an%n    %s', '--date=short')
     else:
-        diff = git(repo, 'diff', '--cached', *NO_FILTERS) + git(repo, 'diff', *NO_FILTERS)
+        diff = patch('--cached') + patch()
         log = b'no commits yet\n'
     for name, data in (('status.txt', status), ('diff.txt', diff), ('log.txt', log), *extra):
         (directory / name).write_bytes(data)

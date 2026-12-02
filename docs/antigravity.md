@@ -37,7 +37,7 @@ review protocol. Claude and Codex each run a built-in review at `findings`;
 agy has none, so its side runs the **prompted blind review**: the fixed
 consensus-owned `AGY_REVIEW` prompt in
 [`consensus_core/config.py`](../consensus_core/config.py), with the scope
-(`base.stat.txt`, `base.diff`, `diff.txt`, `status.txt`, `files.txt` in
+(`base.files.json`, `base.diff`, `diff.txt`, `status.txt`, `files.txt` in
 `RUN/context/`) and the committed range. It is the conversation's first turn
 and carries no role brief, title, goal, merge bar or driver view, like a native
 review. The listing resumes the same conversation; the rounds then see the
@@ -51,10 +51,17 @@ blocker fix after an agy review is followed up by the Claude ↔ Codex pair, and
 prompted parent never narrows follow-up discovery (`--discovery-scope auto`
 falls back to the full branch).
 
+`base.files.json` contains exact repository-relative paths, including both sides
+of a rename. `submodules.diff`, when present, contains patches generated from
+local submodule objects and working trees. The review reports any missing
+submodule coverage and a clean agreement with missing coverage yields
+`CHECKED SCOPE CLEAR`.
+
 `--verify` and respond are refused at `new`: verification needs a shell and
 command capture that agy lacks. A `--read` grant that is, or contains, the
 consensus state directory is refused in every mode, since it would cover the
-run's own `sources/driver-review.md`.
+run's own `sources/driver-review.md`. Before each turn, the adapter also checks
+saved grants against the active run's resolved directory.
 
 ### Read scope and run recovery
 
@@ -66,7 +73,7 @@ grants, and files inside untracked nested checkouts. Grants control access
 independently of the inventory. A file grant covers one path and a directory
 grant covers its descendants. Use this workflow in trusted checkouts.
 
-Grants are validated once, at `new`. Their resolved paths must avoid glob or
+Grants are validated at `new`. Their resolved paths must avoid glob or
 rule syntax (`* ? [ ] { } ( ) \ ,`), which agy would read as a pattern; rename
 such a path or set `XDG_STATE_HOME` for the state directory. Grants cannot
 cover the home directory, its ancestors, or the resolved Antigravity login.

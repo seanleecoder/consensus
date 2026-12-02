@@ -2952,6 +2952,9 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
                 for name in ('agy', 'claude', 'codex'):
                     (self.home / 'fake' / f'{name}.log').unlink(missing_ok=True)
                 run = self.review_new(driver, base if based else None)
+                result = self.consult('status', str(run))
+                self.assertEqual(result[0], 0, result)
+                self.assertNotIn('its review was the consensus review prompt', result[1])
                 self.collect_both(run, driver, order)
                 review_call, listing_call = self.calls('agy')
                 # The prompted review: the thread's first turn, blind, with only repository grants.
@@ -2966,11 +2969,11 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
                 if based:
                     self.assertIn(consult.config.AGY_REVIEW_SCOPES['base'], first)
                     self.assertIn(f'`git diff {base}...{head}`', first)
-                    self.assertIn('feature.txt', (run / 'context/base.stat.txt').read_text())
+                    self.assertIn('feature.txt', json.loads((run / 'context/base.files.json').read_text()))
                     self.assertIn('feature.txt', (run / 'context/base.diff').read_text())
                 else:
                     self.assertIn(consult.config.AGY_REVIEW_SCOPES['worktree'], first)
-                    self.assertFalse((run / 'context/base.stat.txt').exists())
+                    self.assertFalse((run / 'context/base.files.json').exists())
                 # The inventory resumes the same conversation, still without the brief.
                 self.assertEqual(listing_call['argv'][listing_call['argv'].index('--conversation') + 1], 'agy-1')
                 self.assertEqual(json.loads(listing_call['argv'][listing_call['argv'].index('--json-schema') + 1]),
@@ -3032,6 +3035,9 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
         code, _, err = self.consult('findings', str(run))
         self.assertEqual(code, 1)
         self.assertIn('findings may be retried', err)
+        result = self.consult('status', str(run))
+        self.assertEqual(result[0], 0, result)
+        self.assertIn('its review was the consensus review prompt', result[1])
         code, _, err = self.consult('findings', str(run))
         self.assertEqual(code, 0, err)
         calls = self.calls('agy')
@@ -3091,6 +3097,88 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('invalid or missing verify state', err)
         self.assertEqual(self.calls('agy'), [])
+
+    def test_moved_run_cannot_overlap_a_saved_read_grant(self):
+        grant = self.home / 'inputs'
+        grant.mkdir()
+        run = self.review_new(extra=('--read', str(grant)))
+        moved = run.rename(grant / run.name)
+        code, _, err = self.consult('findings', str(moved))
+        self.assertEqual(code, 1, err)
+        self.assertIn(f'saved Antigravity read grant {grant.resolve()} covers the active run directory', err)
+        self.assertEqual(self.calls('agy'), [])
+        self.assertFalse((moved / 'antigravity/workspace').exists())
+
+        moved.rename(run)
+        self.queue('agy', {'text': 'agy raw review'}, {'text': listing([])})
+        result = self.consult('findings', str(run))
+        self.assertEqual(result[0], 0, result)
+        self.assertIn(f'read_file({grant.resolve()})', self.settings(self.calls('agy')[0])['permissions']['allow'])
+
+    def test_review_file_map_carries_exact_renamed_paths(self):
+        base = consult.head(self.repo)
+        path = 'deeply-nested-directory/a file\twith a newline\n.txt'
+        (self.repo / path).parent.mkdir()
+        run_git(self.repo, 'mv', 'tracked.txt', path)
+        run_git(self.repo, 'commit', '-qm', 'rename')
+        run_git(self.repo, 'config', 'diff.statNameWidth', '10')
+        run = self.review_new(base=base)
+        self.queue('agy', {'text': 'agy raw review'}, {'text': listing([])})
+        result = self.consult('findings', str(run))
+        self.assertEqual(result[0], 0, result)
+        paths = json.loads((run / 'context/base.files.json').read_text())
+        self.assertCountEqual(paths, ['tracked.txt', path])
+        self.assertIn('base.files.json', self.prompt(self.calls('agy')[0]))
+
+    def test_local_submodule_patches_and_missing_coverage(self):
+        upstream = make_repo(self.home / 'upstream', {'logic.txt': 'before\n', '.gitattributes': '*.txt diff=probe\n'})
+        name = 'nested module'
+        run_git(self.repo, 'submodule', 'add', str(upstream), name)
+        run_git(self.repo, 'commit', '-qm', 'add submodule')
+        base = consult.head(self.repo)
+        logic = upstream / 'logic.txt'
+        self.assertEqual(logic.read_text(), 'before\n')
+        logic.write_text('committed edit\n')
+        run_git(upstream, 'commit', '-qam', 'change logic')
+        submodule = self.repo / name
+        run_git(submodule, 'fetch', '-q', 'origin')
+        run_git(submodule, 'checkout', '-q', '--detach', consult.head(upstream))
+        run_git(self.repo, 'add', name)
+        run_git(self.repo, 'commit', '-qm', 'bump submodule')
+        run_git(self.repo, 'config', 'diff.submodule', 'diff')
+        run_git(submodule, 'config', 'diff.probe.command', 'false')
+        run_git(submodule, 'config', 'diff.probe.textconv', 'false')
+        logic = submodule / 'logic.txt'
+        self.assertEqual(logic.read_text(), 'committed edit\n')
+        logic.write_text('worktree edit\n')
+
+        run = self.review_new(base=base)
+        self.queue('agy', {'text': 'agy raw review'}, {'text': listing([])})
+        result = self.consult('findings', str(run))
+        self.assertEqual(result[0], 0, result)
+        patch = (run / 'context/submodules.diff').read_text()
+        self.assertIn(f'a/{name}/logic.txt', patch)
+        self.assertIn('-before\n+committed edit\n', patch)
+        self.assertIn('-committed edit\n+worktree edit\n', patch)
+        self.assertIn('Subproject commit ', (run / 'context/base.diff').read_text())
+        self.assertIn('submodules.diff', self.prompt(self.calls('agy')[0]))
+        self.assertEqual(self.state(run)['sides']['counterpart']['coverage_limits'], [])
+
+        run_git(self.repo, 'submodule', 'deinit', '-f', name)
+        run = self.review_new(base=base)
+        self.collect_both(run, 'codex', ('driver', 'counterpart'), mine=(), theirs=())
+        status = self.consult('status', str(run))
+        self.assertEqual(status[0], 0, status)
+        limits = self.state(run)['sides']['counterpart']['coverage_limits']
+        self.assertEqual(limits, [f'"{name}" (committed range): submodule checkout is unavailable'])
+        self.assertIn('incomplete submodule coverage', status[1])
+        self.assertIn(limits[0], self.prompt(self.calls('agy')[-2]))
+        self.propose(run, {})
+        result = self.review(run, {}, harness='agy')
+        self.assertEqual(result[0], 0, result)
+        self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', result[1])
+        for artifact in ('outcome.md', 'threads.md'):
+            self.assertIn(limits[0], (run / artifact).read_text())
 
 
 SIDES_ORDER = ('driver', 'counterpart')

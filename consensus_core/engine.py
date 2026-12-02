@@ -49,7 +49,8 @@ from .registry import (
     pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    driver_note, earlier_note, listed, outcome, prompted_review, render, render_proposal, review_provenance,
+    driver_note, earlier_note, listed, outcome, prompted_review, render, render_proposal, review_coverage_note,
+    review_provenance,
     round_table, suggested, unverified_note, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
@@ -1142,7 +1143,7 @@ def cmd_status(args):
     problem = None if archive else unusable(state)
     runtime = state.get('antigravity_runtime')
     readable_runtime = runtime is None or (isinstance(runtime, dict) and {'version', 'sha256'} <= set(runtime))
-    for note in (review_provenance(state), unverified_note(state) if readable_runtime else ''):
+    for note in (review_provenance(state), review_coverage_note(state), unverified_note(state) if readable_runtime else ''):
         if note:
             print(f'Note: {note}')
     if archive:

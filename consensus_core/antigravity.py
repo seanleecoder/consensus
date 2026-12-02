@@ -13,9 +13,9 @@ from .config import (
     model_flags,
 )
 from .errors import Aborted, Failed
-from .integrity import git, repository_files, write_context
+from .integrity import git, head, repository_files, write_context
 from .process import bounded, bounded_result
-from .rendering import denied_note
+from .rendering import denied_note, review_coverage_note
 from .storage import sha256
 
 
@@ -49,6 +49,8 @@ STATE_REFUSAL = ('a grant that covers the consensus state directory would expose
                  'review and proposal; grant specific files instead')
 
 MODES = ('plan', 'debug', 'review')
+SUBMODULE_DIFF = ('--submodule=short', '--ignore-submodules=none')
+LOCAL_OBJECTS = {'GIT_NO_LAZY_FETCH': '1'}
 
 # Identifies the consensus-owned review instructions, independently of run paths and range.
 REVIEW_PROMPT_SHA = hashlib.sha256(json.dumps([AGY_REVIEW, AGY_REVIEW_SCOPES], sort_keys=True).encode()).hexdigest()
@@ -104,6 +106,64 @@ def explicit_reads(state):
     if not isinstance(reads, list) or not all(isinstance(path, str) and path.startswith('/') for path in reads):
         raise Failed('antigravity read grants are malformed; start a new run')
     return [Path(path) for path in reads]
+
+
+def review_gitlinks(repo, revisions):
+    """Changed gitlinks with literal paths and the object IDs of their gitlink sides."""
+    raw = git(repo, 'diff', '--raw', '-z', '--no-abbrev', '--no-renames', *SUBMODULE_DIFF,
+              *NO_FILTERS, *revisions, '--', extra_env=LOCAL_OBJECTS)
+    entries = iter(raw.split(b'\0')[:-1])
+    for metadata, path in zip(entries, entries, strict=True):
+        before, after, old_id, new_id, _ = metadata.split()
+        if before == b':160000' or after == b'160000':
+            yield (os.fsdecode(path), old_id.decode() if before == b':160000' else None,
+                   new_id.decode() if after == b'160000' else None)
+
+
+def review_submodule_patch(repo, path, old_id, new_id, worktree):
+    """Produce a local patch and say whether deeper changes need coverage."""
+    if not old_id or not new_id:
+        raise Failed('submodule was added, removed or replaced')
+    submodule = repo / path
+    if submodule.resolve() != submodule or not submodule.is_dir():
+        raise Failed('submodule checkout is unavailable')
+    top = git(submodule, 'rev-parse', '--show-toplevel', extra_env=LOCAL_OBJECTS)
+    if Path(os.fsdecode(top.removesuffix(b'\n'))).resolve() != submodule:
+        raise Failed('submodule checkout is unavailable')
+    revisions = (old_id,) if worktree else (old_id, new_id)
+    deeper = next(review_gitlinks(submodule, revisions), None)
+    untracked = worktree and git(submodule, 'ls-files', '-z', '--others', '--exclude-standard',
+                                 extra_env=LOCAL_OBJECTS)
+    # Git's inline submodule display starts a nested diff without NO_FILTERS.
+    patch = git(submodule, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, f'--src-prefix=a/{path}/',
+                f'--dst-prefix=b/{path}/', *revisions, '--', extra_env=LOCAL_OBJECTS)
+    return patch, deeper, untracked
+
+
+def review_submodules(repo, scope):
+    """Build patches and explicit coverage limits for the same scopes as write_context."""
+    scopes = [('committed range', (scope,), False)] if scope else []
+    if head(repo):
+        scopes.append(('working tree', ('HEAD',), True))
+    else:
+        scopes.extend([('index', ('--cached',), False), ('working tree', (), True)])
+    patches, limits = [], []
+    for label, revisions, worktree in scopes:
+        for path, old_id, new_id in review_gitlinks(repo, revisions):
+            name = json.dumps(path)
+            try:
+                patch, deeper, untracked = review_submodule_patch(repo, path, old_id, new_id, worktree)
+            except (Failed, OSError, RuntimeError) as error:
+                reason = str(error) if str(error).startswith('submodule ') else 'could not generate a local patch'
+                limits.append(f'{name} ({label}): {reason}')
+                continue
+            if patch:
+                patches.append(f'Submodule {name} ({label})\n'.encode() + patch)
+            if deeper:
+                limits.append(f'{name} ({label}): deeper submodule changes lack patches')
+            if untracked:
+                limits.append(f'{name} ({label}): untracked submodule content is outside the patch')
+    return b'\n'.join(patches), limits
 
 
 def read_targets(events):
@@ -292,7 +352,16 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
         raise Failed(reason)
     run = Path(run).resolve()
     repo, context = Path(state['repo']), context_grant(run)
-    grants = [repo, context, *explicit_reads(state)]
+    reads = explicit_reads(state)
+    for grant in reads:
+        try:
+            covers_run = run.is_relative_to(grant.resolve())
+        except (OSError, RuntimeError) as error:
+            raise Failed(f'cannot resolve saved Antigravity read grant {grant}: {error}') from None
+        if covers_run:
+            raise Failed(f'saved Antigravity read grant {grant} covers the active run directory; '
+                         'move the run outside the grant or start a new run with narrower grants')
+    grants = [repo, context, *reads]
     runtime = state.get('antigravity_runtime')
     if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
         raise Failed('antigravity runtime is missing or changed; start a new verified run')
@@ -302,11 +371,25 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
     files = (path for path in paths if granted_read_target(path, grants) and not os.path.isdir(path))
     inventory = json.dumps(sorted(files), indent=2) + '\n'
     extra = [('files.txt', inventory.encode())]
-    if state['mode'] == 'review' and scope:  # A file map that survives read_file's window on a large diff.
-        extra.append(('base.stat.txt', git(repo, 'diff', '--stat=1000', scope, *NO_FILTERS)))
-    preamble = write_context(repo, context, scope, extra=extra)
-    if prompt is None:
+    reviewing = state['mode'] == 'review'
+    limits = None
+    if prompt is None:  # The first blind turn generates the supplemental context for this frozen run.
+        if scope:
+            raw_paths = git(repo, 'diff', '--name-only', '-z', '--no-renames', *SUBMODULE_DIFF, *NO_FILTERS,
+                            scope, '--', extra_env=LOCAL_OBJECTS)
+            paths = [os.fsdecode(path) for path in raw_paths.split(b'\0') if path]
+            extra.append(('base.files.json', (json.dumps(paths, indent=2) + '\n').encode()))
+        patches, limits = review_submodules(repo, scope)
+        if patches:
+            extra.append(('submodules.diff', patches))
         prompt = review_prompt(scope)
+    preamble = write_context(repo, context, scope, extra=extra, diff_options=SUBMODULE_DIFF if reviewing else (),
+                             extra_env=LOCAL_OBJECTS if reviewing else None)
+    if reviewing:
+        if (context / 'submodules.diff').is_file():
+            preamble += f'Read {context / "submodules.diff"} for the local submodule patches.\n'
+        if limitation := review_coverage_note(state, limits):
+            preamble += limitation + '\n'
     prompt = (f'The repository to investigate is {repo}. Read files by absolute path. '
               f'You cannot list directories or search. {context / "files.txt"} is a JSON array of '
               'absolute paths of tracked and non-ignored untracked files within the read grants, '
@@ -362,4 +445,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
     if antigravity_runtime() != runtime:
         raise Failed('antigravity runtime changed during the turn; answer refused')
     antigravity_workspace(run, create=False)
-    return antigravity_result(out, err, session, schema)
+    answer = antigravity_result(out, err, session, schema)
+    if limits is not None:
+        state['sides']['counterpart']['coverage_limits'] = limits
+    return answer

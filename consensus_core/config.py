@@ -345,7 +345,8 @@ Put the review, as prose or Markdown, in the answer field."""
 
 AGY_REVIEW_SCOPES = {
     'base': 'Scope: the committed changes from the pinned base to HEAD, plus any uncommitted changes. '
-            'In the context directory, base.stat.txt lists the files changed in the committed range, '
+            'In the context directory, base.files.json lists the exact repository-relative paths '
+            'changed in the committed range as a JSON array, '
             'base.diff holds that diff, diff.txt holds the uncommitted changes against HEAD, and '
             'status.txt lists untracked files, which are part of the change: read them directly.',
     'worktree': 'Scope: the uncommitted changes in the working tree; this run has no base. In the context '
