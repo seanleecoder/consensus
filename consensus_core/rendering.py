@@ -2,7 +2,7 @@
 import json
 import textwrap
 
-from .config import AGY_VERIFIED_SHA256, AGY_VERIFIED_VERSION, RELATION_KEYS
+from .config import AGY_VERIFIED_SHA256, AGY_VERIFIED_VERSION, RELATION_KEYS, static_respond
 from .protocol import decisions
 
 
@@ -32,7 +32,15 @@ def prompted_review(state, side='counterpart'):
     recorded = side_record(state, side).get('review_kind')
     if recorded is not None:
         return recorded == 'prompted'
-    return side == 'counterpart' and state.get('with') == 'antigravity' and state.get('mode') == 'review'
+    return (side == 'counterpart' and state.get('with') == 'antigravity'
+            and (state.get('mode') == 'review' or (static_respond(state) and state.get('discover'))))
+
+
+def static_respond_note(state):
+    if not static_respond(state):
+        return ''
+    return ('Static-only Antigravity follow-up. The counterpart can read source evidence and cannot run commands. '
+            'A clean agreement yields CHECKED SCOPE CLEAR. Full-branch discovery uses a chain discovery slot.')
 
 
 def review_provenance(state):
@@ -57,7 +65,8 @@ def review_coverage_note(state, limits=None):
 
 def run_notes(state):
     """The non-empty provenance, coverage and verification notes every report surface shows."""
-    return [note for note in (review_provenance(state), review_coverage_note(state), unverified_note(state)) if note]
+    return [note for note in (review_provenance(state), review_coverage_note(state), static_respond_note(state),
+                              unverified_note(state)) if note]
 
 
 def driver_note(note):
@@ -155,6 +164,8 @@ def round_table(rows, added):
                          + '; counterpart resolution ' + json.dumps({k: row[k] for k in RELATION_KEYS}))
         if 'check' in row:
             lines.append(f'\nID {id_}: check={row["check"]}. {row["limitation"]}')
+            if row.get('unresolved_prerequisite'):
+                lines.append(f'  Unresolved prerequisite: {row["unresolved_prerequisite"]}')
     if added:
         lines.append('\nAdded by the counterpart: ' + '; '.join(f'{c["id"]} {where(c)}{c["claim"]}' for c in added))
     objections = [(id_, row) for id_, row in rows.items() if wording_objected(row)]

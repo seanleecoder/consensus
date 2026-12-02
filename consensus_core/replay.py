@@ -8,7 +8,7 @@ import time
 
 from .capture import execution_history, has_execution
 from .errors import Failed
-from .protocol import agreed, candidate_mode, check_review_answer, judge, plan_ids, validate
+from .protocol import agreed, candidate_mode, check_review_answer, checks_required, judge, plan_ids, validate
 from .readiness import readable
 from .registry import candidates, proposal_check
 from .storage import locked
@@ -145,7 +145,7 @@ def corpus_report(path):
                     raise Failed('; '.join(problems))
                 check_review_answer(case['answer'], case['state'], case['ids'], case['registry'], findings_history)
                 observed = has_execution(case.get('history', []))
-                judged = judge(case['proposal'], case['answer'], case['state'].get('verify', False), observed)
+                judged = judge(case['proposal'], case['answer'], checks_required(case['state']), observed)
                 # Valid additions keep a live round open; malformed additions
                 # invalidate it. Either way, a nonempty list cannot be accepted.
                 accepted = not case['answer']['additions'] and all(r['status'] == 'agreed' for r in judged.values())

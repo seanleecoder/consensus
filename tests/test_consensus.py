@@ -2232,7 +2232,7 @@ class VerificationMutationGates(unittest.TestCase):
              'test_executed_requires_observed_execution_with_nonzero_control'),
             ('CLAUDE_VERIFY_TOOLS if capture is not None else CLAUDE_TOOLS', 'CLAUDE_VERIFY_TOOLS',
              'test_profiles_keep_native_reviews_and_listings_blind_and_resume'),
-            ("state['verify'], has_execution(history))", "state['verify'], has_execution(history[-1:]))",
+            ("checks_required(state), has_execution(history))", "checks_required(state), has_execution(history[-1:]))",
              'test_ask_and_earlier_round_execution_survive_wording_only_round')]
         with tempfile.TemporaryDirectory() as tmp:
             control = copy_consult(Path(tmp) / 'control', source)
@@ -2929,7 +2929,7 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
     def test_unsupported_state_cannot_call_native_review(self):
         turn = consult.antigravity.antigravity_turn
         review = {'mode': 'review', 'driver': 'codex', 'verify': False}
-        cases = [({'mode': 'respond', 'driver': 'codex', 'verify': True}, None, 'q', None, 'plan, debug or review'),
+        cases = [({'mode': 'respond', 'driver': 'codex', 'verify': True}, None, 'q', None, 'requires static-only respond'),
                  ({'mode': 'plan', 'driver': 'antigravity'}, None, 'q', None, 'Claude or Codex driver'),
                  ({**review, 'verify': True}, None, 'q', None, 'cannot verify'),
                  (review, None, 'q', {}, 'cannot verify'),

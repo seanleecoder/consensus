@@ -1,6 +1,6 @@
 ---
 name: consensus
-description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart for plan/debug and unverified review.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart for plan/debug, unverified review and static-only follow-up.
 ---
 
 # Consensus
@@ -58,14 +58,17 @@ use `RUN/proposal.json`; the script renders plan.md. Registry, sources, answers,
 transcript and final outcome remain saved. Agreed reviews add `threads.md`.
 `--rounds` defaults to six for review/respond, three otherwise.
 New ordinary reviews use format 11 with explicit closure/relationship fields;
-read [ordinary closures](references/ordinary-closures.md). Respond uses format 12,
-plan/debug at 5. Old in-flight review/respond runs require a new run.
+read [ordinary closures](references/ordinary-closures.md). Verified respond uses
+format 12, static-only respond uses format 13, and plan/debug stays at 5.
+Older in-flight review/respond runs require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID. Pass `--driver claude|codex`
 when both or neither are set. `--with` overrides the other-harness default;
-driver and counterpart must differ. Antigravity supports plan/debug and review
-without `--verify`: it has no native review command, so `findings` runs the
-consensus-owned prompted blind review in its place (reports say so). Use
+driver and counterpart must differ. Antigravity supports plan/debug, review
+without `--verify`, and `respond --with antigravity --static-only`. It has no
+native review command, so `findings` uses the consensus-owned blind prompt.
+Static-only follow-up accepts source-settled or blocked decisions and can reach
+`CHECKED SCOPE CLEAR`. Its full-branch discovery uses a chain discovery slot. Use
 narrow `new --read PATH` grants for required external files or directories and
 keep credentials and history out of the grants. See the
 [Antigravity adapter](docs/antigravity.md#consensus-provider).
@@ -103,7 +106,7 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
   Plan/debug first sends a blind task, without the driver's conclusions.
 - Respond supplies frozen sources, then the driver investigates and pins an initial
   draft. Independent `assess` does not see that draft. Discovery, when selected,
-  must complete both native reviews/inventories before assessment.
+  must complete both independent reviews and inventories before assessment.
 - Decide EVERY registered ID exactly once in every proposal and answer. Never
   delete duplicates or omit withdrawals: include reason/evidence and, in respond,
   closure and relationships. Retained wording must be approved verbatim.
@@ -111,7 +114,8 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
   A specific unusual input can be a real bug; candidate volume/agreement rate is
   not a quality measure. Reconcile omitted source claims and new findings too.
 - Read [verification](references/verification.md) before any verified discussion.
-  Respond always verifies; review requires explicit `--verify`. Native permissions
+  Claude/Codex respond always verifies; review requires explicit `--verify`.
+  Antigravity respond requires explicit `--static-only`. Native permissions
   and blind review commands stay unchanged. Check through `agent-check -- COMMAND`
   before declaring a known Termux startup fault irreparable. Never copy credentials
   or BUN_OPTIONS. Blocked execution cannot substantiate a withdrawal.

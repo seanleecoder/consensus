@@ -55,7 +55,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
                   **relation_fields(id_, choice, closures, relations)}
                  for id_, choice in choices.items()]
         self.queue(self.counterpart, {'text': {'items': items, 'additions': list(additions)},
-                                      'events': events, **spec})
+                                      **({'events': events} if events else {}), **spec})
         return self.consult('assess', str(run))
 
     def review(self, run, choices=None, checks=None, closures=None, relations=None, **kwargs):
@@ -724,8 +724,8 @@ class RespondMutationGates(unittest.TestCase):
              'test_source_registry_initial_and_assessment_tampering_refuse_work'),
             ("if not state['initial']:\n                path", 'if True:\n                path',
              'test_assess_pins_once_requires_complete_draft_and_caps_invalid_answers'),
-            ('source=source_note(run, state), candidates=json.dumps(projections.candidate_index(registry), indent=1)',
-             'source=source_note(run, state) + json.dumps(proposal), candidates=json.dumps(projections.candidate_index(registry), indent=1)',
+            ('source=source_note(run, state),',
+             'source=source_note(run, state) + json.dumps(proposal),',
              'test_workflow_is_candidate_only_and_does_not_repost_supplied_findings'),
             ("in_scope(state)\n        yield", 'pass\n        yield',
              'test_freeze_at_supply_refuses_changed_source_before_registry_mutation'),

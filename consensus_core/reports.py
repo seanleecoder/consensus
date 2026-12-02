@@ -7,8 +7,9 @@ from .capture import execution_history, execution_note
 from . import discovery
 from .config import (
     BLOCKING_TAGS, DEFAULT_WITH, GROWTH_FACTOR, GROWTH_FLOOR, MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, PINNED, RELATION_KEYS,
+    static_respond,
 )
-from .protocol import decisions, last_items
+from .protocol import checks_required, decisions, last_items
 from .readiness import pre_bundle_archive
 from .registry import history_items, lineage_note, pinned_json
 from .rendering import cell, earlier_note, round_table, run_notes, suggested, where, wording_objected
@@ -55,10 +56,12 @@ def validation_index(run, state, registry, archived=False):
              'Existing findings were already raised; this section contains no new-thread paste blocks.',
              lineage_note(run, state, archived)]
     if state['discover']:
-        lines.append('Fresh native discovery: ' + discovery.describe(run, state)
+        label = 'Fresh discovery: ' if static_respond(state) else 'Fresh native discovery: '
+        lines.append(label + discovery.describe(run, state)
                      + ' Both inventories required. Independent by session/prompt, not filesystem containment.')
     else:
-        lines.append('No fresh native discovery: candidate validation only, no regression all-clear.')
+        label = 'No fresh discovery' if static_respond(state) else 'No fresh native discovery'
+        lines.append(label + ': candidate validation only, no regression all-clear.')
     for s in bundle['sources']:
         lines += source_lines(f'Source {s["id"]}', s['source'], state)
     lines += ['', '| ID / root | Source ref / URL | Original anchor | Current location status | Previous | Current result |',
@@ -139,7 +142,7 @@ def merge_verdict(state, registry, proposal):
                 if i['disposition'] == 'retain' and i['thread']['tag'] in BLOCKING_TAGS]
     depth = state.get('chain_depth') or 1
     if not blockers:
-        if state.get('branch_discovery') or discovery.based_discovery(state):
+        if not static_respond(state) and (state.get('branch_discovery') or discovery.based_discovery(state)):
             if state.get('dirty') is not False:
                 return 'READY_DIRTY', 'READY TO MERGE — COMMIT AND PUSH REVIEWED CHANGES', []
             return 'READY', 'READY TO MERGE', []
@@ -196,13 +199,25 @@ NEXT = {'READY': 'Merge. No follow-up review is needed; the non-blocking finding
 def next_action(state, kind):
     """The Next line. While discovery budget remains, a blocker fix is followed by a full-branch
     re-review, preferably from the other harness (recommended, never enforced)."""
+    if kind == 'SCOPED' and static_respond(state):
+        if state.get('branch_discovery'):
+            coverage = 'Earlier native reviews cover the branch range.'
+        elif discovery.based_discovery(state):
+            coverage = 'Full-branch native and prompted discovery completed.'
+        elif state.get('discover'):
+            coverage = 'Full-branch discovery has coverage limits.'
+        else:
+            coverage = 'The checked scope covers the registered findings.'
+        dirty = ' The reviewed checkout includes uncommitted changes.' if state.get('dirty') else ''
+        return ('The checked scope has no open blockers. Static-only follow-up cannot establish merge readiness. '
+                + coverage + dirty)
     if kind == 'FIX' and (state.get('discovery_runs') or 0) < MAX_DISCOVERY_RUNS:
         driver, other = state.get('driver'), state.get('with')
         if driver and other in DEFAULT_WITH:
             swap = f' (for example {other} driving with {driver} as counterpart)'
-        elif driver in DEFAULT_WITH and other == 'antigravity':  # agy cannot run respond.
+        elif driver in DEFAULT_WITH and other == 'antigravity':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as '
-                    'counterpart: antigravity cannot run respond)')
+                    'counterpart for a verified follow-up; Antigravity respond requires --static-only)')
         else:
             swap = ''
         return (FIX_FIRST + 'Then run a full-branch follow-up, `respond --previous RUN --discover --base REF`, '
@@ -286,8 +301,11 @@ def review_outcome(run, state, registry, plan, headline, proposal):
         parts.append(validation_index(run, state, registry))
     parts += [f'## Proposal, revision {state["revision"]}\n\n{plan.strip()}\n',
               f'Transcript: {run / "transcript.md"}\n']
-    if state['verify']:
-        parts.append(round_table(last, []) + '\n' + execution_note(execution_history(run, state)) + '\n')
+    if checks_required(state):
+        evidence = round_table(last, [])
+        if state['verify']:
+            evidence += '\n' + execution_note(execution_history(run, state))
+        parts.append(evidence + '\n')
     (run / 'outcome.md').write_text('\n'.join(parts))
     return verdict
 

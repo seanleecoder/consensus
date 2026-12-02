@@ -394,8 +394,8 @@ registry.append = append
                                         "return state.get('mode') == 'respond'")
         # The historical counterpart schema did not carry relationship fields either.
         source = fixtures.mutate_source(source,
-            "schema = RESPOND_ANSWER if responding else REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER",
-            "schema = RESPOND_ANSWER if responding else config.VERIFY_ANSWER if state['verify'] else config.ANSWER")
+            "schema = REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER",
+            "schema = config.VERIFY_ANSWER if state['verify'] else config.ANSWER")
         entry = fixtures.copy_consult(self.home / 'legacy-review', source)
         with mock.patch.object(self, 'entry', entry):
             parent = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=['old false claim'])
@@ -1980,6 +1980,158 @@ registry.append = append
                               '--discovery-scope', 'full')
         self.assertEqual(result[0], 2, result)
         self.assertFalse((self.home / 'state').exists())
+
+
+class StaticRespond(fixtures.ConsultFixture, unittest.TestCase):
+    counterpart = 'agy'
+    queue, registry = fixtures.Consult.queue, fixtures.Consult.registry
+    review_run, commit = fixtures.Consult.review_run, FollowUp.commit
+    envelope, propose, assess, review = (
+        respond_fixtures.Respond.envelope, respond_fixtures.Respond.propose,
+        respond_fixtures.Respond.assess, respond_fixtures.Respond.review,
+    )
+
+    def static_run(self, driver='codex', extra=()):
+        return self.new(counterpart='antigravity', driver=driver, mode='respond', plan=None,
+                        extra=('--static-only', *extra))
+
+    def grants(self, call):
+        return set(fixtures.Antigravity.settings(call)['permissions']['allow'])
+
+    def assert_ok(self, result):
+        self.assertEqual(result[0], 0, result)
+        return result[1]
+
+    def test_explicit_opt_in_and_state_guards(self):
+        for extra in (('--with', 'antigravity'), ('--with', 'antigravity', '--static-only', '--verify'),
+                      ('--with', 'claude', '--static-only')):
+            result = self.consult('new', '--mode', 'respond', '--title', 'T', '--driver', 'codex', *extra)
+            self.assertEqual(result[0], 2, result)
+            self.assertIn('--static-only', result[2])
+        self.assertFalse((self.home / 'state').exists())
+        run = self.static_run()
+        state = self.state(run)
+        self.assertEqual(state['format'], consult.config.STATIC_RESPOND_FORMAT)
+        self.assertFalse(state['verify'])
+        for change in ({'verify': True}, {'format': 12}, {'with': 'claude'}, {'execution_attempts': 1}):
+            consult.save(run, {**state, **change})
+            result = self.consult('supply', str(run), stdin=json.dumps(self.envelope()))
+            self.assertEqual(result[0], 1, result)
+            self.assertIn('invalid or missing verify state', result[2])
+        consult.save(run, state)
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(self.envelope())))
+
+    def test_candidate_only_static_rules_and_scoped_verdict_after_native_parent(self):
+        base = consult.head(self.repo)
+        old = self.commit('tracked.txt', 'original failure marker\n')
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=['old issue'], base=base)
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        self.assert_ok(fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='claude'))
+        self.commit('tracked.txt', 'fixed in the committed tree\n')
+        for driver, have_edits in (('codex', False), ('claude', True)):
+            with self.subTest(driver=driver):
+                if have_edits:
+                    (self.repo / 'tracked.txt').write_text('fixed in an edited tree\n')
+                run = self.static_run(driver, ('--previous', str(parent)))
+                self.assert_ok(self.consult('supply', str(run)))
+                self.assertTrue(self.state(run)['branch_discovery'])
+                self.propose(run, {'1': 'withdraw'}, closures={'1': 'fixed'})
+                rejected = self.assess(run, {'1': 'withdraw'}, checks={'1': 'executed'}, closures={'1': 'fixed'})
+                self.assertEqual(rejected[0], 1, rejected)
+                self.assertIn('static-only check must be static or blocked', rejected[2])
+                self.assert_ok(self.assess(run, {'1': 'withdraw'}, closures={'1': 'fixed'}))
+                assessment = self.calls('agy')[-1]
+                grants = self.grants(assessment)
+                self.assertIn(f'read_file({run / "sources/parent-snapshot.json"})', grants)
+                for forbidden in ('sources', 'proposal.json', 'initial-proposal.json',
+                                  'sources/counterpart-assessment.json'):
+                    self.assertNotIn(f'read_file({run / forbidden})', grants)
+                self.assertIn('check static/blocked', fixtures.Antigravity.prompt(assessment))
+                self.assertIn('original failure marker', (run / 'context/parent.diff').read_text())
+                original = json.loads((run / 'context/original-revisions.json').read_text())['candidates']['1']
+                self.assertEqual(original['commit'], old)
+                self.assertEqual((run / 'context' / original['file']).read_text(), 'original failure marker\n')
+                blocked = self.review(run, {'1': 'withdraw'}, checks={'1': 'blocked'}, closures={'1': 'fixed'})
+                self.assertEqual(blocked[0], 1, blocked)
+                self.assertIn('a blocked check cannot support fixed or refuted', blocked[2])
+                executed = self.review(run, {'1': 'withdraw'}, checks={'1': 'executed'}, closures={'1': 'fixed'})
+                self.assertEqual(executed[0], 1, executed)
+                self.assertIn('static-only check must be static or blocked', executed[2])
+                out = self.assert_ok(self.review(run, {'1': 'withdraw'}, closures={'1': 'fixed'}))
+                self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', out)
+                outcome = (run / 'outcome.md').read_text()
+                self.assertIn('Earlier native reviews cover the branch range.', outcome)
+                self.assertEqual('includes uncommitted changes' in outcome, have_edits)
+                self.assertFalse((run / 'executions').exists())
+                before = tree(run)
+                self.assert_ok(self.consult('roots', str(run)))
+                report = self.replay(run)
+                self.assertEqual(report.returncode, 0, report.stderr)
+                self.assertEqual(json.loads(report.stdout)[0]['ledgers'], 0)
+                aggregate = self.run_entry('aggregate.py', run)
+                self.assertEqual(aggregate.returncode, 0, aggregate.stderr)
+                self.assertEqual(tree(run), before)
+                child = self.new(counterpart='claude', mode='respond', plan=None, extra=('--previous', str(run)))
+                self.assert_ok(self.consult('supply', str(child)))
+                self.assertEqual(tree(run), before)
+
+    def test_discovery_blindness_full_fallback_and_blocked_report(self):
+        base = consult.head(self.repo)
+        submodule = fixtures.make_repo(self.home / 'submodule')
+        fixtures.run_git(self.repo, 'submodule', 'add', str(submodule), 'nested')
+        old = self.commit('tracked.txt', 'clean original file\n')
+        (self.repo / 'tracked.txt').write_text('edited file\n')
+        for driver, sides in (('claude', ('driver', 'counterpart')), ('codex', ('counterpart', 'driver'))):
+            with self.subTest(driver=driver):
+                run = self.static_run(driver, ('--discover', '--base', base, '--discovery-scope', 'auto'))
+                data = self.envelope(claims=('RUNTIME_MARKER requires a deployed dependency',))
+                data['items'][0]['commit'] = old
+                self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(data)))
+                self.queue(driver, {'text': 'DRIVER_MARKER'}, {'text': fixtures.listing(())})
+                self.queue('agy', {'text': 'No findings.'}, {'text': fixtures.listing(())})
+                start = len(self.calls('agy'))
+                for side in sides:
+                    self.assert_ok(self.consult('findings', str(run), '--side', side))
+                manifest = json.loads((run / 'sources/discovery.json').read_text())
+                self.assertEqual(manifest['effective'], 'full')
+                self.assertIn('static-only', manifest['reason'])
+                self.assertEqual(self.state(run)['sides']['counterpart']['review_kind'], 'prompted')
+                limits = self.state(run)['sides']['counterpart']['coverage_limits']
+                self.assertEqual(limits, ['"nested" (committed range): submodule was added, removed or replaced'])
+                for call in self.calls('agy')[start:]:
+                    self.assertEqual(self.grants(call), {f'read_file({self.repo})', f'read_file({run / "context"})'})
+                    prompt = fixtures.Antigravity.prompt(call)
+                    self.assertNotIn('DRIVER_MARKER', prompt)
+                    self.assertNotIn('RUNTIME_MARKER', prompt)
+                self.assertIn(limits[0], fixtures.Antigravity.prompt(self.calls('agy')[start]))
+                self.assertFalse((run / 'context/original-revisions.json').exists())
+                self.propose(run, {'1': 'retain'}, tags={'1': 'discuss'},
+                             **{'1': {'reason': 'Cannot establish the deployed dependency behavior'}})
+                self.assert_ok(self.assess(run, checks={'1': 'blocked'}))
+                assessment = self.calls('agy')[-1]
+                self.assertIn('RUNTIME_MARKER', fixtures.Antigravity.prompt(assessment))
+                self.assertIn('consensus review prompt', fixtures.Antigravity.prompt(assessment))
+                grants = self.grants(assessment)
+                self.assertIn(f'read_file({run / "sources/driver-review.md"})', grants)
+                self.assertIn(f'read_file({run / "sources/raw-001.txt"})', grants)
+                self.assertNotIn(f'read_file({run / "initial-proposal.json"})', grants)
+                self.assertEqual((run / 'context/original-1.txt').read_text(), 'clean original file\n')
+                self.propose(run, {'1': 'retain'})
+                wrong = self.review(run, checks={'1': 'blocked'})
+                self.assertEqual(wrong[0], 3, wrong)
+                self.assertIn('requires both retain, a discuss thread', wrong[1])
+                self.propose(run, {'1': 'retain'}, tags={'1': 'discuss'})
+                self.assert_ok(self.review(run, checks={'1': 'blocked'}))
+                for output in ((run / 'outcome.md').read_text(),
+                               self.assert_ok(self.consult('status', str(run), '--details'))):
+                    self.assertIn('check=blocked', output)
+                    self.assertIn('Unresolved prerequisite', output)
+                    self.assertIn(limits[0], output)
+                    self.assertNotIn('Observed counterpart commands', output)
+                    self.assertNotIn('Fresh native discovery', output)
+                sessions = [call['argv'][call['argv'].index('--conversation') + 1]
+                            for call in self.calls('agy')[start + 1:]]
+                self.assertEqual(set(sessions), {'agy-1'})
 
 
 class ClaudeFollowUp(FollowUp):

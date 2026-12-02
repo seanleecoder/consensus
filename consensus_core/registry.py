@@ -4,12 +4,12 @@ from pathlib import Path
 import json
 import os
 
-from . import discovery
+from . import discovery, projections
 from .capture import execution_history
 from .config import (
     ACTIVE_ROOT, ADDITION_KEYS, CANDIDATE_KEYS, DISPOSITIONS, INVENTORY, LINE,
     PINNED, PROPOSAL_KEYS, RELATION_KEYS, RESPOND_ADDITION_KEYS, SIDES, SUPPLIED_KEYS, TAGS,
-    THREAD_KEYS,
+    THREAD_KEYS, static_respond,
 )
 from .errors import Failed, FindingLocation, InvalidListing, LookupFailed
 from .integrity import changes, current_branch, dirty, entry, head, plan_digest, scope_digest, snapshot
@@ -312,6 +312,10 @@ def lineage_note(run, state, archived=False):
     parent = bundle.get('parent')
     if not parent:
         return ''
+    if static_respond(state):
+        return (f'Parent snapshot {parent["digest"]}; prior HEAD {parent["head"]}; prior scope {parent["scope"]}.\n'
+                f'{parent["limitation"]}\n'
+                'See context/original-revisions.json for the parent-to-current patch and evidence limits.\n')
     try:
         available = bool(parent['head'] and head(state['repo'], parent['head']))
     except Failed:
@@ -349,10 +353,29 @@ def source_note(run, state):
                              str(Path(run) / PINNED[side]) for side in SIDES))
         else:
             selected = discovery.manifest(run, state)
-            parts.append('Native discovery pending: both native reviews and inventories must complete.'
+            pending = ('Discovery pending: the native and prompted reviews and both inventories must complete.'
+                       if static_respond(state) else
+                       'Native discovery pending: both native reviews and inventories must complete.')
+            parts.append(pending
                          + (f' Selected target: {selected["effective"]} {discovery.target(selected)}.'
                             if selected else ''))
     return '\n'.join(parts)
+
+
+def static_evidence(run, state):
+    """Phase-gated by the engine before producing any counterpart read grants."""
+    run = Path(run).resolve()
+    registry = candidates(run, state)
+    bundle = pinned_json(run, 'bundle')
+    pins = source_pins(state)
+    paths = [source['path'] for source in bundle['sources']] + ['history']
+    if state['discover']:
+        paths.extend(SIDES)
+    if any(not pins.get(key) or Path(pin_path(key)).parent != Path('sources') for key in paths):
+        raise Failed('static assessment source is missing a source pin')
+    parent = (bundle.get('parent') or {}).get('head')
+    historical = projections.historical_context(state['repo'], state['head'], state['dirty'], parent, registry)
+    return [run / pin_path(key) for key in dict.fromkeys(paths)], historical
 
 
 def source_candidate(repo, raw, text, what, source_sha):

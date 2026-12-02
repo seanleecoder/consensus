@@ -6,6 +6,7 @@ from .config import (
     FEATURE_FORMATS, ITEM, ITEM_KEYS, LEGACY_CLOSURES, POSITIONS, PREREQUISITE, RELATION_KEYS,
     RESPOND_VERIFY_KEYS, VERDICT, VERIFY_KEYS, WORDING,
 )
+from .config import STATIC_CHECKS, static_respond
 from .errors import ClosureDisposition, Failed, PrerequisiteMismatch, Rejected
 
 
@@ -99,6 +100,10 @@ def merge_policy(state):
 def prerequisite_required(state):
     """Whether this record's verified items carry unresolved_prerequisite."""
     return since(state, 'prerequisite')
+
+
+def checks_required(state):
+    return bool(state.get('verify')) or static_respond(state)
 
 
 def prerequisite_problems(items):
@@ -236,6 +241,8 @@ def answer_prerequisite(answer, state, ids):
             raise bad('item keys or types', 'fields')
         if item['disposition'] not in DISPOSITIONS or item['wording'] not in WORDING:
             raise bad(f'item {item["id"]!r}: disposition or wording', 'fields')
+        if static_respond(state) and item['check'] not in STATIC_CHECKS:
+            raise bad(f'item {item["id"]!r}: static-only check must be static or blocked', 'static-check')
         if state.get('verify') and item['check'] not in CHECKS:
             raise bad(f'item {item["id"]!r}: check must be executed, static or blocked', 'fields')
     missing, extra = coverage((i['id'] for i in answer['items']), ids)
@@ -282,6 +289,8 @@ def judge(proposal, answer, verify=False, observed=False):
                             'suggestion': other['suggestion'], 'status': status}
         if verify:
             rows[mine['id']].update(check=other['check'], limitation=limitation)
+            if other.get(PREREQUISITE):
+                rows[mine['id']][PREREQUISITE] = other[PREREQUISITE]
         if responding:
             rows[mine['id']].update({k: other[k] for k in RELATION_KEYS})
             rows[mine['id']].update({'driver_' + k: mine[k] for k in RELATION_KEYS})
@@ -294,14 +303,17 @@ def validate_assessment(answer, ids, prerequisite=True):
         raise error
 
 
-def check_assessment(answer, ids, prerequisite, registry, history, closures, observed):
+def check_assessment(answer, ids, prerequisite, registry, history, closures, observed, *, static=False):
     """Validate shape and coverage before collecting all three kinds of semantic problems."""
     mismatch = assessment_prerequisite(answer, ids, prerequisite)
     problems = resolution_problems(answer['items'], registry, history, closures)
     resolution = resolution_failure('invalid assessment: ', problems) if problems else None
     execution = None
-    if any(item['check'] == 'executed' for item in answer['items']) and not observed():
-        execution = Rejected('invalid assessment: executed claimed without recognized completed command', 'executed')
+    if any(item['check'] == 'executed' for item in answer['items']):
+        if static:
+            execution = Rejected('invalid assessment: static-only check must be static or blocked', 'static-check')
+        elif not observed():
+            execution = Rejected('invalid assessment: executed claimed without recognized completed command', 'executed')
     error = combined(mismatch, resolution, execution)
     if error is not None:
         raise error

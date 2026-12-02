@@ -1,8 +1,91 @@
 """Phase-specific model views; full pinned artifacts remain the audit authority."""
 from pathlib import Path
 import json
+import os
+import tempfile
 
+from .config import COMMIT_ID, LOCAL_OBJECTS, NO_FILTERS, SUBMODULE_DIFF
 from .errors import Failed
+from .integrity import git, head
+from .sources import LITERAL_PATHSPECS, located
+
+
+HISTORICAL_FILE_LIMIT = 1024 * 1024
+HISTORICAL_BLOB_BUDGET = 8 * HISTORICAL_FILE_LIMIT
+
+
+def historical_blob(repo, commit, path, budget):
+    if not head(repo, commit, extra_env=LOCAL_OBJECTS):
+        return 'original commit unavailable locally', None
+    listing = git(repo, 'ls-tree', '-z', commit, '--', path,
+                  extra_env={**LOCAL_OBJECTS, **LITERAL_PATHSPECS})
+    target = os.fsencode(path)
+    entries = (entry.partition(b'\t') for entry in listing.split(b'\0') if entry)
+    metadata = next((fields for fields, _, name in entries if name == target), None)
+    if metadata is None:
+        return 'path absent from original commit', None
+    mode, kind, object_id = metadata.decode('ascii').split()
+    if kind != 'blob' or mode == '120000':
+        return 'original path is not a regular file', None
+    try:
+        size = int(git(repo, 'cat-file', '-s', object_id, extra_env=LOCAL_OBJECTS))
+        if size > min(budget, HISTORICAL_FILE_LIMIT):
+            return 'original blob exceeds the historical context byte budget', None
+        data = git(repo, 'cat-file', 'blob', object_id, extra_env=LOCAL_OBJECTS)
+    except Failed:
+        return 'original blob could not be read from local objects', None
+    if b'\x00' in data:
+        return 'original blob is binary', None
+    try:
+        data.decode('utf-8')
+    except UnicodeDecodeError:
+        return 'original blob is not UTF-8', None
+    return 'original blob available', data
+
+
+def historical_context(repo, current, dirty, parent, registry):
+    """Local source views for a shell-free assessment. A missing view remains visible."""
+    extra, originals = [], {}
+    patch = {'prior_head': parent, 'head': current, 'status': 'no distinct parent revision'}
+    if parent and parent != current:
+        if not (COMMIT_ID.fullmatch(parent) and current and head(repo, parent, extra_env=LOCAL_OBJECTS)):
+            patch['status'] = 'parent or current commit unavailable locally'
+        else:
+            with tempfile.TemporaryFile() as output:
+                git(repo, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, parent, current, '--',
+                    extra_env=LOCAL_OBJECTS, stdout_file=output)
+                output.seek(0)
+                data = output.read(HISTORICAL_FILE_LIMIT + 1)
+            if len(data) <= HISTORICAL_FILE_LIMIT:
+                extra.append(('parent.diff', data))
+                patch.update(status='available; submodule changes shown as gitlinks', file='parent.diff')
+            else:
+                patch['status'] = 'parent patch exceeds the historical context byte budget'
+    budget = HISTORICAL_BLOB_BUDGET
+    for candidate in registry:
+        commit, path = candidate.get('orig_commit'), candidate.get('orig_path') or candidate.get('path')
+        candidate_id = candidate['id']
+        record = originals[candidate_id] = {'commit': commit, 'path': path}
+        if not (commit and path and COMMIT_ID.fullmatch(commit)):
+            record['status'] = 'no original commit and path anchor'
+            continue
+        path = located(repo, path, '', 'original anchor')
+        if not path:
+            record['status'] = 'no original file path'
+            continue
+        if commit.lower() == current and not dirty:
+            record['status'] = 'original commit is current HEAD; consult the clean checkout'
+            continue
+        status, data = historical_blob(repo, commit, path, budget)
+        record['status'] = status
+        if data is not None:
+            budget -= len(data)
+            name = f'original-{len(originals)}.txt'
+            extra.append((name, data))
+            record['file'] = name
+    extra.append(('original-revisions.json', json.dumps({'parent_patch': patch, 'candidates': originals},
+                                                       indent=2).encode() + b'\n'))
+    return extra
 
 
 def candidate_index(registry):

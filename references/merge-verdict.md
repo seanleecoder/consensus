@@ -94,9 +94,10 @@ Never start one, or pass `--allow-extra-followup`, unless the user asked.
 1. `review --verify --base REF --goal …`. If READY TO MERGE, merge.
 2. Fix only the blockers. Then run `respond --previous RUN1 --discover --base REF`,
    a full-branch re-review, preferably from the other harness: swap `--driver` and
-   `--with`. After an Antigravity review, use the Claude ↔ Codex pair: agy cannot run
-   respond, and its prompted review never narrows follow-up discovery. This is
-   recommended, not enforced. If READY TO MERGE, merge.
+   `--with`. After an Antigravity review, use the Claude ↔ Codex pair for a
+   merge-readiness decision. Antigravity also supports explicit `--static-only`
+   follow-up with a scoped verdict. Its prompted discovery uses a slot and
+   cannot anchor later readiness or delta discovery. If READY TO MERGE, merge.
 3. Only if blockers remain: fix them, then run a candidate-only
    `respond --previous RUN2` (no `--discover`). Then merge, or the user decides.
 
@@ -124,7 +125,7 @@ prints as `MERGE VERDICT:`. They are checked in this order:
 | UNRESOLVED — USER DECIDES | The run ended in no-consensus or stall | The user decides the open items, including pending final-round additions |
 | READY TO MERGE | Agreed, with no retained fix/discuss, a clean checkout and confirmed discovery for the current branch range | Merge without another follow-up |
 | READY TO MERGE — COMMIT AND PUSH REVIEWED CHANGES | Coverage is confirmed and the review includes a dirty or unverified working tree | Commit and push the exact reviewed changes before merging. They can use the completed review. |
-| CHECKED SCOPE CLEAR | Agreed, with no retained fix/discuss and no confirmed discovery for the current branch range | The checked findings or changes have no open blockers |
+| CHECKED SCOPE CLEAR | Agreed, with no retained fix/discuss, and either a static-only follow-up or no confirmed discovery for the current branch range | The checked findings or changes have no open blockers |
 | CHAIN LIMIT — USER DECIDES | Blockers remain at depth 3 | Merge as is, verify with an authorized candidate-only run, or split the work |
 | FIX BLOCKERS (N), budget left k run(s) | Otherwise | Fix the listed IDs, then follow up |
 

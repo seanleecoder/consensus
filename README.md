@@ -17,7 +17,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 | Counterpart | Modes | Status |
 |---|---|---|
 | Claude Code ↔ Codex | review, respond, plan, debug | Supported |
-| Antigravity (`agy`) | plan, debug, review without `--verify` — as a counterpart called from Claude Code or Codex | Experimental ([docs](docs/antigravity.md)) |
+| Antigravity (`agy`) | plan, debug, review without `--verify`, respond with `--static-only` — as counterpart to Claude Code or Codex | Experimental ([docs](docs/antigravity.md)) |
 
 ## Requirements
 
@@ -80,8 +80,9 @@ see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
 
 - **Every exchange is a real model call** on the account each CLI is logged in
   to, billed or counted against that account's quota. A plan/debug run is a
-  blind round plus up to 3 review rounds; review/respond add both native
-  reviews, inventories and up to 6 rounds, and retries of invalid answers.
+  blind round plus up to 3 review rounds. Review and discovery-enabled follow-up
+  run two independent reviews and inventories. Review/respond allow up to 6
+  rounds and retries of invalid answers.
 - **Time.** Each provider turn is bounded by `CONSENSUS_TIMEOUT` (default 900 s);
   `findings` makes two such turns, so one call can take over 30 minutes. The timeout
   counts time the device is awake: on Android a sleeping phone stretches a turn by
@@ -96,7 +97,7 @@ see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
   shell-environment policy decides which variables its commands see. On Termux
   that sandbox is **not enforced**. Claude runs with `--permission-mode dontAsk`,
   an allowlisted environment, no hooks, MCP or memory, and read-only tools —
-  except in a verified discussion (`review --verify`, every `respond`), where
+  except in a verified discussion (`review --verify`, Claude/Codex `respond`), where
   it also gets unrestricted Bash so it can run checks. In every mode
   `consult.py` hashes the repository before and after each turn and aborts the
   run if anything changed; this detects changes, it does not contain them

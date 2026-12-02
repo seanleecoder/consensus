@@ -14,7 +14,7 @@ from .process import grouped
 from .storage import record
 
 
-def git(repo, *args, quiet=False, index=None, extra_env=None):
+def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None):
     """git's stdout; any failure raises. With quiet, exit 1 and no stderr is an empty
     answer, as for an unborn or detached HEAD, not a failure. Grouped like a counterpart
     turn: `git status` and `git diff` run configured clean filters, which can fork.
@@ -23,7 +23,7 @@ def git(repo, *args, quiet=False, index=None, extra_env=None):
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     try:
-        code, out, err = grouped(['git', '-C', str(repo), *args], env=env)
+        code, out, err = grouped(['git', '-C', str(repo), *args], env=env, stdout_file=stdout_file)
     except OSError as error:  # No git to start: the same diagnostic as an unreadable snapshot path.
         raise Failed(f'cannot read {error.filename or "git"}: {error.strerror or error}') from None
     if code and not (quiet and code == 1 and not err.strip()):

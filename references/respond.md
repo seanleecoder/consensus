@@ -5,8 +5,9 @@ and wants both agents to validate them. Without `--discover`, no native reviews 
 The active driver investigates each claim; the other harness assesses the same
 claims without seeing the driver's initial decisions, then they resolve differences.
 This independent assessment concerns supplied candidates, not blind discovery.
-Verification is mandatory. Either Codex or Claude can drive; Antigravity cannot
-participate. The default round limit is six.
+Either Codex or Claude can drive. Those counterparts always verify. To use
+Antigravity, pass `--with antigravity --static-only` for source-based checks
+and a scoped verdict. The default round limit is six.
 
 For previous review rounds, changed code, or human replies, also read
 [follow-up.md](follow-up.md). It covers linked child runs, multiple sources,
