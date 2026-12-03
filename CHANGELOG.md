@@ -23,6 +23,8 @@
   (backend `termux-seccomp-notif`). Qualifications bind each workflow to the
   measured runner and CLI identity. The native sandbox tests need
   `CONSENSUS_TERMUX_SANDBOX=1`.
+- The read-only CLI gates passed on agy 1.5.23. The three Termux workflows
+  qualified separately for the updated broker and probe catalog.
 
 ## Unreleased — Static-only Antigravity follow-up
 

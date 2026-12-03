@@ -285,9 +285,9 @@ CODEX_DISABLED = ('apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_us
 # The agy executable on which the opt-in live gates last passed. Not a gate: another
 # build still runs, and its runs are labelled unverified. Update both only after
 # CONSENSUS_AGY=1 passes on the new executable, from the version and digest it prints.
-AGY_VERIFIED_VERSION = '1.5.22'
+AGY_VERIFIED_VERSION = '1.5.23'
 
-AGY_VERIFIED_SHA256 = '2b79900f641e7f84328ea7813860da5955bd15f027fe44d283b69c010ed0336d'
+AGY_VERIFIED_SHA256 = '80e838f1f54a923d9387b882b0aeb324b338ae46d5766fc3d1682fdf03186b35'
 
 # Native Termux verification has a separate live gate for each workflow.
 # (runner backend, agy version/digest, architecture, Android API, kernel,

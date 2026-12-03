@@ -144,7 +144,7 @@ The adapters depend on specific CLI flags and JSON event shapes (for example
 |---|---|
 | Claude Code | 2.1.332 |
 | Codex CLI | 0.172.0 |
-| Antigravity | 1.5.22 for read-only mode (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`) |
+| Antigravity | 1.5.23 for read-only mode (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`) |
 
 Read-only Antigravity builds without matching gate results run labelled
 unverified. The Termux verification runner has separate workflow qualifications
