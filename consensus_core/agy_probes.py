@@ -3,7 +3,9 @@ from pathlib import Path
 import json
 import os
 import re
+import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,6 +15,7 @@ from . import config, process, termux_policy as policy
 from .config import LOCAL_OBJECTS, QUIET_GIT
 from .errors import Aborted, Cancelled, Failed, TimedOut
 from .integrity import git_directories
+from .protocol import validate_utf8
 from .storage import sha256
 
 BACKEND = 'termux-landlock-seccomp'
@@ -45,14 +48,23 @@ with a discuss thread. Prior observed execution is evidence only where it applie
 '''
 
 # Python's isolated startup excludes the checkout. The bootstrap imports one validated existing test
-# module explicitly, checks the imported origin and runs one TestCase method without a discovery sweep.
+# module explicitly, checks the imported origin and runs one TestCase method, with its class and module
+# fixtures, without a discovery sweep. -B stops bytecode writes but not reads: a checkout __pycache__
+# entry validates against a same-size edit in the same mtime second, so checkout modules are looked up
+# under a fresh empty cache prefix (set after the bootstrap's own stdlib imports, which keep their cache).
+# The token-bearing result file is written only after the runner returns: an early exit leaves none.
 UNITTEST = '''\
 import importlib
 from pathlib import Path
 import sys
 import unittest
 
-file, test_class, method = sys.argv[1:]
+file, test_class, method, cache, marker, token = sys.argv[1:]
+del sys.argv[1:]
+if not sys.dont_write_bytecode:
+    print('unittest bootstrap requires disabled bytecode writes', file=sys.stderr)
+    raise SystemExit(125)
+sys.pycache_prefix = cache
 root = Path.cwd()
 path = root / file
 sys.path.insert(0, str(root))
@@ -67,14 +79,21 @@ try:
 except (ImportError, AttributeError, TypeError, ValueError) as error:
     print(f'unittest target unavailable: {error}', file=sys.stderr)
     raise SystemExit(125)
-result = unittest.TextTestRunner(verbosity=2).run(case)
-if not result.testsRun or result.skipped:
+result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([case]))
+if result.errors or result.failures or result.unexpectedSuccesses:
+    code = 1
+elif not result.testsRun or result.skipped:
     raise SystemExit(125)
-raise SystemExit(0 if result.wasSuccessful() else 1)
+else:
+    code = 0
+Path(marker).parent.mkdir(exist_ok=True)
+Path(marker).write_text(f'{token} {code}\\n')
+raise SystemExit(code)
 '''
 SHA = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})')
 IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z_0-9]*')
 TEST = re.compile(r'[A-Za-z_][A-Za-z_0-9]*\.test[A-Za-z_0-9]*')
+TERMINAL = 'result'
 
 
 def identity():
@@ -105,6 +124,12 @@ def require_qualification(agy, runner, scope):
                      'see the Termux live gates in docs/antigravity.md')
 
 
+def allowed_commits(commits):
+    """Supplied commit IDs may be any case (config.COMMIT_ID); probes name them in canonical lowercase."""
+    return sorted({commit.lower() for commit in commits
+                   if isinstance(commit, str) and config.COMMIT_ID.fullmatch(commit)})
+
+
 def requests(answer, commits):
     """Reject the entire batch before performing checkout lookup or starting a probe."""
     if not isinstance(answer, dict) or set(answer) != {'probes'} or not isinstance(answer['probes'], list) \
@@ -115,6 +140,8 @@ def requests(answer, commits):
                 or any(not isinstance(value, str) or len(value) > 1024 or any(ord(char) < 32 for char in value)
                        for value in item.values()):
             raise Failed('invalid Antigravity probe fields')
+        for key, value in item.items():  # A JSON-escaped lone surrogate cannot be logged or exec'd.
+            validate_utf8(value, f'invalid Antigravity probe {key}')
         kind, path, target = item['kind'], item['path'], item['target']
         if kind == 'unsupported' and not path and target.strip():
             continue
@@ -159,8 +186,12 @@ def grants(repo, scratch, protected, prefix, executable):
             (str(scratch), policy.SCRATCH), ('/dev/null', policy.FILE | policy.WRITE)]
 
 
-def execute(argv, repo, scratch, protected, runtime):
-    """Run one fixed argv with a close-on-exec setup receipt and bounded anonymous output files."""
+def execute(argv, repo, scratch, protected, runtime, *, timeout=None):
+    """Run one fixed argv with a close-on-exec setup receipt and bounded anonymous output files.
+    timeout, the turn's remaining budget, can only shorten PROBE_TIMEOUT."""
+    limit = PROBE_TIMEOUT if timeout is None else min(PROBE_TIMEOUT, timeout)
+    if limit <= 0:
+        raise TimedOut('Antigravity verification budget exhausted before a probe')
     python = Path(runtime['python'])
     prefix = python.parent.parent
     roots = grants(repo, scratch, protected, prefix, Path(argv[0]))
@@ -173,7 +204,7 @@ def execute(argv, repo, scratch, protected, runtime):
         with tempfile.TemporaryFile(dir=scratch.parent) as stdout, tempfile.TemporaryFile(dir=scratch.parent) as stderr:
             launch = [str(python), '-I', '-B', str(WORKER), str(write), json.dumps({'argv': argv, 'grants': roots})]
             try:
-                code, _, _ = process.grouped(launch, timeout=PROBE_TIMEOUT, stdout_file=stdout, stderr_file=stderr,
+                code, _, _ = process.grouped(launch, timeout=limit, stdout_file=stdout, stderr_file=stderr,
                                              cwd=repo, env=env, pass_fds=(write,))
             except subprocess.TimeoutExpired:
                 raise TimedOut('Antigravity Termux probe timed out') from None
@@ -194,16 +225,35 @@ def execute(argv, repo, scratch, protected, runtime):
             streams = []
             for handle in (stdout, stderr):
                 handle.seek(0)
-                streams.append(handle.read(policy.OUTPUT_LIMIT))
+                # RLIMIT_FSIZE admits one byte past the limit: that byte, not a full buffer, marks a cut.
+                streams.append(handle.read(policy.OUTPUT_LIMIT + 1))
     finally:
         os.close(write)
         os.close(read)
-    capped = any(len(stream) == policy.OUTPUT_LIMIT for stream in streams)
-    out, err = (stream.decode(errors='replace') for stream in streams)
+    capped = code == -signal.SIGXFSZ or any(len(stream) > policy.OUTPUT_LIMIT for stream in streams)
+    out, err = (stream[:policy.OUTPUT_LIMIT].decode(errors='replace') for stream in streams)
     return code, out, err, capped
 
 
-def run_probe(request, id_, repo, scratch, protected, runtime):
+def terminal_result(directory, token, code):
+    """Whether the bootstrap recorded this run's own result after TextTestRunner.run returned."""
+    if code not in (0, 1):
+        return False
+    try:
+        parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(os.open(TERMINAL, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent), 'rb') as handle:
+            recorded = handle.read(128)
+    except OSError:
+        return False
+    finally:
+        os.close(parent)
+    return recorded == f'{token} {code}\n'.encode()
+
+
+def run_probe(request, id_, repo, scratch, protected, runtime, *, timeout=None):
     kind, path, target = request['kind'], request['path'], request['target']
     record = {'id': id_, 'cwd': str(repo), 'exit_code': None, 'status': 'uncompleted',
               'metadata': {'backend': BACKEND, 'request': request, 'argv': []}}
@@ -217,16 +267,28 @@ def run_probe(request, id_, repo, scratch, protected, runtime):
         absolute = repo / path
         if absolute.resolve() != absolute or not absolute.is_file():
             return {**record, 'command': '(unavailable unittest)', 'output': 'Unittest file is absent or not canonical'}
-        argv = [runtime['python'], '-I', '-B', '-c', UNITTEST, path, *target.split('.')]
+        # A private directory per probe: an empty bytecode prefix and the terminal result file.
+        directory = Path(tempfile.mkdtemp(prefix='probe-', dir=scratch))
+        token = secrets.token_hex(16)
+        argv = [runtime['python'], '-I', '-B', '-c', UNITTEST, path, *target.split('.'),
+                str(directory / 'pycache'), str(directory / TERMINAL), token]
     record['command'] = shlex.join(argv)
     record['metadata']['argv'] = argv
-    code, out, err, capped = execute(argv, repo, scratch, protected, runtime)
+    try:
+        code, out, err, capped = execute(argv, repo, scratch, protected, runtime, timeout=timeout)
+        terminal = kind != 'unittest' or terminal_result(directory, token, code)
+    finally:
+        if kind == 'unittest':
+            shutil.rmtree(directory, ignore_errors=True)
     unavailable = (kind == 'git_history' and code != 0) or code == 125
     result = {'stdout': out, 'stderr': err, 'signal': -code if code < 0 else None, 'truncated': capped}
+    if kind == 'unittest':
+        result['terminal_result'] = terminal
     record['metadata'].update(result)
-    if capped or code < 0 or unavailable:
+    if capped or code < 0 or unavailable or not terminal:
         reason = ('output limit reached' if capped else 'policy killed the probe' if code == -signal.SIGSYS
-                  else f'probe terminated by signal {-code}' if code < 0 else 'requested input or test unavailable')
+                  else f'probe terminated by signal {-code}' if code < 0 else 'requested input or test unavailable'
+                  if unavailable else 'unittest exited before reporting a terminal result')
     else:
         reason = ''
         record['status'] = 'completed'

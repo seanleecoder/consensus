@@ -8,6 +8,12 @@
 - Candidate-only follow-up, ordinary review, and follow-up with prompted
   discovery qualify separately. Prompted discovery retains its existing
   coverage and ancestry rules.
+- A unittest probe runs its class and module fixtures, never reads checkout
+  bytecode caches, and earns credit only after it records a terminal result;
+  probe fields must be valid UTF-8; uppercase supplied commit IDs are
+  accepted as Git history targets; probes stop at the turn's remaining budget;
+  output of exactly 128 KiB counts as complete; and both exchanges' denials
+  and stderr are kept.
 
 ## Unreleased — Static-only Antigravity follow-up
 

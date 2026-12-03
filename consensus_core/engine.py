@@ -358,8 +358,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                 commits.extend(item.get('orig_commit') for item in candidates(run, state))
             else:
                 capture['reads'].extend(Path(run).resolve() / PINNED[side_] for side_ in SIDES)
-            capture['commits'] = sorted({commit for commit in commits
-                                         if isinstance(commit, str) and agy_probes.SHA.fullmatch(commit)})
+            capture['commits'] = agy_probes.allowed_commits(commits)
         thread, text, notes = TURN[harness](run, state, session, prompt, schema, scope, capture=capture, **options)
         if not thread or (session and thread != session):
             raise Failed(f'{harness} reported thread {thread!r}, expected {session or "a new one"}')

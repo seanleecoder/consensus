@@ -123,7 +123,7 @@ def launch(handshake, spec):
             grants.append((f'/proc/{os.getpid()}/{name}', FILE))
         lower_limit(resource.RLIMIT_CORE, 0)
         lower_limit(resource.RLIMIT_CPU, CPU_LIMIT)
-        lower_limit(resource.RLIMIT_FSIZE, OUTPUT_LIMIT)
+        lower_limit(resource.RLIMIT_FSIZE, OUTPUT_LIMIT + 1)  # The extra byte tells a cut from an exact fit.
         lower_limit(resource.RLIMIT_NOFILE, 64)
         confine(grants)
         os.write(handshake, b'confined\n')

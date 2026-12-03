@@ -85,19 +85,26 @@ Antigravity requests up to three named probes during `assess`, `ask`, or
 `review`. Consensus captures their results and resumes the same Antigravity
 conversation with the evidence. The catalog offers Git history for a pinned
 revision and a named, existing Python `unittest` case in a `test_*.py` file.
+The case runs with its class and module fixtures. Checkout modules are
+compiled from source: bytecode caches in the checkout are neither read nor
+written, so a same-size edit within one timestamp tick cannot run stale code.
 Checks needing child processes, network access, another toolchain, or writes
 to the checkout can be reported as blocked. Antigravity runs in Default mode.
 
 The local runner uses Landlock ABI 6 and an AArch64 seccomp filter. It grants
 read access to the checkout and required runtime files, and write access to
 private scratch. It closes inherited descriptors, scrubs the environment, and
-bounds wall time, CPU time, per-file size, and captured output. The runner
+bounds wall time, CPU time, per-file size, and captured output. Each probe's
+wall time is also bounded by the turn's remaining `CONSENSUS_TIMEOUT` budget.
+Output of exactly the 128 KiB limit is complete; only longer output is cut. The runner
 cannot open the canonical review records. Antigravity can read exact pinned
 source and prior command records when the phase permits it.
 
 Successful verification pins the local command records and the ordered trace
 of Antigravity requests and responses. A policy denial, unavailable launch,
-timeout, or over-limit result earns no execution credit. Interrupted
+timeout, or over-limit result earns no execution credit. Neither does a
+unittest process that exits before the runner reports its result: the probe
+writes a per-run completion token only after `TextTestRunner.run` returns. Interrupted
 verification retires the run. A runtime or policy mismatch refuses verified
 work. The read-only CLI qualification is maintained separately.
 
@@ -168,8 +175,9 @@ a relative or `~` target counts as outside. If more source material is needed,
 start a new run with the necessary `--read PATH` values. Restart also when the
 controlled workspace or generated agent has changed.
 
-Answers include any reported soft denials. Inspect the latest native
-diagnostics in `RUN/antigravity/stderr.txt`.
+Answers include any reported soft denials, from both exchanges of a verified
+turn. Inspect the latest native diagnostics in `RUN/antigravity/stderr.txt`; a
+verified turn keeps a `[probe-request]` and a `[final-answer]` section.
 
 ### Runtime and isolation
 
