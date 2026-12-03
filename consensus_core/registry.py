@@ -19,6 +19,7 @@ from .protocol import (
 )
 from .providers import side_of
 from .readiness import completed_archive
+from .rendering import prompted_review
 from .sources import (
     excerpt_present, fresh_location, located, provenance, provider_key, reopening, risk_response, source_map, source_root,
 )
@@ -355,7 +356,7 @@ def source_note(run, state):
         else:
             selected = discovery.manifest(run, state)
             pending = ('Discovery pending: the native and prompted reviews and both inventories must complete.'
-                       if static_respond(state) else
+                       if prompted_review(state) else
                        'Native discovery pending: both native reviews and inventories must complete.')
             parts.append(pending
                          + (f' Selected target: {selected["effective"]} {discovery.target(selected)}.'
@@ -363,17 +364,24 @@ def source_note(run, state):
     return '\n'.join(parts)
 
 
-def static_evidence(run, state):
-    """Phase-gated by the engine before producing any counterpart read grants."""
+def assessment_source_paths(run, state, bundle):
+    """Grant only the pinned inputs named by source_note."""
     run = Path(run).resolve()
-    registry = candidates(run, state)
-    bundle = pinned_json(run, 'bundle')
     pins = source_pins(state)
     paths = [source['path'] for source in bundle['sources']] + ['history']
     if state['discover']:
         paths.extend(SIDES)
     if any(not pins.get(key) or Path(pin_path(key)).parent != Path('sources') for key in paths):
-        raise Failed('static assessment source is missing a source pin')
+        raise Failed('Antigravity assessment source is missing a source pin')
+    return [run / pin_path(key) for key in dict.fromkeys(paths)]
+
+
+def static_evidence(run, state):
+    """Phase-gated by the engine before producing any counterpart read grants."""
+    run = Path(run).resolve()
+    registry = candidates(run, state)
+    bundle = pinned_json(run, 'bundle')
+    paths = assessment_source_paths(run, state, bundle)
     parent = bundle.get('parent') or {}
     parent_dirty = None
     if parent:
@@ -381,7 +389,7 @@ def static_evidence(run, state):
         parent_dirty = snapshot['state'].get('dirty')
     historical = projections.historical_context(state['repo'], state['head'], state['dirty'], parent.get('head'),
                                                 registry, parent_dirty=parent_dirty)
-    return [run / pin_path(key) for key in dict.fromkeys(paths)], historical
+    return paths, historical
 
 
 def source_candidate(repo, raw, text, what, source_sha):

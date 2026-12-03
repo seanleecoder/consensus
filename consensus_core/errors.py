@@ -18,6 +18,14 @@ class Aborted(Failed):
     """A provider failure after which the run must not continue: turn() marks it aborted."""
 
 
+class CaptureIncomplete(Failed):
+    """The retained provider streams are insufficient for a complete boundary audit."""
+
+
+class BudgetExhausted(Failed):
+    """A deadline expired before launching another process."""
+
+
 class Exited(Failed):
     """A provider process that exited nonzero; its output is kept for diagnostics only.
     hint names a protocol-owned retry hint for a recognized failure (engine.retry_note)."""

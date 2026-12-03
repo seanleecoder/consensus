@@ -15,7 +15,7 @@ import check_env
 
 # Tests and copied-package fixtures also access the imported modules here.
 from . import (
-    antigravity, capture, config, discovery, integrity, metrics, process, projections, protocol,
+    agy_probes, antigravity, capture, config, discovery, integrity, metrics, process, projections, protocol,
     providers, readiness, registry, sources,
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
@@ -291,8 +291,12 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         scratch = verification_scratch(repo)
         capture = {'raw': root / 'raw.ndjson', 'scratch': scratch.name}
         ledger_note = projections.execution_manifest(run, state, history)
-        prompt += VERIFY[state['mode']].format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
-                                      ledger=ledger_note, check_guidance=check_env.guidance().strip())
+        if harness == 'antigravity':
+            capture['reads'] = [root.parent / f'{turn["turn"]:03}' / 'commands.json' for turn in history]
+            prompt += agy_probes.VERIFY_GUIDANCE + ledger_note
+        else:
+            prompt += VERIFY[state['mode']].format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
+                                          ledger=ledger_note, check_guidance=check_env.guidance().strip())
     if prompt is not None and tail:  # Last, after any verification guidance.
         prompt += tail
     frozen = candidate_mode(state) and state['scope'] is not None
@@ -313,7 +317,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         prompted = prompted_review(state)
         static = static_respond(state)
         role = STATIC_ROLE if static else ROLE
-        guidance = (STATIC_RESPOND_GUIDANCE if static else AGY_REVIEW_GUIDANCE if prompted
+        guidance = (STATIC_RESPOND_GUIDANCE if static else AGY_REVIEW_GUIDANCE if prompted and state['mode'] == 'review'
                     else GUIDANCE[state['mode']])
         reviewed = AGY_REVIEWED if prompted else REVIEWED
         prompt = role.format(mode=state['mode'], guidance=guidance, title=state['title'],
@@ -345,6 +349,16 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
             options['evidence_phase'] = phase
             if phase == 'ask':
                 prompt += STATIC_EVIDENCE
+        if capture is not None and harness == 'antigravity':
+            commits = reviewed_commits(Path(run), state)
+            if state['mode'] == 'respond':
+                bundle = pinned_json(run, 'bundle')
+                capture['reads'].extend(registry.assessment_source_paths(run, state, bundle))
+                commits.extend(source['source'].get('head') for source in bundle['sources'])
+                commits.extend(item.get('orig_commit') for item in candidates(run, state))
+            else:
+                capture['reads'].extend(Path(run).resolve() / PINNED[side_] for side_ in SIDES)
+            capture['commits'] = agy_probes.allowed_commits(commits)
         thread, text, notes = TURN[harness](run, state, session, prompt, schema, scope, capture=capture, **options)
         if not thread or (session and thread != session):
             raise Failed(f'{harness} reported thread {thread!r}, expected {session or "a new one"}')
@@ -412,6 +426,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                                   'observed_at': dt.datetime.now(dt.timezone.utc).isoformat()}
                         if state['mode'] == 'respond':
                             ledger.update(source_sha=state['supplied']['sha'], initial_sha=state['initial']['sha'])
+                        if harness == 'antigravity':
+                            ledger['runner'] = state['antigravity_runner']
                         atomic(root / 'commands.json', dumps(ledger))
                         state['executions'].append({'turn': ledger['turn'], 'sha': sha256(root / 'commands.json'),
                                                     'raw_sha': sha256(root / 'raw.ndjson')})
@@ -441,6 +457,11 @@ def cmd_new(args):
     counterpart_state = {}
     if args.counterpart == 'antigravity':
         repo, counterpart_state = antigravity.antigravity_new(repo, STATE_ROOT, args.read)
+        if args.verify:
+            runner = agy_probes.identity()
+            agy_probes.require_qualification(counterpart_state['antigravity_runtime'], runner,
+                                             agy_probes.workflow(args.mode, args.discover))
+            counterpart_state['antigravity_runner'] = runner
     # After Antigravity's own, more specific repository refusals; before anything is created.
     check_run_location(STATE_ROOT, repo, args.verify, args.counterpart)
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
@@ -1291,12 +1312,9 @@ def main(argv=None):
                 parser.error('driver and counterpart must be different harnesses')
             if args.static_only and (args.mode != 'respond' or args.counterpart != 'antigravity' or args.verify):
                 parser.error('--static-only requires --mode respond --with antigravity without --verify')
-            if args.counterpart == 'antigravity' and args.mode == 'respond' and not args.static_only:
-                parser.error('antigravity cannot be a respond counterpart without --static-only; '
-                             'for captured verification use claude or codex')
-            if args.counterpart == 'antigravity' and args.verify:
-                parser.error('antigravity review cannot --verify: agy has no shell or command capture; drop '
-                             '--verify or use claude or codex')
+            if (args.counterpart == 'antigravity' and args.mode == 'respond'
+                    and not (args.static_only or args.verify)):
+                parser.error('antigravity cannot be a respond counterpart without --static-only or --verify')
             if args.mode == 'respond' and not args.static_only:
                 args.verify = True
             if args.read and args.counterpart != 'antigravity':

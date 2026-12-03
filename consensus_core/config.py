@@ -285,9 +285,27 @@ CODEX_DISABLED = ('apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_us
 # The agy executable on which the opt-in live gates last passed. Not a gate: another
 # build still runs, and its runs are labelled unverified. Update both only after
 # CONSENSUS_AGY=1 passes on the new executable, from the version and digest it prints.
-AGY_VERIFIED_VERSION = '1.5.21'
+AGY_VERIFIED_VERSION = '1.5.23'
 
-AGY_VERIFIED_SHA256 = 'eeb60b097a8c9932b9c41c02e6e89b71560abb8b8d8ca5e7251593103f59c641'
+AGY_VERIFIED_SHA256 = '80e838f1f54a923d9387b882b0aeb324b338ae46d5766fc3d1682fdf03186b35'
+
+# Native Termux verification has a separate live gate for each workflow.
+# (runner backend, agy version/digest, architecture, Android API, kernel,
+#  policy/catalog/Python/Git digests) -> workflows.
+AGY_PROBE_QUALIFICATIONS = {
+    (
+        'termux-seccomp-notif',
+        '1.5.23',
+        '80e838f1f54a923d9387b882b0aeb324b338ae46d5766fc3d1682fdf03186b35',
+        'aarch64',
+        24,
+        '6.12.69-android16-6-p888a996-abogkiS942BXXS6BZK1-4k',
+        '7ca6206f462a89664aa860cec7b68ee53d7aaaf9ced0a894ddd35c93c6126af2',
+        'dde5f3f4dadaa8635da9c5d4e3e548e970c873ef32bdb28106240bb8bf65bd90',
+        '3bb14754d30d7ba58b2ab90d7b39799371cf308c493efd80c0f20a105698e055',
+        'd11080cc2138bef3dacef71a1391485141b69d848337e96bd0e72340860378e6',
+    ): ('respond', 'review', 'respond-discover'),
+}
 
 AGY_AGENT_NAME = 'consensus-counterpart'
 

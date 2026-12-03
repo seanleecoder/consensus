@@ -17,7 +17,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 | Counterpart | Modes | Status |
 |---|---|---|
 | Claude Code ↔ Codex | review, respond, plan, debug | Supported |
-| Antigravity (`agy`) | plan, debug, review without `--verify`, respond with `--static-only` — as counterpart to Claude Code or Codex | Experimental ([docs](docs/antigravity.md)) |
+| Antigravity (`agy`) | plan, debug, review, static-only respond, and explicit verification on qualified native Termux runtimes | Experimental ([docs](docs/antigravity.md)) |
 
 ## Requirements
 
@@ -144,7 +144,11 @@ The adapters depend on specific CLI flags and JSON event shapes (for example
 |---|---|
 | Claude Code | 2.1.332 |
 | Codex CLI | 0.172.0 |
-| Antigravity | 1.5.21 (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`; other builds run labelled unverified) |
+| Antigravity | 1.5.23 for read-only mode (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`) |
+
+Read-only Antigravity builds without matching gate results run labelled
+unverified. The Termux verification runner has separate workflow qualifications
+for exact CLI and runner identities in `AGY_PROBE_QUALIFICATIONS`.
 
 A CLI update that changes these surfaces makes a call fail with a `consult:`
 error; it never turns into agreement. After updating a CLI, run the live gates

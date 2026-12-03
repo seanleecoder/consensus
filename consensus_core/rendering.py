@@ -33,7 +33,7 @@ def prompted_review(state, side='counterpart'):
     if recorded is not None:
         return recorded == 'prompted'
     return (side == 'counterpart' and state.get('with') == 'antigravity'
-            and (state.get('mode') == 'review' or (static_respond(state) and state.get('discover'))))
+            and (state.get('mode') == 'review' or (state.get('mode') == 'respond' and state.get('discover'))))
 
 
 def static_respond_note(state):
@@ -65,7 +65,13 @@ def review_coverage_note(state, limits=None):
 
 def run_notes(state):
     """The non-empty provenance, coverage and verification notes every report surface shows."""
-    return [note for note in (review_provenance(state), review_coverage_note(state), static_respond_note(state),
+    runner = state.get('antigravity_runner')
+    # Archived runs keep the wording of the backend they ran with.
+    kind = ('Landlock/seccomp' if isinstance(runner, dict) and runner.get('backend') == 'termux-landlock-seccomp'
+            else 'seccomp-broker')
+    runner = (f'Verified Antigravity checks use the native Termux {kind} runner for fixed Git history '
+              'and single-process unittest probes.' if runner else '')
+    return [note for note in (review_provenance(state), review_coverage_note(state), static_respond_note(state), runner,
                               unverified_note(state)) if note]
 
 

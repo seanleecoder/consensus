@@ -16,7 +16,9 @@ agent-check --log "$TMPDIR/consensus-tests.log" -- python3 -B agent-check/check-
 ```
 
 An empty collection is a failure, and a missing prerequisite is reported as
-blocked, not passed. It takes about five minutes on a phone. Three offline
+blocked, not passed. The native Termux sandbox tests are skipped unless
+`CONSENSUS_TERMUX_SANDBOX=1` is set (see [docs](docs/antigravity.md#live-gates));
+report them as blocked when they did not run. It takes about five minutes on a phone. Three offline
 cancellation controls in `tests/test_antigravity_gates.py` need procfs
 (`/proc/PID/stat`) and are skipped where it is missing, as on macOS; they run on
 Linux and Termux.

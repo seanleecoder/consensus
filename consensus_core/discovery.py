@@ -127,8 +127,9 @@ def parent_chain(parent):
 def ineligible(state, parent):
     """Why narrowing is unsafe, or None. Unexpected Git failures raise instead."""
     repo, current = state['repo'], state['head']
-    if static_respond(state):
-        return 'static-only Antigravity discovery uses the full branch'
+    if prompted_review(state):
+        return ('static-only Antigravity discovery uses the full branch' if static_respond(state)
+                else 'prompted Antigravity discovery uses the full branch')
     if state['discovery_scope'] == 'full':
         return 'full discovery selected (pass --discovery-scope auto to narrow)'
     if not parent:

@@ -1,6 +1,6 @@
 ---
 name: consensus
-description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart for plan/debug, unverified review and static-only follow-up.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart, with verification on qualified native Termux runtimes.
 ---
 
 # Consensus
@@ -64,9 +64,10 @@ Older in-flight review/respond runs require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID. Pass `--driver claude|codex`
 when both or neither are set. `--with` overrides the other-harness default;
-driver and counterpart must differ. Antigravity supports plan/debug, review
-without `--verify`, and `respond --with antigravity --static-only`. It has no
-native review command, so `findings` uses the consensus-owned blind prompt.
+driver and counterpart must differ. Antigravity supports plan/debug, review and
+`respond --with antigravity --static-only`. For captured probes, pass explicit
+`--verify` on a qualified native Termux runtime. Antigravity has no native
+review command, so `findings` uses the consensus-owned blind prompt.
 Static-only follow-up accepts source-settled or blocked decisions and can reach
 `CHECKED SCOPE CLEAR`. Its full-branch discovery uses a chain discovery slot. Use
 narrow `new --read PATH` grants for required external files or directories and
@@ -115,7 +116,7 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
   not a quality measure. Reconcile omitted source claims and new findings too.
 - Read [verification](references/verification.md) before any verified discussion.
   Claude/Codex respond always verifies; review requires explicit `--verify`.
-  Antigravity respond requires explicit `--static-only`. Native permissions
+  Antigravity respond requires explicit `--static-only` or qualified Termux `--verify`. Native permissions
   and blind review commands stay unchanged. Check through `agent-check -- COMMAND`
   before declaring a known Termux startup fault irreparable. Never copy credentials
   or BUN_OPTIONS. Blocked execution cannot substantiate a withdrawal.
