@@ -11,15 +11,18 @@
 - A unittest probe runs its class and module fixtures, never reads checkout
   bytecode caches, and earns credit only after it records a terminal result;
   probe fields must be valid UTF-8; uppercase supplied commit IDs are
-  accepted as Git history targets; probes stop at the turn's remaining budget;
-  output of exactly 128 KiB counts as complete; and both exchanges' denials
-  and stderr are kept.
+  accepted as Git history targets. A probe that uses exactly the 128 KiB
+  output limit can complete. Verified exchanges retain bounded stdout and
+  stderr and retire the session if its boundary audit is incomplete.
+- Verified turns reserve time for the final model exchange. Unavailable or
+  timed-out unittest probes and Git history source reads earn no execution
+  credit. The broker denies ioctl and preserves scratch path semantics.
 - The runner's Landlock confinement triggered a vendor kernel defect on the
   qualified device, so it was replaced: a seccomp user-notification broker
   opens files beneath granted roots and confines writes to private scratch
-  (backend `termux-seccomp-notif`). Qualifications name the runner backend;
-  the broker is qualified for all three workflows on agy 1.5.23. The native
-  sandbox tests need `CONSENSUS_TERMUX_SANDBOX=1`.
+  (backend `termux-seccomp-notif`). Qualifications bind each workflow to the
+  measured runner and CLI identity. The native sandbox tests need
+  `CONSENSUS_TERMUX_SANDBOX=1`.
 
 ## Unreleased — Static-only Antigravity follow-up
 

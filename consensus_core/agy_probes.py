@@ -10,10 +10,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 from . import config, process, termux_policy as policy
 from .config import LOCAL_OBJECTS, QUIET_GIT
-from .errors import Aborted, Cancelled, Failed, TimedOut
+from .errors import Aborted, BudgetExhausted, Cancelled, Failed
 from .integrity import git_directories
 from .protocol import validate_utf8
 from .storage import sha256
@@ -35,7 +36,8 @@ Use git_history with a repo-relative file and an exact allowed commit as target.
 Use unittest with an existing repo-relative test_*.py file and a Class.test_method target.
 Use unsupported with an empty path and name the required prerequisite in target.
 Consensus runs at most three probes. Select a unittest for runtime behavior when a matching test exists.
-Git history supplies source evidence. Test targets must work in one process, without networking or checkout writes.
+Git history supplies source evidence for check=static. Test targets must work in one process,
+without networking or checkout writes.
 Allowed Git commits: '''
 VERIFY_GUIDANCE = '''
 Antigravity remains read-only. You may request the fixed checks named below. Consensus runs them in a
@@ -64,6 +66,45 @@ del sys.argv[1:]
 if not sys.dont_write_bytecode:
     print('unittest bootstrap requires disabled bytecode writes', file=sys.stderr)
     raise SystemExit(125)
+
+def unavailable(error):
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        if isinstance(current, (ModuleNotFoundError, PermissionError)):
+            return current
+        seen.add(id(current))
+        # from None suppresses display, but does not remove the original exception.
+        pending.extend((current.__cause__, current.__context__))
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+
+class ProbeResult(unittest.TextTestResult):
+    prerequisite = None
+
+    def check_error(self, error):
+        if error is not None and self.prerequisite is None:
+            self.prerequisite = unavailable(error[1])
+
+    def addError(self, test, err):
+        self.check_error(err)
+        super().addError(test, err)
+
+    def addFailure(self, test, err):
+        self.check_error(err)
+        super().addFailure(test, err)
+
+    def addExpectedFailure(self, test, err):
+        self.check_error(err)
+        super().addExpectedFailure(test, err)
+
+    def addSubTest(self, test, subtest, err):
+        self.check_error(err)
+        super().addSubTest(test, subtest, err)
+
 sys.pycache_prefix = cache
 root = Path.cwd()
 path = root / file
@@ -79,7 +120,16 @@ try:
 except (ImportError, AttributeError, TypeError, ValueError) as error:
     print(f'unittest target unavailable: {error}', file=sys.stderr)
     raise SystemExit(125)
-result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite([case]))
+except Exception as error:
+    if (prerequisite := unavailable(error)) is None:
+        raise
+    print(f'unittest target unavailable: {prerequisite}', file=sys.stderr)
+    raise SystemExit(125)
+result = unittest.TextTestRunner(verbosity=2, resultclass=ProbeResult).run(unittest.TestSuite([case]))
+if result.prerequisite is not None:
+    error = result.prerequisite
+    print(f'unittest prerequisite unavailable: {type(error).__name__}: {error}', file=sys.stderr)
+    raise SystemExit(125)
 if result.errors or result.failures or result.unexpectedSuccesses:
     code = 1
 elif not result.testsRun or result.skipped:
@@ -194,7 +244,8 @@ def execute(argv, repo, scratch, protected, runtime, *, timeout=None):
     timeout, the turn's remaining budget, can only shorten PROBE_TIMEOUT."""
     limit = PROBE_TIMEOUT if timeout is None else min(PROBE_TIMEOUT, timeout)
     if limit <= 0:
-        raise TimedOut('Antigravity verification budget exhausted before a probe')
+        raise BudgetExhausted('Antigravity verification budget exhausted before a probe')
+    deadline = time.monotonic() + limit
     python = Path(runtime['python'])
     prefix = python.parent.parent
     # Git history needs no writes; a unittest writes its bytecode-free result file in scratch.
@@ -207,11 +258,18 @@ def execute(argv, repo, scratch, protected, runtime, *, timeout=None):
     try:
         with tempfile.TemporaryFile(dir=scratch.parent) as stdout, tempfile.TemporaryFile(dir=scratch.parent) as stderr:
             launch = [str(python), '-I', '-B', str(WORKER), str(write), json.dumps({'argv': argv, 'grants': roots})]
+            cleanup_errors = []
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BudgetExhausted('Antigravity verification budget exhausted before a probe')
             try:
-                code, _, _ = process.grouped(launch, timeout=limit, stdout_file=stdout, stderr_file=stderr,
-                                             cwd=repo, env=env, pass_fds=(write,))
+                code, _, _ = process.grouped(launch, timeout=remaining, stdout_file=stdout, stderr_file=stderr,
+                                             cwd=repo, env=env, pass_fds=(write,),
+                                             on_cleanup_error=cleanup_errors.append)
             except subprocess.TimeoutExpired:
-                raise TimedOut('Antigravity Termux probe timed out') from None
+                if cleanup_errors:
+                    raise Aborted('Antigravity Termux probe timed out and process cleanup failed') from None
+                code = None
             except (Cancelled, KeyboardInterrupt) as error:
                 error.in_call = True
                 raise
@@ -225,6 +283,8 @@ def execute(argv, repo, scratch, protected, runtime, *, timeout=None):
             if receipt != b'confined\n':
                 stderr.seek(0)
                 detail = (receipt or stderr.read(2048)).decode(errors='replace').strip()
+                if code is None:
+                    raise Aborted(f'Termux probe timed out before confirming confinement: {detail}')
                 raise Aborted(f'Termux probe sandbox or exec did not initialize (exit {code}): {detail}')
             streams = []
             for handle in (stdout, stderr):
@@ -261,6 +321,8 @@ def run_probe(request, id_, repo, scratch, protected, runtime, *, timeout=None):
     kind, path, target = request['kind'], request['path'], request['target']
     record = {'id': id_, 'cwd': str(repo), 'exit_code': None, 'status': 'uncompleted',
               'metadata': {'backend': BACKEND, 'request': request, 'argv': []}}
+    if timeout is not None and timeout <= 0:
+        return {**record, 'command': '(probe not started)', 'output': 'Antigravity probe budget exhausted'}
     if kind == 'unsupported':
         return {**record, 'command': '(unsupported probe)', 'output': f'Unresolved prerequisite: {target}'}
     if kind == 'git_history':
@@ -281,21 +343,27 @@ def run_probe(request, id_, repo, scratch, protected, runtime, *, timeout=None):
     try:
         code, out, err, capped = execute(argv, repo, scratch, protected, runtime, timeout=timeout)
         terminal = kind != 'unittest' or terminal_result(directory, token, code)
+    except BudgetExhausted as error:
+        return {**record, 'output': str(error)}
     finally:
         if kind == 'unittest':
             shutil.rmtree(directory, ignore_errors=True)
-    unavailable = (kind == 'git_history' and code != 0) or code == 125
-    result = {'stdout': out, 'stderr': err, 'signal': -code if code < 0 else None, 'truncated': capped}
+    if code is None:
+        reason = f'Antigravity Termux probe timed out after {min(PROBE_TIMEOUT, timeout or PROBE_TIMEOUT):g}s'
+    else:
+        record['exit_code'] = code if code >= 0 else None
+        unavailable = (kind == 'git_history' and code != 0) or code == 125
+        if capped or code < 0 or unavailable or not terminal:
+            reason = ('output limit reached' if capped else 'policy killed the probe' if code == -signal.SIGSYS
+                      else f'probe terminated by signal {-code}' if code < 0 else 'requested input or test unavailable'
+                      if unavailable else 'unittest exited before reporting a terminal result')
+        else:
+            reason = ''
+            record['status'] = 'source' if kind == 'git_history' else 'completed'
+    result = {'stdout': out, 'stderr': err, 'signal': -code if code is not None and code < 0 else None,
+              'truncated': capped}
     if kind == 'unittest':
         result['terminal_result'] = terminal
     record['metadata'].update(result)
-    if capped or code < 0 or unavailable or not terminal:
-        reason = ('output limit reached' if capped else 'policy killed the probe' if code == -signal.SIGSYS
-                  else f'probe terminated by signal {-code}' if code < 0 else 'requested input or test unavailable'
-                  if unavailable else 'unittest exited before reporting a terminal result')
-    else:
-        reason = ''
-        record['status'] = 'completed'
-    record['exit_code'] = code if code >= 0 else None
     record['output'] = '\n'.join(part for part in (out, err, reason) if part)
     return record

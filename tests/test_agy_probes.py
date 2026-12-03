@@ -15,8 +15,8 @@ import unittest
 from unittest import mock
 
 from tests import test_consensus as fixtures
-from consensus_core import agy_probes as probes, antigravity, capture, rendering, termux_policy as policy
-from consensus_core.errors import Aborted, Failed, TimedOut
+from consensus_core import agy_probes as probes, antigravity, capture, process, rendering, termux_policy as policy
+from consensus_core.errors import Aborted, BudgetExhausted, Cancelled, CaptureIncomplete, Exited, Failed, TimedOut, in_call
 from consensus_core.integrity import git, head
 
 
@@ -142,8 +142,8 @@ class ProbeRequests(unittest.TestCase):
         probe = dict(kind='git_history', path='old.py', target=mixed.lower())
         self.assertEqual(probes.requests({'probes': [probe]}, allowed), [probe])
 
-    def turn(self, exchanges, timeout=900):
-        """antigravity_turn with fake exchanges; returns (answer, run_probe mock)."""
+    def turn(self, exchanges, timeout=900, times=(100, 102, 102.25)):
+        """antigravity_turn with fake exchanges, a clock, and a real expired-budget record."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='termux-agy-turn-'))).resolve()
         repo, run = root / 'repo', root / 'run'
         repo.mkdir()
@@ -152,33 +152,44 @@ class ProbeRequests(unittest.TestCase):
         state = {'mode': 'review', 'driver': 'codex', 'with': 'antigravity', 'verify': True,
                  'repo': str(repo), 'antigravity_runner': runner, 'antigravity_runtime': runtime}
         cap = {'raw': run / 'raw.ndjson', 'scratch': str(root), 'reads': [], 'commits': []}
+        real_probe = probes.run_probe
+
+        def fake_probe(*args, timeout):
+            if timeout <= 0:
+                return real_probe(*args, timeout=timeout)
+            return {'id': 'probe', 'status': 'completed', 'exit_code': 0, 'command': 'fixture',
+                    'cwd': str(repo), 'output': 'fixture'}
+
         with (mock.patch.object(antigravity, 'antigravity_runtime', return_value=runtime),
               mock.patch.object(antigravity, 'antigravity_workspace', return_value=root),
               mock.patch.object(antigravity, 'write_context', return_value=''),
               mock.patch.object(antigravity, 'repository_files', return_value=[]),
               mock.patch.object(antigravity, 'TIMEOUT', timeout),
+              mock.patch.object(antigravity, 'time', mock.Mock(monotonic=mock.Mock(side_effect=times))),
               mock.patch.object(probes, 'identity', return_value=runner),
               mock.patch.object(probes, 'require_qualification'),
-              mock.patch.object(probes, 'run_probe', return_value={
-                  'id': 'probe', 'status': 'completed', 'exit_code': 0, 'command': 'fixture',
-                  'cwd': str(repo), 'output': 'fixture'}) as run_probe,
+              mock.patch.object(probes, 'run_probe', side_effect=fake_probe) as run_probe,
               mock.patch.object(antigravity, 'antigravity_exchange', side_effect=exchanges) as exchange):
             answer = antigravity.antigravity_turn(run, state, 'agy-1', 'verify', {}, None, capture=cap)
         self.assertEqual([call.kwargs.get('section') for call in exchange.call_args_list],
                          ['probe-request', 'final-answer'])
-        return answer, run_probe
+        return answer, run_probe, exchange, cap['commands']
 
     def test_turn_keeps_first_exchange_notes_and_bounds_probes_by_the_budget(self):
         batch = json.dumps({'probes': [{'kind': 'unittest', 'path': 'test_sample.py', 'target': 'Case.test_a'}]})
         first, second = '\n\n(denied tool calls: read_file)', '\n\n(denied tool calls: list_dir)'
         for notes, expected in (((first, ''), first), ((first, second), first + second), ((first, first), first)):
             with self.subTest(notes=notes):
-                answer, run_probe = self.turn([('agy-1', batch, notes[0]), ('agy-1', 'final', notes[1])], timeout=5)
+                answer, run_probe, exchange, _ = self.turn(
+                    [('agy-1', batch, notes[0]), ('agy-1', 'final', notes[1])], timeout=5)
                 self.assertEqual(answer, ('agy-1', 'final', expected))
-                remaining = run_probe.call_args.kwargs['timeout']
-                self.assertTrue(0 < remaining <= 5, remaining)
-        with self.assertRaisesRegex(TimedOut, 'budget exhausted before a probe'):
-            self.turn([('agy-1', batch, '')], timeout=0)
+                self.assertEqual(run_probe.call_args.kwargs['timeout'], 0.75)
+                self.assertEqual([call.args[-1] for call in exchange.call_args_list], [102, 105])
+        answer, _, _, commands = self.turn([('agy-1', batch, ''), ('agy-1', 'final', '')], timeout=5,
+                                           times=(100, 102, 103))
+        self.assertEqual(answer, ('agy-1', 'final', ''))
+        self.assertEqual(commands[0]['status'], 'uncompleted')
+        self.assertIn('budget exhausted', commands[0]['output'])
 
     def test_verified_exchanges_keep_both_diagnostics(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='termux-agy-exchange-'))).resolve()
@@ -220,6 +231,46 @@ class ProbeRequests(unittest.TestCase):
             with mock.patch.object(antigravity, 'bounded_result', exchanges('single turn')):
                 call(None)
             self.assertEqual((run / 'antigravity/stderr.txt').read_text(), 'single turn')
+            with mock.patch.object(antigravity, 'bounded_result', side_effect=Failed('could not launch')):
+                with self.assertRaisesRegex(Failed, 'could not launch'):
+                    call('probe-request')
+            self.assertEqual((run / 'antigravity/stderr.txt').read_text(),
+                             'single turn\n[probe-request] no stderr captured\n')
+
+    def test_incomplete_exchange_retires_before_quota_classification(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        run = root / 'run'
+        run.mkdir()
+        captured = {'raw': run / 'trace.ndjson'}
+
+        def overflow(argv, prompt, workspace, env, diagnostics, raw, **options):
+            raw.write_text(json.dumps({'event': 'init', 'conversation_id': 'agy-1'}) + '\n')
+            diagnostics.write_text('AGY_ERROR {"status":"RESOURCE_EXHAUSTED","message":"quota reached"}\n')
+            raise CaptureIncomplete('stdout exceeded the verification capture limit')
+
+        with mock.patch.object(antigravity, 'bounded_result', side_effect=overflow):
+            with self.assertRaisesRegex(Aborted, 'incomplete Antigravity boundary audit'):
+                antigravity.antigravity_exchange(run, root, {'path': 'agy'}, 'agy-1', 'prompt', {}, [], captured)
+        self.assertTrue(json.loads(captured['raw'].read_text())['truncated'])
+        self.assertNotIn('commands', captured)
+
+        def interrupted(argv, prompt, workspace, env, diagnostics, raw, **options):
+            try:
+                overflow(argv, prompt, workspace, env, diagnostics, raw, **options)
+            except CaptureIncomplete:
+                raise TimedOut('verified process timed out') from None
+
+        with (mock.patch.object(antigravity, 'bounded_result', side_effect=interrupted),
+              self.assertRaisesRegex(TimedOut, 'verified process timed out') as caught):
+            antigravity.antigravity_exchange(run, root, {'path': 'agy'}, 'agy-1', 'prompt', {}, [], captured)
+        self.assertTrue(in_call(caught.exception))
+
+        with (mock.patch.object(antigravity, 'bounded_result') as launch,
+              self.assertRaisesRegex(BudgetExhausted, 'before final-answer') as caught):
+            antigravity.antigravity_exchange(run, root, {'path': 'agy'}, 'agy-1', 'prompt', {}, [], captured,
+                                            deadline=0, section='final-answer')
+        launch.assert_not_called()
+        self.assertFalse(in_call(caught.exception))
 
     def execute(self, size=0, code=0):
         """execute() against a fake launcher; returns (run, the timeouts it was given)."""
@@ -236,6 +287,7 @@ class ProbeRequests(unittest.TestCase):
 
         def run(timeout=None):
             with (mock.patch.object(probes, 'grants', return_value=[]),
+                  mock.patch.object(probes, 'time', mock.Mock(monotonic=mock.Mock(return_value=100))),
                   mock.patch.object(probes.process, 'grouped', side_effect=grouped)):
                 return probes.execute(['probe'], root, root / 'scratch', (), {'python': sys.executable},
                                       timeout=timeout)
@@ -247,9 +299,37 @@ class ProbeRequests(unittest.TestCase):
             run(budget)
         self.assertEqual(timeouts, [3.5, probes.PROBE_TIMEOUT, probes.PROBE_TIMEOUT])
         for budget in (0, -1):
-            with self.subTest(budget=budget), self.assertRaisesRegex(TimedOut, 'budget exhausted'):
+            with self.subTest(budget=budget), self.assertRaisesRegex(BudgetExhausted, 'budget exhausted') as caught:
                 run(budget)
+            self.assertFalse(in_call(caught.exception))
         self.assertEqual(len(timeouts), 3)
+
+    def test_only_a_confined_and_cleaned_up_probe_can_time_out_recoverably(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / 'scratch').mkdir()
+        (root / 'test_probe.py').touch()
+        request = dict(kind='unittest', path='test_probe.py', target='Case.test_wait')
+        for confined, cleanup_failed in ((True, False), (False, False), (True, True)):
+            def grouped(argv, *, pass_fds, on_cleanup_error, stdout_file, **_):
+                stdout_file.write(b'started fixture')
+                if confined:
+                    os.write(pass_fds[0], b'confined\n')
+                if cleanup_failed:
+                    on_cleanup_error(RuntimeError('cleanup failed'))
+                raise subprocess.TimeoutExpired(argv, 1)
+
+            with (self.subTest(confined=confined, cleanup_failed=cleanup_failed),
+                  mock.patch.object(probes, 'grants', return_value={}),
+                  mock.patch.object(probes.process, 'grouped', side_effect=grouped)):
+                args = (request, 'fixture', root, root / 'scratch', (), {'python': sys.executable})
+                if not confined or cleanup_failed:
+                    with self.assertRaisesRegex(Aborted, 'confinement|cleanup failed'):
+                        probes.run_probe(*args, timeout=1)
+                else:
+                    result = probes.run_probe(*args, timeout=1)
+                    self.assertEqual((result['status'], result['exit_code']), ('uncompleted', None))
+                    self.assertIn('timed out after 1s', result['output'])
+                    self.assertIn('started fixture', result['output'])
 
     def test_output_exactly_at_the_limit_is_complete(self):
         limit = probes.policy.OUTPUT_LIMIT
@@ -259,6 +339,44 @@ class ProbeRequests(unittest.TestCase):
                 result_code, out, err, truncated = run()
                 self.assertEqual((result_code, truncated, len(out), len(err)),
                                  (code, capped, min(size, limit), min(size, limit)))
+
+
+class ProviderCapture(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.raw, self.diagnostics = self.root / 'out', self.root / 'err'
+
+    def capture(self, code, limit=64):
+        return process.bounded_result([sys.executable, '-I', '-B', '-c', code], '', self.root,
+                                      diagnostics=self.diagnostics, raw=self.raw, raw_limit=limit, timeout=5)
+
+    def test_bounds_both_streams_before_writing_diagnostics(self):
+        self.assertEqual(self.capture('import os; os.write(1, b"a" * 64); os.write(2, b"b" * 64)'),
+                         ('a' * 64, 'b' * 64))
+        for descriptor, name in ((1, 'stdout'), (2, 'stderr')):
+            with self.subTest(stream=name), self.assertRaisesRegex(CaptureIncomplete, f'{name}: exceeded'):
+                self.capture(f'import os; os.write({descriptor}, b"x" * 1000000)')
+            self.assertLessEqual(self.raw.stat().st_size, 64)
+            self.assertLessEqual(self.diagnostics.stat().st_size, 64)
+        with self.assertRaises(Exited) as raised:
+            self.capture('import sys; sys.stderr.write("fixture failure"); sys.exit(3)')
+        self.assertEqual(raised.exception.code, 3)
+        self.assertEqual(raised.exception.stderr, 'fixture failure')
+
+    def test_missing_eof_and_cancellation_remain_distinct(self):
+        def held(*args, stdout_file, **kwargs):
+            self.addCleanup(os.close, os.dup(stdout_file))
+            os.write(stdout_file, b'prefix')
+            return 0, None, None
+
+        with (mock.patch.object(process, 'grouped', side_effect=held),
+              self.assertRaisesRegex(CaptureIncomplete, 'stdout: capture pipe did not reach EOF')):
+            self.capture('pass')
+        self.assertEqual(self.raw.read_bytes(), b'prefix')
+        with (mock.patch.object(process, 'grouped', side_effect=Cancelled('fixture signal')),
+              self.assertRaises(Cancelled) as raised):
+            self.capture('pass')
+        self.assertTrue(in_call(raised.exception))
 
 
 class UnittestBootstrap(unittest.TestCase):
@@ -294,6 +412,55 @@ class UnittestBootstrap(unittest.TestCase):
     def assertNoCredit(self, result):
         self.assertEqual(result['status'], 'uncompleted', result)
         self.assertFalse(capture.has_execution([{'commands': [result], 'limitations': []}]))
+
+    def test_unavailable_prerequisites_cannot_earn_credit_through_unittest(self):
+        name = self.write('test_unavailable.py', '''import unittest
+class Fixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            raise PermissionError('fixture policy denial')
+        except PermissionError:
+            raise RuntimeError('fixture unavailable')
+    def test_never_runs(self): pass
+class Case(unittest.TestCase):
+    def test_import(self):
+        import consensus_fixture_module_definitely_unavailable
+    def test_subtest(self):
+        with self.subTest():
+            raise PermissionError('fixture policy denial')
+    def test_suppressed_context(self):
+        try:
+            raise PermissionError('fixture policy denial')
+        except PermissionError:
+            raise RuntimeError('fixture unavailable') from None
+    @unittest.expectedFailure
+    def test_expected_failure(self):
+        raise ExceptionGroup('fixture group', [PermissionError('fixture policy denial')])
+    def test_wrapped_assertion(self):
+        try:
+            raise PermissionError('fixture policy denial')
+        except PermissionError as error:
+            raise AssertionError('fixture unavailable') from error
+    def test_assertion(self): self.fail('ordinary failure')
+    def test_handles_permission(self):
+        with self.assertRaises(PermissionError):
+            raise PermissionError('expected by the test')
+''')
+        for target in ('Fixture.test_never_runs', 'Case.test_import', 'Case.test_subtest',
+                       'Case.test_suppressed_context', 'Case.test_expected_failure', 'Case.test_wrapped_assertion'):
+            with self.subTest(target=target):
+                result = self.probe(name, target)
+                self.assertNoCredit(result)
+                self.assertEqual(result['exit_code'], 125)
+                self.assertIn('unittest prerequisite unavailable', result['output'])
+        self.assertCredit(self.probe(name, 'Case.test_assertion'), 1)
+        result = self.probe(name, 'Case.test_handles_permission')
+        self.assertCredit(result, 0)
+        self.assertGreater(result['command'].index(name), 1000)
+        note = capture.execution_note([dict(turn=1, phase='review', provider='antigravity', session='fixture',
+                                            artifact='commands.json', commands=[result], limitations=[])])
+        self.assertIn(f'unittest {name} Case.test_handles_permission', note)
 
     def test_class_and_module_fixtures_run_with_the_selected_method(self):
         name = self.write('test_fixtures.py', '''import sys, unittest
@@ -426,11 +593,15 @@ class BrokerFilter(unittest.TestCase):
                         if number in policy.NOTIFIED else policy.RET_ALLOW if number in policy.ALLOWED else deny)
             if number == policy.PRLIMIT64:
                 expected = policy.RET_ALLOW
+            if number == policy.IOCTL:
+                expected = policy.RET_ERRNO | errno.ENOTTY
             with self.subTest(number=number):
                 self.assertEqual(run_filter(rules, number), expected)
         for number in (220, 435, 56, 63):  # Positive controls: kill, notify and allow are reached.
             self.assertNotEqual(run_filter(rules, number), deny)
         self.assertEqual(run_filter(rules, policy.PRLIMIT64, args=(1234,)), deny)
+        for request in (0, 0xffffffff):
+            self.assertEqual(run_filter(rules, policy.IOCTL, args=(1, request)), policy.RET_ERRNO | errno.ENOTTY)
         self.assertEqual(run_filter(rules, 63, arch=0xc000003e), policy.RET_KILL_PROCESS)  # x86-64 ABI
         for name in ('openat', 'execve', 'mkdirat', 'renameat2', 'statx', 'chdir'):
             self.assertIn(name, policy.NOTIFIED.values())
@@ -592,6 +763,26 @@ class BrokerDecisions(unittest.TestCase):
                          'EACCES')
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    def test_scratch_mutations_preserve_final_directory_requirement(self):
+        cwd = policy.AT_FDCWD
+        file, moved = self.scratch / 'file', self.scratch / 'moved'
+        file.write_text('fixture')
+        self.assertEqual(self.decide('unlinkat', cwd, f'{file}/', 0), 'ENOTDIR')
+        self.assertEqual(self.decide('renameat', cwd, f'{file}/', cwd, str(moved)), 'ENOTDIR')
+        self.assertEqual(self.decide('renameat', cwd, str(file), cwd, f'{moved}/'), 'ENOTDIR')
+        self.assertEqual(file.read_text(), 'fixture')
+        self.assertEqual(self.decide('unlinkat', cwd, str(file), 0), ('value', 0))
+        directory = self.scratch / 'directory'
+        self.assertEqual(self.decide('mkdirat', cwd, f'{directory}/', 0o700), ('value', 0))
+        self.assertEqual(self.decide('renameat', cwd, f'{directory}/', cwd, f'{moved}/'), ('value', 0))
+        self.assertEqual(self.decide('unlinkat', cwd, f'{moved}/', policy.AT_REMOVEDIR), ('value', 0))
+        outside = self.repo / 'sub'
+        link = self.scratch / 'link'
+        link.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.decide('unlinkat', cwd, f'{link}/', policy.AT_REMOVEDIR), 'ENOTDIR')
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(outside.is_dir())
+
     def test_metadata_chdir_exec_and_proc(self):
         cwd = policy.AT_FDCWD
         follow, nofollow = 0, policy.AT_SYMLINK_NOFOLLOW
@@ -673,8 +864,9 @@ class TermuxSandbox(unittest.TestCase):
         alternate = self.root / 'linked'
         git(self.repo, 'worktree', 'add', '-q', '--detach', str(alternate), previous)
         original = self.probe('git_history', path.name, previous)
-        self.assertEqual(original['status'], 'completed')
+        self.assertEqual(original['status'], 'source')
         self.assertIn('test_failure', original['output'])
+        self.assertFalse(capture.has_execution([{'commands': [original], 'limitations': []}]))
         linked = probes.run_probe(dict(kind='git_history', path=path.name, target=previous), 'fixture', alternate,
                                   self.scratch, (self.run,), self.runtime)
         self.assertEqual(linked['output'], original['output'])
@@ -682,6 +874,7 @@ class TermuxSandbox(unittest.TestCase):
             with self.subTest(name=name):
                 result = self.probe('unittest', path.name, 'Case.' + name)
                 self.assertEqual((result['status'], result['exit_code']), ('completed', code), result)
+                self.assertTrue(capture.has_execution([{'commands': [original, result], 'limitations': []}]))
         self.assertFalse((self.repo / '__pycache__').exists())
 
     def test_writes_private_reads_sockets_metadata_and_credentials_are_denied(self):
@@ -708,9 +901,20 @@ class Case(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 action()
         self.assertNotIn('TERMUX_FIXTURE_CREDENTIAL', os.environ)
+        self.assertFalse(os.isatty(1))
+        fd = os.dup(1)
+        try:
+            os.set_inheritable(fd, True)
+            self.assertTrue(os.get_inheritable(fd))
+            os.set_inheritable(fd, False)
+            self.assertFalse(os.get_inheritable(fd))
+        finally:
+            os.close(fd)
         for fd in range(3, 64):
             with self.assertRaises(OSError):
                 os.fstat(fd)
+    def test_blocked(self):
+        Path('../run/initial-proposal.json').read_text()
 ''')
         self.assertEqual(private.read_text(), symlink.read_text())
         original_head = (self.repo / '.git/HEAD').read_text()
@@ -725,6 +929,8 @@ class Case(unittest.TestCase):
             self.assertIn('TERMUX_FIXTURE_CREDENTIAL', os.environ)
             result = self.probe('unittest', test.name, 'Case.test_boundary')
         self.assertEqual((result['status'], result['exit_code']), ('completed', 0), result)
+        blocked = self.probe('unittest', test.name, 'Case.test_blocked')
+        self.assertEqual((blocked['status'], blocked['exit_code']), ('uncompleted', 125), blocked)
         self.assertEqual((self.scratch / 'out').read_text(), 'writable')
         self.assertEqual(private.read_text(), 'fixture secret')
         self.assertEqual(private.stat().st_mode & 0o777, 0o600)
@@ -745,8 +951,10 @@ class Case(unittest.TestCase):
         result = self.probe('unittest', test.name, 'Case.test_fork')
         self.assertEqual(result['metadata']['signal'], signal.SIGSYS, result)
         self.assertFalse(capture.has_execution([{'commands': [result], 'limitations': []}]))
-        with mock.patch.object(probes, 'PROBE_TIMEOUT', 0.3), self.assertRaises(TimedOut):
-            self.probe('unittest', test.name, 'Case.test_timeout')
+        with mock.patch.object(probes, 'PROBE_TIMEOUT', 0.6):
+            result = self.probe('unittest', test.name, 'Case.test_timeout')
+        self.assertEqual((result['status'], result['exit_code']), ('uncompleted', None), result)
+        self.assertIn('timed out', result['output'])
         self.assertEqual(survivors(str(self.root)), [])  # Neither the broker nor the probe outlives a timeout.
         self.assertIn(os.getpid(), survivors(''))  # Positive control: the scan sees processes.
         result = self.probe('unittest', test.name, 'Case.test_output')
@@ -757,9 +965,10 @@ class Case(unittest.TestCase):
         test = self.repo / 'test_sleep.py'
         test.write_text('import time, unittest\nclass Case(unittest.TestCase):\n'
                         '    def test_sleep(self): time.sleep(10)\n')
-        with self.assertRaises(TimedOut):  # PROBE_TIMEOUT stays 18 s: only the budget can stop it this early.
-            probes.run_probe(dict(kind='unittest', path=test.name, target='Case.test_sleep'), 'fixture',
-                             self.repo, self.scratch, (self.run,), self.runtime, timeout=0.3)
+        result = probes.run_probe(dict(kind='unittest', path=test.name, target='Case.test_sleep'), 'fixture',
+                                  self.repo, self.scratch, (self.run,), self.runtime, timeout=0.6)
+        self.assertEqual((result['status'], result['exit_code']), ('uncompleted', None), result)
+        self.assertIn('timed out after 0.6s', result['output'])
 
     def test_output_exactly_at_the_limit_earns_credit(self):
         limit = probes.policy.OUTPUT_LIMIT
@@ -786,10 +995,11 @@ class Case(unittest.TestCase):
             with self.subTest(request=request):
                 result = self.probe(*request)
                 self.assertEqual(len(result['metadata']['stdout']), limit, result['metadata']['stderr'])
-                self.assertEqual((result['status'], result['metadata']['truncated']),
-                                 ('completed' if complete else 'uncompleted', not complete),
+                status = ('completed' if request[0] == 'unittest' else 'source') if complete else 'uncompleted'
+                self.assertEqual((result['status'], result['metadata']['truncated']), (status, not complete),
                                  {k: v for k, v in result.items() if k != 'metadata'} | {'stderr': result['metadata']['stderr'][-600:]})
-                self.assertEqual(capture.has_execution([{'commands': [result], 'limitations': []}]), complete)
+                self.assertEqual(capture.has_execution([{'commands': [result], 'limitations': []}]),
+                                 status == 'completed')
 
     def test_fixtures_fresh_bytecode_and_terminal_results_in_the_sandbox(self):
         module = self.repo / 'value.py'

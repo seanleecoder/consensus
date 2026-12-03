@@ -26,7 +26,7 @@ MAX_HOPS = 40
 PATH_MAX = 4096
 # Linux AArch64 UAPI system call numbers.
 ALLOWED = (
-    17, 23, 24, 25, 29, 32, 44, 46, 50, 57,         # cwd, fd, locks, fstatfs, ftruncate, fchdir, close
+    17, 23, 24, 25, 32, 44, 46, 50, 57,             # cwd, fd, locks, fstatfs, ftruncate, fchdir, close
     61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 72, 73,  # getdents, seek, file I/O and poll
     80, 82, 83, 93, 94, 96, 98, 99,                  # fstat, sync, exit, futex
     101, 102, 103, 113, 114, 115, 120, 121, 124, 132, 134, 135,  # clocks, scheduler queries, signals
@@ -40,6 +40,7 @@ NOTIFIED = {34: 'mkdirat', 35: 'unlinkat', 38: 'renameat', 43: 'statfs', 45: 'tr
             291: 'statx', 439: 'faccessat2'}
 FATAL = (154, 157, 220, 435)  # setpgid, setsid, clone, clone3
 PRLIMIT64, SECCOMP, PROCESS_VM_READV, RENAMEAT2 = 261, 277, 270, 276
+IOCTL = 29
 PIDFD_OPEN, OPENAT2, PIDFD_GETFD = 434, 437, 438  # Shared across architectures.
 AUDIT_ARCH_AARCH64 = 0xc00000b7
 RET_KILL_PROCESS, RET_ERRNO, RET_USER_NOTIF, RET_ALLOW = 0x80000000, 0x00050000, 0x7fc00000, 0x7fff0000
@@ -90,12 +91,15 @@ def checked(function, *args):
 
 
 def program():
-    """The probe's filter as (code, jt, jf, k): arch check, then kill, notify, allow or EPERM."""
+    """The probe's filter as (code, jt, jf, k): arch check, then kill, notify, allow or deny."""
     deny = RET_ERRNO | errno.EPERM
     # seccomp_data.arch = 4, .nr = 0, .args[0] = 16. Check the ABI before comparing syscall numbers.
     rules = [(0x20, 0, 0, 4), (0x15, 1, 0, AUDIT_ARCH_AARCH64), (0x06, 0, 0, RET_KILL_PROCESS), (0x20, 0, 0, 0),
              # prlimit64 is needed by Python/Bionic, but it may only address the caller (pid 0).
-             (0x15, 0, 4, PRLIMIT64), (0x20, 0, 0, 16), (0x15, 0, 1, 0), (0x06, 0, 0, RET_ALLOW), (0x06, 0, 0, deny)]
+             (0x15, 0, 4, PRLIMIT64), (0x20, 0, 0, 16), (0x15, 0, 1, 0), (0x06, 0, 0, RET_ALLOW), (0x06, 0, 0, deny),
+             # No ioctl is needed on the probe's non-terminal descriptors. ENOTTY lets Python
+             # fall back to fcntl for descriptor inheritance without exposing filesystem ioctls.
+             (0x15, 0, 1, IOCTL), (0x06, 0, 0, RET_ERRNO | errno.ENOTTY)]
     for numbers, action in ((FATAL, RET_KILL_PROCESS), (NOTIFIED, RET_USER_NOTIF), (ALLOWED, RET_ALLOW)):
         for number in numbers:
             rules.extend(((0x15, 0, 1, number), (0x06, 0, 0, action)))
@@ -217,7 +221,7 @@ class Policy:
         directory = self.walk(head or ('/' if slash else '.'), base, True)
         if self.scratch is None or not inside(directory, self.scratch):
             raise failure(errno.EACCES)
-        return self.target(directory, True), name
+        return self.target(directory, True), name + ('/' if path.endswith('/') else '')
 
 
 def string_argument(path):

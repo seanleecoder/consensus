@@ -216,8 +216,12 @@ def execution_note(history):
         lines.append(f'Turn {turn_["turn"]} ({turn_["phase"]}, {turn_["provider"]}, '
                      f'session {turn_["session"]}): {turn_["artifact"]}')
         for command in turn_['commands']:
+            request = (command.get('metadata') or {}).get('request')
+            target = ''
+            if isinstance(request, dict) and request.get('kind') == 'unittest':
+                target = f'unittest {request["path"]} {request["target"]}\n  '
             lines.append(f'- {command["status"]}; cwd={command["cwd"]!r}; exit={command["exit_code"]!r}; '
-                         f'{command["command"][:1000]}\n  output: {str(command["output"])[:1000]}')
+                         f'{target}{command["command"][:1000]}\n  output: {str(command["output"])[:1000]}')
         if not turn_['commands']:
             lines.append('No command activity observed in this turn.')
         if turn_['limitations']:

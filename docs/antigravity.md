@@ -90,6 +90,7 @@ Antigravity requests up to three named probes during `assess`, `ask`, or
 `review`. Consensus captures their results and resumes the same Antigravity
 conversation with the evidence. The catalog offers Git history for a pinned
 revision and a named, existing Python `unittest` case in a `test_*.py` file.
+A successful Git history probe is recorded as `source` and supplies static evidence.
 The case runs with its class and module fixtures. Checkout modules are
 compiled from source: bytecode caches in the checkout are neither read nor
 written, so a same-size edit within one timestamp tick cannot run stale code.
@@ -105,25 +106,35 @@ refusing symlinks and magic links, and hands the probe the descriptor, so the
 probe's path is never resolved again. Symlinks are expanded by the broker
 within 40 hops, and every directory it passes through lies in a grant or above
 one. Reads are granted in the checkout, its Git directories and required
-runtime files; writes, directory changes, renames and deletions only in private
-scratch, which Git history probes get read-only. Read-only metadata calls are
+runtime files. Writes, directory changes, renames and deletions are confined to
+private scratch and honor trailing-slash directory requirements. Git history probes
+get read-only scratch. The filter denies `ioctl` requests. Read-only metadata calls are
 checked, then continued: the probe is single-threaded, so its path cannot
 change meanwhile. The probe may exec its fixed program once. The broker
 requires seccomp user notification, `openat2` and `process_vm_readv`. The runner
 closes inherited descriptors, scrubs the environment, and
-bounds wall time, CPU time, per-file size, and captured output. Each probe's
-wall time is also bounded by the turn's remaining `CONSENSUS_TIMEOUT` budget.
+bounds wall time, CPU time, per-file size, and captured output. A verified turn
+reserves up to one fifth of `CONSENSUS_TIMEOUT` for probes, capped by the catalog
+limit. The first model exchange gets at most half the rest and the final exchange
+gets the remaining time. An expired probe budget or a timeout after confirmed
+confinement and cleanup produces an uncompleted probe. Budget exhaustion before
+launch leaves the run resumable.
 Output of exactly the 128 KiB limit is complete; only longer output is cut. The runner
 cannot open the canonical review records. Antigravity can read exact pinned
 source and prior command records when the phase permits it.
 
 Successful verification pins the local command records and the ordered trace
 of Antigravity requests and responses. A policy denial, unavailable launch,
-timeout, or over-limit result earns no execution credit. Neither does a
-unittest process that exits before the runner reports its result: the probe
-writes a per-run completion token only after `TextTestRunner.run` returns. Interrupted
-verification retires the run. A runtime or policy mismatch refuses verified
-work. The read-only CLI qualification is maintained separately.
+timeout, or over-limit result earns no execution credit. The unittest runner
+withholds credit when a permission or missing-module error surfaces, including
+through chained exceptions, and preserves the diagnostic. A test that swallows
+an error leaves the runner no exception to classify. A credit-bearing result
+requires a per-run completion token after `TextTestRunner.run` returns.
+
+Verified model exchanges retain at most 1 MiB per stream for the boundary audit.
+Overflow or incomplete capture retires the session, as does interruption during a
+verified model exchange. A runtime or policy mismatch refuses verified work.
+The read-only CLI qualification is maintained separately.
 
 ### Static-only follow-up
 

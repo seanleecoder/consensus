@@ -5,12 +5,14 @@
 After both inventories, `--verify` explicitly starts a checking phase in the existing
 counterpart session, superseding the native review's finder/no-verify instructions.
 Claude/Codex respond uses this same contract from its first independent `assess`
-onward. Claude receives Bash plus Read/Grep/Glob; Codex keeps its shell.
+onward. Claude receives Bash plus Read/Grep/Glob. Codex keeps its shell.
 In an explicitly opted-in `respond --with antigravity --static-only` run, both
 assessment and review use only `static` and `blocked` with the same prerequisite
 and blocked-agreement rules. In qualified native Termux `--verify` runs,
 Antigravity requests bounded Git history and Python unittest probes. The
-consensus-owned runner executes them and captures their results. See the
+consensus-owned runner executes them and captures their results. Git history
+supplies static evidence. A successful source read alone earns no execution
+credit. See the
 [adapter documentation](../docs/antigravity.md#native-termux-verification).
 Each verified counterpart answer
 must add `check`: `executed`, `static` or `blocked`, for every registered ID, including

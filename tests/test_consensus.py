@@ -2931,7 +2931,8 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
     def test_unsupported_state_cannot_call_native_review(self):
         turn = consult.antigravity.antigravity_turn
         review = {'mode': 'review', 'driver': 'codex', 'verify': False}
-        cases = [({'mode': 'respond', 'driver': 'codex', 'verify': True}, None, 'q', None, 'requires static-only respond'),
+        cases = [({'mode': 'respond', 'driver': 'codex', 'verify': True}, None, 'q', None,
+                  'requires static-only respond or respond with --verify on a qualified Termux runtime'),
                  ({'mode': 'plan', 'driver': 'antigravity'}, None, 'q', None, 'Claude or Codex driver'),
                  ({**review, 'verify': True}, None, 'q', None, 'cannot verify'),
                  (review, None, 'q', {}, 'cannot verify'),
