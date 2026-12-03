@@ -292,8 +292,20 @@ AGY_VERIFIED_SHA256 = '2b79900f641e7f84328ea7813860da5955bd15f027fe44d283b69c010
 # Native Termux verification has a separate live gate for each workflow.
 # (runner backend, agy version/digest, architecture, Android API, kernel,
 #  policy/catalog/Python/Git digests) -> workflows.
-# Empty: the seccomp-broker runner has not passed the Termux live gates; no runtime is qualified.
-AGY_PROBE_QUALIFICATIONS = {}
+AGY_PROBE_QUALIFICATIONS = {
+    (
+        'termux-seccomp-notif',
+        '1.5.23',
+        '80e838f1f54a923d9387b882b0aeb324b338ae46d5766fc3d1682fdf03186b35',
+        'aarch64',
+        24,
+        '6.12.69-android16-6-p888a996-abogkiS942BXXS6BZK1-4k',
+        '76aa8fdc7b3c1e8f99efdf5d0279b041ac5959c4464d752ded0a7eea2528581d',
+        '4a45ab81cd12c1fd81800b83d2816f7b764ca4d6f142edcb74ca200339e63f4f',
+        '3bb14754d30d7ba58b2ab90d7b39799371cf308c493efd80c0f20a105698e055',
+        'd11080cc2138bef3dacef71a1391485141b69d848337e96bd0e72340860378e6',
+    ): ('respond', 'review', 'respond-discover'),
+}
 
 AGY_AGENT_NAME = 'consensus-counterpart'
 

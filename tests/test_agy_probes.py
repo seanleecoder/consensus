@@ -58,8 +58,11 @@ class ProbeRequests(unittest.TestCase):
                 with self.assertRaisesRegex(Failed, 'unqualified'):
                     probes.require_qualification(agy, other, scope)
 
-    def test_no_runtime_is_qualified(self):
-        self.assertEqual(probes.config.AGY_PROBE_QUALIFICATIONS, {})
+    def test_qualifications_name_the_broker_backend(self):
+        self.assertTrue(probes.config.AGY_PROBE_QUALIFICATIONS)
+        for key, scopes in probes.config.AGY_PROBE_QUALIFICATIONS.items():
+            self.assertEqual((len(key), key[0]), (10, probes.BACKEND))
+            self.assertLessEqual(set(scopes), {'respond', 'review', 'respond-discover'})
 
     def test_policy_never_calls_landlock(self):
         self.assertEqual(landlock_calls(Path(policy.__file__).read_text()), [])

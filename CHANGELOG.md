@@ -14,12 +14,12 @@
   accepted as Git history targets; probes stop at the turn's remaining budget;
   output of exactly 128 KiB counts as complete; and both exchanges' denials
   and stderr are kept.
-- No Termux runtime is qualified: the runner's Landlock confinement triggered a
-  vendor kernel defect on the qualified device. The runner no longer uses
-  Landlock: a seccomp user-notification broker opens files beneath granted
-  roots and confines writes to private scratch (backend
-  `termux-seccomp-notif`). Qualifications name the runner backend, and the
-  native sandbox tests need `CONSENSUS_TERMUX_SANDBOX=1`.
+- The runner's Landlock confinement triggered a vendor kernel defect on the
+  qualified device, so it was replaced: a seccomp user-notification broker
+  opens files beneath granted roots and confines writes to private scratch
+  (backend `termux-seccomp-notif`). Qualifications name the runner backend;
+  the broker is qualified for all three workflows on agy 1.5.23. The native
+  sandbox tests need `CONSENSUS_TERMUX_SANDBOX=1`.
 
 ## Unreleased — Static-only Antigravity follow-up
 

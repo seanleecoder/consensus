@@ -69,10 +69,10 @@ saved grants against the active run's resolved directory.
 
 ### Native Termux verification
 
-No Termux runtime is qualified at present. The runner's former Landlock
-confinement triggered a vendor kernel defect on the only qualified device,
-which can restart the phone, so its qualification was withdrawn. The runner no
-longer uses Landlock; its seccomp broker awaits the live gates.
+The runner's former Landlock confinement triggered a vendor kernel defect
+that can restart the phone, so its qualification was withdrawn. The runner no
+longer uses Landlock; its seccomp broker passed the Termux live gates on agy
+1.5.23 for all three workflows.
 
 On a qualified AArch64 Android Termux runtime, start a candidate-only follow-up with:
 
@@ -280,7 +280,7 @@ The tests exercise the production runner against a candidate build before
 admission. Record only passing workflows and their reported runtime identities,
 including the runner backend, in `AGY_PROBE_QUALIFICATIONS`. The offline
 native sandbox tests (`tests.test_agy_probes.TermuxSandbox`) run only with
-`CONSENSUS_TERMUX_SANDBOX=1` until the broker backend is qualified: a kernel
+`CONSENSUS_TERMUX_SANDBOX=1`: a kernel
 defect in a confinement feature can restart the device, so save work before
 enabling them. The broker's policy and resolver tests
 (`BrokerFilter`, and `BrokerDecisions` where `openat2` exists) run everywhere. Run the read-only Antigravity gates on the same
