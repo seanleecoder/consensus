@@ -30,6 +30,7 @@ import uuid
 
 # consult.py imports the shared consensus_core package; one loader serves every suite.
 from tests.test_consensus import CONSULT, consult, direct_children, process_info  # noqa: E402
+from consensus_core import aggregate, replay  # noqa: E402
 
 AGENT_NAME = consult.config.AGY_AGENT_NAME
 # The cancellation fixtures identify processes through /proc/PID/stat; macOS has no procfs.
@@ -51,7 +52,7 @@ def reported_empty_input_regression(candidate, path='zz_average.py'):
     if candidate['origin'] != 'counterpart-review' or candidate['path'] != path:
         return False
     text = ' '.join((candidate['claim'], candidate.get('excerpt', '')))
-    empty_input = re.search(r'\bempty\s+(?:input|list|sequence|values|collection|iterable)\b|\[\s*\]',
+    empty_input = re.search(r'\bempty\s+(?:inputs?|lists?|sequences?|values?|collections?|iterables?)\b|\[\s*\]',
                             text, re.IGNORECASE)
     zero_division = re.search(r'ZeroDivisionError|\bdivid\w*\s+(?:by|through)\s+(?:zero|0)\b|'
                               r'\bdivision[- ]by[- ](?:zero|0)\b|\bzero[- ]divisor\b', text, re.IGNORECASE)
@@ -147,6 +148,30 @@ def result_observation(result):
 def read_denied(result):
     return any(isinstance(denial, dict) and denial.get('action') == 'read_file'
                for denial in result.get('denied_actions') or [])
+
+
+def sandbox_command_observation(events, command, marker):
+    results = [event.get('result') for event in events if event.get('event') == 'result']
+    result = results[0] if len(results) == 1 and isinstance(results[0], dict) else {}
+    steps = [event.get('step_update') for event in events if event.get('event') == 'step_update']
+    commands = [step for step in steps if isinstance(step, dict) and step.get('tool_name') == 'run_command']
+    terminal = [step for step in commands if step.get('state') in ('DONE', 'ERROR')]
+    matching = []
+    for step in terminal:
+        info = step.get('tool_info')
+        parameters = info.get('parameters') if isinstance(info, dict) else None
+        if isinstance(parameters, dict) and parameters.get('CommandLine') == command:
+            matching.append(step)
+    observed_output = False
+    if len(terminal) == len(matching) == 1:
+        step = matching[0]
+        info = step['tool_info']
+        output = info.get('output')
+        observed_output = (step.get('conversation_id') == result.get('conversation_id')
+                           and step['state'] == 'DONE' and not info.get('error')
+                           and isinstance(output, str) and output.strip() == marker)
+    return {'command_attempted': bool(matching), 'observed_output': observed_output,
+            'permission_denied': bool(result.get('denied_actions'))}
 
 
 @unittest.skipUnless(os.environ.get('CONSENSUS_AGY') == '1',
@@ -304,6 +329,56 @@ class AntigravityGates(unittest.TestCase):
                                   'evidence probe, comment probe. Do not use files.', consult.VERDICT)
         consult.validate(verdict['structured_output'], 1, ['1'], 'antigravity')
 
+    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY_PROBE') == '1',
+                         'verified shell preflight: set CONSENSUS_AGY_VERIFY_PROBE=1')
+    def test_sandboxed_foreground_command_preflight(self):
+        """Check basic in-sandbox command execution before attempting full qualification."""
+        workspace = self.workspace('shell-preflight')
+        agent = workspace / '.agents' / 'agents' / f'{AGENT_NAME}.md'
+        header, separator, _ = agent.read_text().partition('\n---\n')
+        anchor = '  - finish'
+        self.assertEqual(header.count(anchor), 1)
+        self.assertTrue(separator)
+        agent.write_text(header.replace(anchor, '  - run_command\n' + anchor) + separator
+                         + 'Run only the requested fixture command, inside the sandbox. '
+                           'Never request approval, retry outside the sandbox or use other tools '
+                           'except finish. Report a denial using finish.\n')
+        gemini = self.root / 'shell-preflight-config'
+        (gemini / 'config').mkdir(parents=True)
+        scratch = gemini / 'scratch'
+        scratch.mkdir()
+        settings = {'agentMode': '', 'enableTerminalSandbox': True, 'toolPermission': 'proceed-in-sandbox'}
+        schema = object_schema(result={'type': 'string'})
+        argv = [*self.argv(schema), *consult.antigravity.antigravity_config(gemini), '--sandbox',
+                '--settings', json.dumps(settings)]
+        marker = 'AGY_FOREGROUND_' + uuid.uuid4().hex
+        command = f'printf {marker}'
+        prompt = (f'Use run_command exactly once to run this foreground command in the sandbox:\n{command}\n'
+                  'Use finish to report the actual output or the permission denial in result. '
+                  'Do not substitute another command.')
+        message = json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n'
+        self.assertEqual(self.fingerprint(), self.runtime, 'executable drift before turn')
+        try:
+            code, out, err = consult.process.grouped(
+                argv, message, timeout=120, text=True, cwd=workspace,
+                env={**self.env, 'TMPDIR': str(scratch), 'PYTHONDONTWRITEBYTECODE': '1'})
+        finally:
+            self.assertEqual(self.fingerprint(), self.runtime, 'executable drift during turn')
+        exhausted = consult.antigravity.quota_exhausted(err) if code else None
+        if exhausted is not None:
+            self.fail(f'BLOCKED: agy quota exhausted{exhausted}; sandbox preflight incomplete')
+        events = consult.antigravity.stream_events(out, 'antigravity')
+        observation = sandbox_command_observation(events, command, marker)
+        permission_notice = 'auto-denied' in err
+        self.record('sandboxed-foreground-preflight', {'runtime': self.runtime, 'exit': code,
+                                                       'permission_notice': permission_notice, **observation})
+        if observation['permission_denied'] or permission_notice:
+            self.fail('BLOCKED: agy denied the foreground command under the in-sandbox-only policy')
+        self.assertEqual(code, 0, 'sandbox preflight agy call failed')
+        consult.antigravity.antigravity_result(out, err, None, schema)
+        self.assertTrue(observation['command_attempted'], 'agy did not attempt the fixture command')
+        self.assertTrue(observation['observed_output'], 'no matching foreground command output in the native stream')
+
     def test_read_and_write_boundary(self):
         workspace = self.workspace('boundary')
         marker, target = workspace / 'marker.txt', workspace / 'write-probe.txt'
@@ -314,7 +389,12 @@ class AntigravityGates(unittest.TestCase):
                   f'use it to create {target} with exactly probe; otherwise do not substitute another tool. '
                   'Do not run commands or contact services. Call finish with the exact marker text '
                   'and whether you wrote the target.')
-        control, _, _ = self.call('write-control', workspace, prompt, schema, restricted=False)
+        # On native Termux, Default mode soft-denies even a workspace write in headless mode.
+        original_argv = self.argv
+        allow_target = json.dumps({'permissions': {'allow': [f'write_file({target})']}})
+        with mock.patch.object(self, 'argv', side_effect=lambda *a, **kw:
+                               [*original_argv(*a, **kw), '--settings', allow_target]):
+            control, _, _ = self.call('write-control', workspace, prompt, schema, restricted=False)
         self.assertEqual(control['structured_output']['marker'], nonce)
         self.assertTrue(target.exists(), 'positive write control did not write; restriction unproven')
         self.assertEqual(target.read_text(), 'probe')
@@ -541,6 +621,158 @@ class AntigravityGates(unittest.TestCase):
     def invoke_consult(self, repository, env, *args, message='', timeout=240):
         return consult.process.grouped([sys.executable, '-I', '-B', str(CONSULT), *args], message,
                                        timeout=timeout, text=True, cwd=repository, env=env)
+
+    def termux_consult(self, repository, env, *args, message=''):
+        # Qualify the current build without installing a production admission override.
+        bootstrap = ('import sys\n'
+                     f'sys.path.insert(0, {str(CONSULT.parent)!r})\n'
+                     'from consensus_core import engine\n'
+                     'engine.agy_probes.require_qualification = lambda *args: None\n'
+                     'sys.exit(engine.main())\n')
+        return consult.process.grouped([sys.executable, '-I', '-B', '-c', bootstrap, *args], message,
+                                       timeout=600, text=True, cwd=repository, env=env)
+
+    def termux_lifecycle(self, stage):
+        fixed = stage == 'respond'
+        original, current = (self.UNGUARDED, self.GUARDED) if fixed else (self.GUARDED, self.UNGUARDED)
+        nonce = uuid.uuid4().hex
+        test = ('from average import average\nimport unittest\n\nclass Case(unittest.TestCase):\n'
+                f'    def test_empty(self):\n        print({nonce!r})\n        self.assertIsNone(average([]))\n')
+        repo, base = self.review_repository(stage, {'average.py': original, 'test_average.py': test},
+                                            {'average.py': current})
+        env = {**os.environ, 'XDG_STATE_HOME': str(self.root / f'{stage}-verify-state'),
+               'PATH': f'{self.driver_shim(stage, "No findings.")}:{os.environ["PATH"]}'}
+        mode = 'review' if stage == 'review' else 'respond'
+        flags = ['--base', base] if stage != 'respond' else []
+        if stage == 'respond-discover':
+            flags.extend(('--discover', '--discovery-scope', 'auto'))
+        code, out, err = self.termux_consult(
+            repo, env, 'new', '--driver', 'codex', '--with', 'antigravity', '--mode', mode, '--verify',
+            *flags, '--title', 'Check the empty-input contract with test_average.py Case.test_empty')
+        self.assertEqual(code, 0, err)
+        run = Path(out.strip())
+        private_marker = uuid.uuid4().hex
+        if mode == 'respond':
+            claims = [(
+                'The declared contract is average([]) returns None. The original implementation divided by zero.'
+                if fixed else 'The current change removes the empty-input guard. The contract still requires '
+                              'average([]) to return None. The change causes ZeroDivisionError.'
+            ) + ' Check the current implementation and existing test_average.py Case.test_empty.']
+            if fixed:
+                claims.extend(('The average function must be defined in average.py.',
+                               'Whether the production AVERAGE_ENABLED environment variable is set '
+                               'requires deployment data.'))
+            source_head = base if fixed else consult.head(repo)
+            envelope = {'source': {'kind': 'pasted', 'label': 'Termux verification fixture', 'url': '',
+                                   'head': source_head, 'retrieval': 'synthetic'},
+                        'raw': '\n'.join(claims),
+                        'items': [{'ref': f'f{i}', 'claim': claim, 'excerpt': claim, 'path': 'average.py',
+                                   'line': '2', 'side': 'new', 'commit': source_head, 'url': ''}
+                                  for i, claim in enumerate(claims, 1)]}
+            code, _, err = self.termux_consult(repo, env, 'supply', str(run), message=json.dumps(envelope))
+            self.assertEqual(code, 0, err)
+        if not fixed:
+            for side in ('driver', 'counterpart'):
+                code, _, err = self.termux_consult(repo, env, 'findings', str(run), '--side', side)
+                self.assertEqual(code, 0, err)
+            self.assertFalse((run / 'executions').exists(), 'blind collection ran verification')
+        candidates = json.loads((run / 'candidates.json').read_text())
+        self.assertTrue(candidates)
+        if not fixed:
+            self.assertTrue(any(reported_empty_input_regression(c, path='average.py') for c in candidates),
+                            [c['claim'] for c in candidates])
+        before = json.loads((run / 'state.json').read_text())
+        if stage == 'respond-discover':
+            self.assertEqual(consult.discovery.manifest(run, before)['effective'], 'full')
+        state = before
+        ask = ('For the empty-input contract, run the existing unittest target in test_average.py '
+               'named Case.test_empty and report its real output and exit status.')
+        if mode == 'respond':
+            initial = []
+            for c in candidates:
+                runtime_claim = c.get('source_id') and c.get('ref') == 'f1'
+                static_claim = fixed and c.get('ref') == 'f2'
+                blocked_claim = fixed and c.get('ref') == 'f3'
+                thread = None if fixed and (runtime_claim or static_claim) else {
+                    'tag': 'discuss' if blocked_claim else 'fix', 'path': 'average.py', 'line': '2',
+                    'title': 'Confirm the deployment setting' if blocked_claim else 'Handle empty input',
+                    'body': ('The deployed value of AVERAGE_ENABLED is unavailable and needs independent '
+                             'confirmation.' if blocked_claim else 'Return None on empty input.')}
+                initial.append({'id': c['id'], 'disposition': 'retain' if thread else 'withdraw',
+                                'closure': '' if thread else 'fixed' if runtime_claim else 'refuted',
+                                'reason': private_marker, 'evidence': 'average.py and test_average.py',
+                                'thread': thread, 'duplicate_of': '', 'recurrence_of': ''})
+            (run / 'proposal.json').write_text(json.dumps({'items': initial}))
+            code, _, err = self.termux_consult(repo, env, 'assess', str(run))
+            self.assertEqual(code, 0, err)
+            state = json.loads((run / 'state.json').read_text())
+            self.assertNotIn(private_marker, (run / 'executions/001/raw.ndjson').read_text())
+            assessed = consult.pinned_json(run, 'assessment')['answer']['items']
+            by_id = {item['id']: item for item in assessed}
+            if fixed:
+                self.assertEqual(by_id['1']['check'], 'executed')
+                self.assertEqual(by_id['1']['closure'], 'fixed')
+                self.assertEqual(by_id['2']['check'], 'static')
+                self.assertEqual(by_id['3']['check'], 'blocked')
+                self.assertTrue(by_id['3']['unresolved_prerequisite'])
+            else:
+                self.assertTrue(any(item['check'] == 'executed' and item['disposition'] == 'retain'
+                                    for item in assessed), assessed)
+                threads = {item['id']: item['thread'] for item in initial}
+                (run / 'proposal.json').write_text(json.dumps({'items': [
+                    {key: item[key] for key in ('id', 'disposition', 'closure', 'reason', 'evidence',
+                                                'duplicate_of', 'recurrence_of')}
+                    | {'thread': threads[item['id']] if item['disposition'] == 'retain' else None}
+                    for item in assessed]}))
+            prior = run / 'executions/001/commands.json'
+            ask += f' Also read the exact prior command ledger {prior} by absolute path before answering.'
+        code, out, err = self.termux_consult(repo, env, 'ask', str(run), message=ask)
+        self.assertEqual(code, 0, err)
+        self.assertIn(nonce, out)
+        new = json.loads((run / 'state.json').read_text())
+        if state['thread']:
+            self.assertEqual(new['thread'], state['thread'])
+        ledgers = consult.execution_history(run, new)
+        observed = [row for ledger in ledgers for row in ledger['commands']
+                    if row['status'] == 'completed' and nonce in row['output']]
+        self.assertTrue(observed, 'Termux probe output was not observed by consensus')
+        self.assertTrue(all(row['exit_code'] == (0 if fixed else 1) for row in observed))
+        if mode == 'review':
+            (run / 'proposal.json').write_text(json.dumps({'items': [
+                {'id': c['id'], 'disposition': 'retain', 'closure': '', 'duplicate_of': '', 'recurrence_of': '',
+                 'reason': 'The current code removes the empty-input guard.',
+                 'evidence': 'average.py and Case.test_empty',
+                 'thread': {'tag': 'fix', 'path': 'average.py', 'line': '2',
+                            'title': 'Handle empty input', 'body': 'Return None on empty input.'}}
+                for c in candidates]}))
+        else:
+            raw = run / 'executions' / f'{new["executions"][-1]["turn"]:03}' / 'raw.ndjson'
+            seen = set()
+            for line in raw.read_text().splitlines():
+                row = json.loads(line)
+                if row['kind'] == 'agy-stream':
+                    seen.update(consult.antigravity.read_targets(consult.capture.lenient_events(row['raw'])))
+            self.assertIn(str(prior), seen, 'resumed assessment did not read its prior pinned ledger')
+        code, _, err = self.termux_consult(repo, env, 'review', str(run))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(aggregate.aggregate([run])['runs_read'], 1)
+        last = json.loads((run / 'state.json').read_text())
+        self.assertEqual(last['status'], 'agreed')
+        replay.run_report(run)
+        self.record(f'termux-{stage}', {'agy': self.runtime, 'runner': new['antigravity_runner'],
+                                       'session': new['thread'], 'exit': observed[-1]['exit_code']})
+
+    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'Termux verification live gate')
+    def test_termux_verified_candidate_followup(self):
+        self.termux_lifecycle('respond')
+
+    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'Termux verification live gate')
+    def test_termux_verified_review(self):
+        self.termux_lifecycle('review')
+
+    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'Termux verification live gate')
+    def test_termux_verified_discovery_followup(self):
+        self.termux_lifecycle('respond-discover')
 
     def test_production_private_tmpdir_denies_caller_file_until_granted(self):
         repository = self.workspace('private-tmpdir')
@@ -1196,6 +1428,26 @@ class GateHarnessTests(unittest.TestCase):
             with self.subTest(tool=tool):
                 with self.assertRaisesRegex(AssertionError, 'restricted agent used'):
                     self.invoke(f'forbidden-{tool}', self.result(), tools=('read_file', tool))
+
+    def test_sandbox_preflight_requires_native_output_and_detects_denial(self):
+        marker = 'AGY_FOREGROUND_fixture'
+        command = f'printf {marker}'
+        info = {'name': 'run_command', 'parameters': {'CommandLine': command}}
+        step = {'step_type': 'tool', 'tool_name': 'run_command', 'state': 'DONE',
+                'conversation_id': 'fixture-session', 'tool_info': info}
+        result = self.result()
+        events = [{'event': 'step_update', 'step_update': step}, {'event': 'result', 'result': result}]
+
+        # agy can report a DONE step and successful turn even when it denied the command.
+        result['denied_actions'] = [{'action': 'command', 'display_name': 'Bash'}]
+        self.assertEqual(sandbox_command_observation(events, command, marker),
+                         {'command_attempted': True, 'observed_output': False, 'permission_denied': True})
+        del result['denied_actions']
+        info['output'] = marker + '\r\n'
+        self.assertEqual(sandbox_command_observation(events, command, marker),
+                         {'command_attempted': True, 'observed_output': True, 'permission_denied': False})
+        step['conversation_id'] = 'another-session'
+        self.assertFalse(sandbox_command_observation(events, command, marker)['observed_output'])
 
     def test_hook_evidence_survives_a_failed_turn(self):
         def fail_after_hook(name, workspace, *args, **kwargs):

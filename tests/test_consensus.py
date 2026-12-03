@@ -2798,8 +2798,8 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                                (('--driver', 'antigravity', '--with', 'claude', '--mode', 'plan'), 'invalid choice'),
                                (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond'),
                                 'cannot be a respond counterpart'),
-                               (('--driver', 'codex', '--with', 'antigravity', '--mode', 'review', '--verify'),
-                                'cannot --verify')):
+                               (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond',
+                                 '--verify', '--static-only'), 'without --verify')):
             code, _, err = self.consult('new', *extra, '--title', 'T')
             self.assertEqual(code, 2)
             self.assertIn(message, err)

@@ -201,6 +201,9 @@ def execution_history(run, state):
         if state['mode'] == 'respond' and (data.get('source_sha') != state['supplied']['sha']
                                          or data.get('initial_sha') != state['initial']['sha']):
             raise Failed(f'execution ledger {n} has wrong supplied source or initial draft; run refused')
+        if state['with'] == 'antigravity' and (not state.get('antigravity_runner')
+                                                or data.get('runner') != state['antigravity_runner']):
+            raise Failed(f'execution ledger {n} has wrong Antigravity runner identity; run refused')
         history.append(data)
     return history
 

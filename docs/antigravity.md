@@ -1,7 +1,8 @@
 # Antigravity (Gemini) as a consensus counterpart
 
 **Experimental.** Claude Code and Codex can call Antigravity with `--with antigravity`
-for plan, debug, review without `--verify`, and respond with `--static-only`.
+for plan, debug, review, and respond. Respond requires `--static-only` or explicit
+`--verify` on a qualified native Termux runtime.
 Letting `agy` itself discover the skill is an
 optional route that needs agent-config's Antigravity plugin
 ([upgrading from agent-config](upgrading-from-agent-config.md)); the public
@@ -59,11 +60,46 @@ directly and reported as missing coverage. The review reports any missing
 submodule coverage and a clean agreement with missing coverage yields
 `CHECKED SCOPE CLEAR`.
 
-Verification with `--verify` needs command capture and is refused for Antigravity.
+Verification with `--verify` on qualified native Termux uses the local runner
+described below after the inventories.
 A `--read` grant that is, or contains, the
 consensus state directory is refused in every mode, since it would cover the
 run's own `sources/driver-review.md`. Before each turn, the adapter also checks
 saved grants against the active run's resolved directory.
+
+### Native Termux verification
+
+On a qualified AArch64 Android Termux runtime, start a candidate-only follow-up with:
+
+```sh
+python3 -I -B ~/.agents/skills/consensus/consult.py new --driver codex \
+  --mode respond --with antigravity --verify --previous PRIOR_RUN --title "Verify fixes" </dev/null
+```
+
+Use the ordinary `supply`, `assess`, and `review` flow. Ordinary review and
+`respond --discover` also accept explicit `--verify` on runtimes qualified
+for those workflows. Discovery runs the read-only prompted review and both
+inventories before verification starts.
+
+Antigravity requests up to three named probes during `assess`, `ask`, or
+`review`. Consensus captures their results and resumes the same Antigravity
+conversation with the evidence. The catalog offers Git history for a pinned
+revision and a named, existing Python `unittest` case in a `test_*.py` file.
+Checks needing child processes, network access, another toolchain, or writes
+to the checkout can be reported as blocked. Antigravity runs in Default mode.
+
+The local runner uses Landlock ABI 6 and an AArch64 seccomp filter. It grants
+read access to the checkout and required runtime files, and write access to
+private scratch. It closes inherited descriptors, scrubs the environment, and
+bounds wall time, CPU time, per-file size, and captured output. The runner
+cannot open the canonical review records. Antigravity can read exact pinned
+source and prior command records when the phase permits it.
+
+Successful verification pins the local command records and the ordered trace
+of Antigravity requests and responses. A policy denial, unavailable launch,
+timeout, or over-limit result earns no execution credit. Interrupted
+verification retires the run. A runtime or policy mismatch refuses verified
+work. The read-only CLI qualification is maintained separately.
 
 ### Static-only follow-up
 
@@ -189,6 +225,36 @@ affected cases as `BLOCKED … rerun after the reset`, never as a pass; a live
 suite with blocked cases is not eligible for sign-off. In production the same
 error reads `antigravity quota exhausted (resets in …)`: no verdict came back and
 no round was used, so retry after the reset. A transient 429 is not classified.
+
+To check whether the installed CLI can run a foreground command in the
+terminal sandbox, run the separate preflight:
+
+```sh
+CONSENSUS_AGY=1 CONSENSUS_AGY_VERIFY_PROBE=1 agent-check -- python3 -B -m unittest \
+  tests.test_antigravity_gates.AntigravityGates.test_sandboxed_foreground_command_preflight -v
+```
+
+The preflight requires the command's marker in the native tool output. A
+successful conversation or a `DONE` tool step can accompany a permission
+denial. A denial under the in-sandbox-only policy blocks qualification. A
+pass establishes basic foreground execution. Verification also needs
+isolation, resume and command-capture checks.
+
+Qualify the consensus-owned Termux runner separately from the native Antigravity
+terminal sandbox. Hold the Termux wake lock during the live run:
+
+```sh
+CONSENSUS_AGY=1 CONSENSUS_AGY_VERIFY=1 agent-check --timeout 5400 -- \
+  python3 -B -m unittest \
+  tests.test_antigravity_gates.AntigravityGates.test_termux_verified_candidate_followup \
+  tests.test_antigravity_gates.AntigravityGates.test_termux_verified_review \
+  tests.test_antigravity_gates.AntigravityGates.test_termux_verified_discovery_followup -v
+```
+
+The tests exercise the production runner against a candidate build before
+admission. Record only passing workflows and their reported runtime identities
+in `AGY_PROBE_QUALIFICATIONS`. Run the read-only Antigravity gates on the same
+CLI build as well.
 
 The cancellation probe's hook child writes only after a gate-controlled release
 that follows cancellation, so a late write proves survival, not a write before the

@@ -64,7 +64,8 @@ def unusable(state):
             or (static and (state.get('with') != 'antigravity' or state['verify']
                             or state.get('executions') != [] or state.get('execution_attempts') != 0))
             or (state['mode'] == 'respond' and not static and not state['verify'])
-            or (state['verify'] and state.get('with') == 'antigravity')):  # agy has no shell to verify with.
+            or (state['verify'] and state.get('with') == 'antigravity'
+                and not isinstance(state.get('antigravity_runner'), dict))):
         return 'run has invalid or missing verify state; start a new run with `new`'
     if state['status'] == 'in-progress':
         return ('a turn ended before its repository check finished; the repository is unverified: '

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Native Termux Antigravity verification
+
+- Explicit `--verify` on a qualified Termux runtime lets read-only Antigravity
+  request fixed Git history and Python unittest probes. The local Landlock and
+  seccomp runner captures the result in the existing verification ledger.
+- Candidate-only follow-up, ordinary review, and follow-up with prompted
+  discovery qualify separately. Prompted discovery retains its existing
+  coverage and ancestry rules.
+
 ## Unreleased — Static-only Antigravity follow-up
 
 - `new --mode respond --with antigravity --static-only` supports candidate-only

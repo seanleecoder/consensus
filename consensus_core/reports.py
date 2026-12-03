@@ -12,7 +12,7 @@ from .config import (
 from .protocol import checks_required, decisions, last_items
 from .readiness import pre_bundle_archive
 from .registry import history_items, lineage_note, pinned_json
-from .rendering import cell, earlier_note, round_table, run_notes, suggested, where, wording_objected
+from .rendering import cell, earlier_note, prompted_review, round_table, run_notes, suggested, where, wording_objected
 from .sources import head_mismatch, provenance, risk_response
 
 
@@ -73,7 +73,7 @@ def validation_index(run, state, registry, archived=False):
              lineage_note(run, state, archived)]
     if static_respond(state):
         lines.append(historical_evidence_note(run, state))
-    kind = 'discovery' if static_respond(state) else 'native discovery'
+    kind = 'discovery' if prompted_review(state) else 'native discovery'
     if state['discover']:
         lines.append(f'Fresh {kind}: ' + discovery.describe(run, state)
                      + ' Both inventories required. Independent by session/prompt, not filesystem containment.')
@@ -234,7 +234,8 @@ def next_action(state, kind):
             swap = f' (for example {other} driving with {driver} as counterpart)'
         elif driver in DEFAULT_WITH and other == 'antigravity':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as '
-                    'counterpart for a verified follow-up; Antigravity respond requires --static-only)')
+                    'counterpart for a verified follow-up with native discovery; Antigravity respond requires --static-only '
+                    'or qualified Termux --verify)')
         else:
             swap = ''
         return (FIX_FIRST + 'Then run a full-branch follow-up, `respond --previous RUN --discover --base REF`, '

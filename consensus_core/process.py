@@ -32,14 +32,15 @@ def file_size_limited(argv, limit):
     return [sys.executable, '-I', '-B', '-c', FILE_SIZE_LIMIT_LAUNCHER, str(limit), *argv]
 
 
-def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
+def grouped(argv, stdin=None, timeout=None, stdout_file=None, stderr_file=None, **popen):
     """Existing tuple contract over shared process-group cleanup (see procgroup)."""
     try:
         result = procgroup.run(
             argv, input=stdin, timeout=timeout,
             stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
             stdout=stdout_file if stdout_file is not None else subprocess.PIPE,
-            stderr=subprocess.PIPE, signals=(signal.SIGTERM, signal.SIGINT, signal.SIGHUP),
+            stderr=stderr_file if stderr_file is not None else subprocess.PIPE,
+            signals=(signal.SIGTERM, signal.SIGINT, signal.SIGHUP),
             on_cleanup_error=lambda error: print('consult: process cleanup failed', file=sys.stderr),
             **popen)
     except procgroup.CleanupError:
@@ -47,9 +48,11 @@ def grouped(argv, stdin=None, timeout=None, stdout_file=None, **popen):
     return result.returncode, result.stdout, result.stderr
 
 
-def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, model=True):
+def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, model=True, *,
+                   timeout=None, raw_limit=None):
     """A grouped, bounded call; optionally retain stderr, including on failure.
     model=False marks a probe (not a model call) in telemetry."""
+    timeout = TIMEOUT if timeout is None else timeout
     try:
         stream = raw.open('w') if raw else nullcontext()
     except OSError as error:
@@ -59,7 +62,7 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
             started = time.monotonic()
             invocation = metrics.start(started, prompt, model=model)
             try:
-                code, out, err = grouped(argv, prompt, TIMEOUT, stdout_file=output, text=True, cwd=cwd, env=env)
+                code, out, err = grouped(argv, prompt, timeout, stdout_file=output, text=True, cwd=cwd, env=env)
             except (Cancelled, KeyboardInterrupt) as error:
                 # Interrupted inside the provider launch: the child may have started. Git and
                 # other setup commands also use grouped(), but are never a launch.
@@ -74,7 +77,11 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
         def decoded(value):
             return value.decode(errors='replace') if isinstance(value, bytes) else value or ''
         try:
-            out = raw.read_text(errors='replace') if raw else decoded(error.stdout)
+            if raw and raw_limit is not None:
+                with raw.open('rb') as partial:
+                    out = decoded(partial.read(raw_limit))
+            else:
+                out = raw.read_text(errors='replace') if raw else decoded(error.stdout)
         except OSError as read_error:
             # Keep the start checkpoint unknown rather than inventing zero bytes
             # or replacing the primary timeout with an ancillary read failure.
@@ -84,9 +91,12 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
                          model=model, invocation_id=invocation)
         if diagnostics:
             diagnostics.write_text(decoded(error.stderr))
-        raise TimedOut(f'{argv[0]} timed out after {TIMEOUT}s (CONSENSUS_TIMEOUT)') from None
+        raise TimedOut(f'{argv[0]} timed out after {timeout:g}s (CONSENSUS_TIMEOUT)') from None
     if diagnostics:
         diagnostics.write_text(err)
+    if raw and raw_limit is not None and raw.stat().st_size > raw_limit:
+        metrics.call(started, prompt, '', err, error='capture output limit', model=model, invocation_id=invocation)
+        raise Failed(f'{argv[0]} exceeded the verification capture limit')
     if raw:
         out = raw.read_text(errors='replace' if code else 'strict')
     metrics.call(started, prompt, out, err, error=f'exit {code}' if code else None,
