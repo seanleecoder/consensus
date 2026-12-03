@@ -1,8 +1,8 @@
 # Antigravity (Gemini) as a consensus counterpart
 
-**Experimental.** Antigravity is supported only as a plan, debug or unverified
-review counterpart that Claude Code or Codex calls with `--with antigravity`. It
-cannot drive a run, cannot `--verify`, and has no respond mode. Letting `agy` itself discover the skill is an
+**Experimental.** Claude Code and Codex can call Antigravity with `--with antigravity`
+for plan, debug, review without `--verify`, and respond with `--static-only`.
+Letting `agy` itself discover the skill is an
 optional route that needs agent-config's Antigravity plugin
 ([upgrading from agent-config](upgrading-from-agent-config.md)); the public
 install does not set it up. Set `CONSENSUS_AGY_MODEL` to choose the model.
@@ -46,12 +46,10 @@ driver's review inline and use the agy variants of the review brief.
 The side records `review_kind: prompted` and `review_prompt_sha` (the digest of
 the template, comparable across runs). The transcript, `outcome.md`,
 `threads.md` and `status` say the review was prompted, read-only and without a
-shell or search, so its coverage can be narrower than a native review's. A
-blocker fix after an agy review is followed up by the Claude ↔ Codex pair, and a
-prompted parent never narrows follow-up discovery (`--discovery-scope auto`
-falls back to the full branch). A prompted review supports only its own merge
-verdict: it never anchors a candidate-only follow-up, so reaching `READY TO
-MERGE` after one needs fresh native discovery.
+shell or search, so its coverage can be narrower than a native review's.
+A prompted parent causes `--discovery-scope auto` to select the full branch.
+Reaching `READY TO MERGE` after a prompted review needs fresh native discovery
+with the Claude ↔ Codex pair.
 
 `base.files.json` contains exact repository-relative paths, including both sides
 of a rename. `submodules.diff`, when present, contains patches generated from
@@ -61,11 +59,53 @@ directly and reported as missing coverage. The review reports any missing
 submodule coverage and a clean agreement with missing coverage yields
 `CHECKED SCOPE CLEAR`.
 
-`--verify` and respond are refused at `new`: verification needs a shell and
-command capture that agy lacks. A `--read` grant that is, or contains, the
+Verification with `--verify` needs command capture and is refused for Antigravity.
+A `--read` grant that is, or contains, the
 consensus state directory is refused in every mode, since it would cover the
 run's own `sources/driver-review.md`. Before each turn, the adapter also checks
 saved grants against the active run's resolved directory.
+
+### Static-only follow-up
+
+```sh
+python3 -I -B ~/.agents/skills/consensus/consult.py new --driver codex \
+  --mode respond --with antigravity --static-only --previous PRIOR_RUN \
+  --discover --base origin/main --title "Follow up review" </dev/null
+```
+
+Omit `--discover --base origin/main` for candidate-only validation. To follow up
+external findings, omit `--previous` and use `supply` with the source bundle.
+When both inventories are complete, Antigravity's assessment reads exact pinned
+source files and relevant history. Both discovery turns use the blind context.
+The driver's initial proposal stays outside the assessment grants.
+
+Each static assessment, question, or review attempt gets an
+`evidence/<attempt>/original-revisions.json` index. The index gives absolute
+paths to the bounded local Git views granted to that turn. Retries preserve
+earlier indexes and files for audit. Later turns get their own read grant and
+the resumed conversation can remember earlier turns.
+
+Original files come from committed Git blobs. The frozen checkout describes
+current behavior and can differ from committed bytes because of Git checkout
+conversions. An old-side anchor requires the exact original base revision.
+The index records the limit when the stored review commit cannot identify that
+revision. Historical submodule anchors follow recorded gitlinks through local
+initialized checkouts. The optional parent patch compares commits, shows
+submodule changes as gitlinks, and records the cleanliness of both worktrees.
+Git writes the patch within a 1 MiB limit. The index also records missing and
+oversized views.
+
+Source evidence can settle a claim as `static`. If a missing original revision
+or runtime check leaves the claim open, use `blocked` and name the prerequisite.
+The parties can agree to retain it as `discuss`.
+
+A clean static-only agreement yields `CHECKED SCOPE CLEAR`. A static-only pass
+breaks inheritance of earlier native discovery, so a later candidate-only pass
+also stays scoped until fresh native full-branch discovery establishes coverage.
+Static discovery targets the full branch, including with `--discovery-scope auto`,
+and uses one of the chain's discovery slots. Choose verified Claude/Codex
+follow-up before spending the last discovery slot if you need a merge-readiness
+decision.
 
 ### Read scope and run recovery
 

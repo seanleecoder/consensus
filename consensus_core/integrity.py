@@ -10,20 +10,24 @@ import check_env
 
 from .config import CLAUDE_BASE, CLAUDE_CONTEXT, CLAUDE_DELTA, LOCAL_OBJECTS, NO_FILTERS, QUIET_GIT, SUBMODULE_DIFF
 from .errors import Failed
-from .process import grouped
+from .process import file_size_limited, grouped
 from .storage import record
 
 
-def git(repo, *args, quiet=False, index=None, extra_env=None):
+def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, stdout_limit=None):
     """git's stdout; any failure raises. With quiet, exit 1 and no stderr is an empty
     answer, as for an unborn or detached HEAD, not a failure. Grouped like a counterpart
     turn: `git status` and `git diff` run configured clean filters, which can fork.
-    extra_env overrides inherited variables for this one call."""
+    extra_env overrides inherited variables for this one call. stdout_limit
+    caps writes to the regular stdout file via the child process's file-size limit."""
     env = {**os.environ, **QUIET_GIT, **(extra_env or {})}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
+    argv = ['git', '-C', str(repo), *args]
+    if stdout_limit is not None:
+        argv = file_size_limited(argv, stdout_limit)
     try:
-        code, out, err = grouped(['git', '-C', str(repo), *args], env=env)
+        code, out, err = grouped(argv, env=env, stdout_file=stdout_file)
     except OSError as error:  # No git to start: the same diagnostic as an unreadable snapshot path.
         raise Failed(f'cannot read {error.filename or "git"}: {error.strerror or error}') from None
     if code and not (quiet and code == 1 and not err.strip()):

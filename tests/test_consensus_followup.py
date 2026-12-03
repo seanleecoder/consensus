@@ -1,9 +1,12 @@
 """Follow-up protocol with fake providers and real Git, including negative controls."""
+from contextlib import contextmanager
 import copy
 import fcntl
 import json
+import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -394,8 +397,8 @@ registry.append = append
                                         "return state.get('mode') == 'respond'")
         # The historical counterpart schema did not carry relationship fields either.
         source = fixtures.mutate_source(source,
-            "schema = RESPOND_ANSWER if responding else REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER",
-            "schema = RESPOND_ANSWER if responding else config.VERIFY_ANSWER if state['verify'] else config.ANSWER")
+            "schema = REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER",
+            "schema = config.VERIFY_ANSWER if state['verify'] else config.ANSWER")
         entry = fixtures.copy_consult(self.home / 'legacy-review', source)
         with mock.patch.object(self, 'entry', entry):
             parent = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=['old false claim'])
@@ -1980,6 +1983,612 @@ registry.append = append
                               '--discovery-scope', 'full')
         self.assertEqual(result[0], 2, result)
         self.assertFalse((self.home / 'state').exists())
+
+
+class StaticRespond(fixtures.ConsultFixture, unittest.TestCase):
+    counterpart = 'agy'
+    queue, registry = fixtures.Consult.queue, fixtures.Consult.registry
+    review_run, commit = fixtures.Consult.review_run, FollowUp.commit
+    envelope, propose, assess, review = (
+        respond_fixtures.Respond.envelope, respond_fixtures.Respond.propose,
+        respond_fixtures.Respond.assess, respond_fixtures.Respond.review,
+    )
+
+    def static_run(self, driver='codex', extra=()):
+        return self.new(counterpart='antigravity', driver=driver, mode='respond', plan=None,
+                        extra=('--static-only', *extra))
+
+    def grants(self, call):
+        return set(fixtures.Antigravity.settings(call)['permissions']['allow'])
+
+    def evidence_index(self, run):
+        state = self.state(run)
+        path = run / state['static_evidence'][-1]['index']
+        return json.loads(path.read_text())
+
+    def assert_ok(self, result):
+        self.assertEqual(result[0], 0, result)
+        return result[1]
+
+    def review_paths(self, base, *paths):
+        findings = [{'path': path, 'line': '1', 'claim': f'Issue in {path}',
+                     'excerpt': f'Issue in {path}'} for path in paths]
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=findings, base=base)
+        choices = {item['id']: 'retain' for item in self.registry(parent)}
+        fixtures.Consult.propose(self, parent, choices)
+        self.assert_ok(fixtures.Consult.review(self, parent, choices, harness='claude'))
+        return parent
+
+    def test_explicit_opt_in_and_state_guards(self):
+        for extra in (('--with', 'antigravity'), ('--with', 'antigravity', '--static-only', '--verify'),
+                      ('--with', 'claude', '--static-only')):
+            result = self.consult('new', '--mode', 'respond', '--title', 'T', '--driver', 'codex', *extra)
+            self.assertEqual(result[0], 2, result)
+            self.assertIn('--static-only', result[2])
+        self.assertFalse((self.home / 'state').exists())
+        run = self.static_run()
+        state = self.state(run)
+        self.assertEqual(state['format'], consult.config.STATIC_RESPOND_FORMAT)
+        self.assertFalse(state['verify'])
+        for change in ({'verify': True}, {'format': 12}, {'with': 'claude'}, {'execution_attempts': 1}):
+            consult.save(run, {**state, **change})
+            result = self.consult('supply', str(run), stdin=json.dumps(self.envelope()))
+            self.assertEqual(result[0], 1, result)
+            self.assertIn('invalid or missing verify state', result[2])
+        consult.save(run, state)
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(self.envelope())))
+
+    def test_candidate_only_static_rules_and_scoped_verdict_after_native_parent(self):
+        base = consult.head(self.repo)
+        old = self.commit('tracked.txt', 'original failure marker\n')
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=['old issue'], base=base)
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        self.assert_ok(fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='claude'))
+        self.commit('tracked.txt', 'fixed in the committed tree\n')
+        for driver, have_edits in (('codex', False), ('claude', True)):
+            with self.subTest(driver=driver):
+                if have_edits:
+                    (self.repo / 'tracked.txt').write_text('fixed in an edited tree\n')
+                run = self.static_run(driver, ('--previous', str(parent)))
+                self.assert_ok(self.consult('supply', str(run)))
+                self.assertTrue(self.state(run)['branch_discovery'])
+                self.propose(run, {'1': 'withdraw'}, closures={'1': 'fixed'})
+                rejected = self.assess(run, {'1': 'withdraw'}, checks={'1': 'executed'}, closures={'1': 'fixed'})
+                self.assertEqual(rejected[0], 1, rejected)
+                self.assertIn('static-only check must be static or blocked', rejected[2])
+                self.assert_ok(self.assess(run, {'1': 'withdraw'}, closures={'1': 'fixed'}))
+                assessment = self.calls('agy')[-1]
+                grants = self.grants(assessment)
+                self.assertIn(f'read_file({run / "sources/parent-snapshot.json"})', grants)
+                for forbidden in ('sources', 'proposal.json', 'initial-proposal.json',
+                                  'sources/counterpart-assessment.json'):
+                    self.assertNotIn(f'read_file({run / forbidden})', grants)
+                self.assertIn('check static/blocked', fixtures.Antigravity.prompt(assessment))
+                index = self.evidence_index(run)
+                patch = index['parent_patch']
+                self.assertIn('original failure marker', Path(patch['file']).read_text())
+                self.assertIn('commit-to-commit', patch['scope'])
+                self.assertFalse(patch['prior_dirty'])
+                self.assertEqual(patch['current_dirty'], have_edits)
+                self.assertEqual('working_tree_limit' in patch, have_edits)
+                original = index['candidates']['1']
+                self.assertEqual(original['commit'], old)
+                self.assertEqual(Path(original['file']).read_text(), 'original failure marker\n')
+                blocked = self.review(run, {'1': 'withdraw'}, checks={'1': 'blocked'}, closures={'1': 'fixed'})
+                self.assertEqual(blocked[0], 1, blocked)
+                self.assertIn('a blocked check cannot support fixed or refuted', blocked[2])
+                executed = self.review(run, {'1': 'withdraw'}, checks={'1': 'executed'}, closures={'1': 'fixed'})
+                self.assertEqual(executed[0], 1, executed)
+                self.assertIn('static-only check must be static or blocked', executed[2])
+                out = self.assert_ok(self.review(run, {'1': 'withdraw'}, closures={'1': 'fixed'}))
+                self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', out)
+                outcome = (run / 'outcome.md').read_text()
+                self.assertIn('Earlier native reviews cover the branch range.', outcome)
+                self.assertEqual('includes uncommitted changes' in outcome, have_edits)
+                self.assertFalse((run / 'executions').exists())
+                before = tree(run)
+                self.assert_ok(self.consult('roots', str(run)))
+                report = self.replay(run)
+                self.assertEqual(report.returncode, 0, report.stderr)
+                self.assertEqual(json.loads(report.stdout)[0]['ledgers'], 0)
+                aggregate = self.run_entry('aggregate.py', run)
+                self.assertEqual(aggregate.returncode, 0, aggregate.stderr)
+                self.assertEqual(tree(run), before)
+                child = self.new(counterpart='claude', mode='respond', plan=None, extra=('--previous', str(run)))
+                self.assert_ok(self.consult('supply', str(child)))
+                self.assertFalse(self.state(child)['branch_discovery'])
+                self.assertEqual(self.state(child)['chain_depth'], 3)
+                self.assertEqual(self.state(child)['discovery_runs'], 1)
+                self.assertEqual(self.registry(child), [])
+                self.propose(child, {})
+                with mock.patch.object(self, 'counterpart', 'claude'):
+                    self.assert_ok(self.assess(child))
+                    out = self.assert_ok(self.review(child))
+                self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', out)
+                if not have_edits:
+                    native = self.new(counterpart='claude', mode='respond', plan=None,
+                                      extra=('--previous', str(run), '--discover', '--base', base))
+                    self.assert_ok(self.consult('supply', str(native)))
+                    self.propose(native, {})
+                    with mock.patch.object(self, 'counterpart', 'claude'):
+                        FollowUp.discover(self, native)
+                        self.assert_ok(self.assess(native))
+                        out = self.assert_ok(self.review(native))
+                    self.assertIn('MERGE VERDICT: READY TO MERGE', out)
+                    anchor = consult.registry.load_parent(native, self.repo)['discovery_anchor']
+                    self.assertEqual(anchor['head'], consult.head(self.repo))
+                self.assertEqual(tree(run), before)
+
+    def test_limited_static_discovery_does_not_inherit_older_native_coverage(self):
+        base = consult.head(self.repo)
+        self.commit('tracked.txt', 'original change\n')
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=['old issue'], base=base)
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        self.assert_ok(fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='claude'))
+        submodule = fixtures.make_repo(self.home / 'submodule')
+        fixtures.run_git(self.repo, 'submodule', 'add', str(submodule), 'nested')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'add submodule')
+        run = self.static_run(extra=('--previous', str(parent), '--discover', '--base', base))
+        self.assert_ok(self.consult('supply', str(run)))
+        FollowUp.discover(self, run)
+        self.assertEqual(self.state(run)['sides']['counterpart']['coverage_limits'],
+                         ['"nested" (committed range): submodule was added, removed or replaced'])
+        self.propose(run, {'1': 'retain'})
+        self.assert_ok(self.assess(run))
+        self.assert_ok(self.review(run))
+        before = tree(run)
+
+        for counterpart in ('claude', 'agy'):
+            with self.subTest(counterpart=counterpart), mock.patch.object(self, 'counterpart', counterpart):
+                extra = ('--previous', str(run))
+                if counterpart == 'agy':
+                    child = self.static_run(extra=extra)
+                else:
+                    child = self.new(mode='respond', plan=None, extra=extra)
+                self.assert_ok(self.consult('supply', str(child)))
+                state = self.state(child)
+                self.assertFalse(state['branch_discovery'])
+                self.assertEqual((state['chain_depth'], state['discovery_runs']), (3, 2))
+                self.propose(child, {'1': 'withdraw'}, closures={'1': 'fixed'})
+                self.assert_ok(self.assess(child, {'1': 'withdraw'}, closures={'1': 'fixed'}))
+                out = self.assert_ok(self.review(child, {'1': 'withdraw'}, closures={'1': 'fixed'}))
+                self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', out)
+                outcome = (child / 'outcome.md').read_text()
+                self.assertIn('CHECKED SCOPE CLEAR', outcome)
+                self.assertNotIn('Earlier native reviews cover the branch range.', outcome)
+        self.assertEqual(tree(run), before)
+
+    def test_historical_read_failures_leave_other_evidence_available(self):
+        old = self.commit('tracked.txt', 'original marker\n')
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=['old issue'])
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        self.assert_ok(fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='claude'))
+        sibling = self.commit('tracked.txt', 'sibling marker\n')
+        current = self.commit('tracked.txt', 'current marker\n')
+        run = self.static_run(extra=('--previous', str(parent)))
+        bundle = self.envelope(claims=('independent historical claim',))
+        bundle['items'][0]['commit'] = sibling
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(bundle)))
+        registry = self.registry(run)
+        _, historical = consult.projections.historical_context(self.repo, current, False, old, registry)
+        control = dict(historical)
+        self.assertIn(b'original marker', control['parent.diff'])
+        self.assertEqual(control['original-1.txt'], b'original marker\n')
+        self.assertEqual(control['original-2.txt'], b'sibling marker\n')
+
+        # Fail only the old revision's optional local reads, as a partial clone would.
+        real_git = shutil.which('git')
+        self.assertIsNotNone(real_git)
+        git = self.home / 'bin/git'
+        git.write_text(f'''#!{sys.executable}
+import os
+import sys
+
+args = sys.argv[1:]
+command = args[2:]  # git -C REPO COMMAND ...
+if os.environ.get('GIT_NO_LAZY_FETCH') == '1' and command and {old!r} in command:
+    if command[0] == 'ls-tree' or (command[0] == 'diff' and {current!r} in command):
+        sys.exit('fixture: historical object unavailable locally')
+os.execv({real_git!r}, [{real_git!r}, *args])
+''')
+        git.chmod(0o755)
+        before = consult.snapshot(self.repo)
+        choices = {'1': 'retain', '2': 'retain'}
+        self.propose(run, choices, tags={'1': 'discuss'})
+        self.assert_ok(self.assess(run, choices, checks={'1': 'blocked'}))
+        self.assertEqual(len(self.calls('agy')), 1)
+        context = run / 'context'
+        index = self.evidence_index(run)
+        self.assertEqual(index['parent_patch']['status'], 'parent patch could not be read from local objects')
+        self.assertEqual(index['candidates']['1']['status'], 'original tree could not be read from local objects')
+        self.assertNotIn('file', index['parent_patch'])
+        self.assertNotIn('file', index['candidates']['1'])
+        self.assertFalse((context / 'parent.diff').exists())
+        self.assertFalse((context / 'original-1.txt').exists())
+        self.assertEqual(Path(index['candidates']['2']['file']).read_bytes(), b'sibling marker\n')
+        self.assertEqual(consult.snapshot(self.repo), before)
+
+    def test_sparse_checkout_exports_omitted_head_anchor(self):
+        (self.repo / 'optional').mkdir()
+        current = self.commit('optional/anchor.txt', 'sparse original\n')
+        fixtures.run_git(self.repo, 'sparse-checkout', 'set', 'included')
+        self.assertFalse(consult.dirty(self.repo))
+        self.assertFalse((self.repo / 'optional/anchor.txt').exists())
+        self.assertTrue((self.repo / 'tracked.txt').is_file())
+        registry = [{'id': '1', 'orig_commit': current, 'orig_path': 'optional/anchor.txt'},
+                    {'id': '2', 'orig_commit': current, 'orig_path': 'tracked.txt'}]
+        index, historical = consult.projections.historical_context(self.repo, current, False, None, registry)
+        context, originals = dict(historical), index['candidates']
+        self.assertEqual(context[originals['1']['file']], b'sparse original\n')
+        self.assertEqual(context[originals['2']['file']], b'x\n')
+
+    def test_old_side_and_converted_checkout_use_committed_evidence(self):
+        (self.repo / '.gitattributes').write_text('encoded.txt text working-tree-encoding=UTF-16LE\n')
+        (self.repo / 'encoded.txt').write_bytes('committed text\n'.encode('utf-16le'))
+        fixtures.run_git(self.repo, 'add', '.gitattributes', 'encoded.txt')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'add encoded file')
+        base = consult.head(self.repo)
+        anchor = self.commit('tracked.txt', 'new-side text\n')
+        self.assertFalse(consult.dirty(self.repo))
+        self.assertEqual(consult.integrity.git(self.repo, 'show', f'{base}:tracked.txt'), b'x\n')
+        candidates = [
+            {'id': '1', 'orig_commit': anchor, 'orig_path': 'tracked.txt', 'orig_side': 'old'},
+            {'id': '2', 'orig_commit': anchor, 'orig_path': 'tracked.txt', 'orig_side': 'new'},
+            {'id': '3', 'orig_commit': anchor, 'orig_path': 'encoded.txt', 'orig_side': 'new'},
+        ]
+        committed = consult.integrity.git(self.repo, 'show', f'{anchor}:encoded.txt')
+        self.assertEqual(committed, b'committed text\n')
+        self.assertNotEqual(committed, (self.repo / 'encoded.txt').read_bytes())
+        for reverse in (False, True):
+            with self.subTest(anchor_is_head=not reverse):
+                current = consult.head(self.repo)
+                index, historical = consult.projections.historical_context(
+                    self.repo, current, False, None, candidates[::-1] if reverse else candidates)
+                records, files = index['candidates'], dict(historical)
+                self.assertIn('exact original base revision', records['1']['status'])
+                self.assertEqual(records['1']['side'], 'old')
+                self.assertNotIn('file', records['1'])
+                self.assertEqual(files[records['2']['file']], b'new-side text\n')
+                self.assertEqual(files[records['3']['file']], committed)
+            if not reverse:
+                fixtures.run_git(self.repo, 'commit', '--allow-empty', '-qm', 'same tree')
+
+    def test_parent_patch_records_dirty_and_unknown_endpoints(self):
+        current = consult.head(self.repo)
+        for prior_dirty, current_dirty in ((False, False), (True, False), (False, True), (None, None)):
+            with self.subTest(prior=prior_dirty, current=current_dirty):
+                index, files = consult.projections.historical_context(
+                    self.repo, current, current_dirty, current, [], parent_dirty=prior_dirty)
+                patch = index['parent_patch']
+                self.assertEqual(patch['status'], 'no distinct parent revision')
+                self.assertEqual((patch['prior_dirty'], patch['current_dirty']), (prior_dirty, current_dirty))
+                self.assertEqual('working_tree_limit' in patch, (prior_dirty, current_dirty) != (False, False))
+                self.assertEqual(files, [])
+
+    def test_static_evidence_attempts_keep_old_bytes_outside_later_grants(self):
+        current = consult.head(self.repo)
+        old = consult.integrity.git(
+            self.repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit-tree',
+            f'{current}^{{tree}}', '-m', 'unreferenced historical evidence').decode().strip()
+        run = self.static_run()
+        bundle = self.envelope(claims=('historical claim',))
+        bundle['items'][0]['commit'] = old
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(bundle)))
+        summary = self.assert_ok(self.consult('status', str(run), '--details'))
+        self.assertIn('No historical evidence index has been recorded.', summary)
+        self.assertNotIn('original-revisions.json', summary + (run / 'transcript.md').read_text())
+
+        # Model a legacy in-flight archive with generated views in shared context.
+        context = run / 'context'
+        context.mkdir(exist_ok=True)
+        legacy = context / 'original-3.txt'
+        legacy.write_text('legacy historical bytes')
+        self.propose(run, {'1': 'retain'})
+        failed = self.assess(run, exit=3)
+        self.assertEqual(failed[0], 1, failed)
+        self.assertIn('exited 3', failed[2])
+        first = self.state(run)['static_evidence'][0]
+        first_index = run / first['index']
+        original = Path(self.evidence_index(run)['candidates']['1']['file'])
+        self.assertEqual(original.parent, first_index.parent)
+        self.assertEqual(original.read_bytes(), b'x\n')
+        self.assertFalse(legacy.exists())
+        self.assertEqual((run / 'evidence/legacy-context' / legacy.name).read_text(), 'legacy historical bytes')
+        first_bytes = first_index.read_bytes()
+
+        second_blob = run / 'evidence/002/original-1.txt'
+        absolute_read = fixtures.Antigravity.read_step(second_blob)
+        self.assert_ok(self.assess(run, early_events=[absolute_read]))
+        second = consult.pinned_json(run, 'assessment')['evidence']
+        self.assertEqual(second['index'], 'evidence/002/original-revisions.json')
+        self.assertEqual(consult.sha256(run / second['index']), second['sha256'])
+        self.assertEqual(second_blob.read_bytes(), original.read_bytes())
+
+        before = self.state(run)
+        self.assertEqual(consult.integrity.scope_digest(before), before['scope'])
+        fixtures.run_git(self.repo, 'prune', '--expire=now')
+        self.assertIsNone(consult.projections.historical_head(self.repo, old))
+        self.assertEqual(consult.integrity.scope_digest(before), before['scope'])
+        self.assert_ok(self.review(run))
+        third = json.loads((run / 'rounds/001.json').read_text())['evidence']
+        self.assertEqual(third['index'], 'evidence/003/original-revisions.json')
+        self.assertEqual(consult.sha256(run / third['index']), third['sha256'])
+        self.assertEqual(self.evidence_index(run)['candidates']['1']['status'], 'original commit unavailable locally')
+        self.assertEqual(first_index.read_bytes(), first_bytes)
+        self.assertEqual(original.read_bytes(), b'x\n')
+        self.assertEqual(consult.sha256(first_index), first['sha256'])
+        grants = [Path(rule.removeprefix('read_file(').removesuffix(')'))
+                  for rule in self.grants(self.calls('agy')[-1])]
+        for target in (str(first_index), str(original), str(second_blob), second_blob.name):
+            self.assertFalse(consult.antigravity.granted_read_target(target, grants), target)
+        self.assertTrue(consult.antigravity.granted_read_target(str(run / third['index']), grants))
+        self.assertIn(str(run / third['index']), (run / 'outcome.md').read_text())
+
+    def test_replay_keeps_budget_for_core_records_after_static_evidence_growth(self):
+        run = self.static_run()
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(self.envelope())))
+        for attempt in range(4, 21):
+            archive = run / 'evidence' / f'{attempt:03}'
+            archive.mkdir(parents=True)
+            for number in range(1, 9):
+                with (archive / f'original-{number}.txt').open('wb') as blob:
+                    blob.truncate(1024 * 1024)
+        replay = self.replay(run)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        oversized = run / 'oversized-core-record.json'
+        with oversized.open('wb') as payload:
+            payload.truncate(17 * 1024 * 1024)
+        rejected = self.replay(run)
+        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+        self.assertIn('replay run exceeds per-file or total byte budget', rejected.stderr)
+        oversized.unlink()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        self.assert_ok(self.assess(run))
+        self.assert_ok(self.review(run))
+        aggregate = self.run_entry('aggregate.py', run)
+        self.assertEqual(aggregate.returncode, 0, aggregate.stdout + aggregate.stderr)
+
+    def test_ignored_rebuild_is_not_original_checkout_evidence(self):
+        generated = 'generated.txt'
+        self.commit(generated, 'committed generated source\n')
+        upstream = fixtures.make_repo(self.home / 'submodule',
+                                      {'tracked.txt': 'tracked child\n', generated: 'committed child source\n'})
+        fixtures.run_git(self.repo, 'submodule', 'add', str(upstream), 'sub')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'track submodule')
+        base = consult.head(self.repo)
+        child = self.repo / 'sub'
+        for repo in (self.repo, child):
+            fixtures.run_git(repo, 'rm', generated)
+            (repo / '.gitignore').write_text(f'/{generated}\n')
+            fixtures.run_git(repo, 'add', '.gitignore')
+            fixtures.run_git(repo, 'commit', '-qm', 'stop tracking generated output')
+        fixtures.run_git(self.repo, 'commit', '-qam', 'advance submodule')
+        current = consult.head(self.repo)
+        paths = (generated, 'tracked.txt', f'sub/{generated}', 'sub/tracked.txt')
+        parent = self.review_paths(base, *paths)
+
+        for repo in (self.repo, child):
+            (repo / generated).write_text('rebuilt ignored output\n')
+            self.assertEqual(consult.integrity.git(repo, 'check-ignore', '--', generated).strip(),
+                             generated.encode())
+        self.assertFalse(consult.dirty(self.repo))
+        run = self.static_run(extra=('--previous', str(parent)))
+        self.assert_ok(self.consult('supply', str(run)))
+        registry = self.registry(run)
+        self.assertEqual([(item['orig_commit'], item['orig_path']) for item in registry],
+                         [(current, path) for path in paths])
+        self.propose(run, {item['id']: 'retain' for item in registry})
+        self.assert_ok(self.assess(run))
+        index = self.evidence_index(run)['candidates']
+        for id_, path in zip(('1', '2', '3', '4'), paths):
+            with self.subTest(path=path):
+                record = index[id_]
+                self.assertEqual((record['commit'], record['path']), (current, path))
+                if path.endswith(generated):
+                    self.assertEqual(record['status'], 'path absent from original commit')
+                    self.assertNotIn('file', record)
+                else:
+                    self.assertEqual(record['status'], 'original blob available')
+                    self.assertEqual(Path(record['file']).read_bytes(), (self.repo / path).read_bytes())
+
+    def test_historical_anchor_reads_pinned_submodule_blobs(self):
+        base = consult.head(self.repo)
+        outer_source = fixtures.make_repo(self.home / 'outer')
+        inner_source = fixtures.make_repo(self.home / 'inner', {'tracked.txt': 'old nested source\n'})
+        fixtures.run_git(outer_source, 'submodule', 'add', str(inner_source), 'inner')
+        fixtures.run_git(outer_source, 'commit', '-qm', 'track nested submodule')
+        outer_path = 'modules/lib[1]'
+        fixtures.run_git(self.repo, 'submodule', 'add', str(outer_source), outer_path)
+        fixtures.run_git(self.repo, 'submodule', 'update', '--init', '--recursive')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'track outer submodule')
+        outer = self.repo / outer_path
+        inner = outer / 'inner'
+        old_inner = consult.head(inner)
+        path = f'{outer_path}/inner/tracked.txt'
+        parent = self.review_paths(base, path, f'{outer_path}/tracked.txt', 'tracked.txt')
+        old = consult.head(self.repo)
+        (inner / 'tracked.txt').write_text('new nested source\n')
+        fixtures.run_git(inner, 'commit', '-qam', 'edit nested source')
+        (outer / 'tracked.txt').write_text('new outer source\n')
+        fixtures.run_git(outer, 'commit', '-qam', 'advance nested gitlink and edit outer source')
+        (self.repo / 'tracked.txt').write_text('new root source\n')
+        fixtures.run_git(self.repo, 'commit', '-qam', 'advance outer gitlink and edit root source')
+        current = consult.head(self.repo)
+        run = self.static_run(extra=('--previous', str(parent)))
+        self.assert_ok(self.consult('supply', str(run)))
+        registry = self.registry(run)
+        self.propose(run, {item['id']: 'retain' for item in registry})
+        self.assert_ok(self.assess(run))
+        parsed = self.evidence_index(run)
+        self.assertEqual(parsed['parent_patch']['status'], 'available; submodule changes shown as gitlinks')
+        self.assertIn(b'Subproject commit', Path(parsed['parent_patch']['file']).read_bytes())
+        for id_, original in (('1', b'old nested source\n'), ('2', b'x\n'), ('3', b'x\n')):
+            record = parsed['candidates'][id_]
+            self.assertEqual(record['commit'], old)
+            self.assertEqual(record['status'], 'original blob available')
+            self.assertEqual(Path(record['file']).read_bytes(), original)
+
+        original_head = consult.projections.historical_head
+
+        def partial_head(repo, revision):
+            if Path(repo) == inner and revision == old_inner:
+                return None
+            return original_head(repo, revision)
+
+        with mock.patch.object(consult.projections, 'historical_head', side_effect=partial_head):
+            index, historical = consult.projections.historical_context(self.repo, current, False, old, registry)
+        partial, records = dict(historical), index['candidates']
+        self.assertEqual(records['1']['status'], 'original submodule commit unavailable locally')
+        self.assertNotIn('file', records['1'])
+        self.assertEqual(partial[records['2']['file']], b'x\n')
+
+        modules = self.repo / 'modules'
+        moved = modules.rename(self.repo / 'moved-modules')
+        modules.symlink_to(moved, target_is_directory=True)
+        self.assertTrue((modules / 'lib[1]/inner/tracked.txt').is_file())
+        index, historical = consult.projections.historical_context(self.repo, current, True, old, registry)
+        symlinked, records = dict(historical), index['candidates']
+        self.assertEqual(records['1']['status'], 'original submodule checkout unavailable locally')
+        self.assertNotIn('file', records['1'])
+        self.assertEqual(symlinked[records['3']['file']], b'x\n')
+
+    def test_historical_patch_caps_git_output_while_writing(self):
+        projections = consult.projections
+        base = consult.head(self.repo)
+        old = self.commit('tracked.txt', 'original source\n')
+        parent = self.review_paths(base, 'tracked.txt')
+        small = self.commit('tracked.txt', 'small change\n')
+        status, patch = projections.historical_patch(self.repo, old, small)
+        self.assertEqual(status, 'available; submodule changes shown as gitlinks')
+        self.assertIn(b'+small change', patch)
+        oversized = ('parent patch exceeds the historical context byte budget', None)
+        with mock.patch.object(projections, 'HISTORICAL_FILE_LIMIT', len(patch)):
+            self.assertEqual(projections.historical_patch(self.repo, old, small), (status, patch))
+        with mock.patch.object(projections, 'HISTORICAL_FILE_LIMIT', len(patch) - 1):
+            self.assertEqual(projections.historical_patch(self.repo, old, small), oversized)
+        self.assertEqual(projections.historical_patch(self.repo, old, 'bad-revision'),
+                         ('parent patch could not be read from local objects', None))
+
+        large = self.commit('tracked.txt', 'changed line with a fixed-width constraint\n' * 100000)
+        spooled = []
+        temporary_file = tempfile.TemporaryFile
+
+        @contextmanager
+        def record_spool():
+            with temporary_file() as output:
+                yield output
+                spooled.append(os.fstat(output.fileno()).st_size)
+
+        with mock.patch.object(projections.tempfile, 'TemporaryFile', side_effect=record_spool):
+            self.assertEqual(projections.historical_patch(self.repo, old, large), oversized)
+        self.assertEqual(spooled, [projections.HISTORICAL_FILE_LIMIT + 1])
+
+        run = self.static_run(extra=('--previous', str(parent)))
+        self.assert_ok(self.consult('supply', str(run)))
+        self.propose(run, {'1': 'retain'})
+        self.assert_ok(self.assess(run))
+        context = run / 'context'
+        index = self.evidence_index(run)
+        self.assertEqual(index['parent_patch']['status'], oversized[0])
+        self.assertNotIn('file', index['parent_patch'])
+        self.assertFalse((context / 'parent.diff').exists())
+        self.assertEqual(Path(index['candidates']['1']['file']).read_text(), 'original source\n')
+
+    def test_relative_run_and_symlink_paths_match_static_grants(self):
+        base = consult.head(self.repo)
+        self.commit('tracked.txt', 'original change\n')
+        parent = fixtures.Consult.collect(self, counterpart='claude', theirs=['old issue'], base=base)
+        fixtures.Consult.propose(self, parent, {'1': 'retain'})
+        self.assert_ok(fixtures.Consult.review(self, parent, {'1': 'retain'}, harness='claude'))
+        run = self.static_run(extra=('--previous', str(parent), '--discover', '--base', base))
+        bundle = self.envelope(claims=('supplied claim',))
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(bundle)))
+        FollowUp.discover(self, run)
+        choices = {'1': 'retain', '2': 'retain'}
+        self.propose(run, choices)
+        sources = [run.resolve() / 'sources' / name for name in (
+            'raw-001.txt', 'parent-snapshot.json', 'history.json', 'driver-review.md', 'counterpart-review.md')]
+        context = run.resolve() / 'context'
+        indexes = [run.resolve() / 'evidence' / attempt / 'original-revisions.json' for attempt in ('001', '002')]
+        reads = [fixtures.Antigravity.read_step(path) for path in sources]
+        relative = os.path.relpath(run, self.repo)
+        self.assert_ok(self.assess(relative, choices, early_events=reads + [fixtures.Antigravity.read_step(indexes[0])]))
+        alias = self.home / 'alias'
+        alias.symlink_to(run, target_is_directory=True)
+        spec = fixtures.answer(choices, checks={id_: 'static' for id_ in choices}, structured=True)
+        self.queue('agy', {**spec, 'early_events': reads + [fixtures.Antigravity.read_step(indexes[1])]})
+        self.assert_ok(self.consult('review', str(alias)))
+        for call, index in zip(self.calls('agy')[-2:], indexes, strict=True):
+            prompt = fixtures.Antigravity.prompt(call)
+            grants = self.grants(call)
+            for path in sources:
+                self.assertIn(f'read_file({path})', grants)
+                # The path appears in the source listing as well as in the grant preamble.
+                self.assertGreaterEqual(prompt.count(str(path)), 2, path)
+            self.assertIn(f'Read {index}', prompt)
+            self.assertIn(f'read_file({index.parent})', grants)
+            self.assertIn(f'read_file({context})', grants)
+            self.assertNotIn(f'{relative}/sources/', prompt)
+            self.assertNotIn(f'{alias}/sources/', prompt)
+
+    def test_discovery_blindness_full_fallback_and_blocked_report(self):
+        base = consult.head(self.repo)
+        submodule = fixtures.make_repo(self.home / 'submodule')
+        fixtures.run_git(self.repo, 'submodule', 'add', str(submodule), 'nested')
+        old = self.commit('tracked.txt', 'clean original file\n')
+        (self.repo / 'tracked.txt').write_text('edited file\n')
+        for driver, sides in (('claude', ('driver', 'counterpart')), ('codex', ('counterpart', 'driver'))):
+            with self.subTest(driver=driver):
+                run = self.static_run(driver, ('--discover', '--base', base, '--discovery-scope', 'auto'))
+                data = self.envelope(claims=('RUNTIME_MARKER requires a deployed dependency',))
+                data['items'][0]['commit'] = old
+                self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(data)))
+                self.queue(driver, {'text': 'DRIVER_MARKER'}, {'text': fixtures.listing(())})
+                self.queue('agy', {'text': 'No findings.'}, {'text': fixtures.listing(())})
+                start = len(self.calls('agy'))
+                for side in sides:
+                    self.assert_ok(self.consult('findings', str(run), '--side', side))
+                manifest = json.loads((run / 'sources/discovery.json').read_text())
+                self.assertEqual(manifest['effective'], 'full')
+                self.assertIn('static-only', manifest['reason'])
+                self.assertEqual(self.state(run)['sides']['counterpart']['review_kind'], 'prompted')
+                limits = self.state(run)['sides']['counterpart']['coverage_limits']
+                self.assertEqual(limits, ['"nested" (committed range): submodule was added, removed or replaced'])
+                for call in self.calls('agy')[start:]:
+                    self.assertEqual(self.grants(call), {f'read_file({self.repo})', f'read_file({run / "context"})'})
+                    prompt = fixtures.Antigravity.prompt(call)
+                    self.assertNotIn('DRIVER_MARKER', prompt)
+                    self.assertNotIn('RUNTIME_MARKER', prompt)
+                self.assertIn(limits[0], fixtures.Antigravity.prompt(self.calls('agy')[start]))
+                self.assertFalse((run / 'evidence').exists())
+                self.propose(run, {'1': 'retain'}, tags={'1': 'discuss'},
+                             **{'1': {'reason': 'Cannot establish the deployed dependency behavior'}})
+                self.assert_ok(self.assess(run, checks={'1': 'blocked'}))
+                assessment = self.calls('agy')[-1]
+                self.assertIn('RUNTIME_MARKER', fixtures.Antigravity.prompt(assessment))
+                self.assertIn('consensus review prompt', fixtures.Antigravity.prompt(assessment))
+                grants = self.grants(assessment)
+                self.assertIn(f'read_file({run / "sources/driver-review.md"})', grants)
+                self.assertIn(f'read_file({run / "sources/raw-001.txt"})', grants)
+                self.assertNotIn(f'read_file({run / "initial-proposal.json"})', grants)
+                original = self.evidence_index(run)['candidates']['1']
+                self.assertEqual(Path(original['file']).read_text(), 'clean original file\n')
+                self.propose(run, {'1': 'retain'})
+                wrong = self.review(run, checks={'1': 'blocked'})
+                self.assertEqual(wrong[0], 3, wrong)
+                self.assertIn('requires both retain, a discuss thread', wrong[1])
+                self.propose(run, {'1': 'retain'}, tags={'1': 'discuss'})
+                self.assert_ok(self.review(run, checks={'1': 'blocked'}))
+                for output in ((run / 'outcome.md').read_text(),
+                               self.assert_ok(self.consult('status', str(run), '--details'))):
+                    self.assertIn('check=blocked', output)
+                    self.assertIn('Unresolved prerequisite', output)
+                    self.assertIn(limits[0], output)
+                    self.assertNotIn('Observed counterpart commands', output)
+                    self.assertNotIn('Fresh native discovery', output)
+                sessions = [call['argv'][call['argv'].index('--conversation') + 1]
+                            for call in self.calls('agy')[start + 1:]]
+                self.assertEqual(set(sessions), {'agy-1'})
 
 
 class ClaudeFollowUp(FollowUp):

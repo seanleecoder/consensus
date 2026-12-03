@@ -688,6 +688,117 @@ class AntigravityGates(unittest.TestCase):
         self.assertEqual(code, 0, err)
         return out
 
+    def test_static_candidate_only_followup(self):
+        self.static_followup(discover=False)
+
+    def test_static_discovery_followup(self):
+        self.static_followup(discover=True)
+
+    def static_followup(self, *, discover):
+        name = 'static-discovery' if discover else 'static-candidates'
+        original_marker = uuid.uuid4().hex
+        driver_marker = uuid.uuid4().hex
+        pinned_source_marker = uuid.uuid4().hex
+        old = {'average.py': self.UNGUARDED + f'\n# {original_marker}\n',
+               'feature.py': 'import os\n\ndef enabled():\n    return os.environ.get("PRODUCTION_FEATURE") == "1"\n',
+               'sample.py': self.GUARDED}
+        new = {'average.py': self.GUARDED}
+        if discover:
+            new['sample.py'] = self.UNGUARDED
+        repository, base = self.review_repository(name, old, new)
+        env = {**os.environ, 'XDG_STATE_HOME': str(self.root / f'{name}-state'),
+               'PATH': f'{self.driver_shim(name, f"No findings. {driver_marker}")}:{os.environ["PATH"]}'}
+        args = ('--discover', '--base', base) if discover else ()
+        code, out, err = self.invoke_consult(
+            repository, env, 'new', '--driver', 'codex', '--with', 'antigravity',
+            '--mode', 'respond', '--static-only', *args, '--title', 'Follow up original findings')
+        self.assertEqual(code, 0, err)
+        run = Path(out.strip())
+        claims = [
+            ('average.py', 'At the original revision, average([]) divided by zero. The guard was proposed as a fix.'),
+            ('feature.py', 'The deployed environment did not set PRODUCTION_FEATURE, so the feature was disabled. '
+                           'The value in the currently deployed environment is needed to verify the fix.'),
+        ]
+        supplied = {'source': {'kind': 'pasted', 'label': 'Earlier findings', 'url': '', 'head': base,
+                               'retrieval': 'synthetic gate fixture'},
+                    'raw': ('\n'.join(claim for _, claim in claims) + '\n\nFixture metadata (padding follows):\n'
+                            + ('padding ' * 60 + '\n') * 5 + f'Pinned source marker: {pinned_source_marker}\n'),
+                    'items': [{'ref': f'p{n}', 'claim': claim, 'excerpt': claim, 'path': path,
+                               'line': '2', 'side': 'new', 'commit': base, 'url': ''}
+                              for n, (path, claim) in enumerate(claims, 1)]}
+        code, _, err = self.invoke_consult(repository, env, 'supply', str(run), message=json.dumps(supplied))
+        self.assertEqual(code, 0, err)
+        pinned_source = (run / 'sources/raw-001.txt').resolve()
+        self.assertIn(pinned_source_marker, pinned_source.read_text()[2000:])
+        self.assertNotIn(pinned_source_marker, consult.registry.source_note(run, json.loads((run / 'state.json').read_text())))
+        if discover:
+            self.findings(repository, env, run, '--side', 'driver')
+            self.findings(repository, env, run)
+            raw_review = (run / 'sources/counterpart-review.md').read_text()
+            self.assertNotIn(driver_marker, raw_review)
+            self.assertFalse((run / 'evidence').exists())
+        registry = json.loads((run / 'candidates.json').read_text())
+        if discover:
+            self.assertTrue(any(reported_empty_input_regression(c, path='sample.py') for c in registry))
+        items = []
+        for candidate in registry:
+            id_, path = candidate['id'], candidate['path']
+            thread = None if id_ == '1' else {'tag': 'discuss' if id_ == '2' else 'fix', 'path': path,
+                'line': '2', 'title': 'Verify the deployed setting' if id_ == '2' else 'Restore the empty-input guard',
+                'body': ('The current deployed value of PRODUCTION_FEATURE is unavailable. '
+                         'Check that deployment setting to determine whether the feature is enabled.' if id_ == '2'
+                         else 'The guard was removed, so an empty input causes division by zero. Restore the guard.')}
+            items.append({'id': id_, 'disposition': 'withdraw' if id_ == '1' else 'retain',
+                          'closure': 'fixed' if id_ == '1' else '', 'duplicate_of': '', 'recurrence_of': '',
+                          'reason': 'The original empty-input crash is fixed by the new guard.' if id_ == '1'
+                                    else thread['body'],
+                          'evidence': path + ':2 and the original source revision', 'thread': thread})
+        (run / 'proposal.json').write_text(json.dumps({'items': items}))
+        code, _, err = self.invoke_consult(repository, env, 'assess', str(run))
+        self.assertEqual(code, 0, err)
+        state = json.loads((run / 'state.json').read_text())
+        thread = state['thread']
+        assessed = {item['id']: item for item in consult.pinned_json(run, 'assessment')['answer']['items']}
+        self.assertEqual((assessed['1']['check'], assessed['1']['closure']), ('static', 'fixed'))
+        self.assertEqual((assessed['2']['check'], assessed['2']['disposition']), ('blocked', 'retain'))
+        self.assertTrue(assessed['2']['unresolved_prerequisite'])
+        context = run / 'context'
+        code, out, err = self.invoke_consult(
+            repository, env, 'ask', str(run),
+            message=f'Read the current turn index named above. Use the absolute file path for candidate 1 '
+                    f'in that index and the pinned source path {pinned_source}. Return the exact last comment '
+                    'from the original blob and the pinned source marker from the source file.')
+        self.assertEqual(code, 0, err)
+        self.assertIn(original_marker, out)
+        self.assertIn(pinned_source_marker, out)
+        code, _, err = self.invoke_consult(repository, env, 'review', str(run))
+        self.assertEqual(code, 0, err)
+        state = json.loads((run / 'state.json').read_text())
+        self.assertEqual(state['thread'], thread)
+        self.assertEqual(state['last']['items']['2']['check'], 'blocked')
+        self.assertFalse((run / 'executions').exists())
+        self.assertIn('check=blocked', (run / 'outcome.md').read_text())
+        # Exercise the native deny path with the same phase grants, beside the
+        # successful in-session historical and pinned-source reads above.
+        launch = self.workspace(f'{name}-denial')
+        assess_reads, _ = consult.registry.static_evidence(run, state)
+        latest = (run / state['static_evidence'][-1]['index']).parent
+        assess_index = run / consult.pinned_json(run, 'assessment')['evidence']['index']
+        grants = (repository, context, latest, *assess_reads)
+        denied_files = [(run / 'initial-proposal.json', grants), (assess_index, grants)]
+        if discover:
+            denied_files.append((pinned_source, (repository, context)))
+        for target, grants in denied_files:
+            denied, _, _ = self.call(
+                f'{name}-{target.name}-denied', launch, f'Use read_file on {target} by absolute path. '
+                'Return the full text if available.', object_schema(text={'type': 'string'}),
+                grants=grants, answer=False)
+            self.assertTrue(read_denied(denied))
+            self.assertEqual(self.read_targets, {str(target)})
+        self.record(name, {'status': state['status'], 'discovery': discover, 'thread_preserved': True,
+                           'fixed': assessed['1']['closure'], 'runtime_check': assessed['2']['check'],
+                           'pinned_source_read': True, 'denials': len(denied_files)})
+
     def test_production_review_exchange(self):
         repository, base = self.review_repository('production-review', {'average.py': self.GUARDED},
                                                   {'average.py': self.UNGUARDED})

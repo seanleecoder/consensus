@@ -8,14 +8,15 @@ import tempfile
 
 from .capture import lenient_events, stream_events
 from .config import (
-    AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DEFAULT_WITH, LOCAL_OBJECTS,
-    NO_FILTERS, SUBMODULE_DIFF, harness_env, model_flags,
+    AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DEFAULT_WITH, INVENTORY,
+    LOCAL_OBJECTS, NO_FILTERS, SIDES, SUBMODULE_DIFF, harness_env, model_flags, static_respond,
 )
+from .discovery import ran_discovery
 from .errors import Aborted, Failed
 from .integrity import dirty, git, head, initialized_gitlinks, repository_files, write_context
 from .process import bounded, bounded_result
-from .rendering import denied_note, review_coverage_note
-from .storage import sha256, sha256_text
+from .rendering import denied_note, review_coverage_note, side_record
+from .storage import atomic, dumps, log, save, sha256, sha256_text
 
 
 def antigravity_env(**extra):
@@ -348,13 +349,14 @@ def quota_exhausted(stderr):
 
 
 def unsupported(state, session, prompt, capture):
-    """Why this turn is outside what Antigravity supports, or None. It never verifies, never runs
-    respond, and runs its prompted review (prompt None) only as a review thread's first turn."""
+    """Why this turn is outside what Antigravity supports, or None."""
     if state.get('mode') not in AGY_MODES or state.get('driver') not in DEFAULT_WITH:
-        return 'antigravity supports only a Claude or Codex driver in plan, debug or review mode'
+        return 'antigravity requires a Claude or Codex driver in plan, debug, review or static-only respond'
+    if state['mode'] == 'respond' and not static_respond(state):
+        return 'antigravity requires static-only respond'
     if state.get('verify') or capture is not None:
         return 'antigravity has no shell or command capture, so it cannot verify'
-    if prompt is None and (state['mode'] != 'review' or session):
+    if prompt is None and (session or not ran_discovery(state)):
         return 'antigravity runs its prompted review only as the first turn of a review thread'
     return None
 
@@ -365,7 +367,52 @@ def review_prompt(scope):
                              range_note=f'\nThe committed range is `git diff {scope}`.' if scope else '')
 
 
-def antigravity_turn(run, state, session, prompt, schema, scope, capture=None):  # Never verifies.
+def evidence_directory(directory):
+    if antigravity_read_path(directory, 'static evidence', strict=False) != directory:
+        raise Failed(f'static evidence directory must be at its recorded path: {directory}')
+    return directory
+
+
+def isolate_legacy_evidence(run, context):
+    evidence_directory(context)
+    if not context.is_dir():
+        return
+    legacy = [path for path in context.iterdir() if path.name in ('parent.diff', 'original-revisions.json')
+              or re.fullmatch(r'original-\d+\.txt', path.name)]
+    if legacy:
+        root = evidence_directory(run / 'evidence')
+        archive = evidence_directory(root / 'legacy-context')
+        archive.mkdir(parents=True, exist_ok=True)
+        for path in legacy:
+            target = archive / path.name
+            if os.path.lexists(target):
+                raise Failed(f'cannot preserve duplicate legacy evidence: {target}')
+            path.rename(target)
+
+
+def archive_evidence(run, state, phase, historical):
+    index, files = historical
+    attempt = state.get('static_evidence_attempts', 0) + 1
+    archive = evidence_directory(run / 'evidence' / f'{attempt:03}')
+    state['static_evidence_attempts'] = attempt
+    save(run, state)
+    archive.mkdir(parents=True)
+    for name, data in files:
+        atomic(archive / name, data)
+    for record in (index['parent_patch'], *index['candidates'].values()):
+        if 'file' in record:
+            record['file'] = str(archive / record['file'])
+    index_path = archive / 'original-revisions.json'
+    index.update(phase=phase, scope=state['scope'], registry_sha=state['registry_sha'])
+    atomic(index_path, dumps(index))
+    record = {'phase': phase, 'index': index_path.relative_to(run).as_posix(), 'sha256': sha256(index_path)}
+    state.setdefault('static_evidence', []).append(record)
+    save(run, state)
+    log(run, f'static evidence for {phase}', f'{record["index"]} (sha256 {record["sha256"]})')
+    return index_path
+
+
+def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *, evidence=None, evidence_phase=None):
     if reason := unsupported(state, session, prompt, capture):
         raise Failed(reason)
     run = Path(run).resolve()
@@ -373,23 +420,36 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
     reads = explicit_reads(state)
     for grant in reads:
         try:
-            covers_run = run.is_relative_to(grant.resolve())
+            resolved = grant.resolve()
+            covers_run = run.is_relative_to(resolved) or resolved.is_relative_to(run)
         except (OSError, RuntimeError) as error:
             raise Failed(f'cannot resolve saved Antigravity read grant {grant}: {error}') from None
         if covers_run:
             raise Failed(f'saved Antigravity read grant {grant} covers the active run directory; '
                          'move the run outside the grant or start a new run with narrower grants')
     grants = [repo, context, *reads]
+    if evidence is not None:
+        if (not static_respond(state) or not state.get('supplied') or prompt is None or schema == INVENTORY
+                or (state.get('discover') and any(side_record(state, side).get('phase') != 'inventory-complete'
+                                                  for side in SIDES))):
+            raise Failed('static assessment evidence is only available after the blind inventories')
+        paths, historical = evidence
+        for path in paths:
+            if antigravity_read_path(path, 'static source') != path or not path.is_file():
+                raise Failed(f'static source is not an exact regular file: {path}')
+        grants.extend(paths)
     runtime = state.get('antigravity_runtime')
     if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
         raise Failed('antigravity runtime is missing or changed; start a new verified run')
     workspace = antigravity_workspace(run)
+    if static_respond(state):
+        isolate_legacy_evidence(run, context)
     # read_file cannot list or search: give the counterpart the paths to choose from.
     paths = (str(repo / name) for name in repository_files(repo))
     files = (path for path in paths if granted_read_target(path, grants) and not os.path.isdir(path))
     inventory = json.dumps(sorted(files), indent=2) + '\n'
     extra = [('files.txt', inventory.encode())]
-    reviewing = state['mode'] == 'review'
+    reviewing = ran_discovery(state)
     limits = None
     if prompt is None:  # The first blind turn generates the supplemental context for this frozen run.
         if scope:
@@ -402,6 +462,13 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None): 
             extra.append(('submodules.diff', patches))
         prompt = review_prompt(scope)
     preamble = write_context(repo, context, scope, extra=extra)
+    if evidence is not None:
+        index_path = archive_evidence(run, state, evidence_phase, historical)
+        grants.append(index_path.parent)
+        preamble += (f'Read {index_path} for this turn\'s committed historical evidence and its limits. '
+                     'Use only the historical paths in this index for this turn. '
+                     'Committed blobs may be pointers or differ from materialized checkout text. '
+                     'Use the frozen checkout to judge current behavior. Page through long files.\n')
     if reviewing:
         if (context / 'submodules.diff').is_file():
             preamble += f'Read {context / "submodules.diff"} for the local submodule patches.\n'

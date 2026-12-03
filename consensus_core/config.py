@@ -68,6 +68,12 @@ REVIEW_FORMAT = 11
 # non-blocking closure, the merge verdict and the chain budget; 12 adds
 # unresolved_prerequisite to assessments and verified answers.
 RESPOND_FORMAT = 12  # Older binaries must reject a run whose closures they would misread.
+STATIC_RESPOND_FORMAT = 13
+
+
+def static_respond(state):
+    return state.get('mode') == 'respond' and state.get('format') == STATIC_RESPOND_FORMAT
+
 
 # The first format of each mode with a feature; a mode not listed never has it.
 # structured: decisions carry closures and relationships (respond always did).
@@ -85,7 +91,7 @@ FEATURE_FORMATS = {
 # respond format before pinned discovery scope, whose discovery was always the full branch;
 # 7 and 8 are review and respond before non-blocking closures; 9 and 10 before
 # unresolved_prerequisite.
-ARCHIVE_FORMATS = (5, 6, 7, 8, 9, 10, REVIEW_FORMAT, RESPOND_FORMAT)
+ARCHIVE_FORMATS = (5, 6, 7, 8, 9, 10, REVIEW_FORMAT, RESPOND_FORMAT, STATIC_RESPOND_FORMAT)
 
 # A review -> fix -> follow-up chain: at most this many linked runs, and at most this many
 # of them with fresh native discovery (the first review counts as one). A further run needs
@@ -102,7 +108,7 @@ ROUNDS = {'review': 6, 'respond': 6, 'plan': 3, 'debug': 3}  # Default --rounds.
 
 DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}
 
-AGY_MODES = ('plan', 'debug', 'review')  # Antigravity cannot verify, so it never runs respond.
+AGY_MODES = ('plan', 'debug', 'review', 'respond')
 
 QUIET_GIT = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_CONFIG_COUNT': '2',
              'GIT_CONFIG_KEY_0': 'core.fsmonitor', 'GIT_CONFIG_VALUE_0': 'false',
@@ -171,6 +177,12 @@ ANSWER = {
                    'items': objects(ANSWER_KEYS, **ITEM_ENUMS), 'additions': objects(ADDITION_KEYS)}}
 
 CHECKS = ('executed', 'static', 'blocked')
+STATIC_CHECKS = ('static', 'blocked')
+
+
+def check_enum(checks):
+    return {'type': 'string', 'enum': list(checks)}
+
 
 VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 
@@ -179,7 +191,7 @@ VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 PREREQUISITE = 'unresolved_prerequisite'
 
 VERIFY_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'], 'items': objects(
-    (*VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check={'type': 'string', 'enum': list(CHECKS)})}}
+    (*VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check=check_enum(CHECKS))}}
 
 REGISTER_KEYS = {'claim', 'path', 'line', 'reason'}
 
@@ -211,22 +223,30 @@ RESPOND_VERIFY_KEYS = (*VERIFY_KEYS, *RELATION_KEYS)
 
 ASSESS_KEYS = ('id', 'disposition', 'reason', 'evidence', 'check', *RELATION_KEYS)
 
-ASSESSMENT = {
-    'type': 'object', 'additionalProperties': False, 'required': ['items', 'additions'],
-    'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_ENUMS['disposition'],
-                                   check={'type': 'string', 'enum': list(CHECKS)}),
-                   'additions': objects(RESPOND_ADDITION_KEYS)}}
 
-RESPOND_ANSWER = {**VERIFY_ANSWER, 'properties': {
-    **VERIFY_ANSWER['properties'], 'items': objects((*RESPOND_VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS,
-        check={'type': 'string', 'enum': list(CHECKS)}), 'additions': objects(RESPOND_ADDITION_KEYS)}}
+def assessment(checks):
+    return {'type': 'object', 'additionalProperties': False, 'required': ['items', 'additions'],
+            'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_ENUMS['disposition'],
+                                            check=check_enum(checks)),
+                           'additions': objects(RESPOND_ADDITION_KEYS)}}
+
+
+def respond_answer(checks):
+    return {**VERIFY_ANSWER, 'properties': {
+        **VERIFY_ANSWER['properties'], 'items': objects((*RESPOND_VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS,
+            check=check_enum(checks)), 'additions': objects(RESPOND_ADDITION_KEYS)}}
+
+
+# Static-only Antigravity respond cannot claim check=executed.
+ASSESSMENT, STATIC_ASSESSMENT = assessment(CHECKS), assessment(STATIC_CHECKS)
+RESPOND_ANSWER, STATIC_RESPOND_ANSWER = respond_answer(CHECKS), respond_answer(STATIC_CHECKS)
 
 REVIEW_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'],
     'items': objects((*ANSWER_KEYS, *RELATION_KEYS), **ITEM_ENUMS)}}
 
 REVIEW_VERIFY_ANSWER = {**VERIFY_ANSWER, 'properties': {**VERIFY_ANSWER['properties'],
     'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_ENUMS,
-                     check={'type': 'string', 'enum': list(CHECKS)})}}
+                     check=check_enum(CHECKS))}}
 
 CANDIDATE_MODES = ('review', 'respond')
 
@@ -393,6 +413,14 @@ REVIEW_GUIDANCE = ("Every candidate finding from either review is in a registry 
 
 AGY_REVIEW_GUIDANCE = ("The driver ran its own built-in code review and you ran an independent read-only review "
                        "of the same changes from the consensus review prompt. " + REVIEW_GUIDANCE)
+
+STATIC_EVIDENCE = """
+Assess the frozen code using read_file and the supplied evidence files. Use check=static
+only when the source settles the claim. Use check=blocked with a named
+unresolved_prerequisite when a missing observation or original revision leaves the claim
+open. Retain such an item as discuss, describing the limit. A driver's quoted check is
+context. You cannot independently run commands, and check=executed is invalid.
+"""
 
 GUIDANCE = {
     'respond': "Validate every supplied, inherited and discovered finding against the frozen local code. "
@@ -620,6 +648,7 @@ RETRY_HINTS = {
     'additions': 'an addition was malformed; follow the addition fields described above',
     'executed': 'it claimed check executed without a completed command in this turn; run the check, or '
                 'classify it static or blocked',
+    'static-check': 'a static-only check must be static or blocked; name the unresolved prerequisite when blocked',
     'prerequisite': 'an item\'s unresolved_prerequisite disagreed with its check, or a blocked item was '
                     'closed fixed or refuted; name the missing prerequisite and use check blocked only when '
                     'it leaves that item\'s outcome open, otherwise leave it "" and label what your evidence '
@@ -632,7 +661,8 @@ RETRY_HINTS = {
                         + MISSING_FILE_GUIDANCE + ' Keep every finding, its claim and excerpt',
     'invalid': 'it was rejected by the validator; recheck every required field',
 }
-ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'recurrence', 'executed', 'prerequisite'}
+ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'recurrence', 'executed', 'prerequisite',
+                     'static-check'}
 
 RESOLUTION_GUIDANCE = """
 For every decision include closure, duplicate_of and recurrence_of (strings).
@@ -657,6 +687,24 @@ without supplied responses cannot record risk acceptance. Blocked withdrawals re
 Parent decisions are recorded history, never execution credit or a substitute for current independent evidence.
 Audit all source files in full, including replies and omitted claims; unmapped replies stay visible.
 """
+
+
+def swapped(text, *swaps):
+    """A variant of a shared prompt. A reworded anchor fails at import, never silently."""
+    for old, new in swaps:
+        if text.count(old) != 1:
+            raise ValueError(f'prompt anchor must occur exactly once: {old!r}')
+        text = text.replace(old, new)
+    return text
+
+
+# Static-only Antigravity respond: the counterpart reads files and cannot run commands.
+STATIC_ROLE = swapped(ROLE, ('Read, search and run read-only commands freely.', 'Read files by absolute path.'))
+STATIC_RESPOND_GUIDANCE = swapped(GUIDANCE['respond'], ('Native discovery', 'Branch discovery'))
+STATIC_ASSESS = swapped(ASSESS, ('check executed/static/blocked', 'check static/blocked'))
+STATIC_RESOLUTION_GUIDANCE = swapped(RESOLUTION_GUIDANCE, (
+    'with a bounded\nlocal command (for example git show <commit>:<path>)',
+    'in the supplied historical context')) + STATIC_EVIDENCE
 
 ITEM = re.compile(r'^(\d+)\.\s', re.M)
 

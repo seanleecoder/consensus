@@ -13,7 +13,7 @@ findings is unaffected: it always judges the full current code.
 import json
 from pathlib import Path
 
-from .config import NO_FILTERS, PINNED, SIDES
+from .config import NO_FILTERS, PINNED, SIDES, static_respond
 from .errors import Failed
 from .integrity import git, head
 from .protocol import since
@@ -127,6 +127,8 @@ def parent_chain(parent):
 def ineligible(state, parent):
     """Why narrowing is unsafe, or None. Unexpected Git failures raise instead."""
     repo, current = state['repo'], state['head']
+    if static_respond(state):
+        return 'static-only Antigravity discovery uses the full branch'
     if state['discovery_scope'] == 'full':
         return 'full discovery selected (pass --discovery-scope auto to narrow)'
     if not parent:
@@ -225,9 +227,9 @@ def describe(run, state):
         return (f'Native discovery covered the full pinned current base...HEAD scope '
                 f'{state["base_sha"]}...{state["head"]}, with native working-tree coverage.')
     if data['effective'] == 'full':
-        return (f'Native discovery covered the full pinned current base...HEAD scope '
-                f'{target(data)} ({data["full_stat"]}); full selected because '
-                f'{data["reason"]}.')
+        lead = ('The driver’s native review and Antigravity’s prompted review targeted the full pinned base...HEAD'
+                if prompted_review(state) else 'Native discovery covered the full pinned current base...HEAD')
+        return f'{lead} scope {target(data)} ({data["full_stat"]}); full selected because {data["reason"]}.'
     earlier = '; '.join(f'{c["scope"]} {c["range"]} (run {c["run"] or "unknown"})' for c in data['chain'][:-1])
     return (f'Native discovery targeted {target(data)} ({data["delta_stat"]}), the committed '
             f'changes since the previous review, not the full branch ({data["full_stat"]}). Earlier branch code '

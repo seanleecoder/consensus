@@ -2,13 +2,15 @@
 from pathlib import Path
 import argparse
 import json
+import os
 import statistics
 import sys
 import time
 
 from .capture import execution_history, has_execution
+from .config import static_respond
 from .errors import Failed
-from .protocol import agreed, candidate_mode, check_review_answer, judge, plan_ids, validate
+from .protocol import agreed, candidate_mode, check_review_answer, checks_required, judge, plan_ids, validate
 from .readiness import readable
 from .registry import candidates, proposal_check
 from .storage import locked
@@ -79,20 +81,26 @@ def inspect(run):
     # stages. Existing locks are opened read-only; replay creates no artifacts.
     run = Path(run)
     with locked(run, create=False):
-        total = 0
-        for count, path in enumerate(run.rglob('*'), 1):
-            if count > 5000:
-                raise ValueError('replay run exceeds 5000 entries')
-            if path.is_file():
-                size = path.stat().st_size
-                total += size
-                if size > LIMIT or total > 8 * LIMIT:
-                    raise ValueError('replay run exceeds per-file or total byte budget')
         state = json.loads(read(run / 'state.json'))
         if not isinstance(state, dict):
             raise ValueError('run state is not an object')
         if not readable(state):
             raise ValueError('unsupported run format')
+        total, count = 0, 0
+        for directory, dirs, files in os.walk(run):
+            if Path(directory) == run and static_respond(state) and 'evidence' in dirs:
+                # The optional historical views are not inputs to replay.
+                dirs.remove('evidence')
+            count += len(dirs) + len(files)
+            if count > 5000:
+                raise ValueError('replay run exceeds 5000 entries')
+            for name in files:
+                path = Path(directory) / name
+                if path.is_file():
+                    size = path.stat().st_size
+                    total += size
+                    if size > LIMIT or total > 8 * LIMIT:
+                        raise ValueError('replay run exceeds per-file or total byte budget')
         started = time.monotonic()
         # Validates all pinned ledgers, including scope/session/source IDs, once.
         history = execution_history(run, state) if state.get('verify') else []
@@ -145,7 +153,7 @@ def corpus_report(path):
                     raise Failed('; '.join(problems))
                 check_review_answer(case['answer'], case['state'], case['ids'], case['registry'], findings_history)
                 observed = has_execution(case.get('history', []))
-                judged = judge(case['proposal'], case['answer'], case['state'].get('verify', False), observed)
+                judged = judge(case['proposal'], case['answer'], checks_required(case['state']), observed)
                 # Valid additions keep a live round open; malformed additions
                 # invalidate it. Either way, a nonempty list cannot be accepted.
                 accepted = not case['answer']['additions'] and all(r['status'] == 'agreed' for r in judged.values())

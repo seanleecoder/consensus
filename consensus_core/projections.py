@@ -1,8 +1,178 @@
 """Phase-specific model views; full pinned artifacts remain the audit authority."""
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import json
+import os
+import stat
+import tempfile
 
+from .config import COMMIT_ID, LOCAL_OBJECTS, NO_FILTERS, SUBMODULE_DIFF
 from .errors import Failed
+from .integrity import git, head
+from .sources import LITERAL_PATHSPECS, located, worktree_entries, worktree_mode
+
+
+HISTORICAL_FILE_LIMIT = 1024 * 1024
+HISTORICAL_BLOB_BUDGET = 8 * HISTORICAL_FILE_LIMIT
+
+
+def historical_head(repo, revision):
+    try:
+        return head(repo, revision, extra_env=LOCAL_OBJECTS)
+    except Failed:
+        return None
+
+
+def tree_entry(repo, commit, path):
+    listing = git(repo, 'ls-tree', '-z', '--full-tree', commit, '--', path,
+                  extra_env={**LOCAL_OBJECTS, **LITERAL_PATHSPECS})
+    target = os.fsencode(path)
+    for entry in listing.split(b'\0'):
+        fields, _, name = entry.partition(b'\t')
+        if name == target:
+            return tuple(fields.decode('ascii').split())
+    return None
+
+
+def enclosing_gitlink(repo, commit, path):
+    for directory in reversed(PurePosixPath(path).parents[:-1]):
+        prefix = directory.as_posix()
+        entry = tree_entry(repo, commit, prefix)
+        if entry is None:
+            break
+        mode, kind, object_id = entry
+        if mode == '160000' and kind == 'commit':
+            return prefix, object_id
+        if kind != 'tree':
+            break
+    return None
+
+
+def historical_submodule(repo, path):
+    try:
+        if not any(name == path and stat.S_ISDIR(mode) for name, mode in worktree_entries(repo, path)):
+            return None
+        mode = worktree_mode(repo, f'{path}/.git') or 0
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            return None
+        child = os.path.join(repo, path)
+        top = os.fsdecode(git(child, 'rev-parse', '--show-toplevel', extra_env=LOCAL_OBJECTS).removesuffix(b'\n'))
+        return child if os.path.realpath(top) == os.path.realpath(child) else None
+    except Failed:
+        return None
+
+
+def historical_file(repo, commit, path):
+    """Find the cited blob and the repository that owns it."""
+    missing_commit = 'original commit unavailable locally'
+    while True:
+        if not (resolved := historical_head(repo, commit)):
+            return missing_commit, None
+        try:
+            entry = tree_entry(repo, resolved, path)
+            if entry is not None:
+                mode, kind, object_id = entry
+                if kind != 'blob' or not stat.S_ISREG(int(mode, 8)):
+                    return 'original path is not a regular file', None
+                return 'original blob available', (repo, object_id)
+            gitlink = enclosing_gitlink(repo, resolved, path)
+        except Failed:
+            return 'original tree could not be read from local objects', None
+        if gitlink is None:
+            return 'path absent from original commit', None
+        prefix, commit = gitlink
+        if not (child := historical_submodule(repo, prefix)):
+            return 'original submodule checkout unavailable locally', None
+        repo, path = child, path[len(prefix) + 1:]
+        missing_commit = 'original submodule commit unavailable locally'
+
+
+def historical_blob(repo, commit, path, budget):
+    status, target = historical_file(repo, commit, path)
+    if target is None:
+        return status, None
+    owner, object_id = target
+    try:
+        size = int(git(owner, 'cat-file', '-s', object_id, extra_env=LOCAL_OBJECTS))
+        if size > min(budget, HISTORICAL_FILE_LIMIT):
+            return 'original blob exceeds the historical context byte budget', None
+        data = git(owner, 'cat-file', 'blob', object_id, extra_env=LOCAL_OBJECTS)
+    except Failed:
+        return 'original blob could not be read from local objects', None
+    if b'\x00' in data:
+        return 'original blob is binary', None
+    try:
+        data.decode('utf-8')
+    except UnicodeDecodeError:
+        return 'original blob is not UTF-8', None
+    return status, data
+
+
+def historical_patch(repo, parent, current):
+    if not (current and COMMIT_ID.fullmatch(parent) and historical_head(repo, parent)):
+        return 'parent or current commit unavailable locally', None
+    limit = HISTORICAL_FILE_LIMIT + 1
+    succeeded = True
+    unavailable = 'parent patch could not be read from local objects', None
+    try:
+        with tempfile.TemporaryFile() as output:
+            try:
+                git(repo, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, parent, current, '--',
+                    extra_env=LOCAL_OBJECTS, stdout_file=output, stdout_limit=limit)
+            except Failed:
+                succeeded = False
+            output.seek(0)
+            data = output.read(limit)
+    except OSError:
+        return unavailable
+    # Git can fail on the first write past the cap. The extra byte proves overflow either way.
+    if len(data) > HISTORICAL_FILE_LIMIT:
+        return 'parent patch exceeds the historical context byte budget', None
+    if not succeeded:
+        return unavailable
+    return 'available; submodule changes shown as gitlinks', data
+
+
+def historical_context(repo, current, dirty, parent, registry, *, parent_dirty=None):
+    """Local source views for a shell-free assessment. A missing view remains visible."""
+    extra, originals = [], {}
+    patch = {'prior_head': parent, 'head': current, 'prior_dirty': parent_dirty, 'current_dirty': dirty,
+             'scope': 'commit-to-commit; excludes working-tree changes; submodules shown as gitlinks',
+             'status': 'no distinct parent revision'}
+    if parent and (parent_dirty is not False or dirty is not False):
+        patch['working_tree_limit'] = 'The prior or current worktree had edits or unverified cleanliness.'
+    if parent and parent != current:
+        patch['status'], data = historical_patch(repo, parent, current)
+        if data is not None:
+            patch['file'] = 'parent.diff'
+            extra.append((patch['file'], data))
+    budget, seen = HISTORICAL_BLOB_BUDGET, {}
+    for candidate in registry:
+        commit, path = candidate.get('orig_commit'), candidate.get('orig_path') or candidate.get('path')
+        candidate_id = candidate['id']
+        record = originals[candidate_id] = {'commit': commit, 'path': path}
+        if candidate.get('orig_side') == 'old':
+            record.update(side='old', status='old-side anchor needs the exact original base revision')
+            continue
+        if not (commit and path and COMMIT_ID.fullmatch(commit)):
+            record['status'] = 'no original commit and path anchor'
+            continue
+        path = located(repo, path, '', 'original anchor')
+        if not path:
+            record['status'] = 'no original file path'
+            continue
+        key = commit.lower(), path
+        if key in seen:  # Candidates citing one original share its file and its budget.
+            record.update(seen[key])
+            continue
+        status, data = historical_blob(repo, commit, path, budget)
+        record['status'] = status
+        if data is not None:
+            budget -= len(data)
+            name = f'original-{len(originals)}.txt'
+            extra.append((name, data))
+            record['file'] = name
+        seen[key] = {k: record[k] for k in ('status', 'file') if k in record}
+    return {'parent_patch': patch, 'candidates': originals}, extra
 
 
 def candidate_index(registry):

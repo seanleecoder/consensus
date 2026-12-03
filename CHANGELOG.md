@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — Static-only Antigravity follow-up
+
+- `new --mode respond --with antigravity --static-only` supports candidate-only
+  and full-branch discovery follow-ups with either driver. Source-settled
+  decisions use `static`; unresolved runtime claims use `blocked`.
+- Follow-up assessment can read pinned sources and bounded historical Git
+  context after the blind inventories. The initial driver proposal stays
+  outside the counterpart's read grants.
+- Static evidence attempts archive their committed views and absolute read
+  paths separately. Old-side anchors with ambiguous provenance are marked
+  unavailable, and parent patches identify their committed scope.
+- A clean static agreement yields `CHECKED SCOPE CLEAR`. Format 13 records the
+  evidence policy. Claude/Codex follow-ups continue to require command capture
+  and use format 12.
+
 ## Unreleased — Antigravity review counterpart
 
 Implements the plan agreed with Antigravity in revision 1 of
