@@ -8,6 +8,9 @@
 - Follow-up assessment can read pinned sources and bounded historical Git
   context after the blind inventories. The initial driver proposal stays
   outside the counterpart's read grants.
+- Static evidence attempts archive their committed views and absolute read
+  paths separately. Old-side anchors with ambiguous provenance are marked
+  unavailable, and parent patches identify their committed scope.
 - A clean static agreement yields `CHECKED SCOPE CLEAR`. Format 13 records the
   evidence policy. Claude/Codex follow-ups continue to require command capture
   and use format 12.

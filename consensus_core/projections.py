@@ -61,8 +61,8 @@ def historical_submodule(repo, path):
         return None
 
 
-def historical_file(repo, commit, path, checkout):
-    """Find the cited blob's owner and whether its commit matches the clean checkout."""
+def historical_file(repo, commit, path):
+    """Find the cited blob and the repository that owns it."""
     missing_commit = 'original commit unavailable locally'
     while True:
         if not (resolved := historical_head(repo, commit)):
@@ -73,7 +73,7 @@ def historical_file(repo, commit, path, checkout):
                 mode, kind, object_id = entry
                 if kind != 'blob' or not stat.S_ISREG(int(mode, 8)):
                     return 'original path is not a regular file', None
-                return 'original blob available', (repo, object_id, checkout)
+                return 'original blob available', (repo, object_id)
             gitlink = enclosing_gitlink(repo, resolved, path)
         except Failed:
             return 'original tree could not be read from local objects', None
@@ -83,17 +83,14 @@ def historical_file(repo, commit, path, checkout):
         if not (child := historical_submodule(repo, prefix)):
             return 'original submodule checkout unavailable locally', None
         repo, path = child, path[len(prefix) + 1:]
-        checkout = checkout and historical_head(repo, 'HEAD') == commit
         missing_commit = 'original submodule commit unavailable locally'
 
 
-def historical_blob(repo, commit, path, budget, *, checkout=False):
-    status, target = historical_file(repo, commit, path, checkout)
+def historical_blob(repo, commit, path, budget):
+    status, target = historical_file(repo, commit, path)
     if target is None:
         return status, None
-    owner, object_id, checkout = target
-    if checkout and readable_checkout_file(repo, path):
-        return 'original commit is current HEAD; consult the clean checkout', None
+    owner, object_id = target
     try:
         size = int(git(owner, 'cat-file', '-s', object_id, extra_env=LOCAL_OBJECTS))
         if size > min(budget, HISTORICAL_FILE_LIMIT):
@@ -135,18 +132,14 @@ def historical_patch(repo, parent, current):
     return 'available; submodule changes shown as gitlinks', data
 
 
-def readable_checkout_file(repo, path):
-    try:
-        regular = any(name == path and stat.S_ISREG(mode) for name, mode in worktree_entries(repo, path))
-    except Failed:
-        return False
-    return regular and os.access(Path(repo) / path, os.R_OK)
-
-
-def historical_context(repo, current, dirty, parent, registry):
+def historical_context(repo, current, dirty, parent, registry, *, parent_dirty=None):
     """Local source views for a shell-free assessment. A missing view remains visible."""
     extra, originals = [], {}
-    patch = {'prior_head': parent, 'head': current, 'status': 'no distinct parent revision'}
+    patch = {'prior_head': parent, 'head': current, 'prior_dirty': parent_dirty, 'current_dirty': dirty,
+             'scope': 'commit-to-commit; excludes working-tree changes; submodules shown as gitlinks',
+             'status': 'no distinct parent revision'}
+    if parent and (parent_dirty is not False or dirty is not False):
+        patch['working_tree_limit'] = 'The prior or current worktree had edits or unverified cleanliness.'
     if parent and parent != current:
         patch['status'], data = historical_patch(repo, parent, current)
         if data is not None:
@@ -157,6 +150,9 @@ def historical_context(repo, current, dirty, parent, registry):
         commit, path = candidate.get('orig_commit'), candidate.get('orig_path') or candidate.get('path')
         candidate_id = candidate['id']
         record = originals[candidate_id] = {'commit': commit, 'path': path}
+        if candidate.get('orig_side') == 'old':
+            record.update(side='old', status='old-side anchor needs the exact original base revision')
+            continue
         if not (commit and path and COMMIT_ID.fullmatch(commit)):
             record['status'] = 'no original commit and path anchor'
             continue
@@ -168,7 +164,7 @@ def historical_context(repo, current, dirty, parent, registry):
         if key in seen:  # Candidates citing one original share its file and its budget.
             record.update(seen[key])
             continue
-        status, data = historical_blob(repo, commit, path, budget, checkout=key[0] == current and not dirty)
+        status, data = historical_blob(repo, commit, path, budget)
         record['status'] = status
         if data is not None:
             budget -= len(data)
@@ -176,9 +172,7 @@ def historical_context(repo, current, dirty, parent, registry):
             extra.append((name, data))
             record['file'] = name
         seen[key] = {k: record[k] for k in ('status', 'file') if k in record}
-    extra.append(('original-revisions.json', json.dumps({'parent_patch': patch, 'candidates': originals},
-                                                       indent=2).encode() + b'\n'))
-    return extra
+    return {'parent_patch': patch, 'candidates': originals}, extra
 
 
 def candidate_index(registry):

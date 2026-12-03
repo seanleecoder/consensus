@@ -736,7 +736,7 @@ class AntigravityGates(unittest.TestCase):
             self.findings(repository, env, run)
             raw_review = (run / 'sources/counterpart-review.md').read_text()
             self.assertNotIn(driver_marker, raw_review)
-            self.assertFalse((run / 'context/original-revisions.json').exists())
+            self.assertFalse((run / 'evidence').exists())
         registry = json.loads((run / 'candidates.json').read_text())
         if discover:
             self.assertTrue(any(reported_empty_input_regression(c, path='sample.py') for c in registry))
@@ -765,9 +765,9 @@ class AntigravityGates(unittest.TestCase):
         context = run / 'context'
         code, out, err = self.invoke_consult(
             repository, env, 'ask', str(run),
-            message=f'Use read_file on these two absolute paths: {context / "original-1.txt"} and {pinned_source}. '
-                    'Return the exact last comment from the first file and the pinned source marker from the '
-                    'last line of the second file. Use only these two files.')
+            message=f'Read the current turn index named above. Use the absolute file path for candidate 1 '
+                    f'in that index and the pinned source path {pinned_source}. Return the exact last comment '
+                    'from the original blob and the pinned source marker from the source file.')
         self.assertEqual(code, 0, err)
         self.assertIn(original_marker, out)
         self.assertIn(pinned_source_marker, out)
@@ -782,7 +782,10 @@ class AntigravityGates(unittest.TestCase):
         # successful in-session historical and pinned-source reads above.
         launch = self.workspace(f'{name}-denial')
         assess_reads, _ = consult.registry.static_evidence(run, state)
-        denied_files = [(run / 'initial-proposal.json', (repository, context, *assess_reads))]
+        latest = (run / state['static_evidence'][-1]['index']).parent
+        assess_index = run / consult.pinned_json(run, 'assessment')['evidence']['index']
+        grants = (repository, context, latest, *assess_reads)
+        denied_files = [(run / 'initial-proposal.json', grants), (assess_index, grants)]
         if discover:
             denied_files.append((pinned_source, (repository, context)))
         for target, grants in denied_files:

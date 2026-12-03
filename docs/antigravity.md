@@ -79,16 +79,25 @@ When both inventories are complete, Antigravity's assessment reads exact pinned
 source files and relevant history. Both discovery turns use the blind context.
 The driver's initial proposal stays outside the assessment grants.
 
-`context/original-revisions.json` maps original anchors and the parent-to-current
-patch to bounded local Git views. The checkout can stand in for original source
-when the cited tree contains the file and the clean checkout matches that
+Each static assessment, question, or review attempt gets an
+`evidence/<attempt>/original-revisions.json` index. The index gives absolute
+paths to the bounded local Git views granted to that turn. Retries preserve
+earlier indexes and files for audit. Later turns get their own read grant and
+the resumed conversation can remember earlier turns.
+
+Original files come from committed Git blobs. The frozen checkout describes
+current behavior and can differ from committed bytes because of Git checkout
+conversions. An old-side anchor requires the exact original base revision.
+The index records the limit when the stored review commit cannot identify that
 revision. Historical submodule anchors follow recorded gitlinks through local
-initialized checkouts. The optional parent patch shows gitlink changes and
-its 1 MiB budget is enforced while Git writes it. The index records missing
-or oversized views. Source evidence can settle a claim as `static`. If a
-missing original revision or runtime check leaves the claim open, use
-`blocked` and name the prerequisite. The parties can agree to retain it as
-`discuss`.
+initialized checkouts. The optional parent patch compares commits, shows
+submodule changes as gitlinks, and records the cleanliness of both worktrees.
+Git writes the patch within a 1 MiB limit. The index also records missing and
+oversized views.
+
+Source evidence can settle a claim as `static`. If a missing original revision
+or runtime check leaves the claim open, use `blocked` and name the prerequisite.
+The parties can agree to retain it as `discuss`.
 
 A clean static-only agreement yields `CHECKED SCOPE CLEAR`. A static-only pass
 breaks inheritance of earlier native discovery, so a later candidate-only pass

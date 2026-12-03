@@ -342,6 +342,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         if static_respond(state) and side == 'counterpart' and phase in ('assess', 'ask', 'review'):
             collected(state, assessing=phase == 'assess')
             options['evidence'] = registry.static_evidence(run, state)
+            options['evidence_phase'] = phase
             if phase == 'ask':
                 prompt += STATIC_EVIDENCE
         thread, text, notes = TURN[harness](run, state, session, prompt, schema, scope, capture=capture, **options)
@@ -841,7 +842,8 @@ def cmd_assess(args):
                             else 'no round used; decide any additions and retry assess (initial draft stays pinned)'))
         path = run / PINNED['assessment']
         atomic(path, dumps({'answer': answer, 'scope': state['scope'],
-                            'sources': source_pins(state), 'ids': ids}))
+                            'sources': source_pins(state), 'ids': ids,
+                            **({'evidence': state['static_evidence'][-1]} if static else {})}))
         state['assessment'] = {'sha': sha256(path)}
         state['assess_invalid'] = 0
         state.pop('retry_hint', None)
@@ -1118,6 +1120,7 @@ def review_candidates(run, state, registry):
         'round': round_, 'revision': state['revision'], 'proposal_sha': state['plan_sha'], 'proposal': proposal,
         'registry_sha': state['registry_sha'], 'sources': pins, 'scope': state['scope'],
         'answer': answer, 'items': rows, 'additions': [c['id'] for c in added], 'progress': progress,
+        **({'evidence': state['static_evidence'][-1]} if static_respond(state) else {}),
         **({'execution': history[-1]} if history else {})}, indent=1) + '\n')
     log(run, f'round {round_}: driver sends revision {state["revision"]}', note or '(proposal only)')
     table = round_table(rows, added) + notes + execution

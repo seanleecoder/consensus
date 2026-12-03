@@ -314,10 +314,8 @@ def lineage_note(run, state, archived=False):
     if not parent:
         return ''
     if static_respond(state):
-        revisions = Path(run).resolve() / 'context/original-revisions.json'
         return (f'Parent snapshot {parent["digest"]}; prior HEAD {parent["head"]}; prior scope {parent["scope"]}.\n'
-                f'{parent["limitation"]}\n'
-                f'See {revisions} for the parent-to-current patch and evidence limits.\n')
+                f'{parent["limitation"]}\n')
     try:
         available = bool(parent['head'] and head(state['repo'], parent['head']))
     except Failed:
@@ -376,8 +374,13 @@ def static_evidence(run, state):
         paths.extend(SIDES)
     if any(not pins.get(key) or Path(pin_path(key)).parent != Path('sources') for key in paths):
         raise Failed('static assessment source is missing a source pin')
-    parent = (bundle.get('parent') or {}).get('head')
-    historical = projections.historical_context(state['repo'], state['head'], state['dirty'], parent, registry)
+    parent = bundle.get('parent') or {}
+    parent_dirty = None
+    if parent:
+        snapshot = json.loads((run / 'sources/parent-snapshot.json').read_text())
+        parent_dirty = snapshot['state'].get('dirty')
+    historical = projections.historical_context(state['repo'], state['head'], state['dirty'], parent.get('head'),
+                                                registry, parent_dirty=parent_dirty)
     return [run / pin_path(key) for key in dict.fromkeys(paths)], historical
 
 

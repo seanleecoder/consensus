@@ -16,7 +16,7 @@ from .errors import Aborted, Failed
 from .integrity import dirty, git, head, initialized_gitlinks, repository_files, write_context
 from .process import bounded, bounded_result
 from .rendering import denied_note, review_coverage_note, side_record
-from .storage import sha256, sha256_text
+from .storage import atomic, dumps, log, save, sha256, sha256_text
 
 
 def antigravity_env(**extra):
@@ -367,7 +367,52 @@ def review_prompt(scope):
                              range_note=f'\nThe committed range is `git diff {scope}`.' if scope else '')
 
 
-def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *, evidence=None):
+def evidence_directory(directory):
+    if antigravity_read_path(directory, 'static evidence', strict=False) != directory:
+        raise Failed(f'static evidence directory must be at its recorded path: {directory}')
+    return directory
+
+
+def isolate_legacy_evidence(run, context):
+    evidence_directory(context)
+    if not context.is_dir():
+        return
+    legacy = [path for path in context.iterdir() if path.name in ('parent.diff', 'original-revisions.json')
+              or re.fullmatch(r'original-\d+\.txt', path.name)]
+    if legacy:
+        root = evidence_directory(run / 'evidence')
+        archive = evidence_directory(root / 'legacy-context')
+        archive.mkdir(parents=True, exist_ok=True)
+        for path in legacy:
+            target = archive / path.name
+            if os.path.lexists(target):
+                raise Failed(f'cannot preserve duplicate legacy evidence: {target}')
+            path.rename(target)
+
+
+def archive_evidence(run, state, phase, historical):
+    index, files = historical
+    attempt = state.get('static_evidence_attempts', 0) + 1
+    archive = evidence_directory(run / 'evidence' / f'{attempt:03}')
+    state['static_evidence_attempts'] = attempt
+    save(run, state)
+    archive.mkdir(parents=True)
+    for name, data in files:
+        atomic(archive / name, data)
+    for record in (index['parent_patch'], *index['candidates'].values()):
+        if 'file' in record:
+            record['file'] = str(archive / record['file'])
+    index_path = archive / 'original-revisions.json'
+    index.update(phase=phase, scope=state['scope'], registry_sha=state['registry_sha'])
+    atomic(index_path, dumps(index))
+    record = {'phase': phase, 'index': index_path.relative_to(run).as_posix(), 'sha256': sha256(index_path)}
+    state.setdefault('static_evidence', []).append(record)
+    save(run, state)
+    log(run, f'static evidence for {phase}', f'{record["index"]} (sha256 {record["sha256"]})')
+    return index_path
+
+
+def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *, evidence=None, evidence_phase=None):
     if reason := unsupported(state, session, prompt, capture):
         raise Failed(reason)
     run = Path(run).resolve()
@@ -397,6 +442,8 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
         raise Failed('antigravity runtime is missing or changed; start a new verified run')
     workspace = antigravity_workspace(run)
+    if static_respond(state):
+        isolate_legacy_evidence(run, context)
     # read_file cannot list or search: give the counterpart the paths to choose from.
     paths = (str(repo / name) for name in repository_files(repo))
     files = (path for path in paths if granted_read_target(path, grants) and not os.path.isdir(path))
@@ -414,12 +461,14 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
         if patches:
             extra.append(('submodules.diff', patches))
         prompt = review_prompt(scope)
-    if evidence is not None:
-        extra.extend(historical)
     preamble = write_context(repo, context, scope, extra=extra)
     if evidence is not None:
-        preamble += (f'Read {context / "original-revisions.json"} for historical paths, the parent-to-current '
-                     'patch and any unavailable evidence. Page through long files.\n')
+        index_path = archive_evidence(run, state, evidence_phase, historical)
+        grants.append(index_path.parent)
+        preamble += (f'Read {index_path} for this turn\'s committed historical evidence and its limits. '
+                     'Use only the historical paths in this index for this turn. '
+                     'Committed blobs may be pointers or differ from materialized checkout text. '
+                     'Use the frozen checkout to judge current behavior. Page through long files.\n')
     if reviewing:
         if (context / 'submodules.diff').is_file():
             preamble += f'Read {context / "submodules.diff"} for the local submodule patches.\n'

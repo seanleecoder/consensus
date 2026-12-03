@@ -2001,6 +2001,11 @@ class StaticRespond(fixtures.ConsultFixture, unittest.TestCase):
     def grants(self, call):
         return set(fixtures.Antigravity.settings(call)['permissions']['allow'])
 
+    def evidence_index(self, run):
+        state = self.state(run)
+        path = run / state['static_evidence'][-1]['index']
+        return json.loads(path.read_text())
+
     def assert_ok(self, result):
         self.assertEqual(result[0], 0, result)
         return result[1]
@@ -2059,10 +2064,16 @@ class StaticRespond(fixtures.ConsultFixture, unittest.TestCase):
                                   'sources/counterpart-assessment.json'):
                     self.assertNotIn(f'read_file({run / forbidden})', grants)
                 self.assertIn('check static/blocked', fixtures.Antigravity.prompt(assessment))
-                self.assertIn('original failure marker', (run / 'context/parent.diff').read_text())
-                original = json.loads((run / 'context/original-revisions.json').read_text())['candidates']['1']
+                index = self.evidence_index(run)
+                patch = index['parent_patch']
+                self.assertIn('original failure marker', Path(patch['file']).read_text())
+                self.assertIn('commit-to-commit', patch['scope'])
+                self.assertFalse(patch['prior_dirty'])
+                self.assertEqual(patch['current_dirty'], have_edits)
+                self.assertEqual('working_tree_limit' in patch, have_edits)
+                original = index['candidates']['1']
                 self.assertEqual(original['commit'], old)
-                self.assertEqual((run / 'context' / original['file']).read_text(), 'original failure marker\n')
+                self.assertEqual(Path(original['file']).read_text(), 'original failure marker\n')
                 blocked = self.review(run, {'1': 'withdraw'}, checks={'1': 'blocked'}, closures={'1': 'fixed'})
                 self.assertEqual(blocked[0], 1, blocked)
                 self.assertIn('a blocked check cannot support fixed or refuted', blocked[2])
@@ -2159,7 +2170,8 @@ class StaticRespond(fixtures.ConsultFixture, unittest.TestCase):
         bundle['items'][0]['commit'] = sibling
         self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(bundle)))
         registry = self.registry(run)
-        control = dict(consult.projections.historical_context(self.repo, current, False, old, registry))
+        _, historical = consult.projections.historical_context(self.repo, current, False, old, registry)
+        control = dict(historical)
         self.assertIn(b'original marker', control['parent.diff'])
         self.assertEqual(control['original-1.txt'], b'original marker\n')
         self.assertEqual(control['original-2.txt'], b'sibling marker\n')
@@ -2186,14 +2198,14 @@ os.execv({real_git!r}, [{real_git!r}, *args])
         self.assert_ok(self.assess(run, choices, checks={'1': 'blocked'}))
         self.assertEqual(len(self.calls('agy')), 1)
         context = run / 'context'
-        index = json.loads((context / 'original-revisions.json').read_text())
+        index = self.evidence_index(run)
         self.assertEqual(index['parent_patch']['status'], 'parent patch could not be read from local objects')
         self.assertEqual(index['candidates']['1']['status'], 'original tree could not be read from local objects')
         self.assertNotIn('file', index['parent_patch'])
         self.assertNotIn('file', index['candidates']['1'])
         self.assertFalse((context / 'parent.diff').exists())
         self.assertFalse((context / 'original-1.txt').exists())
-        self.assertEqual((context / index['candidates']['2']['file']).read_bytes(), b'sibling marker\n')
+        self.assertEqual(Path(index['candidates']['2']['file']).read_bytes(), b'sibling marker\n')
         self.assertEqual(consult.snapshot(self.repo), before)
 
     def test_sparse_checkout_exports_omitted_head_anchor(self):
@@ -2205,11 +2217,136 @@ os.execv({real_git!r}, [{real_git!r}, *args])
         self.assertTrue((self.repo / 'tracked.txt').is_file())
         registry = [{'id': '1', 'orig_commit': current, 'orig_path': 'optional/anchor.txt'},
                     {'id': '2', 'orig_commit': current, 'orig_path': 'tracked.txt'}]
-        context = dict(consult.projections.historical_context(self.repo, current, False, None, registry))
-        originals = json.loads(context['original-revisions.json'])['candidates']
+        index, historical = consult.projections.historical_context(self.repo, current, False, None, registry)
+        context, originals = dict(historical), index['candidates']
         self.assertEqual(context[originals['1']['file']], b'sparse original\n')
-        self.assertEqual(originals['2']['status'], 'original commit is current HEAD; consult the clean checkout')
-        self.assertNotIn('file', originals['2'])
+        self.assertEqual(context[originals['2']['file']], b'x\n')
+
+    def test_old_side_and_converted_checkout_use_committed_evidence(self):
+        (self.repo / '.gitattributes').write_text('encoded.txt text working-tree-encoding=UTF-16LE\n')
+        (self.repo / 'encoded.txt').write_bytes('committed text\n'.encode('utf-16le'))
+        fixtures.run_git(self.repo, 'add', '.gitattributes', 'encoded.txt')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'add encoded file')
+        base = consult.head(self.repo)
+        anchor = self.commit('tracked.txt', 'new-side text\n')
+        self.assertFalse(consult.dirty(self.repo))
+        self.assertEqual(consult.integrity.git(self.repo, 'show', f'{base}:tracked.txt'), b'x\n')
+        candidates = [
+            {'id': '1', 'orig_commit': anchor, 'orig_path': 'tracked.txt', 'orig_side': 'old'},
+            {'id': '2', 'orig_commit': anchor, 'orig_path': 'tracked.txt', 'orig_side': 'new'},
+            {'id': '3', 'orig_commit': anchor, 'orig_path': 'encoded.txt', 'orig_side': 'new'},
+        ]
+        committed = consult.integrity.git(self.repo, 'show', f'{anchor}:encoded.txt')
+        self.assertEqual(committed, b'committed text\n')
+        self.assertNotEqual(committed, (self.repo / 'encoded.txt').read_bytes())
+        for reverse in (False, True):
+            with self.subTest(anchor_is_head=not reverse):
+                current = consult.head(self.repo)
+                index, historical = consult.projections.historical_context(
+                    self.repo, current, False, None, candidates[::-1] if reverse else candidates)
+                records, files = index['candidates'], dict(historical)
+                self.assertIn('exact original base revision', records['1']['status'])
+                self.assertEqual(records['1']['side'], 'old')
+                self.assertNotIn('file', records['1'])
+                self.assertEqual(files[records['2']['file']], b'new-side text\n')
+                self.assertEqual(files[records['3']['file']], committed)
+            if not reverse:
+                fixtures.run_git(self.repo, 'commit', '--allow-empty', '-qm', 'same tree')
+
+    def test_parent_patch_records_dirty_and_unknown_endpoints(self):
+        current = consult.head(self.repo)
+        for prior_dirty, current_dirty in ((False, False), (True, False), (False, True), (None, None)):
+            with self.subTest(prior=prior_dirty, current=current_dirty):
+                index, files = consult.projections.historical_context(
+                    self.repo, current, current_dirty, current, [], parent_dirty=prior_dirty)
+                patch = index['parent_patch']
+                self.assertEqual(patch['status'], 'no distinct parent revision')
+                self.assertEqual((patch['prior_dirty'], patch['current_dirty']), (prior_dirty, current_dirty))
+                self.assertEqual('working_tree_limit' in patch, (prior_dirty, current_dirty) != (False, False))
+                self.assertEqual(files, [])
+
+    def test_static_evidence_attempts_keep_old_bytes_outside_later_grants(self):
+        current = consult.head(self.repo)
+        old = consult.integrity.git(
+            self.repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit-tree',
+            f'{current}^{{tree}}', '-m', 'unreferenced historical evidence').decode().strip()
+        run = self.static_run()
+        bundle = self.envelope(claims=('historical claim',))
+        bundle['items'][0]['commit'] = old
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(bundle)))
+        summary = self.assert_ok(self.consult('status', str(run), '--details'))
+        self.assertIn('No historical evidence index has been recorded.', summary)
+        self.assertNotIn('original-revisions.json', summary + (run / 'transcript.md').read_text())
+
+        # Model a legacy in-flight archive with generated views in shared context.
+        context = run / 'context'
+        context.mkdir(exist_ok=True)
+        legacy = context / 'original-3.txt'
+        legacy.write_text('legacy historical bytes')
+        self.propose(run, {'1': 'retain'})
+        failed = self.assess(run, exit=3)
+        self.assertEqual(failed[0], 1, failed)
+        self.assertIn('exited 3', failed[2])
+        first = self.state(run)['static_evidence'][0]
+        first_index = run / first['index']
+        original = Path(self.evidence_index(run)['candidates']['1']['file'])
+        self.assertEqual(original.parent, first_index.parent)
+        self.assertEqual(original.read_bytes(), b'x\n')
+        self.assertFalse(legacy.exists())
+        self.assertEqual((run / 'evidence/legacy-context' / legacy.name).read_text(), 'legacy historical bytes')
+        first_bytes = first_index.read_bytes()
+
+        second_blob = run / 'evidence/002/original-1.txt'
+        absolute_read = fixtures.Antigravity.read_step(second_blob)
+        self.assert_ok(self.assess(run, early_events=[absolute_read]))
+        second = consult.pinned_json(run, 'assessment')['evidence']
+        self.assertEqual(second['index'], 'evidence/002/original-revisions.json')
+        self.assertEqual(consult.sha256(run / second['index']), second['sha256'])
+        self.assertEqual(second_blob.read_bytes(), original.read_bytes())
+
+        before = self.state(run)
+        self.assertEqual(consult.integrity.scope_digest(before), before['scope'])
+        fixtures.run_git(self.repo, 'prune', '--expire=now')
+        self.assertIsNone(consult.projections.historical_head(self.repo, old))
+        self.assertEqual(consult.integrity.scope_digest(before), before['scope'])
+        self.assert_ok(self.review(run))
+        third = json.loads((run / 'rounds/001.json').read_text())['evidence']
+        self.assertEqual(third['index'], 'evidence/003/original-revisions.json')
+        self.assertEqual(consult.sha256(run / third['index']), third['sha256'])
+        self.assertEqual(self.evidence_index(run)['candidates']['1']['status'], 'original commit unavailable locally')
+        self.assertEqual(first_index.read_bytes(), first_bytes)
+        self.assertEqual(original.read_bytes(), b'x\n')
+        self.assertEqual(consult.sha256(first_index), first['sha256'])
+        grants = [Path(rule.removeprefix('read_file(').removesuffix(')'))
+                  for rule in self.grants(self.calls('agy')[-1])]
+        for target in (str(first_index), str(original), str(second_blob), second_blob.name):
+            self.assertFalse(consult.antigravity.granted_read_target(target, grants), target)
+        self.assertTrue(consult.antigravity.granted_read_target(str(run / third['index']), grants))
+        self.assertIn(str(run / third['index']), (run / 'outcome.md').read_text())
+
+    def test_replay_keeps_budget_for_core_records_after_static_evidence_growth(self):
+        run = self.static_run()
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(self.envelope())))
+        for attempt in range(4, 21):
+            archive = run / 'evidence' / f'{attempt:03}'
+            archive.mkdir(parents=True)
+            for number in range(1, 9):
+                with (archive / f'original-{number}.txt').open('wb') as blob:
+                    blob.truncate(1024 * 1024)
+        replay = self.replay(run)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        oversized = run / 'oversized-core-record.json'
+        with oversized.open('wb') as payload:
+            payload.truncate(17 * 1024 * 1024)
+        rejected = self.replay(run)
+        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+        self.assertIn('replay run exceeds per-file or total byte budget', rejected.stderr)
+        oversized.unlink()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        self.assert_ok(self.assess(run))
+        self.assert_ok(self.review(run))
+        aggregate = self.run_entry('aggregate.py', run)
+        self.assertEqual(aggregate.returncode, 0, aggregate.stdout + aggregate.stderr)
 
     def test_ignored_rebuild_is_not_original_checkout_evidence(self):
         generated = 'generated.txt'
@@ -2242,12 +2379,17 @@ os.execv({real_git!r}, [{real_git!r}, *args])
                          [(current, path) for path in paths])
         self.propose(run, {item['id']: 'retain' for item in registry})
         self.assert_ok(self.assess(run))
-        index = json.loads((run / 'context/original-revisions.json').read_text())['candidates']
+        index = self.evidence_index(run)['candidates']
         for id_, path in zip(('1', '2', '3', '4'), paths):
             with self.subTest(path=path):
-                expected = ('path absent from original commit' if path.endswith(generated)
-                            else 'original commit is current HEAD; consult the clean checkout')
-                self.assertEqual(index[id_], {'commit': current, 'path': path, 'status': expected})
+                record = index[id_]
+                self.assertEqual((record['commit'], record['path']), (current, path))
+                if path.endswith(generated):
+                    self.assertEqual(record['status'], 'path absent from original commit')
+                    self.assertNotIn('file', record)
+                else:
+                    self.assertEqual(record['status'], 'original blob available')
+                    self.assertEqual(Path(record['file']).read_bytes(), (self.repo / path).read_bytes())
 
     def test_historical_anchor_reads_pinned_submodule_blobs(self):
         base = consult.head(self.repo)
@@ -2277,15 +2419,14 @@ os.execv({real_git!r}, [{real_git!r}, *args])
         registry = self.registry(run)
         self.propose(run, {item['id']: 'retain' for item in registry})
         self.assert_ok(self.assess(run))
-        context = run / 'context'
-        parsed = json.loads((context / 'original-revisions.json').read_text())
+        parsed = self.evidence_index(run)
         self.assertEqual(parsed['parent_patch']['status'], 'available; submodule changes shown as gitlinks')
-        self.assertIn(b'Subproject commit', (context / 'parent.diff').read_bytes())
+        self.assertIn(b'Subproject commit', Path(parsed['parent_patch']['file']).read_bytes())
         for id_, original in (('1', b'old nested source\n'), ('2', b'x\n'), ('3', b'x\n')):
             record = parsed['candidates'][id_]
             self.assertEqual(record['commit'], old)
             self.assertEqual(record['status'], 'original blob available')
-            self.assertEqual((context / record['file']).read_bytes(), original)
+            self.assertEqual(Path(record['file']).read_bytes(), original)
 
         original_head = consult.projections.historical_head
 
@@ -2295,8 +2436,8 @@ os.execv({real_git!r}, [{real_git!r}, *args])
             return original_head(repo, revision)
 
         with mock.patch.object(consult.projections, 'historical_head', side_effect=partial_head):
-            partial = dict(consult.projections.historical_context(self.repo, current, False, old, registry))
-        records = json.loads(partial['original-revisions.json'])['candidates']
+            index, historical = consult.projections.historical_context(self.repo, current, False, old, registry)
+        partial, records = dict(historical), index['candidates']
         self.assertEqual(records['1']['status'], 'original submodule commit unavailable locally')
         self.assertNotIn('file', records['1'])
         self.assertEqual(partial[records['2']['file']], b'x\n')
@@ -2305,8 +2446,8 @@ os.execv({real_git!r}, [{real_git!r}, *args])
         moved = modules.rename(self.repo / 'moved-modules')
         modules.symlink_to(moved, target_is_directory=True)
         self.assertTrue((modules / 'lib[1]/inner/tracked.txt').is_file())
-        symlinked = dict(consult.projections.historical_context(self.repo, current, True, old, registry))
-        records = json.loads(symlinked['original-revisions.json'])['candidates']
+        index, historical = consult.projections.historical_context(self.repo, current, True, old, registry)
+        symlinked, records = dict(historical), index['candidates']
         self.assertEqual(records['1']['status'], 'original submodule checkout unavailable locally')
         self.assertNotIn('file', records['1'])
         self.assertEqual(symlinked[records['3']['file']], b'x\n')
@@ -2347,11 +2488,11 @@ os.execv({real_git!r}, [{real_git!r}, *args])
         self.propose(run, {'1': 'retain'})
         self.assert_ok(self.assess(run))
         context = run / 'context'
-        index = json.loads((context / 'original-revisions.json').read_text())
+        index = self.evidence_index(run)
         self.assertEqual(index['parent_patch']['status'], oversized[0])
         self.assertNotIn('file', index['parent_patch'])
         self.assertFalse((context / 'parent.diff').exists())
-        self.assertEqual((context / index['candidates']['1']['file']).read_text(), 'original source\n')
+        self.assertEqual(Path(index['candidates']['1']['file']).read_text(), 'original source\n')
 
     def test_relative_run_and_symlink_paths_match_static_grants(self):
         base = consult.head(self.repo)
@@ -2368,16 +2509,16 @@ os.execv({real_git!r}, [{real_git!r}, *args])
         sources = [run.resolve() / 'sources' / name for name in (
             'raw-001.txt', 'parent-snapshot.json', 'history.json', 'driver-review.md', 'counterpart-review.md')]
         context = run.resolve() / 'context'
-        index = context / 'original-revisions.json'
-        reads = [fixtures.Antigravity.read_step(path) for path in (*sources, index)]
+        indexes = [run.resolve() / 'evidence' / attempt / 'original-revisions.json' for attempt in ('001', '002')]
+        reads = [fixtures.Antigravity.read_step(path) for path in sources]
         relative = os.path.relpath(run, self.repo)
-        self.assert_ok(self.assess(relative, choices, early_events=reads))
+        self.assert_ok(self.assess(relative, choices, early_events=reads + [fixtures.Antigravity.read_step(indexes[0])]))
         alias = self.home / 'alias'
         alias.symlink_to(run, target_is_directory=True)
         spec = fixtures.answer(choices, checks={id_: 'static' for id_ in choices}, structured=True)
-        self.queue('agy', {**spec, 'early_events': reads})
+        self.queue('agy', {**spec, 'early_events': reads + [fixtures.Antigravity.read_step(indexes[1])]})
         self.assert_ok(self.consult('review', str(alias)))
-        for call in self.calls('agy')[-2:]:
+        for call, index in zip(self.calls('agy')[-2:], indexes, strict=True):
             prompt = fixtures.Antigravity.prompt(call)
             grants = self.grants(call)
             for path in sources:
@@ -2385,6 +2526,7 @@ os.execv({real_git!r}, [{real_git!r}, *args])
                 # The path appears in the source listing as well as in the grant preamble.
                 self.assertGreaterEqual(prompt.count(str(path)), 2, path)
             self.assertIn(f'Read {index}', prompt)
+            self.assertIn(f'read_file({index.parent})', grants)
             self.assertIn(f'read_file({context})', grants)
             self.assertNotIn(f'{relative}/sources/', prompt)
             self.assertNotIn(f'{alias}/sources/', prompt)
@@ -2418,7 +2560,7 @@ os.execv({real_git!r}, [{real_git!r}, *args])
                     self.assertNotIn('DRIVER_MARKER', prompt)
                     self.assertNotIn('RUNTIME_MARKER', prompt)
                 self.assertIn(limits[0], fixtures.Antigravity.prompt(self.calls('agy')[start]))
-                self.assertFalse((run / 'context/original-revisions.json').exists())
+                self.assertFalse((run / 'evidence').exists())
                 self.propose(run, {'1': 'retain'}, tags={'1': 'discuss'},
                              **{'1': {'reason': 'Cannot establish the deployed dependency behavior'}})
                 self.assert_ok(self.assess(run, checks={'1': 'blocked'}))
@@ -2429,7 +2571,8 @@ os.execv({real_git!r}, [{real_git!r}, *args])
                 self.assertIn(f'read_file({run / "sources/driver-review.md"})', grants)
                 self.assertIn(f'read_file({run / "sources/raw-001.txt"})', grants)
                 self.assertNotIn(f'read_file({run / "initial-proposal.json"})', grants)
-                self.assertEqual((run / 'context/original-1.txt').read_text(), 'clean original file\n')
+                original = self.evidence_index(run)['candidates']['1']
+                self.assertEqual(Path(original['file']).read_text(), 'clean original file\n')
                 self.propose(run, {'1': 'retain'})
                 wrong = self.review(run, checks={'1': 'blocked'})
                 self.assertEqual(wrong[0], 3, wrong)

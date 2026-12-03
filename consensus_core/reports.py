@@ -41,6 +41,22 @@ def legacy_validation_index(run, state, registry):
     return '\n'.join(lines) + '\n'
 
 
+def historical_evidence_note(run, state):
+    root = Path(run).resolve()
+    indexes = []
+    for entry in state.get('static_evidence', []):
+        index = (root / entry['index']).resolve()
+        if index.is_relative_to(root / 'evidence') and index.is_file():
+            indexes.append(f'{entry["phase"]}: {index}')
+    if indexes:
+        return 'Archived historical evidence by turn:\n' + '\n'.join(f'- {index}' for index in indexes)
+    for legacy in ('context', 'evidence/legacy-context'):
+        index = root / legacy / 'original-revisions.json'
+        if index.is_file():
+            return f'Legacy historical evidence (turn attribution unavailable): {index}'
+    return 'No historical evidence index has been recorded.'
+
+
 def validation_index(run, state, registry, archived=False):
     if pre_bundle_archive(state):
         return legacy_validation_index(run, state, registry)
@@ -55,6 +71,8 @@ def validation_index(run, state, registry, archived=False):
              'Agreement covers registered candidates, not the entire PR/MR or input completeness.',
              'Existing findings were already raised; this section contains no new-thread paste blocks.',
              lineage_note(run, state, archived)]
+    if static_respond(state):
+        lines.append(historical_evidence_note(run, state))
     kind = 'discovery' if static_respond(state) else 'native discovery'
     if state['discover']:
         lines.append(f'Fresh {kind}: ' + discovery.describe(run, state)
