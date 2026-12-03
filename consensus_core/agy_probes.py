@@ -117,8 +117,9 @@ def workflow(mode, discover):
 
 
 def require_qualification(agy, runner, scope):
-    key = (agy['version'], agy['sha256'], runner['machine'], runner['android_api'], runner['kernel'],
-           runner['policy_sha256'], runner['catalog_sha256'], runner['python_sha256'], runner['git_sha256'])
+    key = (runner['backend'], agy['version'], agy['sha256'], runner['machine'], runner['android_api'],
+           runner['kernel'], runner['policy_sha256'], runner['catalog_sha256'], runner['python_sha256'],
+           runner['git_sha256'])
     if scope not in config.AGY_PROBE_QUALIFICATIONS.get(key, ()):
         raise Failed(f'Antigravity verified workflow {scope} is unqualified on this Termux runtime; '
                      'see the Termux live gates in docs/antigravity.md')

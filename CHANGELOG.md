@@ -14,6 +14,10 @@
   accepted as Git history targets; probes stop at the turn's remaining budget;
   output of exactly 128 KiB counts as complete; and both exchanges' denials
   and stderr are kept.
+- No Termux runtime is qualified: the runner's Landlock confinement triggered a
+  vendor kernel defect on the qualified device. The runner refuses Landlock on
+  that kernel, qualifications name the runner backend, and the native sandbox
+  tests need `CONSENSUS_TERMUX_SANDBOX=1`.
 
 ## Unreleased — Static-only Antigravity follow-up
 

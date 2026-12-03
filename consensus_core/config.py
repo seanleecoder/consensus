@@ -290,20 +290,10 @@ AGY_VERIFIED_VERSION = '1.5.22'
 AGY_VERIFIED_SHA256 = '2b79900f641e7f84328ea7813860da5955bd15f027fe44d283b69c010ed0336d'
 
 # Native Termux verification has a separate live gate for each workflow.
-# (agy version/digest, architecture, Android API, kernel, policy/catalog/Python/Git digests) -> workflows.
-AGY_PROBE_QUALIFICATIONS = {
-    (
-        '1.5.22',
-        '2b79900f641e7f84328ea7813860da5955bd15f027fe44d283b69c010ed0336d',
-        'aarch64',
-        24,
-        '6.12.69-android16-6-p888a996-abogkiS942BXXS6BZK1-4k',
-        '01b4d4e1c9a78ec237e0a1755da4acd80e39827fbcf0aaf2a29fcb25f45c1160',
-        '059cc0f7f0d301cbfb881faf99b977d649afbdfcf0d0b1893ebf82862990b9d1',
-        '3bb14754d30d7ba58b2ab90d7b39799371cf308c493efd80c0f20a105698e055',
-        'd11080cc2138bef3dacef71a1391485141b69d848337e96bd0e72340860378e6',
-    ): ('respond', 'review', 'respond-discover'),
-}
+# (runner backend, agy version/digest, architecture, Android API, kernel,
+#  policy/catalog/Python/Git digests) -> workflows.
+# Empty: the only qualified runtime's kernel has a Landlock defect; no runtime is qualified.
+AGY_PROBE_QUALIFICATIONS = {}
 
 AGY_AGENT_NAME = 'consensus-counterpart'
 

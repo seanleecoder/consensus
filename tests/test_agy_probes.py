@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from tests import test_consensus as fixtures
-from consensus_core import agy_probes as probes, antigravity, capture
+from consensus_core import agy_probes as probes, antigravity, capture, termux_policy as policy
 from consensus_core.errors import Aborted, Failed, TimedOut
 from consensus_core.integrity import git, head
 
@@ -39,14 +39,48 @@ class ProbeRequests(unittest.TestCase):
 
     def test_unqualified_build_needs_explicit_admission(self):
         agy = {'version': 'candidate', 'sha256': 'a'}
-        runtime = {'machine': 'aarch64', 'android_api': 24, 'kernel': 'kernel',
+        runtime = {'backend': probes.BACKEND, 'machine': 'aarch64', 'android_api': 24, 'kernel': 'kernel',
                    'policy_sha256': 'p', 'catalog_sha256': 'c', 'python_sha256': 'y', 'git_sha256': 'g'}
-        key = ('candidate', 'a', 'aarch64', 24, 'kernel', 'p', 'c', 'y', 'g')
+        key = (probes.BACKEND, 'candidate', 'a', 'aarch64', 24, 'kernel', 'p', 'c', 'y', 'g')
         with mock.patch.object(probes.config, 'AGY_PROBE_QUALIFICATIONS', {key: ('respond',)}):
             probes.require_qualification(agy, runtime, 'respond')
-            for other, scope in (({**runtime, 'policy_sha256': 'changed'}, 'respond'), (runtime, 'review')):
+            for other, scope in (({**runtime, 'policy_sha256': 'changed'}, 'respond'), (runtime, 'review'),
+                                 ({**runtime, 'backend': 'another-runner'}, 'respond')):
                 with self.assertRaisesRegex(Failed, 'unqualified'):
                     probes.require_qualification(agy, other, scope)
+
+    def test_no_runtime_is_qualified(self):
+        self.assertEqual(probes.config.AGY_PROBE_QUALIFICATIONS, {})
+
+    def test_unsafe_kernel_is_refused_before_any_landlock_call(self):
+        unsafe = next(iter(policy.LANDLOCK_UNSAFE_KERNELS))
+        uname = os.uname_result(('Linux', 'localhost', unsafe, '#1', 'aarch64'))
+        safe = os.uname_result(('Linux', 'localhost', '6.12.0-other', '#1', 'aarch64'))
+        with (mock.patch.object(policy.sys, 'platform', 'android'),
+              mock.patch.object(policy.os, 'uname', return_value=uname),
+              mock.patch.object(policy.ctypes, 'CDLL') as cdll):
+            with self.assertRaisesRegex(OSError, 'Landlock is unsafe on kernel'):
+                policy.native()
+            with self.assertRaisesRegex(OSError, 'Landlock is unsafe on kernel'):
+                policy.confine([])
+            with self.assertRaisesRegex(Failed, 'runner unavailable: .*Landlock is unsafe'):
+                probes.identity()
+        cdll.assert_not_called()
+        with (mock.patch.object(policy.sys, 'platform', 'android'),  # Positive control: other kernels proceed.
+              mock.patch.object(policy.os, 'uname', return_value=safe),
+              mock.patch.object(policy.ctypes, 'CDLL', side_effect=OSError('stub libc')) as cdll):
+            with self.assertRaisesRegex(OSError, 'stub libc'):
+                policy.native()
+        cdll.assert_called_once()
+
+    def test_native_sandbox_tests_need_an_explicit_opt_in(self):
+        with mock.patch.dict('os.environ', {}, clear=True):
+            self.assertIn('CONSENSUS_TERMUX_SANDBOX=1', native_sandbox_skip(platform='android', release='6.12.0-other'))
+        with mock.patch.dict('os.environ', {'CONSENSUS_TERMUX_SANDBOX': '1'}):
+            self.assertIsNone(native_sandbox_skip(platform='android', release='6.12.0-other'))
+            self.assertIn('unsafe', native_sandbox_skip(platform='android',
+                                                        release=next(iter(policy.LANDLOCK_UNSAFE_KERNELS))))
+            self.assertIn('native Android', native_sandbox_skip(platform='linux', release='6.12.0-other'))
 
     def test_bad_request_and_failed_resume_do_not_publish_commands(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='termux-agy-turn-'))).resolve()
@@ -353,7 +387,19 @@ class Teardown(unittest.TestCase):
         self.assertEqual(list(self.scratch.iterdir()), [])  # Each probe directory is removed.
 
 
-@unittest.skipUnless(sys.platform == 'android', 'requires the native Android runner')
+def native_sandbox_skip(platform=sys.platform, release=os.uname().release):
+    """Why the native sandbox tests must not run here, or None. They are opt-in: a vendor kernel defect
+    in Landlock can panic the device, and a defect is not known before it happens."""
+    if platform != 'android':
+        return 'requires the native Android runner'
+    if release in policy.LANDLOCK_UNSAFE_KERNELS:
+        return f'Landlock is unsafe on kernel {release}'
+    if os.environ.get('CONSENSUS_TERMUX_SANDBOX') != '1':
+        return 'set CONSENSUS_TERMUX_SANDBOX=1 to run the native sandbox tests (can panic a defective kernel)'
+    return None
+
+
+@unittest.skipIf(native_sandbox_skip(), native_sandbox_skip())
 class TermuxSandbox(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='termux-probe-gate-'))).resolve()

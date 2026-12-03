@@ -27,6 +27,13 @@ SYSCALLS = (
     276, 278, 283, 291, 436, 439, 449,                # rename, random, rseq, statx
 )
 FATAL = (154, 157, 220, 435)  # setpgid, setsid, clone, clone3
+# Temporary: kernels whose vendor Landlock support is known to corrupt kernel memory. Refused
+# before any Landlock call. A release string cannot cover later firmware or other models, so
+# this is not a safety design; it stops tests and gates from reaching the known kernel until
+# the runner stops using Landlock.
+LANDLOCK_UNSAFE_KERNELS = frozenset({
+    '6.12.69-android16-6-p888a996-abogkiS942BXXS6BZK1-4k',
+})
 
 
 class Ruleset(ctypes.Structure):
@@ -51,6 +58,8 @@ class Program(ctypes.Structure):
 def native():
     if sys.platform != 'android' or os.uname().machine != 'aarch64':
         raise OSError('native verification requires AArch64 Android Termux')
+    if os.uname().release in LANDLOCK_UNSAFE_KERNELS:
+        raise OSError(f'Landlock is unsafe on kernel {os.uname().release} (known vendor kernel defect)')
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
     abi = checked(libc.syscall, 444, ctypes.c_void_p(), 0, 1)
