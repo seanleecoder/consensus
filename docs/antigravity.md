@@ -69,10 +69,10 @@ saved grants against the active run's resolved directory.
 
 ### Native Termux verification
 
-No Termux runtime is qualified at present. The runner's Landlock confinement
-triggered a vendor kernel defect on the only qualified device, which can
-restart the phone, so its qualification was withdrawn and the runner refuses
-Landlock on that kernel. A replacement isolation backend is planned.
+No Termux runtime is qualified at present. The runner's former Landlock
+confinement triggered a vendor kernel defect on the only qualified device,
+which can restart the phone, so its qualification was withdrawn. The runner no
+longer uses Landlock; its seccomp broker awaits the live gates.
 
 On a qualified AArch64 Android Termux runtime, start a candidate-only follow-up with:
 
@@ -96,9 +96,21 @@ written, so a same-size edit within one timestamp tick cannot run stale code.
 Checks needing child processes, network access, another toolchain, or writes
 to the checkout can be reported as blocked. Antigravity runs in Default mode.
 
-The local runner uses Landlock ABI 6 and an AArch64 seccomp filter. It grants
-read access to the checkout and required runtime files, and write access to
-private scratch. It closes inherited descriptors, scrubs the environment, and
+The local runner (backend `termux-seccomp-notif`) uses an AArch64 seccomp
+filter with a user-notification broker; it does not use Landlock. The probe
+cannot create threads or processes, open sockets, or change metadata. Every
+call that takes a path stops in the kernel until the broker, the probe's parent,
+decides it. The broker opens files itself with `openat2` beneath a granted root,
+refusing symlinks and magic links, and hands the probe the descriptor, so the
+probe's path is never resolved again. Symlinks are expanded by the broker
+within 40 hops, and every directory it passes through lies in a grant or above
+one. Reads are granted in the checkout, its Git directories and required
+runtime files; writes, directory changes, renames and deletions only in private
+scratch, which Git history probes get read-only. Read-only metadata calls are
+checked, then continued: the probe is single-threaded, so its path cannot
+change meanwhile. The probe may exec its fixed program once. The broker
+requires seccomp user notification, `openat2` and `process_vm_readv`. The runner
+closes inherited descriptors, scrubs the environment, and
 bounds wall time, CPU time, per-file size, and captured output. Each probe's
 wall time is also bounded by the turn's remaining `CONSENSUS_TIMEOUT` budget.
 Output of exactly the 128 KiB limit is complete; only longer output is cut. The runner
@@ -268,8 +280,10 @@ The tests exercise the production runner against a candidate build before
 admission. Record only passing workflows and their reported runtime identities,
 including the runner backend, in `AGY_PROBE_QUALIFICATIONS`. The offline
 native sandbox tests (`tests.test_agy_probes.TermuxSandbox`) run only with
-`CONSENSUS_TERMUX_SANDBOX=1`: a kernel defect in the confinement can restart
-the device, so save work before enabling them. Run the read-only Antigravity gates on the same
+`CONSENSUS_TERMUX_SANDBOX=1` until the broker backend is qualified: a kernel
+defect in a confinement feature can restart the device, so save work before
+enabling them. The broker's policy and resolver tests
+(`BrokerFilter`, and `BrokerDecisions` where `openat2` exists) run everywhere. Run the read-only Antigravity gates on the same
 CLI build as well.
 
 The cancellation probe's hook child writes only after a gate-controlled release

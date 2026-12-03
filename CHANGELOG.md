@@ -3,8 +3,8 @@
 ## Unreleased — Native Termux Antigravity verification
 
 - Explicit `--verify` on a qualified Termux runtime lets read-only Antigravity
-  request fixed Git history and Python unittest probes. The local Landlock and
-  seccomp runner captures the result in the existing verification ledger.
+  request fixed Git history and Python unittest probes. The local seccomp
+  runner captures the result in the existing verification ledger.
 - Candidate-only follow-up, ordinary review, and follow-up with prompted
   discovery qualify separately. Prompted discovery retains its existing
   coverage and ancestry rules.
@@ -15,9 +15,11 @@
   output of exactly 128 KiB counts as complete; and both exchanges' denials
   and stderr are kept.
 - No Termux runtime is qualified: the runner's Landlock confinement triggered a
-  vendor kernel defect on the qualified device. The runner refuses Landlock on
-  that kernel, qualifications name the runner backend, and the native sandbox
-  tests need `CONSENSUS_TERMUX_SANDBOX=1`.
+  vendor kernel defect on the qualified device. The runner no longer uses
+  Landlock: a seccomp user-notification broker opens files beneath granted
+  roots and confines writes to private scratch (backend
+  `termux-seccomp-notif`). Qualifications name the runner backend, and the
+  native sandbox tests need `CONSENSUS_TERMUX_SANDBOX=1`.
 
 ## Unreleased — Static-only Antigravity follow-up
 

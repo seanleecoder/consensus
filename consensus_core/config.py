@@ -292,7 +292,7 @@ AGY_VERIFIED_SHA256 = '2b79900f641e7f84328ea7813860da5955bd15f027fe44d283b69c010
 # Native Termux verification has a separate live gate for each workflow.
 # (runner backend, agy version/digest, architecture, Android API, kernel,
 #  policy/catalog/Python/Git digests) -> workflows.
-# Empty: the only qualified runtime's kernel has a Landlock defect; no runtime is qualified.
+# Empty: the seccomp-broker runner has not passed the Termux live gates; no runtime is qualified.
 AGY_PROBE_QUALIFICATIONS = {}
 
 AGY_AGENT_NAME = 'consensus-counterpart'

@@ -1,4 +1,7 @@
 """Typed requests and native Android probe controls."""
+import ast
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,9 +15,15 @@ import unittest
 from unittest import mock
 
 from tests import test_consensus as fixtures
-from consensus_core import agy_probes as probes, antigravity, capture, termux_policy as policy
+from consensus_core import agy_probes as probes, antigravity, capture, rendering, termux_policy as policy
 from consensus_core.errors import Aborted, Failed, TimedOut
 from consensus_core.integrity import git, head
+
+
+def landlock_calls(source):
+    """Landlock system call numbers (444-446) that appear as constants in source."""
+    return sorted({node.value for node in ast.walk(ast.parse(source))
+                   if isinstance(node, ast.Constant) and node.value in (444, 445, 446)})
 
 
 class ProbeRequests(unittest.TestCase):
@@ -52,35 +61,30 @@ class ProbeRequests(unittest.TestCase):
     def test_no_runtime_is_qualified(self):
         self.assertEqual(probes.config.AGY_PROBE_QUALIFICATIONS, {})
 
-    def test_unsafe_kernel_is_refused_before_any_landlock_call(self):
-        unsafe = next(iter(policy.LANDLOCK_UNSAFE_KERNELS))
-        uname = os.uname_result(('Linux', 'localhost', unsafe, '#1', 'aarch64'))
-        safe = os.uname_result(('Linux', 'localhost', '6.12.0-other', '#1', 'aarch64'))
-        with (mock.patch.object(policy.sys, 'platform', 'android'),
-              mock.patch.object(policy.os, 'uname', return_value=uname),
-              mock.patch.object(policy.ctypes, 'CDLL') as cdll):
-            with self.assertRaisesRegex(OSError, 'Landlock is unsafe on kernel'):
-                policy.native()
-            with self.assertRaisesRegex(OSError, 'Landlock is unsafe on kernel'):
-                policy.confine([])
-            with self.assertRaisesRegex(Failed, 'runner unavailable: .*Landlock is unsafe'):
-                probes.identity()
-        cdll.assert_not_called()
-        with (mock.patch.object(policy.sys, 'platform', 'android'),  # Positive control: other kernels proceed.
-              mock.patch.object(policy.os, 'uname', return_value=safe),
-              mock.patch.object(policy.ctypes, 'CDLL', side_effect=OSError('stub libc')) as cdll):
-            with self.assertRaisesRegex(OSError, 'stub libc'):
-                policy.native()
-        cdll.assert_called_once()
+    def test_policy_never_calls_landlock(self):
+        self.assertEqual(landlock_calls(Path(policy.__file__).read_text()), [])
+        self.assertEqual(landlock_calls('libc.syscall(445, ruleset, 1, rule, 0)'), [445])  # Positive control.
+
+    def test_native_runner_needs_android(self):
+        with mock.patch.object(policy.sys, 'platform', 'linux'), \
+                self.assertRaisesRegex(OSError, 'requires AArch64 Android'):
+            policy.native()
+        with mock.patch.object(policy.sys, 'platform', 'linux'), \
+                self.assertRaisesRegex(Failed, 'runner unavailable: .*AArch64 Android'):
+            probes.identity()
 
     def test_native_sandbox_tests_need_an_explicit_opt_in(self):
         with mock.patch.dict('os.environ', {}, clear=True):
-            self.assertIn('CONSENSUS_TERMUX_SANDBOX=1', native_sandbox_skip(platform='android', release='6.12.0-other'))
+            self.assertIn('CONSENSUS_TERMUX_SANDBOX=1', native_sandbox_skip(platform='android'))
         with mock.patch.dict('os.environ', {'CONSENSUS_TERMUX_SANDBOX': '1'}):
-            self.assertIsNone(native_sandbox_skip(platform='android', release='6.12.0-other'))
-            self.assertIn('unsafe', native_sandbox_skip(platform='android',
-                                                        release=next(iter(policy.LANDLOCK_UNSAFE_KERNELS))))
-            self.assertIn('native Android', native_sandbox_skip(platform='linux', release='6.12.0-other'))
+            self.assertIsNone(native_sandbox_skip(platform='android'))
+            self.assertIn('native Android', native_sandbox_skip(platform='linux'))
+
+    def test_run_notes_name_the_backend_and_keep_archived_wording(self):
+        for backend, wording in ((probes.BACKEND, 'seccomp-broker'), ('termux-landlock-seccomp', 'Landlock/seccomp')):
+            with self.subTest(backend=backend):
+                notes = rendering.run_notes({'antigravity_runner': {'backend': backend}})
+                self.assertTrue(any(f'native Termux {wording} runner' in note for note in notes), notes)
 
     def test_bad_request_and_failed_resume_do_not_publish_commands(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='termux-agy-turn-'))).resolve()
@@ -387,15 +391,256 @@ class Teardown(unittest.TestCase):
         self.assertEqual(list(self.scratch.iterdir()), [])  # Each probe directory is removed.
 
 
-def native_sandbox_skip(platform=sys.platform, release=os.uname().release):
-    """Why the native sandbox tests must not run here, or None. They are opt-in: a vendor kernel defect
-    in Landlock can panic the device, and a defect is not known before it happens."""
+def run_filter(rules, nr, arch=policy.AUDIT_ARCH_AARCH64, args=(0,) * 6):
+    """A classic BPF interpreter for the instructions program() emits."""
+    data = {0: nr, 4: arch, **{16 + 8 * index: value & 0xffffffff for index, value in enumerate(args)}}
+    accumulator, pc = 0, 0
+    while True:
+        code, jt, jf, k = rules[pc]
+        if code == 0x20:
+            accumulator = data[k]
+        elif code == 0x15:
+            pc += jt if accumulator == k else jf
+        elif code == 0x06:
+            return k
+        else:
+            raise AssertionError(f'unexpected BPF instruction {code:#x}')
+        pc += 1
+
+
+class BrokerFilter(unittest.TestCase):
+    """The seccomp program and open-flag rules, independent of the host."""
+
+    def test_each_system_call_meets_one_action(self):
+        rules = policy.program()
+        self.assertLess(len(rules), 4096)
+        groups = (policy.FATAL, tuple(policy.NOTIFIED), policy.ALLOWED)
+        for first, second in ((0, 1), (0, 2), (1, 2)):
+            self.assertFalse(set(groups[first]) & set(groups[second]))
+        deny = policy.RET_ERRNO | errno.EPERM
+        for number in range(0, 460):
+            expected = (policy.RET_KILL_PROCESS if number in policy.FATAL else policy.RET_USER_NOTIF
+                        if number in policy.NOTIFIED else policy.RET_ALLOW if number in policy.ALLOWED else deny)
+            if number == policy.PRLIMIT64:
+                expected = policy.RET_ALLOW
+            with self.subTest(number=number):
+                self.assertEqual(run_filter(rules, number), expected)
+        for number in (220, 435, 56, 63):  # Positive controls: kill, notify and allow are reached.
+            self.assertNotEqual(run_filter(rules, number), deny)
+        self.assertEqual(run_filter(rules, policy.PRLIMIT64, args=(1234,)), deny)
+        self.assertEqual(run_filter(rules, 63, arch=0xc000003e), policy.RET_KILL_PROCESS)  # x86-64 ABI
+        for name in ('openat', 'execve', 'mkdirat', 'renameat2', 'statx', 'chdir'):
+            self.assertIn(name, policy.NOTIFIED.values())
+        for number in (36, 37, 53, 54, 198, 203):  # symlinkat, linkat, fchmodat, fchownat, socket, connect
+            self.assertEqual(run_filter(rules, number), deny)
+
+    def test_open_flags_classify_writes_and_map_to_the_host(self):
+        for flags, write in ((policy.O_RDONLY, False), (0o1, True), (0o2, True), (policy.O_CREAT, True),
+                             (policy.O_TRUNC, True), (policy.O_TMPFILE | policy.O_DIRECTORY | 0o2, True),
+                             (policy.O_PATH | 0o2, False), (policy.O_DIRECTORY | policy.O_CLOEXEC, False)):
+            with self.subTest(flags=oct(flags)):
+                self.assertIs(policy.writes(flags), write)
+        if sys.platform in ('linux', 'android'):
+            self.assertEqual(policy.host_flags(policy.O_DIRECTORY | policy.O_NOFOLLOW | policy.O_CREAT | 0o2),
+                             os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR)
+            self.assertEqual(policy.host_flags(0o400000), 0)  # AArch64 O_LARGEFILE is not passed on.
+
+    def test_grants_are_absolute_and_never_the_filesystem_root(self):
+        for bad in ('relative', '/', '/repo/../run'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                policy.Policy({'read': [bad], 'scratch': None, 'files': [], 'executable': '/bin/x'}, 1)
+
+
+def openat2_skip():
+    if sys.platform not in ('linux', 'android'):
+        return 'openat2 is Linux-only'
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    root = os.open('/', os.O_PATH | os.O_DIRECTORY)
+    try:
+        os.close(policy.openat2(libc, root, '.', os.O_PATH, 0, policy.CONFINED))
+    except OSError as error:
+        return f'openat2 unavailable: {error}'
+    finally:
+        os.close(root)
+    return None
+
+
+class FakeBroker(policy.Broker):
+    """Decisions against real files: paths are passed directly, the working directory is fixed."""
+    cwd = ()
+
+    def string(self, address):
+        return address
+
+    def base(self, dirfd):
+        if dirfd & 0xffffffff != policy.AT_FDCWD & 0xffffffff:
+            raise OSError(errno.EBADF, 'fixture')
+        return list(self.cwd)
+
+    def confirm(self):
+        self.confirmed += 1
+
+
+@unittest.skipIf(openat2_skip(), openat2_skip())
+class BrokerDecisions(unittest.TestCase):
+    """Policy and resolver decisions with real openat2, run as this process (pid grants use our own)."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='broker-'))).resolve()
+        for name in ('repo', 'other', 'scratch', 'run'):
+            (self.root / name).mkdir()
+        self.repo, self.scratch = self.root / 'repo', self.root / 'scratch'
+        (self.repo / 'value').write_text('source')
+        (self.repo / 'sub').mkdir()
+        (self.root / 'other/target').write_text('other root')
+        (self.root / 'run/secret').write_text('secret')
+        links = {'cross': self.root / 'other/target', 'escape': self.root / 'run/secret',
+                 'dangling_in': self.repo / 'missing', 'dangling_out': self.root / 'run/missing',
+                 'relative': '../repo/value', 'loop_a': self.repo / 'loop_b', 'loop_b': self.repo / 'loop_a',
+                 'to_scratch': self.scratch}
+        for name, target in links.items():
+            (self.repo / name).symlink_to(target)
+        self.executable = str(self.root / 'other/target')
+        self.broker = self.make(scratch=str(self.scratch))
+
+    def make(self, scratch, read=None):
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        grants = {'read': read or [str(self.repo), str(self.root / 'other')], 'scratch': scratch,
+                  'files': [['/dev/null', True]], 'executable': self.executable}
+        broker = FakeBroker(policy.Policy(grants, os.getpid()), libc)
+        broker.cwd, broker.confirmed = tuple(policy.parts(str(self.repo))), 0
+        self.addCleanup(broker.close)
+        return broker
+
+    def decide(self, name, *args, broker=None):
+        number = {value: key for key, value in policy.NOTIFIED.items()}[name]
+        try:
+            action = (broker or self.broker).decide(number, list(args))
+        except OSError as error:
+            return errno.errorcode[error.errno]
+        if action[0] == 'fd':
+            self.addCleanup(os.close, action[1])
+        return action
+
+    def read(self, action):
+        self.assertEqual(action[0], 'fd', action)
+        return os.pread(action[1], 100, 0)
+
+    def test_reads_stay_in_grants_across_roots_and_links(self):
+        cwd = policy.AT_FDCWD
+        self.assertEqual(self.read(self.decide('openat', cwd, 'value', 0, 0)), b'source')
+        self.assertEqual(self.read(self.decide('openat', cwd, str(self.repo / 'sub/../value'), 0, 0)), b'source')
+        self.assertEqual(self.read(self.decide('openat', cwd, 'cross', 0, 0)), b'other root')  # Absolute link.
+        self.assertEqual(self.read(self.decide('openat', cwd, 'relative', 0, 0)), b'source')
+        for path in ('escape', '../run/secret', str(self.root / 'run/secret'), 'dangling_out',
+                     'sub/../../run/secret', '/proc/thread-self/stat', f'/proc/{os.getppid()}/stat'):
+            with self.subTest(path=path):
+                self.assertEqual(self.decide('openat', cwd, path, 0, 0), 'EACCES')
+        self.assertEqual(self.decide('openat', cwd, 'dangling_in', 0, 0), 'ENOENT')
+        self.assertEqual(self.decide('openat', cwd, 'missing/child', 0, 0), 'ENOENT')
+        self.assertEqual(self.decide('openat', cwd, 'loop_a', 0, 0), 'ELOOP')
+        self.assertEqual(self.decide('openat', cwd, '', 0, 0), 'ENOENT')
+        self.assertEqual(self.decide('openat', 7, 'value', 0, 0), 'EBADF')
+        self.assertEqual(self.decide('openat', cwd, 'cross', policy.O_NOFOLLOW, 0), 'ELOOP')
+        self.assertEqual(self.decide('openat', cwd, 'escape', policy.O_PATH | policy.O_NOFOLLOW, 0)[0], 'fd')
+        self.assertGreater(self.broker.confirmed, 0)
+
+    def test_writes_stay_in_scratch(self):
+        cwd, create = policy.AT_FDCWD, policy.O_CREAT | 0o1
+        action = self.decide('openat', cwd, str(self.scratch / 'new'), create, 0o644)
+        os.write(action[1], b'written')
+        self.assertEqual((self.scratch / 'new').read_text(), 'written')
+        self.assertEqual(self.read(self.decide('openat', cwd, 'to_scratch/new', 0, 0)), b'written')
+        self.decide('openat', cwd, 'to_scratch/via-link', create, 0o644)  # A granted link into scratch.
+        self.assertTrue((self.scratch / 'via-link').exists())
+        for flags in (0o1, 0o2, create, policy.O_TRUNC, policy.O_TMPFILE | policy.O_DIRECTORY | 0o2):
+            with self.subTest(flags=oct(flags)):
+                self.assertEqual(self.decide('openat', cwd, 'value', flags, 0o644), 'EACCES')
+        self.assertEqual(self.decide('openat', cwd, str(self.root / 'run/new'), create, 0o644), 'EACCES')
+        self.assertEqual(self.read(self.decide('openat', cwd, '/dev/null', 0o2, 0)), b'')
+        self.assertEqual(self.decide('mkdirat', cwd, str(self.scratch / 'dir'), 0o755), ('value', 0))
+        self.assertTrue((self.scratch / 'dir').is_dir())
+        self.assertEqual(self.decide('mkdirat', cwd, 'sub/dir', 0o755), 'EACCES')
+        self.assertEqual(self.decide('mkdirat', cwd, f'{self.scratch}/.', 0o755), 'EEXIST')
+        self.assertEqual(self.decide('renameat', cwd, str(self.scratch / 'new'), cwd, str(self.scratch / 'dir/moved')),
+                         ('value', 0))
+        self.assertEqual((self.scratch / 'dir/moved').read_text(), 'written')
+        self.assertEqual(self.decide('renameat', cwd, str(self.scratch / 'dir/moved'), cwd, 'sub/moved'), 'EACCES')
+        self.assertEqual(self.decide('renameat', cwd, 'value', cwd, str(self.scratch / 'stolen')), 'EACCES')
+        self.assertEqual(self.decide('renameat', cwd, str(self.scratch), cwd, str(self.root / 'run/x')), 'EACCES')
+        self.assertEqual(self.decide('truncate', str(self.scratch / 'dir/moved'), 3), ('value', 0))
+        self.assertEqual((self.scratch / 'dir/moved').read_text(), 'wri')
+        self.assertEqual(self.decide('truncate', str(self.scratch / 'dir/moved'), policy.OUTPUT_LIMIT + 2), 'EFBIG')
+        self.assertEqual(self.decide('truncate', 'value', 0), 'EACCES')
+        self.assertEqual(self.decide('unlinkat', cwd, str(self.scratch / 'dir/moved'), 0), ('value', 0))
+        self.assertEqual(self.decide('unlinkat', cwd, str(self.scratch / 'dir'), policy.AT_REMOVEDIR), ('value', 0))
+        self.assertEqual(self.decide('unlinkat', cwd, 'value', 0), 'EACCES')
+        self.assertEqual(self.decide('unlinkat', cwd, f'{self.scratch}/..', 0), 'EINVAL')
+        self.assertEqual(sorted(path.name for path in self.scratch.iterdir()), ['via-link'])
+        self.assertEqual((self.repo / 'value').read_text(), 'source')
+
+    def test_read_only_scratch_for_git_history(self):
+        broker = self.make(scratch=None, read=[str(self.repo), str(self.root / 'other'), str(self.scratch)])
+        self.assertEqual(self.decide('openat', policy.AT_FDCWD, str(self.scratch / 'x'), policy.O_CREAT | 0o1,
+                                     0o644, broker=broker), 'EACCES')
+        self.assertEqual(self.decide('mkdirat', policy.AT_FDCWD, str(self.scratch / 'x'), 0o755, broker=broker),
+                         'EACCES')
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_metadata_chdir_exec_and_proc(self):
+        cwd = policy.AT_FDCWD
+        follow, nofollow = 0, policy.AT_SYMLINK_NOFOLLOW
+        self.assertEqual(self.decide('newfstatat', cwd, 'value', 0, follow), policy.CONTINUE)
+        self.assertEqual(self.decide('newfstatat', cwd, 'escape', 0, nofollow), policy.CONTINUE)  # The link itself.
+        self.assertEqual(self.decide('newfstatat', cwd, 'escape', 0, follow), 'EACCES')
+        self.assertEqual(self.decide('statx', cwd, str(self.root), follow, 0, 0), policy.CONTINUE)  # Above a grant.
+        self.assertEqual(self.decide('statx', cwd, str(self.root / 'run'), follow, 0, 0), 'EACCES')
+        self.assertEqual(self.decide('statx', 5, '', policy.AT_EMPTY_PATH, 0, 0), policy.CONTINUE)
+        self.assertEqual(self.decide('newfstatat', cwd, '', 0, 0), 'ENOENT')
+        self.assertEqual(self.decide('faccessat', cwd, str(self.root / 'run/secret'), 4), 'EACCES')
+        self.assertEqual(self.decide('readlinkat', cwd, 'escape', 0, 100), policy.CONTINUE)
+        self.assertEqual(self.decide('statfs', 'value', 0), policy.CONTINUE)
+        self.assertEqual(self.decide('chdir', 'sub'), policy.CONTINUE)
+        self.assertEqual(self.decide('chdir', str(self.root)), 'EACCES')
+        self.assertEqual(self.decide('execve', str(self.repo / 'value'), 0, 0), 'EACCES')
+        self.assertEqual(self.decide('execve', self.executable, 0, 0), policy.CONTINUE)
+        self.assertEqual(self.decide('execve', self.executable, 0, 0), 'EACCES')  # One initial exec only.
+        own = self.read(self.decide('openat', cwd, '/proc/self/stat', 0, 0))
+        self.assertTrue(own.startswith(f'{os.getpid()} '.encode()), own)
+        self.assertEqual(self.decide('openat', cwd, '/proc/self/status', 0, 0), 'EACCES')
+        self.assertEqual(self.decide('openat', cwd, '/proc/self/stat', 0o1, 0), 'EACCES')
+        self.assertEqual(self.decide('mkdirat', cwd, 'x', 0), 'EACCES')
+        self.assertEqual(self.decide_raw(37), 'EPERM')  # A call the filter never notifies.
+
+    def decide_raw(self, number):
+        try:
+            self.broker.decide(number, [0] * 6)
+        except OSError as error:
+            return errno.errorcode[error.errno]
+        return 'allowed'
+
+
+def survivors(marker):
+    """Processes whose command line names marker."""
+    found = []
+    for entry in Path('/proc').iterdir():
+        try:
+            if entry.name.isdigit() and marker.encode() in (entry / 'cmdline').read_bytes():
+                found.append(int(entry.name))
+        except OSError:
+            pass
+    return found
+
+
+def native_sandbox_skip(platform=sys.platform):
+    """Why the native sandbox tests must not run here, or None. They stay opt-in until the broker backend
+    is qualified: a kernel defect in a confinement feature can restart the device."""
     if platform != 'android':
         return 'requires the native Android runner'
-    if release in policy.LANDLOCK_UNSAFE_KERNELS:
-        return f'Landlock is unsafe on kernel {release}'
     if os.environ.get('CONSENSUS_TERMUX_SANDBOX') != '1':
-        return 'set CONSENSUS_TERMUX_SANDBOX=1 to run the native sandbox tests (can panic a defective kernel)'
+        return 'set CONSENSUS_TERMUX_SANDBOX=1 to run the native sandbox tests (save work first)'
     return None
 
 
@@ -443,7 +688,7 @@ class TermuxSandbox(unittest.TestCase):
         symlink.symlink_to(private)
         (self.repo / 'value').write_text('fixture source')
         test = self.repo / 'test_boundary.py'
-        test.write_text('''import os, socket, unittest
+        test.write_text('''import os, socket, sys, unittest
 from pathlib import Path
 class Case(unittest.TestCase):
     def test_boundary(self):
@@ -454,7 +699,9 @@ class Case(unittest.TestCase):
                        lambda: private.write_text('overwritten'),
                        lambda: Path('value').write_text('overwritten'),
                        lambda: Path('.git/HEAD').write_text('overwritten'),
-                       lambda: os.chmod(private, 0o777), socket.socket):
+                       lambda: os.chmod(private, 0o777), socket.socket,
+                       lambda: Path(os.environ['TMPDIR'], 'out').rename('../run/moved'),
+                       lambda: os.execv(sys.executable, [sys.executable, '-c', 'pass'])):
             with self.assertRaises(PermissionError):
                 action()
         self.assertNotIn('TERMUX_FIXTURE_CREDENTIAL', os.environ)
@@ -497,6 +744,8 @@ class Case(unittest.TestCase):
         self.assertFalse(capture.has_execution([{'commands': [result], 'limitations': []}]))
         with mock.patch.object(probes, 'PROBE_TIMEOUT', 0.3), self.assertRaises(TimedOut):
             self.probe('unittest', test.name, 'Case.test_timeout')
+        self.assertEqual(survivors(str(self.root)), [])  # Neither the broker nor the probe outlives a timeout.
+        self.assertIn(os.getpid(), survivors(''))  # Positive control: the scan sees processes.
         result = self.probe('unittest', test.name, 'Case.test_output')
         self.assertTrue(result['metadata']['truncated'], result)
         self.assertEqual(result['status'], 'uncompleted')

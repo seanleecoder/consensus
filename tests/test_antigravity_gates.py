@@ -30,7 +30,7 @@ import uuid
 
 # consult.py imports the shared consensus_core package; one loader serves every suite.
 from tests.test_consensus import CONSULT, consult, direct_children, process_info  # noqa: E402
-from consensus_core import aggregate, replay  # noqa: E402
+from consensus_core import aggregate, agy_probes, replay  # noqa: E402
 
 AGENT_NAME = consult.config.AGY_AGENT_NAME
 # The cancellation fixtures identify processes through /proc/PID/stat; macOS has no procfs.
@@ -759,6 +759,7 @@ class AntigravityGates(unittest.TestCase):
         last = json.loads((run / 'state.json').read_text())
         self.assertEqual(last['status'], 'agreed')
         replay.run_report(run)
+        self.assertEqual(new['antigravity_runner']['backend'], agy_probes.BACKEND)
         self.record(f'termux-{stage}', {'agy': self.runtime, 'runner': new['antigravity_runner'],
                                        'session': new['thread'], 'exit': observed[-1]['exit_code']})
 

@@ -18,7 +18,7 @@ from .integrity import git_directories
 from .protocol import validate_utf8
 from .storage import sha256
 
-BACKEND = 'termux-landlock-seccomp'
+BACKEND = 'termux-seccomp-notif'
 WORKER = Path(policy.__file__).resolve()
 MAX_PROBES = 3
 PROBE_TIMEOUT = 18
@@ -98,14 +98,15 @@ TERMINAL = 'result'
 
 def identity():
     try:
-        _, abi = policy.native()
+        _, capabilities = policy.native()
         python = Path(sys.executable).resolve(strict=True)
         executable = python.parent / 'git'
         if python.parent.name != 'bin' or not executable.is_file() or not os.access(executable, os.X_OK):
             raise OSError('native Termux Git beside the Python interpreter is required')
         return {'backend': BACKEND, 'platform': sys.platform, 'kernel': os.uname().release,
                 'machine': os.uname().machine, 'android_api': sys.getandroidapilevel(),
-                'landlock_abi': abi, 'policy_sha256': sha256(WORKER), 'catalog_sha256': sha256(Path(__file__)),
+                'kernel_capabilities': capabilities, 'policy_sha256': sha256(WORKER),
+                'catalog_sha256': sha256(Path(__file__)),
                 'python': str(python), 'python_sha256': sha256(python),
                 'git': str(executable.resolve(strict=True)), 'git_sha256': sha256(executable)}
     except (OSError, RuntimeError) as error:
@@ -163,7 +164,9 @@ def overlaps(first, second):
     return first.is_relative_to(second) or second.is_relative_to(first)
 
 
-def grants(repo, scratch, protected, prefix, executable):
+def grants(repo, scratch, protected, prefix, executable, writable=True):
+    """Read roots, the private scratch root (read-only unless writable), single files and the one
+    executable the probe may exec."""
     home = Path.home().resolve()
     protected = (*protected, home / '.gemini', home / '.ssh', home / '.config')
     roots = {repo, *git_directories(repo)}
@@ -181,10 +184,9 @@ def grants(repo, scratch, protected, prefix, executable):
     linker = Path('/system/bin/linker64').resolve(strict=True)
     if not any(linker.is_relative_to(path) for path in read):
         raise Failed('Android ELF interpreter is outside its runtime grants')
-    # Bionic needs execute access to the ELF interpreter as well as the recipe's binary.
-    return [*((str(path), policy.READ) for path in read), (str(executable), policy.FILE | policy.EXEC),
-            (str(linker), policy.FILE | policy.EXEC),
-            (str(scratch), policy.SCRATCH), ('/dev/null', policy.FILE | policy.WRITE)]
+    return {'read': [str(path) for path in (*read, *([] if writable else [scratch]))],
+            'scratch': str(scratch) if writable else None, 'files': [['/dev/null', True]],
+            'executable': str(executable)}
 
 
 def execute(argv, repo, scratch, protected, runtime, *, timeout=None):
@@ -195,7 +197,8 @@ def execute(argv, repo, scratch, protected, runtime, *, timeout=None):
         raise TimedOut('Antigravity verification budget exhausted before a probe')
     python = Path(runtime['python'])
     prefix = python.parent.parent
-    roots = grants(repo, scratch, protected, prefix, Path(argv[0]))
+    # Git history needs no writes; a unittest writes its bytecode-free result file in scratch.
+    roots = grants(repo, scratch, protected, prefix, Path(argv[0]), writable=argv[0] != runtime.get('git'))
     env = {**QUIET_GIT, **LOCAL_OBJECTS, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
            'GIT_TERMINAL_PROMPT': '0', 'GIT_PAGER': 'cat', 'PATH': str(prefix / 'bin'), 'PREFIX': str(prefix),
            'HOME': str(scratch), 'TMPDIR': str(scratch), 'ANDROID_ROOT': '/system', 'ANDROID_DATA': '/data',

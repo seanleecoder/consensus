@@ -65,8 +65,12 @@ def review_coverage_note(state, limits=None):
 
 def run_notes(state):
     """The non-empty provenance, coverage and verification notes every report surface shows."""
-    runner = ('Verified Antigravity checks use the native Termux Landlock/seccomp runner for fixed Git history '
-              'and single-process unittest probes.' if state.get('antigravity_runner') else '')
+    runner = state.get('antigravity_runner')
+    # Archived runs keep the wording of the backend they ran with.
+    kind = ('Landlock/seccomp' if isinstance(runner, dict) and runner.get('backend') == 'termux-landlock-seccomp'
+            else 'seccomp-broker')
+    runner = (f'Verified Antigravity checks use the native Termux {kind} runner for fixed Git history '
+              'and single-process unittest probes.' if runner else '')
     return [note for note in (review_provenance(state), review_coverage_note(state), static_respond_note(state), runner,
                               unverified_note(state)) if note]
 
