@@ -304,8 +304,10 @@ def tree(directory):
 
 
 def run_git(repo, *args):
+    # Keep background maintenance out of tests that snapshot Git metadata.
     subprocess.run(['git', '-C', str(repo), '-c', 'user.email=t@t', '-c', 'user.name=t',
-                    '-c', 'protocol.file.allow=always', *args], check=True, capture_output=True)
+                    '-c', 'protocol.file.allow=always', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
+                    *args], check=True, capture_output=True)
 
 
 def make_repo(path, files=None):
@@ -3289,6 +3291,43 @@ class TempRoot:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+
+class FixtureGit(TempRoot, unittest.TestCase):
+    def test_fixture_commit_does_not_start_automatic_maintenance(self):
+        builtins = subprocess.check_output(['git', '--list-cmds=builtins'], text=True).splitlines()
+        self.assertIn('commit', builtins)
+        if 'maintenance' not in builtins:
+            self.skipTest('Git lacks the maintenance builtin')
+
+        def maintenance_starts(trace):
+            events = [json.loads(line) for log in trace.iterdir() for line in log.read_text().splitlines()]
+            self.assertTrue(any(event.get('event') == 'cmd_name' and event.get('name') == 'commit'
+                                for event in events), f'No commit recorded in {trace}')
+            return [event['argv'] for event in events if event.get('event') == 'child_start'
+                    and event['argv'][1:3] == ['maintenance', 'run'] and '--auto' in event['argv']]
+
+        repo = self.root / 'repo'
+        repo.mkdir()
+        control = self.root / 'control-trace'
+        fixture = self.root / 'fixture-trace'
+        control.mkdir()
+        fixture.mkdir()
+        isolated = {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+                    'GIT_CONFIG_COUNT': '0', 'GIT_CONFIG_PARAMETERS': ''}
+        with mock.patch.dict(os.environ, isolated):
+            run_git(repo, 'init', '--quiet', '--template=')
+            run_git(repo, 'config', 'maintenance.auto', 'true')
+            run_git(repo, 'config', 'maintenance.autoDetach', 'false')
+            with mock.patch.dict(os.environ, {'GIT_TRACE2_EVENT': str(control)}):
+                subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t',
+                                'commit', '--allow-empty', '--quiet', '-m', 'control'],
+                               check=True, capture_output=True)
+            self.assertTrue(maintenance_starts(control), 'Control commit did not start automatic maintenance')
+            with mock.patch.dict(os.environ, {'GIT_TRACE2_EVENT': str(fixture)}):
+                run_git(repo, 'commit', '--allow-empty', '--quiet', '-m', 'fixture')
+
+        self.assertEqual(maintenance_starts(fixture), [])
 
 
 class Snapshot(TempRoot, unittest.TestCase):
