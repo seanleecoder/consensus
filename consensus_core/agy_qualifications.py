@@ -1,0 +1,259 @@
+"""Local evidence for Antigravity builds that passed the qualification gates."""
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import sys
+import tempfile
+
+import check_env
+
+from . import agent_check, agy_probes, config, metrics
+from .errors import Failed
+from .storage import dumps, record, sha256_text
+
+FORMAT = 2
+WORKFLOWS = ('respond', 'review', 'respond-discover')
+RUNNER_FIELDS = ('backend', 'machine', 'android_api', 'kernel', 'policy_sha256', 'catalog_sha256',
+                 'python_sha256', 'git_sha256')
+TOOL = agent_check.ROOT / 'tools/qualify_agy.py'
+ATTEMPT_NAME = re.compile(r'attempt-v2-([0-9]{1,20})')
+UNPUBLISHED_ATTEMPTS = 5
+PUBLISHED = 'published'
+
+
+class LocalQualificationError(Failed):
+    """A local qualification record exists but cannot be used (unsafe or malformed)."""
+
+
+def qualify_command():
+    return shlex.join([sys.executable, '-I', '-B', str(TOOL)])
+
+
+def directory():
+    return config.state_home().resolve() / 'consensus/agy-qualification'
+
+
+def protected_directory():
+    root = directory()
+    # Check both spellings so a replaced state directory cannot introduce a grant.
+    return root, root.resolve()
+
+
+def check_grants(paths):
+    protected = protected_directory()
+    for path in paths:
+        candidate = Path(path).resolve()
+        if any(agy_probes.overlaps(candidate, root) for root in protected):
+            raise Failed(f'Antigravity read grant overlaps the local qualification directory: {candidate}')
+
+
+def contract_digest():
+    """A stable cache key for this gate contract, separate from archived run fingerprints."""
+    root = agent_check.ROOT
+    gate_sources = (TOOL, root / 'tests/test_antigravity_gates.py', root / 'tests/test_consensus.py')
+    digest = hashlib.sha256()
+    for path in (*metrics.runtime_sources(root), *gate_sources):
+        record(digest, path.relative_to(root).as_posix(), path.read_bytes())
+    record(digest, 'agent-check/run-check.py', (agent_check.LINK / 'run-check.py').read_bytes())
+    record(digest, 'agent-check/check-guidance.md.in', check_env.GUIDANCE_TEMPLATE.read_bytes())
+    for path in sorted(agent_check.LIB.glob('*.py')):
+        record(digest, f'agent-check/lib/{path.name}', path.read_bytes())
+    return digest.hexdigest()
+
+
+def private_directory(path, *, create=False):
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or path != path.resolve()):
+        raise Failed(f'unsafe Antigravity qualification directory: {path}')
+
+
+def private_file(path, flags):
+    descriptor = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        os.close(descriptor)
+        raise Failed(f'unsafe Antigravity qualification file: {path}')
+    return descriptor
+
+
+@contextmanager
+def job_lock():
+    root = directory()
+    if root != root.resolve():
+        raise Failed(f'unsafe Antigravity qualification directory: {root}')
+    # The reviewed checkout and completed run archive are never qualification storage.
+    if any(agy_probes.overlaps(root, path.resolve()) for path in (agent_check.ROOT, config.STATE_ROOT)):
+        raise Failed(f'Antigravity qualification directory overlaps the checkout or run archive: {root}')
+    private_directory(root, create=True)
+    with os.fdopen(private_file(root / 'lock', os.O_RDWR | os.O_CREAT), 'r+b') as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failed('another Antigravity qualification is running') from None
+        yield root
+
+
+def managed_attempts(root):
+    return [(int(match[1]), path) for path in root.iterdir()
+            if (match := ATTEMPT_NAME.fullmatch(path.name))]
+
+
+def new_attempt(root):
+    number = max((number for number, _ in managed_attempts(root)), default=0) + 1
+    attempt = root / f'attempt-v2-{number}'
+    attempt.mkdir(mode=0o700)
+    return attempt
+
+
+def protect_attempt(attempt):
+    """Make the protection marker durable before any receipt can refer here."""
+    with os.fdopen(private_file(attempt / PUBLISHED, os.O_WRONLY | os.O_CREAT), 'wb') as marker:
+        os.fsync(marker.fileno())
+    for path in (attempt, attempt.parent):
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def prune_attempts(root):
+    """Keep recent unpublished attempts. Call only while holding the job lock."""
+    unpublished = []
+    try:
+        attempts = managed_attempts(root)
+    except OSError as error:
+        print(f'qualify-agy: cannot list attempts for pruning: {error}', file=sys.stderr)
+        return
+    for number, path in attempts:
+        try:
+            private_directory(path)
+        except (OSError, RuntimeError, Failed):
+            continue
+        try:
+            (path / PUBLISHED).lstat()
+        except FileNotFoundError:
+            unpublished.append((number, path))
+        except OSError:
+            continue  # Preserve ambiguous markers.
+    for _, path in sorted(unpublished, reverse=True)[UNPUBLISHED_ATTEMPTS:]:
+        try:
+            shutil.rmtree(path)
+        except OSError as error:
+            print(f'qualify-agy: cannot prune unpublished attempt {path}: {error}', file=sys.stderr)
+
+
+def selected_model():
+    flags = config.model_flags('antigravity')
+    return flags[-1] if flags else None
+
+
+def identity(agy, runner=None):
+    result = {'version': agy['version'], 'sha256': agy['sha256']}
+    if runner is not None:
+        result['runner'] = {field: runner[field] for field in RUNNER_FIELDS}
+    return result
+
+
+def cache_entry(contract, agy, model, *, runner=None, scope=None):
+    key = {'format': FORMAT, 'contract_sha256': contract, 'identity': identity(agy, runner), 'model': model}
+    if runner is not None:
+        key['workflow'] = scope
+    track = 'termux' if runner is not None else 'read-only'
+    return f'{track}-{sha256_text(dumps(key))}.json', key
+
+
+def load_local(root, contract, agy, model, *, runner=None, scope=None):
+    name, key = cache_entry(contract, agy, model, runner=runner, scope=scope)
+    path = root / name
+    try:
+        private_directory(root)
+        with os.fdopen(private_file(path, os.O_RDONLY), encoding='utf-8') as stream:
+            data = json.loads(stream.read(16385))
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        raise LocalQualificationError(f'invalid Antigravity qualification record: {path}') from None
+    except (OSError, RuntimeError, Failed) as error:
+        raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
+    if (not isinstance(data, dict) or set(data) != {*key, 'evidence'}
+            or dumps({field: data[field] for field in key}) != dumps(key)
+            or not isinstance(data['evidence'], str)
+            or not Path(data['evidence']).is_absolute()
+            or not Path(data['evidence']).is_relative_to(root)
+            or '..' in Path(data['evidence']).parts):
+        raise LocalQualificationError(f'invalid Antigravity qualification record: {path}')
+    return data
+
+
+def save_local(root, contract, agy, evidence, model, *, runner=None, scope=None):
+    name, key = cache_entry(contract, agy, model, runner=runner, scope=scope)
+    path = root / name
+    if load_local(root, contract, agy, model, runner=runner, scope=scope):
+        return
+    data = {**key, 'evidence': str(evidence)}
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=root, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(dumps(data))
+            handle.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def provenance(entry):
+    return {'source': 'local', 'contract_sha256': entry['contract_sha256'],
+            'record_sha256': sha256_text(dumps(entry)), 'evidence': entry['evidence'],
+            'model': entry['model']}
+
+
+def built_in_read_only(agy):
+    return (agy['version'], agy['sha256']) == (config.AGY_VERIFIED_VERSION, config.AGY_VERIFIED_SHA256)
+
+
+def read_only_provenance(agy):
+    if built_in_read_only(agy):
+        return {'source': 'built-in'}
+    try:
+        entry = load_local(directory(), contract_digest(), agy, selected_model())
+    except (OSError, RuntimeError, Failed):
+        entry = None
+    return provenance(entry) if entry else None
+
+
+def built_in_scope(agy, runner, scope):
+    try:
+        agy_probes.require_qualification(agy, runner, scope)
+    except Failed:
+        return False
+    return True
+
+
+def require_qualification(agy, runner, scope):
+    if built_in_scope(agy, runner, scope):
+        return {'source': 'built-in'}
+    model = selected_model()
+    try:
+        root, contract = directory(), contract_digest()
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError, Failed) as error:
+        raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
+    else:
+        shared = load_local(root, contract, agy, model)
+        scoped = load_local(root, contract, agy, model, runner=runner, scope=scope)
+        if shared and scoped:
+            return provenance(scoped)
+    raise Failed(f'Antigravity verified workflow {scope} is unqualified on this Termux runtime. '
+                 f'Run {qualify_command()}')

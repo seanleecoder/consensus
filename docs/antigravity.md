@@ -244,6 +244,52 @@ or malicious binaries.
 
 ### Live gates
 
+On native AArch64 Termux, run the local qualifier after upgrading agy. It uses
+the existing login and can make billed model calls against synthetic
+repositories. Hold the Termux wake lock for the live run.
+
+```sh
+python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py --check
+python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py
+```
+
+Add the qualifier to the end of your upgrade command to run it automatically.
+For example, define an opt-in shell function:
+
+```sh
+upgrade_agy() {
+    agy update && python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py
+}
+```
+
+A matching qualification exits immediately, including when a built-in entry
+already covers all three verification workflows. For a new binary the tool
+runs the shared read-only gates first. Local records are tied to the exact agy
+build, gate sources, and `CONSENSUS_AGY_MODEL` selection, including the CLI
+default when unset. A runner-only change can reuse a matching read-only result.
+An unusable matching record is reported before starting any billed gate.
+
+A required read-only failure or skip prevents the Termux gates from starting.
+The qualifier then runs each missing Termux workflow independently within one
+shared 90-minute gate budget. A clean gate writes a separate record for that
+workflow and runner. An assertion failure leaves that workflow unqualified
+and lets other workflows run. A quota or prerequisite block, timeout,
+interruption, invalid evidence, or setup or cleanup error stops the job. The
+diagnostic names the affected gate and its log. On retry, the qualifier reuses
+any read-only and Termux records that already match.
+
+The local records and gate logs live under
+`${XDG_STATE_HOME:-$HOME/.local/state}/consensus/agy-qualification`. Use a
+state directory outside the reviewed checkout. A review startup only checks
+the qualification. If agy upgraded outside your wrapper, run the qualifier
+before starting a verified review. After a failure, consult the printed log
+and rerun once the cause clears. The qualifier keeps the five most recent
+unpublished attempts created under the current retention scheme. It preserves
+older legacy attempts and any attempt that published qualification evidence
+because a completed run can still refer to that evidence.
+
+#### Maintainer live gates
+
 ```sh
 CONSENSUS_AGY=1 agent-check -- python3 -B -m unittest tests.test_antigravity_gates -v
 ```

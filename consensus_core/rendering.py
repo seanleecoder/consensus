@@ -2,7 +2,7 @@
 import json
 import textwrap
 
-from .config import AGY_VERIFIED_SHA256, AGY_VERIFIED_VERSION, RELATION_KEYS, static_respond
+from .config import AGY_PRIOR_VERIFIED_BUILDS, AGY_VERIFIED_SHA256, AGY_VERIFIED_VERSION, RELATION_KEYS, static_respond
 from .protocol import decisions
 
 
@@ -11,8 +11,13 @@ def unverified_note(state):
     the version alone would also vouch for a different build that prints it."""
     runtime = state.get('antigravity_runtime')
     version, digest = (runtime.get('version'), runtime.get('sha256')) if isinstance(runtime, dict) else (None, None)
-    if (not isinstance(version, str) or not isinstance(digest, str)
-            or (version, digest) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256)):
+    if 'antigravity_read_only_qualification' in state:
+        provenance = state['antigravity_read_only_qualification']
+        qualified = isinstance(provenance, dict) and provenance.get('source') in ('built-in', 'local')
+    else:
+        qualified = ((version, digest) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256)
+                     or (version, digest) in AGY_PRIOR_VERIFIED_BUILDS)
+    if not isinstance(version, str) or not isinstance(digest, str) or qualified:
         return ''  # None, malformed (status also reads broken records) or verified.
     return (f'agy {version} (sha256 {digest[:12]}) has not passed the Antigravity live '
             f'gates (last passed on {AGY_VERIFIED_VERSION}, sha256 {AGY_VERIFIED_SHA256[:12]}); '
@@ -71,8 +76,15 @@ def run_notes(state):
             else 'seccomp-broker')
     runner = (f'Verified Antigravity checks use the native Termux {kind} runner for fixed Git history '
               'and single-process unittest probes.' if runner else '')
-    return [note for note in (review_provenance(state), review_coverage_note(state), static_respond_note(state), runner,
-                              unverified_note(state)) if note]
+    notes = [review_provenance(state), review_coverage_note(state), static_respond_note(state), runner]
+    for label, key in (('read-only', 'antigravity_read_only_qualification'),
+                       ('Termux', 'antigravity_verify_qualification')):
+        qualification = state.get(key)
+        if isinstance(qualification, dict) and qualification.get('source') == 'local':
+            evidence = qualification.get('evidence')
+            if isinstance(evidence, str) and evidence:
+                notes.append(f'Antigravity local {label} qualification evidence: {evidence}')
+    return [note for note in (*notes, unverified_note(state)) if note]
 
 
 def driver_note(note):

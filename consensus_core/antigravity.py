@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from . import agy_probes, metrics
+from . import agy_probes, agy_qualifications, metrics
 from .capture import lenient_events, stream_events
 from .config import (
     AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DEFAULT_WITH, INVENTORY,
@@ -568,13 +568,20 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     runtime = state.get('antigravity_runtime')
     if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
         raise Failed('antigravity runtime is missing or changed; start a new verified run')
+    for key in ('antigravity_read_only_qualification', 'antigravity_verify_qualification'):
+        qualification = state.get(key)
+        if (isinstance(qualification, dict) and qualification.get('source') == 'local'
+                and qualification.get('model') != agy_qualifications.selected_model()):
+            raise Failed('Antigravity model selection changed since local qualification; start a new run')
     if state.get('verify'):
         runner = agy_probes.identity()
         if runner != state['antigravity_runner']:
             raise Failed('Antigravity Termux runner changed; start a new run')
-        agy_probes.require_qualification(runtime, runner, agy_probes.workflow(state['mode'], state.get('discover')))
+        agy_qualifications.require_qualification(runtime, runner,
+                                                  agy_probes.workflow(state['mode'], state.get('discover')))
     if capture is not None:
         grants.extend(exact_evidence(capture['reads']))
+    agy_qualifications.check_grants(grants)
     workspace = antigravity_workspace(run)
     if static_respond(state):
         isolate_legacy_evidence(run, context)
@@ -633,7 +640,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
         trace_row(capture, 'probe-request', session=thread, probes=batch)
         commands = []
         scratch = Path(capture['scratch']).resolve()
-        protected = (run.parent, STATE_ROOT.resolve())
+        protected = (run.parent, STATE_ROOT.resolve(), *agy_qualifications.protected_directory())
         for number, request in enumerate(batch, 1):
             id_ = f'{capture["raw"].parent.name}-{number}'
             remaining = probe_deadline - time.monotonic()
