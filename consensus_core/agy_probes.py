@@ -167,13 +167,15 @@ def workflow(mode, discover):
     return 'review' if mode == 'review' else 'respond-discover' if discover else 'respond'
 
 
-def require_qualification(agy, runner, scope):
-    key = (runner['backend'], agy['version'], agy['sha256'], runner['machine'], runner['android_api'],
-           runner['kernel'], runner['policy_sha256'], runner['catalog_sha256'], runner['python_sha256'],
-           runner['git_sha256'])
-    if scope not in config.AGY_PROBE_QUALIFICATIONS.get(key, ()):
-        raise Failed(f'Antigravity verified workflow {scope} is unqualified on this Termux runtime; '
-                     'see the Termux live gates in docs/antigravity.md')
+# The runner part of a qualification key, after the agy version and digest.
+RUNNER_FIELDS = ('backend', 'machine', 'android_api', 'kernel', 'policy_sha256', 'catalog_sha256',
+                 'python_sha256', 'git_sha256')
+
+
+def built_in_scopes(agy, runner):
+    """The workflows a built-in AGY_PROBE_QUALIFICATIONS entry admits for this agy build and runner."""
+    key = (runner['backend'], agy['version'], agy['sha256'], *(runner[field] for field in RUNNER_FIELDS[1:]))
+    return config.AGY_PROBE_QUALIFICATIONS.get(key, ())
 
 
 def allowed_commits(commits):

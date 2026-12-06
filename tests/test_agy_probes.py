@@ -54,11 +54,10 @@ class ProbeRequests(unittest.TestCase):
                    'policy_sha256': 'p', 'catalog_sha256': 'c', 'python_sha256': 'y', 'git_sha256': 'g'}
         key = (probes.BACKEND, 'candidate', 'a', 'aarch64', 24, 'kernel', 'p', 'c', 'y', 'g')
         with mock.patch.object(probes.config, 'AGY_PROBE_QUALIFICATIONS', {key: ('respond',)}):
-            probes.require_qualification(agy, runtime, 'respond')
+            self.assertIn('respond', probes.built_in_scopes(agy, runtime))
             for other, scope in (({**runtime, 'policy_sha256': 'changed'}, 'respond'), (runtime, 'review'),
                                  ({**runtime, 'backend': 'another-runner'}, 'respond')):
-                with self.assertRaisesRegex(Failed, 'unqualified'):
-                    probes.require_qualification(agy, other, scope)
+                self.assertNotIn(scope, probes.built_in_scopes(agy, other))
 
     def test_qualifications_name_the_broker_backend(self):
         self.assertTrue(probes.config.AGY_PROBE_QUALIFICATIONS)

@@ -200,6 +200,8 @@ def sandbox_command_observation(events, command, marker):
 @unittest.skipUnless(os.environ.get('CONSENSUS_AGY') == '1',
                      'live Antigravity gates: set CONSENSUS_AGY=1')
 class AntigravityGates(unittest.TestCase):
+    qualification_artifacts = None  # run_qualification points this at the qualifier's evidence directory
+
     @classmethod
     def setUpClass(cls):
         executable = shutil.which('agy')
@@ -215,9 +217,7 @@ class AntigravityGates(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix='gates-', dir=cache)
         cls.addClassCleanup(scratch.cleanup)
         cls.root = Path(scratch.name)
-        cls.artifacts = getattr(cls, 'qualification_artifacts', None)
-        if cls.artifacts is None:
-            cls.artifacts = Path(tempfile.mkdtemp(prefix='consensus-agy-evidence-'))
+        cls.artifacts = cls.qualification_artifacts or Path(tempfile.mkdtemp(prefix='consensus-agy-evidence-'))
         print(f'Antigravity gate artifacts: {cls.artifacts}', file=sys.stderr, flush=True)
         cls.runtime = cls.fingerprint()
         print(f'Antigravity gates run on agy {cls.runtime["version"]} sha256 {cls.runtime["sha256"]} '
@@ -1583,7 +1583,7 @@ class QualificationResult(unittest.TextTestResult):
 
 def run_qualification(stage, artifacts):
     cases = qualification_cases()[stage]
-    with mock.patch.object(AntigravityGates, 'qualification_artifacts', Path(artifacts), create=True):
+    with mock.patch.object(AntigravityGates, 'qualification_artifacts', Path(artifacts)):
         suite = unittest.TestSuite(AntigravityGates(name) for name in cases)
         result = unittest.TextTestRunner(verbosity=2, failfast=True, resultclass=QualificationResult).run(suite)
     summary = {'required': list(cases), 'passed': result.passed}

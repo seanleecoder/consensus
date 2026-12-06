@@ -3,7 +3,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shlex
 import signal
 import subprocess
 import sys
@@ -30,22 +29,23 @@ def unqualified_workflows(agy, runner):
         try:
             agy_qualifications.require_qualification(agy, runner, scope)
         except Failed as error:
-            missing[scope] = str(error)
+            missing[scope] = error
     return missing
 
 
-def check_status(agy, runner):
-    missing = unqualified_workflows(agy, runner)
+def check_status(agy, runner, missing=None):
+    if missing is None:
+        missing = unqualified_workflows(agy, runner)
     version = f'agy {agy["version"]} ({agy["sha256"][:12]})'
     if not missing:
         print(f'{version} is qualified for all three native Termux verification workflows.')
         return 0
     print(f'{version} needs qualification for: {", ".join(missing)}.', file=sys.stderr)
-    command = shlex.join([sys.executable, '-I', '-B', str(Path(__file__).resolve())])
-    print(f'Run {command}', file=sys.stderr)
-    for issue in dict.fromkeys(missing.values()):
-        if issue.startswith('cannot use local'):
-            print(issue, file=sys.stderr)
+    print(f'Run {agy_qualifications.qualify_command()}', file=sys.stderr)
+    local_issues = (str(error) for error in missing.values()
+                    if isinstance(error, agy_qualifications.LocalQualificationError))
+    for issue in dict.fromkeys(local_issues):
+        print(issue, file=sys.stderr)
     return 1
 
 
@@ -109,8 +109,9 @@ def require_unchanged(expected):
 
 def qualify(root):
     agy, runner, contract = snapshot = current_identity()
-    if not unqualified_workflows(agy, runner):
-        return check_status(agy, runner)
+    missing = unqualified_workflows(agy, runner)
+    if not missing:
+        return check_status(agy, runner, missing)
 
     # Import the test definitions only for a qualification job.
     from tests.test_antigravity_gates import VERIFIED_GATES, qualification_cases
@@ -122,8 +123,9 @@ def qualify(root):
     if not agy_qualifications.load_local(root, contract, agy):
         read_only = attempt / 'read-only'
         code = run_stage('read-only', read_only)
-        passed = passed_cases(read_only, cases['read-only'], agy, code)
-        if len(passed) != len(cases['read-only']):
+        # passed_cases has checked that a zero exit means every required case passed.
+        passed_cases(read_only, cases['read-only'], agy, code)
+        if code:
             raise Failed(f'required Antigravity read-only gates did not all pass. See {read_only / "gate.log"}')
         require_unchanged(snapshot)
         agy_qualifications.save_local(root, contract, agy, read_only / 'summary.json', model)
@@ -148,8 +150,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         agy, runner = antigravity.antigravity_runtime(), agy_probes.identity()
-        if args.check or not unqualified_workflows(agy, runner):
-            return check_status(agy, runner)
+        missing = unqualified_workflows(agy, runner)
+        if args.check or not missing:
+            return check_status(agy, runner, missing)
         with agy_qualifications.job_lock() as root:
             return qualify(root)
     except (Failed, OSError, RuntimeError, ValueError, procgroup.CleanupError, subprocess.TimeoutExpired) as error:

@@ -18,14 +18,20 @@ from .storage import dumps, record, sha256_text
 
 FORMAT = 1
 WORKFLOWS = ('respond', 'review', 'respond-discover')
-RUNNER_FIELDS = ('backend', 'machine', 'android_api', 'kernel', 'policy_sha256',
-                 'catalog_sha256', 'python_sha256', 'git_sha256')
+RUNNER_FIELDS = agy_probes.RUNNER_FIELDS
 TOOL = agent_check.ROOT / 'tools/qualify_agy.py'
 
 
+class LocalQualificationError(Failed):
+    """A local qualification record exists but cannot be used (unsafe or malformed)."""
+
+
+def qualify_command():
+    return shlex.join([sys.executable, '-I', '-B', str(TOOL)])
+
+
 def directory():
-    state = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state').resolve()
-    return state / 'consensus/agy-qualification'
+    return config.state_home().resolve() / 'consensus/agy-qualification'
 
 
 def protected_directory():
@@ -35,7 +41,7 @@ def protected_directory():
 
 
 def check_grants(paths):
-    protected = set(protected_directory())
+    protected = protected_directory()
     for path in paths:
         candidate = Path(path).resolve()
         if any(agy_probes.overlaps(candidate, root) for root in protected):
@@ -156,37 +162,35 @@ def built_in_read_only(agy):
     return (agy['version'], agy['sha256']) == (config.AGY_VERIFIED_VERSION, config.AGY_VERIFIED_SHA256)
 
 
+def local_entry(agy, runner=None):
+    """The saved record for this build (and runner), or None if there is none.
+    A Termux record counts only beside the read-only record for the same build and contract."""
+    root, contract = directory(), contract_digest()
+    if runner is not None and not load_local(root, contract, agy):
+        return None
+    return load_local(root, contract, agy, runner)
+
+
 def read_only_provenance(agy):
     if built_in_read_only(agy):
         return {'source': 'built-in'}
     try:
-        root = directory()
-        private_directory(root)
-        if entry := load_local(root, contract_digest(), agy):
-            return provenance(entry)
+        entry = local_entry(agy)
     except (OSError, RuntimeError, Failed):
-        pass
-    return None
+        entry = None
+    return provenance(entry) if entry else None
 
 
 def require_qualification(agy, runner, scope):
-    try:
-        agy_probes.require_qualification(agy, runner, scope)
-    except Failed:
-        pass
-    else:
+    if scope in agy_probes.built_in_scopes(agy, runner):
         return {'source': 'built-in'}
     try:
-        root = directory()
-        private_directory(root)
-        contract = contract_digest()
-        if load_local(root, contract, agy):
-            entry = load_local(root, contract, agy, runner)
-            if entry and scope in entry['workflows']:
-                return provenance(entry)
+        entry = local_entry(agy, runner)
     except FileNotFoundError:
-        pass
+        entry = None
     except (OSError, RuntimeError, Failed) as error:
-        raise Failed(f'cannot use local Antigravity qualification: {error}') from None
-    command = shlex.join([sys.executable, '-I', '-B', str(TOOL)])
-    raise Failed(f'Antigravity verified workflow {scope} is unqualified on this Termux runtime. Run {command}')
+        raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
+    if entry and scope in entry['workflows']:
+        return provenance(entry)
+    raise Failed(f'Antigravity verified workflow {scope} is unqualified on this Termux runtime. '
+                 f'Run {qualify_command()}')

@@ -11,10 +11,11 @@ def unverified_note(state):
     the version alone would also vouch for a different build that prints it."""
     runtime = state.get('antigravity_runtime')
     version, digest = (runtime.get('version'), runtime.get('sha256')) if isinstance(runtime, dict) else (None, None)
-    provenance = state.get('antigravity_read_only_qualification')
-    qualified = ((isinstance(provenance, dict) and provenance.get('source') in ('built-in', 'local'))
-                 if 'antigravity_read_only_qualification' in state
-                 else (version, digest) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256))
+    if 'antigravity_read_only_qualification' in state:
+        provenance = state['antigravity_read_only_qualification']
+        qualified = isinstance(provenance, dict) and provenance.get('source') in ('built-in', 'local')
+    else:  # Archives from before per-run provenance compare against the current constants.
+        qualified = (version, digest) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256)
     if not isinstance(version, str) or not isinstance(digest, str) or qualified:
         return ''  # None, malformed (status also reads broken records) or verified.
     return (f'agy {version} (sha256 {digest[:12]}) has not passed the Antigravity live '

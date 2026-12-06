@@ -9,7 +9,12 @@ import harness_config
 from .errors import Failed
 
 
-STATE_ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'agent-config/consensus'
+def state_home():
+    """The XDG state base, read at call time so callers see the current environment."""
+    return Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
+
+
+STATE_ROOT = state_home() / 'agent-config/consensus'
 
 
 def _timeout(raw):
