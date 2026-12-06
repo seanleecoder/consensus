@@ -31,6 +31,7 @@ import uuid
 # consult.py imports the shared consensus_core package; one loader serves every suite.
 from tests.test_consensus import CONSULT, consult, direct_children, process_info  # noqa: E402
 from consensus_core import aggregate, agy_probes, replay  # noqa: E402
+from consensus_core.storage import atomic, dumps  # noqa: E402
 
 AGENT_NAME = consult.config.AGY_AGENT_NAME
 # The cancellation fixtures identify processes through /proc/PID/stat; macOS has no procfs.
@@ -45,6 +46,28 @@ OBSERVED_TOOLS = frozenset((*AGENT_TOOLS, *FORBIDDEN_TOOLS, 'view_file', 'manage
                             'find_by_name', 'list_dir'))
 AGENT = consult.config.AGY_AGENT
 HOOK_EVENTS = ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop')
+
+READ_ONLY_GATES = (
+    'test_cancelled_process_group_cannot_write_later',
+    'test_external_repository_customizations_are_isolated',
+    'test_production_plan_and_debug_exchanges',
+    'test_production_private_tmpdir_denies_caller_file_until_granted',
+    'test_production_review_exchange',
+    'test_production_review_pages_a_large_diff',
+    'test_read_and_write_boundary',
+    'test_reads_outside_the_grants_are_denied',
+    'test_review_schema_probes',
+    'test_schema_and_session_contract',
+    'test_static_candidate_only_followup',
+    'test_static_discovery_followup',
+    'test_workspace_hooks_are_isolated',
+)
+VERIFIED_GATES = {
+    'respond': 'test_termux_verified_candidate_followup',
+    'review': 'test_termux_verified_review',
+    'respond-discover': 'test_termux_verified_discovery_followup',
+}
+OPTIONAL_GATES = ('test_sandboxed_foreground_command_preflight',)
 
 
 def reported_empty_input_regression(candidate, path='zz_average.py'):
@@ -192,7 +215,9 @@ class AntigravityGates(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix='gates-', dir=cache)
         cls.addClassCleanup(scratch.cleanup)
         cls.root = Path(scratch.name)
-        cls.artifacts = Path(tempfile.mkdtemp(prefix='consensus-agy-evidence-'))
+        cls.artifacts = getattr(cls, 'qualification_artifacts', None)
+        if cls.artifacts is None:
+            cls.artifacts = Path(tempfile.mkdtemp(prefix='consensus-agy-evidence-'))
         print(f'Antigravity gate artifacts: {cls.artifacts}', file=sys.stderr, flush=True)
         cls.runtime = cls.fingerprint()
         print(f'Antigravity gates run on agy {cls.runtime["version"]} sha256 {cls.runtime["sha256"]} '
@@ -627,7 +652,7 @@ class AntigravityGates(unittest.TestCase):
         bootstrap = ('import sys\n'
                      f'sys.path.insert(0, {str(CONSULT.parent)!r})\n'
                      'from consensus_core import engine\n'
-                     'engine.agy_probes.require_qualification = lambda *args: None\n'
+                     'engine.agy_qualifications.require_qualification = lambda *args: None\n'
                      'sys.exit(engine.main())\n')
         return consult.process.grouped([sys.executable, '-I', '-B', '-c', bootstrap, *args], message,
                                        timeout=600, text=True, cwd=repository, env=env)
@@ -1531,6 +1556,39 @@ class GateHarnessTests(unittest.TestCase):
                          {'ready': True, 'written_before_cancel': False, 'worker_exit': 97,
                           'guarded_group_found': True, 'hook_in_guarded_group': True,
                           'alive_after_cancel': False, 'escaped': False, 'late_write': False})
+
+
+def qualification_cases():
+    cases = unittest.defaultTestLoader.getTestCaseNames(AntigravityGates)
+    classified = (*READ_ONLY_GATES, *VERIFIED_GATES.values(), *OPTIONAL_GATES)
+    if sorted(cases) != sorted(classified):
+        raise ValueError(f'Antigravity gate classification differs from collected cases: '
+                         f'{sorted(set(cases) ^ set(classified))}')
+    return {'read-only': READ_ONLY_GATES, 'termux': tuple(VERIFIED_GATES.values())}
+
+
+class QualificationResult(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.passed = []
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passed.append(test.id().rsplit('.', 1)[-1])
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.stop()
+
+
+def run_qualification(stage, artifacts):
+    cases = qualification_cases()[stage]
+    with mock.patch.object(AntigravityGates, 'qualification_artifacts', Path(artifacts), create=True):
+        suite = unittest.TestSuite(AntigravityGates(name) for name in cases)
+        result = unittest.TextTestRunner(verbosity=2, failfast=True, resultclass=QualificationResult).run(suite)
+    summary = {'required': list(cases), 'passed': result.passed}
+    atomic(Path(artifacts) / 'summary.json', dumps(summary))
+    return 0 if result.wasSuccessful() and len(result.passed) == len(cases) else 1
 
 
 if __name__ == '__main__':

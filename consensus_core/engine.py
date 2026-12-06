@@ -15,7 +15,7 @@ import check_env
 
 # Tests and copied-package fixtures also access the imported modules here.
 from . import (
-    agy_probes, antigravity, capture, config, discovery, integrity, metrics, process, projections, protocol,
+    agy_probes, agy_qualifications, antigravity, capture, config, discovery, integrity, metrics, process, projections, protocol,
     providers, readiness, registry, sources,
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
@@ -457,13 +457,18 @@ def cmd_new(args):
     counterpart_state = {}
     if args.counterpart == 'antigravity':
         repo, counterpart_state = antigravity.antigravity_new(repo, STATE_ROOT, args.read)
+        agy = counterpart_state['antigravity_runtime']
+        counterpart_state['antigravity_read_only_qualification'] = agy_qualifications.read_only_provenance(agy)
         if args.verify:
             runner = agy_probes.identity()
-            agy_probes.require_qualification(counterpart_state['antigravity_runtime'], runner,
-                                             agy_probes.workflow(args.mode, args.discover))
+            scope = agy_probes.workflow(args.mode, args.discover)
+            counterpart_state['antigravity_verify_qualification'] = agy_qualifications.require_qualification(
+                agy, runner, scope)
             counterpart_state['antigravity_runner'] = runner
     # After Antigravity's own, more specific repository refusals; before anything is created.
     check_run_location(STATE_ROOT, repo, args.verify, args.counterpart)
+    if args.counterpart == 'antigravity':
+        agy_qualifications.check_grants((repo, *args.read))
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
                                else ([], None))
     slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:40] or 'run'

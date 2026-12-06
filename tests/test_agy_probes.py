@@ -15,7 +15,9 @@ import unittest
 from unittest import mock
 
 from tests import test_consensus as fixtures
-from consensus_core import agy_probes as probes, antigravity, capture, process, rendering, termux_policy as policy
+from consensus_core import (
+    agy_probes as probes, agy_qualifications, antigravity, capture, process, rendering, termux_policy as policy,
+)
 from consensus_core.errors import Aborted, BudgetExhausted, Cancelled, CaptureIncomplete, Exited, Failed, TimedOut, in_call
 from consensus_core.integrity import git, head
 
@@ -107,7 +109,7 @@ class ProbeRequests(unittest.TestCase):
                   mock.patch.object(antigravity, 'write_context', return_value=''),
                   mock.patch.object(antigravity, 'repository_files', return_value=[]),
                   mock.patch.object(probes, 'identity', return_value=runner),
-                  mock.patch.object(probes, 'require_qualification'),
+                  mock.patch.object(agy_qualifications, 'require_qualification'),
                   mock.patch.object(probes, 'run_probe', return_value={
                       'id': 'probe', 'status': 'completed', 'exit_code': 0, 'command': 'fixture',
                       'cwd': str(repo), 'output': 'fixture'}) as run_probe,
@@ -167,7 +169,7 @@ class ProbeRequests(unittest.TestCase):
               mock.patch.object(antigravity, 'TIMEOUT', timeout),
               mock.patch.object(antigravity, 'time', mock.Mock(monotonic=mock.Mock(side_effect=times))),
               mock.patch.object(probes, 'identity', return_value=runner),
-              mock.patch.object(probes, 'require_qualification'),
+              mock.patch.object(agy_qualifications, 'require_qualification'),
               mock.patch.object(probes, 'run_probe', side_effect=fake_probe) as run_probe,
               mock.patch.object(antigravity, 'antigravity_exchange', side_effect=exchanges) as exchange):
             answer = antigravity.antigravity_turn(run, state, 'agy-1', 'verify', {}, None, capture=cap)
