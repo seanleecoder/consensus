@@ -294,6 +294,11 @@ AGY_VERIFIED_VERSION = '1.5.25'
 
 AGY_VERIFIED_SHA256 = '63cf622c8ddb37b26a7f399f892ce680530723cf26869008edd205eb6b9cb3dc'
 
+# Shared read-only gates passed on these builds before runs recorded provenance.
+AGY_PRIOR_VERIFIED_BUILDS = (
+    ('1.5.23', '80e838f1f54a923d9387b882b0aeb324b338ae46d5766fc3d1682fdf03186b35'),
+)
+
 # Native Termux verification has a separate live gate for each workflow.
 # (runner backend, agy version/digest, architecture, Android API, kernel,
 #  policy/catalog/Python/Git digests) -> workflows.

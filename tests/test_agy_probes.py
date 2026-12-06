@@ -20,6 +20,7 @@ from consensus_core import (
 )
 from consensus_core.errors import Aborted, BudgetExhausted, Cancelled, CaptureIncomplete, Exited, Failed, TimedOut, in_call
 from consensus_core.integrity import git, head
+from consensus_core.storage import sha256
 
 
 def landlock_calls(source):
@@ -54,16 +55,27 @@ class ProbeRequests(unittest.TestCase):
                    'policy_sha256': 'p', 'catalog_sha256': 'c', 'python_sha256': 'y', 'git_sha256': 'g'}
         key = (probes.BACKEND, 'candidate', 'a', 'aarch64', 24, 'kernel', 'p', 'c', 'y', 'g')
         with mock.patch.object(probes.config, 'AGY_PROBE_QUALIFICATIONS', {key: ('respond',)}):
-            self.assertIn('respond', probes.built_in_scopes(agy, runtime))
+            probes.require_qualification(agy, runtime, 'respond')
             for other, scope in (({**runtime, 'policy_sha256': 'changed'}, 'respond'), (runtime, 'review'),
                                  ({**runtime, 'backend': 'another-runner'}, 'respond')):
-                self.assertNotIn(scope, probes.built_in_scopes(agy, other))
+                with self.assertRaisesRegex(Failed, 'unqualified'):
+                    probes.require_qualification(agy, other, scope)
 
     def test_qualifications_name_the_broker_backend(self):
-        self.assertTrue(probes.config.AGY_PROBE_QUALIFICATIONS)
+        digest = sha256(Path(probes.__file__))
+        verified_builds = set()
         for key, scopes in probes.config.AGY_PROBE_QUALIFICATIONS.items():
             self.assertEqual((len(key), key[0]), (10, probes.BACKEND))
-            self.assertLessEqual(set(scopes), {'respond', 'review', 'respond-discover'})
+            self.assertLessEqual(set(scopes), set(agy_qualifications.WORKFLOWS))
+            verified_builds.add(key[1])
+            agy = dict(zip(('version', 'sha256'), key[1:3], strict=True))
+            runner = dict(zip(agy_qualifications.RUNNER_FIELDS, (key[0], *key[3:]), strict=True))
+            self.assertEqual(runner['catalog_sha256'], digest, key[1])
+            for scope in scopes:
+                probes.require_qualification(agy, runner, scope)
+                with self.assertRaisesRegex(Failed, 'unqualified'):
+                    probes.require_qualification(agy, {**runner, 'catalog_sha256': '0' * 64}, scope)
+        self.assertTrue({'1.5.23', '1.5.25'} <= verified_builds)
 
     def test_policy_never_calls_landlock(self):
         self.assertEqual(landlock_calls(Path(policy.__file__).read_text()), [])
@@ -89,6 +101,27 @@ class ProbeRequests(unittest.TestCase):
             with self.subTest(backend=backend):
                 notes = rendering.run_notes({'antigravity_runner': {'backend': backend}})
                 self.assertTrue(any(f'native Termux {wording} runner' in note for note in notes), notes)
+
+    def test_resumed_run_checks_the_model_of_its_local_provenance(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='agy-model-turn-'))).resolve()
+        repo, run = root / 'repo', root / 'run'
+        repo.mkdir()
+        run.mkdir()
+        runtime = {'version': 'fixture'}
+        state = {'mode': 'plan', 'driver': 'codex', 'with': 'antigravity', 'repo': str(repo),
+                 'antigravity_runtime': runtime,
+                 'antigravity_read_only_qualification': {'source': 'local', 'model': 'model-a'}}
+        with (mock.patch.object(antigravity, 'antigravity_runtime', return_value=runtime),
+              mock.patch.object(antigravity, 'antigravity_workspace',
+                                side_effect=Failed('reached workspace')) as workspace,
+              mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL='model-b')):
+            with self.assertRaisesRegex(Failed, 'model selection changed'):
+                antigravity.antigravity_turn(run, state, 'agy-1', 'plan', {}, None)
+            workspace.assert_not_called()
+            os.environ['CONSENSUS_AGY_MODEL'] = 'model-a'
+            with self.assertRaisesRegex(Failed, 'reached workspace'):
+                antigravity.antigravity_turn(run, state, 'agy-1', 'plan', {}, None)
+            workspace.assert_called_once()
 
     def test_bad_request_and_failed_resume_do_not_publish_commands(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='termux-agy-turn-'))).resolve()

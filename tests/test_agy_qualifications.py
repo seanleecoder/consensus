@@ -4,6 +4,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -13,6 +14,8 @@ from consensus_core.errors import Failed
 from consensus_core.storage import dumps
 from tests import test_antigravity_gates as gates
 from tools import qualify_agy
+import check_run
+import procgroup
 
 AGY = {'version': 'candidate', 'sha256': 'a' * 64, 'path': '/fixture/agy'}
 RUNNER = {'backend': 'termux-seccomp-notif', 'machine': 'aarch64', 'android_api': 24, 'kernel': 'kernel',
@@ -24,6 +27,7 @@ class Qualification(unittest.TestCase):
     def setUp(self):
         state = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(mock.patch.dict(os.environ, XDG_STATE_HOME=state))
+        os.environ.pop('CONSENSUS_AGY_MODEL', None)
         self.enterContext(mock.patch.object(config, 'AGY_PROBE_QUALIFICATIONS', {}))
         self.agy = self.enterContext(mock.patch.object(qualify_agy.antigravity, 'antigravity_runtime',
                                                       return_value=AGY))
@@ -33,19 +37,20 @@ class Qualification(unittest.TestCase):
         self.output = self.enterContext(redirect_stdout(StringIO()))
         self.errors = self.enterContext(redirect_stderr(StringIO()))
 
-    def write_stage(self, stage, evidence, *, passed=None):
+    def write_stage(self, stage, evidence, *, timeout=None, status='passed', details=()):
         evidence.mkdir()
         required = list(gates.qualification_cases()[stage])
-        passed = required if passed is None else passed
-        (evidence / 'summary.json').write_text(dumps({'required': required, 'passed': passed}))
+        passed = required if status == 'passed' else []
+        model = qualifications.selected_model()
+        (evidence / 'summary.json').write_text(dumps({
+            'required': required, 'passed': passed, 'model': model, 'status': status, 'details': list(details),
+        }))
         (evidence / 'runtime.json').write_text(dumps(self.agy.return_value))
-        if stage == 'termux':
-            for scope, gate in gates.VERIFIED_GATES.items():
-                if gate in passed:
-                    (evidence / f'termux-{scope}.json').write_text(dumps({
-                        'agy': self.agy.return_value, 'runner': self.runner.return_value,
-                    }))
-        return int(passed != required)
+        if stage in gates.VERIFIED_GATES and passed:
+            (evidence / f'termux-{stage}.json').write_text(dumps({
+                'agy': self.agy.return_value, 'runner': self.runner.return_value, 'model': model, 'workflow': stage,
+            }))
+        return gates.QUALIFICATION_EXIT[status]
 
     def stages(self):
         return [call.args[0] for call in self.stage.call_args_list]
@@ -55,7 +60,7 @@ class Qualification(unittest.TestCase):
         self.assertFalse(qualifications.directory().exists())
         self.stage.assert_not_called()
         self.assertEqual(qualify_agy.main([]), 0)
-        self.assertEqual(self.stages(), ['read-only', 'termux'])
+        self.assertEqual(self.stages(), ['read-only', *qualifications.WORKFLOWS])
         self.stage.reset_mock()
         self.assertEqual(qualify_agy.main(['--check']), 0)
         self.assertEqual(qualify_agy.main([]), 0)
@@ -67,57 +72,125 @@ class Qualification(unittest.TestCase):
         self.stage.reset_mock()
         self.runner.return_value = {**RUNNER, 'git_sha256': 'f' * 64}
         self.assertEqual(qualify_agy.main([]), 0)
-        self.assertEqual(self.stages(), ['termux'])
+        self.assertEqual(self.stages(), list(qualifications.WORKFLOWS))
         self.stage.reset_mock()
         self.agy.return_value = {**AGY, 'sha256': '1' * 64}
         self.assertEqual(qualify_agy.main([]), 0)
-        self.assertEqual(self.stages(), ['read-only', 'termux'])
+        self.assertEqual(self.stages(), ['read-only', *qualifications.WORKFLOWS])
         self.stage.reset_mock()
         self.contract.return_value = 'changed'
         self.assertEqual(qualify_agy.main([]), 0)
-        self.assertEqual(self.stages(), ['read-only', 'termux'])
+        self.assertEqual(self.stages(), ['read-only', *qualifications.WORKFLOWS])
 
     def test_incomplete_read_only_gates_block_termux_and_admission(self):
-        self.stage.side_effect = lambda stage, evidence: self.write_stage(
-            stage, evidence, passed=list(gates.qualification_cases()[stage][:-1]))
+        self.stage.side_effect = lambda stage, evidence, **kw: self.write_stage(
+            stage, evidence, status='gate-failed', **kw)
         self.assertEqual(qualify_agy.main([]), 1)
         self.assertEqual(self.stages(), ['read-only'])
         with self.assertRaisesRegex(Failed, 'unqualified'):
             qualifications.require_qualification(AGY, RUNNER, 'respond')
         self.stage.side_effect = self.write_stage
         self.assertEqual(qualify_agy.main([]), 0)
-        name, _ = qualifications.cache_entry('contract', AGY)
+        name, _ = qualifications.cache_entry('contract', AGY, None)
         (qualifications.directory() / name).unlink()
         with self.assertRaisesRegex(Failed, 'unqualified'):
             qualifications.require_qualification(AGY, RUNNER, 'respond')
 
     def test_termux_failure_promotes_only_workflows_that_passed(self):
-        def partial(stage, evidence):
-            passed = [gates.VERIFIED_GATES['respond']] if stage == 'termux' else None
-            return self.write_stage(stage, evidence, passed=passed)
+        def partial(stage, evidence, **kw):
+            status = 'gate-failed' if stage == 'review' else 'passed'
+            return self.write_stage(stage, evidence, status=status, **kw)
 
         self.stage.side_effect = partial
         self.assertEqual(qualify_agy.main([]), 1)
-        self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'respond')['source'], 'local')
+        self.assertEqual(self.stages(), ['read-only', *qualifications.WORKFLOWS])
+        existing = {scope: qualifications.require_qualification(AGY, RUNNER, scope)
+                    for scope in ('respond', 'respond-discover')}
+        for scope, entry in existing.items():
+            self.assertEqual(Path(entry['evidence']).name, f'termux-{scope}.json')
         with self.assertRaisesRegex(Failed, 'unqualified'):
             qualifications.require_qualification(AGY, RUNNER, 'review')
-        self.assertIn('Termux gates did not all pass', self.errors.getvalue())
+        self.assertIn('review gates did not all pass', self.errors.getvalue())
+        self.assertIn('is qualified for: respond, respond-discover', self.output.getvalue())
+        self.stage.reset_mock()
+        self.assertEqual(qualify_agy.main([]), 1)
+        self.assertEqual(self.stages(), ['review'])
+        self.stage.reset_mock()
+        self.stage.side_effect = self.write_stage
+        self.assertEqual(qualify_agy.main([]), 0)
+        self.assertEqual(self.stages(), ['review'])
+        for scope, entry in existing.items():
+            self.assertEqual(qualifications.require_qualification(AGY, RUNNER, scope), entry)
 
     def test_quota_and_cancellation_stop_without_admitting_the_candidate(self):
-        self.stage.side_effect = Failed('BLOCKED: agy quota exhausted')
+        def blocked(stage, evidence, **kw):
+            status = 'blocked' if stage == 'review' else 'passed'
+            return self.write_stage(stage, evidence, status=status, details=['agy quota exhausted'], **kw)
+
+        self.stage.side_effect = blocked
         self.assertEqual(qualify_agy.main([]), 1)
         self.assertIn('quota exhausted', self.errors.getvalue())
-        self.assertEqual(self.stages(), ['read-only'])
+        self.assertEqual(self.stages(), ['read-only', 'respond', 'review'])
+        self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'respond')['source'], 'local')
         self.stage.reset_mock()
         self.stage.side_effect = KeyboardInterrupt
         self.assertEqual(qualify_agy.main([]), 130)
-        self.assertEqual(self.stages(), ['read-only'])
+        self.assertEqual(self.stages(), ['review'])
         with self.assertRaisesRegex(Failed, 'unqualified'):
             qualifications.require_qualification(AGY, RUNNER, 'review')
 
+    def test_termux_scopes_share_the_time_budget(self):
+        with mock.patch.object(qualify_agy, 'time', mock.Mock(monotonic=mock.Mock(side_effect=[0, 20, 5400]))):
+            self.assertEqual(qualify_agy.main([]), 1)
+        self.assertEqual(self.stages(), ['read-only', 'respond'])
+        self.assertEqual([call.kwargs['timeout'] for call in self.stage.call_args_list], [5400, 5380])
+        self.assertIn('time budget exhausted before the review gate', self.errors.getvalue())
+        self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'respond')['source'], 'local')
+
+    def test_wrapper_cleanup_failure_stops_after_an_earlier_clean_workflow(self):
+        def cleanup_failure(stage, evidence, **kw):
+            if stage != 'review':
+                return self.write_stage(stage, evidence, **kw)
+            self.write_stage(stage, evidence, status='gate-failed', **kw)
+            with mock.patch.object(check_run.procgroup, 'run', side_effect=procgroup.CleanupError):
+                return check_run.run([sys.executable, '-B', '-c', 'pass'])
+
+        self.stage.side_effect = cleanup_failure
+        self.assertEqual(qualify_agy.main([]), 1)
+        self.assertEqual(self.stages(), ['read-only', 'respond', 'review'])
+        for reason in ('process cleanup failed', 'wrapper exit 1 after gate exit 10', 'review/gate.log'):
+            self.assertIn(reason, self.errors.getvalue())
+        self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'respond')['source'], 'local')
+        for scope in ('review', 'respond-discover'):
+            with self.assertRaisesRegex(Failed, 'unqualified'):
+                qualifications.require_qualification(AGY, RUNNER, scope)
+
+    def test_real_gate_runner_reports_passes_before_suite_teardown_failure(self):
+        class Fixture(unittest.TestCase):
+            qualification_artifacts = None
+
+            def test_pass(self):
+                self.assertEqual(4, 2 + 2)
+
+            @classmethod
+            def tearDownClass(cls):
+                raise OSError('fixture cleanup failed')
+
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (mock.patch.object(gates, 'AntigravityGates', Fixture),
+              mock.patch.object(gates, 'qualification_cases', return_value={'review': ('test_pass',)})):
+            (tmp / 'runtime.json').write_text(dumps(AGY))
+            code = gates.run_qualification('review', tmp)
+            self.assertEqual(code, gates.QUALIFICATION_EXIT['suite-error'])
+            with self.assertRaisesRegex(Failed, r'teardown failed.*tearDownClass.*Reported passes: test_pass'):
+                qualify_agy.stage_passed(tmp, ('test_pass',), AGY, None, code)
+            with mock.patch.object(Fixture, 'tearDownClass'):
+                code = gates.run_qualification('review', tmp)
+                self.assertTrue(qualify_agy.stage_passed(tmp, ('test_pass',), AGY, None, code))
+
     def test_mid_gate_identity_drift_refuses_promotion(self):
-        def drift(stage, evidence):
-            code = self.write_stage(stage, evidence)
+        def drift(stage, evidence, **kw):
+            code = self.write_stage(stage, evidence, **kw)
             self.agy.return_value = {**AGY, 'sha256': '0' * 64}
             return code
 
@@ -128,9 +201,9 @@ class Qualification(unittest.TestCase):
         self.assertIsNone(qualifications.read_only_provenance(AGY))
 
     def test_incorrect_termux_identity_is_refused(self):
-        def corrupt(stage, evidence):
-            code = self.write_stage(stage, evidence)
-            if stage == 'termux':
+        def corrupt(stage, evidence, **kw):
+            code = self.write_stage(stage, evidence, **kw)
+            if stage == 'review':
                 record = evidence / 'termux-review.json'
                 data = json.loads(record.read_text())
                 data['runner']['python_sha256'] = '0' * 64
@@ -139,7 +212,8 @@ class Qualification(unittest.TestCase):
 
         self.stage.side_effect = corrupt
         self.assertEqual(qualify_agy.main([]), 1)
-        self.assertIn('different runtime for review', self.errors.getvalue())
+        self.assertEqual(self.stages(), ['read-only', 'respond', 'review'])
+        self.assertIn('different runtime, model selection or workflow', self.errors.getvalue())
         with self.assertRaisesRegex(Failed, 'unqualified'):
             qualifications.require_qualification(AGY, RUNNER, 'review')
 
@@ -149,17 +223,84 @@ class Qualification(unittest.TestCase):
         self.assertIn('another Antigravity qualification is running', self.errors.getvalue())
         self.stage.assert_not_called()
 
-    def test_malformed_record_and_symlink_are_never_admitted(self):
-        self.assertEqual(qualify_agy.main([]), 0)
-        name, _ = qualifications.cache_entry('contract', AGY, RUNNER)
-        path = qualifications.directory() / name
-        path.write_text('broken')
-        with self.assertRaisesRegex(Failed, 'invalid Antigravity qualification record'):
-            qualifications.require_qualification(AGY, RUNNER, 'review')
+    def test_malformed_record_and_symlink_are_refused_before_any_gates(self):
+        with qualifications.job_lock() as root:
+            name, _ = qualifications.cache_entry('contract', AGY, None, runner=RUNNER, scope='review')
+            path = root / name
+            path.write_text('broken')
+            path.chmod(0o600)
+        for symlink, diagnosis in ((False, 'invalid Antigravity qualification record'),
+                                   (True, 'cannot use local Antigravity qualification')):
+            with self.subTest(diagnosis=diagnosis):
+                if symlink:
+                    path.unlink()
+                    path.symlink_to(root / 'lock')
+                before = set(root.iterdir())
+                self.errors.seek(0)
+                self.errors.truncate()
+                with self.assertRaisesRegex(Failed, diagnosis):
+                    qualifications.require_qualification(AGY, RUNNER, 'review')
+                self.assertEqual(qualify_agy.main(['--check']), 1)
+                self.assertIn(str(path), self.errors.getvalue())
+                self.assertEqual(qualify_agy.main([]), 1)
+                self.stage.assert_not_called()
+                self.assertEqual(set(root.iterdir()), before)
         path.unlink()
-        path.symlink_to(qualifications.directory() / 'lock')
-        with self.assertRaisesRegex(Failed, 'cannot use local Antigravity qualification'):
-            qualifications.require_qualification(AGY, RUNNER, 'review')
+        self.assertEqual(qualify_agy.main([]), 0)
+        self.assertEqual(self.stages(), ['read-only', *qualifications.WORKFLOWS])
+
+    def test_model_selection_keys_both_tracks(self):
+        with mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL='model-a'):
+            self.assertEqual(qualify_agy.main([]), 0)
+            a = qualifications.require_qualification(AGY, RUNNER, 'review')
+            self.assertEqual(a['model'], 'model-a')
+        for model in ('', 'model-b'):
+            with mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL=model), self.subTest(model=model):
+                self.assertIsNone(qualifications.read_only_provenance(AGY))
+                with self.assertRaisesRegex(Failed, 'unqualified'):
+                    qualifications.require_qualification(AGY, RUNNER, 'review')
+        self.stage.reset_mock()
+        self.assertEqual(qualify_agy.main([]), 0)
+        self.assertEqual(self.stages(), ['read-only', *qualifications.WORKFLOWS])
+        default = qualifications.require_qualification(AGY, RUNNER, 'review')
+        self.assertIsNone(default['model'])
+        self.assertNotEqual(a['evidence'], default['evidence'])
+        with mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL='model-a'):
+            self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'review'), a)
+
+    def test_pruning_preserves_published_legacy_and_ambiguous_attempts(self):
+        with qualifications.job_lock() as root:
+            legacy = root / 'attempt-legacy'
+            legacy.mkdir(mode=0o700)
+            published = qualifications.new_attempt(root)
+            qualifications.protect_attempt(published)
+            attempts = [qualifications.new_attempt(root) for _ in range(7)]
+            external_link = root / 'attempt-v2-99'
+            external_link.symlink_to(legacy, target_is_directory=True)
+            ambiguous = root / 'attempt-v2-100'
+            ambiguous.mkdir()
+            ambiguous.chmod(0o755)
+            qualifications.prune_attempts(root)
+            for path in (legacy, published, ambiguous, *attempts[-5:]):
+                self.assertTrue(path.is_dir(), path)
+            self.assertTrue(external_link.is_symlink())
+            for path in attempts[:2]:
+                self.assertFalse(path.exists(), path)
+
+    def test_reports_use_legacy_pairs_and_render_each_local_evidence_path(self):
+        version, digest = ('1.5.23', '80e838f1f54a923d9387b882b0aeb324b338ae46d5766fc3d1682fdf03186b35')
+        legacy = {'antigravity_runtime': {'version': version, 'sha256': digest}}
+        self.assertEqual(rendering.unverified_note(legacy), '')
+        self.assertIn('has not passed', rendering.unverified_note(
+            {'antigravity_runtime': {'version': version, 'sha256': '0' * 64}}))
+        self.assertIn('has not passed', rendering.unverified_note(
+            {**legacy, 'antigravity_read_only_qualification': None}))
+        state = {**legacy, 'antigravity_read_only_qualification': {'source': 'local', 'evidence': '/fixture/shared'},
+                 'antigravity_verify_qualification': {'source': 'built-in'}}
+        shared = 'Antigravity local read-only qualification evidence: /fixture/shared'
+        self.assertEqual(rendering.run_notes(state), [shared])
+        state['antigravity_verify_qualification'] = {'source': 'local', 'evidence': '/fixture/scoped'}
+        self.assertEqual(rendering.run_notes(state), [shared, 'Antigravity local Termux qualification evidence: /fixture/scoped'])
 
     def test_missing_contract_keeps_built_in_admission_and_archived_provenance(self):
         self.assertEqual(qualify_agy.main([]), 0)

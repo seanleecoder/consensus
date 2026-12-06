@@ -30,8 +30,9 @@ import uuid
 
 # consult.py imports the shared consensus_core package; one loader serves every suite.
 from tests.test_consensus import CONSULT, consult, direct_children, process_info  # noqa: E402
-from consensus_core import aggregate, agy_probes, replay  # noqa: E402
+from consensus_core import aggregate, agy_probes, agy_qualifications, replay  # noqa: E402
 from consensus_core.storage import atomic, dumps  # noqa: E402
+import check_env  # noqa: E402
 
 AGENT_NAME = consult.config.AGY_AGENT_NAME
 # The cancellation fixtures identify processes through /proc/PID/stat; macOS has no procfs.
@@ -68,6 +69,11 @@ VERIFIED_GATES = {
     'respond-discover': 'test_termux_verified_discovery_followup',
 }
 OPTIONAL_GATES = ('test_sandboxed_foreground_command_preflight',)
+QUALIFICATION_EXIT = {'passed': 0, 'gate-failed': 10, 'suite-error': 11, 'blocked': check_env.BLOCKED}
+
+
+class QualificationBlocked(AssertionError):
+    """A shared prerequisite prevents further qualification checks."""
 
 
 def reported_empty_input_regression(candidate, path='zz_average.py'):
@@ -206,13 +212,13 @@ class AntigravityGates(unittest.TestCase):
     def setUpClass(cls):
         executable = shutil.which('agy')
         if not executable:
-            raise AssertionError('CONSENSUS_AGY=1 requires the installed agy CLI')
+            raise QualificationBlocked('BLOCKED: CONSENSUS_AGY=1 requires the installed agy CLI')
         cls.executable = Path(executable).resolve(strict=True)
         cls.env = consult.antigravity.antigravity_env()
         cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'agent-config-agy-gates'
         cache = cache.resolve()
         if cache.is_relative_to(Path(tempfile.gettempdir()).resolve()):
-            raise AssertionError(f'gate fixtures must live outside $TMPDIR, not {cache}')
+            raise QualificationBlocked(f'BLOCKED: gate fixtures must live outside $TMPDIR, not {cache}')
         cache.mkdir(parents=True, exist_ok=True)
         scratch = tempfile.TemporaryDirectory(prefix='gates-', dir=cache)
         cls.addClassCleanup(scratch.cleanup)
@@ -300,7 +306,7 @@ class AntigravityGates(unittest.TestCase):
                            'quota_exhausted': consult.antigravity.quota_exhausted(err) is not None})
         exhausted = consult.antigravity.quota_exhausted(err) if code else None
         if exhausted is not None:  # Blocked, never passed: the live suite stays ineligible for sign-off.
-            self.fail(f'BLOCKED: agy quota exhausted{exhausted}; live coverage incomplete, rerun after the reset')
+            raise QualificationBlocked(f'BLOCKED: agy quota exhausted{exhausted}. Rerun after the reset.')
         if refusal and code:
             self.assertEqual(len(results), 1, 'expected exactly one terminal result')
             self.assertIsInstance(results[0], dict, 'non-object terminal result')
@@ -654,8 +660,14 @@ class AntigravityGates(unittest.TestCase):
                      'from consensus_core import engine\n'
                      'engine.agy_qualifications.require_qualification = lambda *args: None\n'
                      'sys.exit(engine.main())\n')
-        return consult.process.grouped([sys.executable, '-I', '-B', '-c', bootstrap, *args], message,
-                                       timeout=600, text=True, cwd=repository, env=env)
+        code, out, err = consult.process.grouped([sys.executable, '-I', '-B', '-c', bootstrap, *args], message,
+                                                 timeout=600, text=True, cwd=repository, env=env)
+        if code:
+            for line in err.splitlines():
+                if line.startswith(('consult: antigravity quota exhausted',
+                                    'consult: Antigravity verified Termux runner unavailable:')):
+                    raise QualificationBlocked(f'BLOCKED: {line.removeprefix("consult: ")}')
+        return code, out, err
 
     def termux_lifecycle(self, stage):
         fixed = stage == 'respond'
@@ -786,6 +798,7 @@ class AntigravityGates(unittest.TestCase):
         replay.run_report(run)
         self.assertEqual(new['antigravity_runner']['backend'], agy_probes.BACKEND)
         self.record(f'termux-{stage}', {'agy': self.runtime, 'runner': new['antigravity_runner'],
+                                       'model': agy_qualifications.selected_model(), 'workflow': stage,
                                        'session': new['thread'], 'exit': observed[-1]['exit_code']})
 
     @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'Termux verification live gate')
@@ -1564,13 +1577,14 @@ def qualification_cases():
     if sorted(cases) != sorted(classified):
         raise ValueError(f'Antigravity gate classification differs from collected cases: '
                          f'{sorted(set(cases) ^ set(classified))}')
-    return {'read-only': READ_ONLY_GATES, 'termux': tuple(VERIFIED_GATES.values())}
+    return {'read-only': READ_ONLY_GATES, **{scope: (case,) for scope, case in VERIFIED_GATES.items()}}
 
 
 class QualificationResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.passed = []
+        self.blocked = []
 
     def addSuccess(self, test):
         super().addSuccess(test)
@@ -1578,17 +1592,42 @@ class QualificationResult(unittest.TextTestResult):
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
+        self.blocked.append(reason)
         self.stop()
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.record_block(err)
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.record_block(err)
+
+    def record_block(self, err):
+        if isinstance(err[1], QualificationBlocked):
+            self.blocked.append(str(err[1]))
+            self.stop()
+
+    def outcome(self, cases):
+        if self.blocked:
+            return 'blocked', self.blocked
+        if self.errors or (len(self.passed) == len(cases) and not self.wasSuccessful()):
+            return 'suite-error', [test.id() for test, _ in self.errors]
+        if self.wasSuccessful() and len(self.passed) == len(cases):
+            return 'passed', []
+        return 'gate-failed', []
 
 
 def run_qualification(stage, artifacts):
     cases = qualification_cases()[stage]
+    model = agy_qualifications.selected_model()
     with mock.patch.object(AntigravityGates, 'qualification_artifacts', Path(artifacts)):
         suite = unittest.TestSuite(AntigravityGates(name) for name in cases)
         result = unittest.TextTestRunner(verbosity=2, failfast=True, resultclass=QualificationResult).run(suite)
-    summary = {'required': list(cases), 'passed': result.passed}
+    status, details = result.outcome(cases)
+    summary = {'required': list(cases), 'passed': result.passed, 'model': model, 'status': status, 'details': details}
     atomic(Path(artifacts) / 'summary.json', dumps(summary))
-    return 0 if result.wasSuccessful() and len(result.passed) == len(cases) else 1
+    return QUALIFICATION_EXIT[status]
 
 
 if __name__ == '__main__':

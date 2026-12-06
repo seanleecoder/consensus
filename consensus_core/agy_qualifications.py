@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -16,10 +18,14 @@ from . import agent_check, agy_probes, config, metrics
 from .errors import Failed
 from .storage import dumps, record, sha256_text
 
-FORMAT = 1
+FORMAT = 2
 WORKFLOWS = ('respond', 'review', 'respond-discover')
-RUNNER_FIELDS = agy_probes.RUNNER_FIELDS
+RUNNER_FIELDS = ('backend', 'machine', 'android_api', 'kernel', 'policy_sha256', 'catalog_sha256',
+                 'python_sha256', 'git_sha256')
 TOOL = agent_check.ROOT / 'tools/qualify_agy.py'
+ATTEMPT_NAME = re.compile(r'attempt-v2-([0-9]{1,20})')
+UNPUBLISHED_ATTEMPTS = 5
+PUBLISHED = 'published'
 
 
 class LocalQualificationError(Failed):
@@ -97,6 +103,61 @@ def job_lock():
         yield root
 
 
+def managed_attempts(root):
+    return [(int(match[1]), path) for path in root.iterdir()
+            if (match := ATTEMPT_NAME.fullmatch(path.name))]
+
+
+def new_attempt(root):
+    number = max((number for number, _ in managed_attempts(root)), default=0) + 1
+    attempt = root / f'attempt-v2-{number}'
+    attempt.mkdir(mode=0o700)
+    return attempt
+
+
+def protect_attempt(attempt):
+    """Make the protection marker durable before any receipt can refer here."""
+    with os.fdopen(private_file(attempt / PUBLISHED, os.O_WRONLY | os.O_CREAT), 'wb') as marker:
+        os.fsync(marker.fileno())
+    for path in (attempt, attempt.parent):
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def prune_attempts(root):
+    """Keep recent unpublished attempts. Call only while holding the job lock."""
+    unpublished = []
+    try:
+        attempts = managed_attempts(root)
+    except OSError as error:
+        print(f'qualify-agy: cannot list attempts for pruning: {error}', file=sys.stderr)
+        return
+    for number, path in attempts:
+        try:
+            private_directory(path)
+        except (OSError, RuntimeError, Failed):
+            continue
+        try:
+            (path / PUBLISHED).lstat()
+        except FileNotFoundError:
+            unpublished.append((number, path))
+        except OSError:
+            continue  # Preserve ambiguous markers.
+    for _, path in sorted(unpublished, reverse=True)[UNPUBLISHED_ATTEMPTS:]:
+        try:
+            shutil.rmtree(path)
+        except OSError as error:
+            print(f'qualify-agy: cannot prune unpublished attempt {path}: {error}', file=sys.stderr)
+
+
+def selected_model():
+    flags = config.model_flags('antigravity')
+    return flags[-1] if flags else None
+
+
 def identity(agy, runner=None):
     result = {'version': agy['version'], 'sha256': agy['sha256']}
     if runner is not None:
@@ -104,14 +165,16 @@ def identity(agy, runner=None):
     return result
 
 
-def cache_entry(contract, agy, runner=None):
-    key = {'format': FORMAT, 'contract_sha256': contract, 'identity': identity(agy, runner)}
+def cache_entry(contract, agy, model, *, runner=None, scope=None):
+    key = {'format': FORMAT, 'contract_sha256': contract, 'identity': identity(agy, runner), 'model': model}
+    if runner is not None:
+        key['workflow'] = scope
     track = 'termux' if runner is not None else 'read-only'
     return f'{track}-{sha256_text(dumps(key))}.json', key
 
 
-def load_local(root, contract, agy, runner=None):
-    name, key = cache_entry(contract, agy, runner)
+def load_local(root, contract, agy, model, *, runner=None, scope=None):
+    name, key = cache_entry(contract, agy, model, runner=runner, scope=scope)
     path = root / name
     try:
         private_directory(root)
@@ -120,28 +183,25 @@ def load_local(root, contract, agy, runner=None):
     except FileNotFoundError:
         return None
     except ValueError:
-        raise Failed(f'invalid Antigravity qualification record: {path}') from None
-    if (not isinstance(data, dict) or set(data) != {*key, 'workflows', 'model', 'evidence'}
+        raise LocalQualificationError(f'invalid Antigravity qualification record: {path}') from None
+    except (OSError, RuntimeError, Failed) as error:
+        raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
+    if (not isinstance(data, dict) or set(data) != {*key, 'evidence'}
             or dumps({field: data[field] for field in key}) != dumps(key)
-            or (data['model'] is not None and not isinstance(data['model'], str))
             or not isinstance(data['evidence'], str)
             or not Path(data['evidence']).is_absolute()
             or not Path(data['evidence']).is_relative_to(root)
             or '..' in Path(data['evidence']).parts):
-        raise Failed(f'invalid Antigravity qualification record: {path}')
-    scopes = data['workflows']
-    if (not isinstance(scopes, list) or not all(isinstance(scope, str) and scope in WORKFLOWS for scope in scopes)
-            or len(scopes) != len(set(scopes)) or bool(scopes) != (runner is not None)):
-        raise Failed(f'invalid Antigravity qualification workflows: {path}')
+        raise LocalQualificationError(f'invalid Antigravity qualification record: {path}')
     return data
 
 
-def save_local(root, contract, agy, evidence, model, *, runner=None, scopes=()):
-    name, key = cache_entry(contract, agy, runner)
+def save_local(root, contract, agy, evidence, model, *, runner=None, scope=None):
+    name, key = cache_entry(contract, agy, model, runner=runner, scope=scope)
     path = root / name
-    # Refuse to replace an unsafe or malformed entry, even under the job lock.
-    load_local(root, contract, agy, runner)
-    data = {**key, 'workflows': list(scopes), 'model': model, 'evidence': str(evidence)}
+    if load_local(root, contract, agy, model, runner=runner, scope=scope):
+        return
+    data = {**key, 'evidence': str(evidence)}
     with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=root, delete=False) as handle:
         temporary = Path(handle.name)
         try:
@@ -162,35 +222,38 @@ def built_in_read_only(agy):
     return (agy['version'], agy['sha256']) == (config.AGY_VERIFIED_VERSION, config.AGY_VERIFIED_SHA256)
 
 
-def local_entry(agy, runner=None):
-    """The saved record for this build (and runner), or None if there is none.
-    A Termux record counts only beside the read-only record for the same build and contract."""
-    root, contract = directory(), contract_digest()
-    if runner is not None and not load_local(root, contract, agy):
-        return None
-    return load_local(root, contract, agy, runner)
-
-
 def read_only_provenance(agy):
     if built_in_read_only(agy):
         return {'source': 'built-in'}
     try:
-        entry = local_entry(agy)
+        entry = load_local(directory(), contract_digest(), agy, selected_model())
     except (OSError, RuntimeError, Failed):
         entry = None
     return provenance(entry) if entry else None
 
 
-def require_qualification(agy, runner, scope):
-    if scope in agy_probes.built_in_scopes(agy, runner):
-        return {'source': 'built-in'}
+def built_in_scope(agy, runner, scope):
     try:
-        entry = local_entry(agy, runner)
+        agy_probes.require_qualification(agy, runner, scope)
+    except Failed:
+        return False
+    return True
+
+
+def require_qualification(agy, runner, scope):
+    if built_in_scope(agy, runner, scope):
+        return {'source': 'built-in'}
+    model = selected_model()
+    try:
+        root, contract = directory(), contract_digest()
     except FileNotFoundError:
-        entry = None
+        pass
     except (OSError, RuntimeError, Failed) as error:
         raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
-    if entry and scope in entry['workflows']:
-        return provenance(entry)
+    else:
+        shared = load_local(root, contract, agy, model)
+        scoped = load_local(root, contract, agy, model, runner=runner, scope=scope)
+        if shared and scoped:
+            return provenance(scoped)
     raise Failed(f'Antigravity verified workflow {scope} is unqualified on this Termux runtime. '
                  f'Run {qualify_command()}')
