@@ -4,6 +4,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -327,3 +328,27 @@ class Qualification(unittest.TestCase):
         with mock.patch.object(gates.AntigravityGates, 'test_new_gate', lambda _: None, create=True):
             with self.assertRaisesRegex(ValueError, 'test_new_gate'):
                 gates.qualification_cases()
+
+
+class RunStage(unittest.TestCase):
+    def test_run_stage_declares_blocked_exit_to_wrapper(self):
+        # The real linked wrapper labels the gate's exit: blocked only for its blocked code.
+        calls, real = [], procgroup.run
+
+        def spy(cmd, **kwargs):
+            result = real(cmd, **kwargs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            calls.append((cmd, result.stderr))
+            return result
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(qualify_agy.procgroup, 'run', side_effect=spy))
+        for status, label in (('blocked', 'blocked'), ('gate-failed', 'failed')):
+            code = gates.QUALIFICATION_EXIT[status]
+            with self.subTest(status=status), mock.patch.object(qualify_agy, 'LAUNCH', f'raise SystemExit({code})'):
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(qualify_agy.run_stage('review', root / status, timeout=30), code)
+                self.assertIn(f'agent-check: {label} (exit {code})', calls[-1][1])
+        for cmd, _ in calls:
+            wrapper = cmd[:cmd.index('--')]
+            self.assertIn('--blocked-exit', wrapper)
+            self.assertEqual(wrapper[wrapper.index('--blocked-exit') + 1], str(gates.QUALIFICATION_EXIT['blocked']))

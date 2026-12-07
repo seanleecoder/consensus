@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — agent-check 0.2.0 compatibility
+
+- `harness_config` moved into `consensus_core/harness_config.py`, so the
+  source fingerprint covers it and consensus works with the narrowed
+  agent-check 0.2.0 `lib/` (`check_env` and `procgroup`). A legacy
+  `lib/harness_config.py` in a linked checkout is ignored and stays out of
+  `shared_sources_sha256`.
+- The test and profiling commands and `tools/qualify_agy.py` pass
+  `--blocked-exit 125` to the linked `agent-check/run-check.py`, which needs
+  agent-check 0.2.0 or later (0.1.0 rejects the flag with exit 2). Calling
+  the linked wrapper keeps working when an older `agent-check` stays first on
+  `PATH`. The profiling command in `references/maintenance.md` now uses the
+  linked `agent-check/check-unittest.py` instead of `../agent-check/`.
+- CI pins the agent-check v0.2.0 release commit. The skill runtime itself
+  still loads with an agent-check 0.1.0 `lib/`.
+
 ## Unreleased — Native Termux Antigravity verification
 
 - Explicit `--verify` on a qualified Termux runtime lets read-only Antigravity

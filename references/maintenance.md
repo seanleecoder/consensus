@@ -30,10 +30,10 @@ Never raise repository default deadlines to disguise test regressions.
 Pure validators, command-event normalization and telemetry controls live in
 `test_consensus_pure.py`; subprocess lifecycle/mutation contracts live separately.
 
-Profile the suite with agent-check's runner, from the repository root:
+Profile the suite with the linked agent-check checkout (0.2.0 or later), from the repository root:
 
 ```sh
-agent-check --blocked-exit 125 --log "$TMPDIR/consensus-tests.log" -- python3 -B ../agent-check/check-unittest.py tests --durations 15
+python3 -B agent-check/run-check.py --blocked-exit 125 --log "$TMPDIR/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --durations 15
 ```
 
 Replay sanitized acceptance cases and matched retained runs with:

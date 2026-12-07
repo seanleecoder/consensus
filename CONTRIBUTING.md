@@ -8,11 +8,11 @@ acceptance boundaries and the replay/aggregate tools are in
 ## Tests
 
 The offline suite uses fake providers and real Git and makes no model calls.
-Run it from the repository root through agent-check's wrapper, with agent-check
-linked by `tools/install.py`:
+Run it from the repository root through the linked agent-check checkout (0.2.0
+or later, linked by `tools/install.py`):
 
 ```bash
-agent-check --blocked-exit 125 --log "$TMPDIR/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --jobs 5
+python3 -B agent-check/run-check.py --blocked-exit 125 --log "$TMPDIR/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --jobs 5
 ```
 
 An empty collection is a failure, and a missing prerequisite is reported as
