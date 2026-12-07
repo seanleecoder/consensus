@@ -47,9 +47,19 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
                     path.write_bytes(before)
         self.assertEqual(runtime()['source_sha256'], original)
         # Only helpers consensus loads count: an agent-check lib/ that still ships harness_config.py
-        # does not add it once consensus uses its own.
-        self.assertEqual(sorted(runtime()['shared_sources_sha256']),
-                         ['check-guidance.md.in', 'lib/check_env.py', 'lib/procgroup.py'])
+        # does not add it once consensus uses its own. The copy gets one if the linked checkout has none.
+        legacy = implementation / 'agent-check/lib/harness_config.py'
+        created = not legacy.exists()
+        if created:
+            legacy.write_bytes((implementation / 'consensus_core/harness_config.py').read_bytes())
+        try:
+            with_legacy = runtime()
+            self.assertEqual(sorted(with_legacy['shared_sources_sha256']),
+                             ['check-guidance.md.in', 'lib/check_env.py', 'lib/procgroup.py'])
+            self.assertEqual(with_legacy['source_sha256'], original)
+        finally:
+            if created:
+                legacy.unlink()
 
         # Package modules (harness_config moved here from agent-check), and the loader that chose
         # the agent-check lib/ above.

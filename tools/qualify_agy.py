@@ -54,11 +54,14 @@ def check_status(agy, runner, missing=None):
 
 
 def run_stage(stage, evidence, *, timeout):
+    from tests.test_antigravity_gates import QUALIFICATION_EXIT
+
     evidence.mkdir(mode=0o700)
     log = evidence / 'gate.log'
     print(f'Running {stage} Antigravity gates. Log: {log}', flush=True)
     python = [sys.executable, '-I', '-B']
-    cmd = [*python, str(agent_check.LINK / 'run-check.py'), '--log', str(log),
+    cmd = [*python, str(agent_check.LINK / 'run-check.py'),
+           '--blocked-exit', str(QUALIFICATION_EXIT['blocked']), '--log', str(log),
            '--timeout', str(timeout), '--', *python, '-c', LAUNCH, str(ROOT), stage, str(evidence)]
     env = {**os.environ, 'CONSENSUS_AGY': '1', 'CONSENSUS_AGY_VERIFY': '1',
            'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}
