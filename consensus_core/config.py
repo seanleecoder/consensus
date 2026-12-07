@@ -4,8 +4,7 @@ import os
 import re
 import sys
 
-import harness_config
-
+from . import harness_config
 from .errors import Failed
 
 

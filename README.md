@@ -25,7 +25,7 @@ This repository is the skill directory itself: the harnesses link to its root.
   live gates run on Termux; the offline suite also runs in CI on Linux and macOS
   (Apple Silicon).
 - [agent-check](https://github.com/seanleecoder/agent-check), a separate
-  repository: its `lib/` provides `check_env`, `harness_config` and `procgroup`,
+  repository: its `lib/` provides `check_env` and `procgroup`,
   and its wrapper runs verification commands. It is a dependency, not vendored.
 - The CLIs you pair, installed and logged in: `claude` (Claude Code) and
   `codex` (Codex CLI); optionally `agy`. See [Supported CLI versions](#supported-cli-versions).
@@ -70,8 +70,8 @@ python3 -B consensus/tools/install.py --rollback
 Run it from the checkout that installed. It removes the links that install
 created (or restores what they replaced) while they still point at this
 checkout, and leaves anything else alone. Then delete the checkouts and, if you
-want, the run archive (below). The `agent-check` command has its own
-`install-checks.py --rollback`.
+want, the run archive (below). agent-check's README explains how to uninstall
+its command.
 
 Upgrading from an older layout in which the skill lived inside agent-config:
 see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).

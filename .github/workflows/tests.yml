@@ -28,8 +28,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: seanleecoder/agent-check
-          # The agent-check commit this revision was tested against (main, 0.1.0).
-          ref: 9c9f40904022c8f4d68307de097d9e0baa159f9d
+          # The agent-check commit this revision was tested against (0.2.0 candidate).
+          ref: 6ca3008be0cdec3b28869d1dd0f1935927b53c6c
           path: agent-check
           persist-credentials: false
       - name: Record the dependency commit
@@ -47,7 +47,7 @@ jobs:
         run: |
           git config --global user.name ci
           git config --global user.email ci@example.invalid
-          agent-check --log "$RUNNER_TEMP/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --jobs 4
+          agent-check --blocked-exit 125 --log "$RUNNER_TEMP/consensus-tests.log" -- python3 -B agent-check/check-unittest.py tests --jobs 4
       - name: Show failing tests
         if: failure()
         run: |
