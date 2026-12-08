@@ -100,7 +100,9 @@ command. A background command (including a foreground one moved there by its
 timeout) is recorded as `background` and earns no credit. A refused command is
 `denied`; any other shape is `uncompleted` and adds a capture limitation.
 `--no-wait-for-background` ends the turn when the answer is complete and stops its
-background jobs.
+background jobs. A command that backgrounds a process itself (`sleep 120 &`)
+returns at once and is an ordinary completed command, as it is for Claude and
+Codex; Grok does not track the process it started.
 
 ## Live gates
 
