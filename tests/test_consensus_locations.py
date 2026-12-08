@@ -325,14 +325,15 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
         code, _, err = self.consult('findings', str(run))
         self.assertEqual(code, 1)
         self.assertIn("line 'three'", err)
-        self.assertNotIn('retry_hint', self.state(run)['sides']['counterpart'])  # Not location-only.
+        # A generic rejection keeps its protocol-owned hint, bound to the next listing.
+        self.assertEqual(self.state(run)['sides']['counterpart']['retry_hint']['codes'], ['fields'])
         self.assertEqual(self.consult('findings', str(run))[0], 1)
         self.assertEqual(self.state(run)['sides']['counterpart']['inventory_invalid'], 1)
         code, _, err = self.consult('findings', str(run))
         self.assertIn('outside the repository', err)
         self.assertIn('findings may be retried', err)
         state = self.state(run)
-        self.assertNotIn('retry_hint', state['sides']['counterpart'])
+        self.assertEqual(state['sides']['counterpart']['retry_hint']['codes'], ['fields'])
         self.assertEqual((state['status'], state['sides']['counterpart']['inventory_invalid']), ('open', 2))
         code, _, err = self.consult('findings', str(run))
         self.assertIn('That is 3 invalid listings in a row', err)

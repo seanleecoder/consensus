@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased — Grok Build provider (experimental, live gates pending)
+
+- Grok Build (`grok`) is a fourth provider: a counterpart in plan, debug,
+  review (plain or `--verify`) and respond, and a driver (`--driver grok`,
+  detected from `GROK_SESSION_ID`, always with an explicit `--with`). See
+  `docs/grok.md`.
+- Its blind review, on either side, is always the consensus-owned prompted
+  review, read-only with `read_file,grep,glob` and no shell. Prompted reviews are
+  now tracked per side, so a Grok driver paired with Claude, Codex or Antigravity
+  is described correctly and never counts as native discovery.
+- Answers are prompted and validated (Grok refuses `--json-schema`). Verified
+  turns can self-check drafts with `consensus_core/grok_check.py`, whose runs earn
+  no execution credit. Grok shell calls are captured from `stream-json`; only
+  completed foreground calls count.
+- Every Grok turn denies reads of the state root, Grok credentials and harness
+  transcripts, and reads run files from a hash-checked staging copy.
+  `CONSENSUS_COUNTERPART` makes a nested `consult.py` refuse to mutate runs on
+  the same state root.
+- `CONSENSUS_GROK_MODEL`/`CONSENSUS_GROK_EFFORT` select the model and effort; a
+  run on an auto router warns on every report surface. Model names may contain
+  `=`.
+- A rejected inventory listing now keeps a retry hint (`not-json`, `shape` or
+  `fields`) for every provider.
+- `tools/install.py` links `~/.grok/skills/consensus` when `~/.grok` exists.
+- No archive format changes; the Antigravity review prompt digest is unchanged.
+
 ## Unreleased — agent-check 0.2.0 compatibility
 
 - `harness_config` moved into `consensus_core/harness_config.py`, so the

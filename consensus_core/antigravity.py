@@ -11,12 +11,15 @@ import time
 from . import agy_probes, agy_qualifications, metrics
 from .capture import lenient_events, stream_events
 from .config import (
-    AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DEFAULT_WITH, INVENTORY,
-    LOCAL_OBJECTS, NO_FILTERS, SIDES, STATE_ROOT, SUBMODULE_DIFF, TIMEOUT, harness_env, model_flags, static_respond,
+    AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DRIVERS, INVENTORY,
+    SIDES, STATE_ROOT, TIMEOUT, harness_env, model_flags, static_respond,
 )
 from .discovery import ran_discovery
 from .errors import Aborted, BudgetExhausted, CaptureIncomplete, Failed, in_call
-from .integrity import dirty, git, head, initialized_gitlinks, repository_files, write_context
+from .integrity import (  # noqa: F401 (Uncovered and the review helpers moved to integrity)
+    Uncovered, git, repository_files, review_context, review_gitlinks, review_submodule_patch,
+    review_submodules, staged_gitlinks, write_context,
+)
 from .process import bounded, bounded_result
 from .rendering import denied_note, review_coverage_note, side_record
 from .storage import atomic, dumps, log, save, sha256, sha256_text
@@ -55,10 +58,6 @@ STATE_REFUSAL = ('a grant that covers the consensus state directory would expose
 
 # Identifies the consensus-owned review instructions, independently of run paths and range.
 REVIEW_PROMPT_SHA = sha256_text(json.dumps([AGY_REVIEW, AGY_REVIEW_SCOPES], sort_keys=True))
-
-
-class Uncovered(Failed):
-    """A changed submodule whose local patch cannot be produced; its message is the coverage limit."""
 
 
 def antigravity_read_path(path, label='--read', *, strict=True, home_refusal=HOME_REFUSAL, state_root=None):
@@ -107,87 +106,6 @@ def explicit_reads(state):
     if not isinstance(reads, list) or not all(isinstance(path, str) and path.startswith('/') for path in reads):
         raise Failed('antigravity read grants are malformed; start a new run')
     return [Path(path) for path in reads]
-
-
-def review_gitlinks(repo, revisions):
-    """Changed gitlinks with literal paths and the object IDs of their gitlink sides."""
-    raw = git(repo, 'diff', '--raw', '-z', '--no-abbrev', '--no-renames', *SUBMODULE_DIFF,
-              *NO_FILTERS, *revisions, '--', extra_env=LOCAL_OBJECTS)
-    entries = iter(raw.split(b'\0')[:-1])
-    for metadata, path in zip(entries, entries, strict=True):
-        before, after, old_id, new_id, _ = metadata.removeprefix(b':').split()
-        old = old_id.decode() if before == b'160000' else None
-        new = new_id.decode() if after == b'160000' else None
-        if old or new:
-            yield os.fsdecode(path), old, new
-
-
-def review_submodule_patch(repo, path, old_id, new_id, worktree):
-    """Produce a local patch and say whether deeper changes need coverage."""
-    if not old_id or not new_id:
-        raise Uncovered('submodule was added, removed or replaced')
-    submodule = repo / path
-    if submodule.resolve() != submodule or not submodule.is_dir():
-        raise Uncovered('submodule checkout is unavailable')
-    top = git(submodule, 'rev-parse', '--show-toplevel', extra_env=LOCAL_OBJECTS)
-    if Path(os.fsdecode(top.removesuffix(b'\n'))).resolve() != submodule:
-        raise Uncovered('submodule checkout is unavailable')
-    revisions = (old_id,) if worktree else (old_id, new_id)
-    deeper = next(review_gitlinks(submodule, revisions), None)
-    if worktree and not deeper:  # A nested ignore setting can hide a deeper gitlink from this diff.
-        deeper = any(dirty(submodule / child, root=repo) for child in staged_gitlinks(submodule))
-    untracked = worktree and git(submodule, 'ls-files', '-z', '--others', '--exclude-standard',
-                                 extra_env=LOCAL_OBJECTS)
-    patch = git(submodule, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, f'--src-prefix=a/{path}/',
-                f'--dst-prefix=b/{path}/', *revisions, '--', extra_env=LOCAL_OBJECTS)
-    return patch, deeper, untracked
-
-
-def staged_gitlinks(repo):
-    """Initialized submodule paths of repo's index."""
-    return initialized_gitlinks(repo, git(repo, 'ls-files', '--stage', '-z', extra_env=LOCAL_OBJECTS))
-
-
-def review_submodules(repo, scope):
-    """Build patches and explicit coverage limits for the same scopes as write_context."""
-    scopes = [('committed range', (scope,), False)] if scope else []
-    if head(repo):
-        scopes.append(('working tree', ('HEAD',), True))
-    else:
-        scopes.extend([('index', ('--cached',), False), ('working tree', (), True)])
-    patches, limits = [], []
-    for label, revisions, worktree in scopes:
-        emitted = set()
-        for path, old_id, new_id in review_gitlinks(repo, revisions):
-            emitted.add(path)
-            name = json.dumps(path)
-            try:
-                patch, deeper, untracked = review_submodule_patch(repo, path, old_id, new_id, worktree)
-            except Uncovered as error:
-                limits.append(f'{name} ({label}): {error}')
-                continue
-            except (Failed, OSError, RuntimeError):
-                limits.append(f'{name} ({label}): could not generate a local patch')
-                continue
-            if patch:
-                patches.append(f'Submodule {name} ({label})\n'.encode() + patch)
-            if deeper:
-                limits.append(f'{name} ({label}): deeper submodule changes lack patches')
-            if untracked:
-                limits.append(f'{name} ({label}): untracked submodule content is outside the patch')
-        if worktree:  # A nested ignore setting can hide a changed submodule from the top-level diff.
-            for path in staged_gitlinks(repo):
-                if path in emitted:
-                    continue
-                name = json.dumps(path)
-                try:
-                    changed = dirty(repo / path, root=repo)
-                except (Failed, OSError, RuntimeError):
-                    limits.append(f'{name} ({label}): could not check submodule working tree')
-                    continue
-                if changed:
-                    limits.append(f'{name} ({label}): deeper or hidden submodule changes lack patches')
-    return b'\n'.join(patches), limits
 
 
 def read_targets(events):
@@ -355,8 +273,8 @@ def quota_exhausted(stderr):
 
 def unsupported(state, session, prompt, capture):
     """Why this turn is outside what Antigravity supports, or None."""
-    if state.get('mode') not in AGY_MODES or state.get('driver') not in DEFAULT_WITH:
-        return ('antigravity requires a Claude or Codex driver in plan, debug, review, '
+    if state.get('mode') not in AGY_MODES or state.get('driver') not in DRIVERS:
+        return ('antigravity requires a Claude, Codex or Grok driver in plan, debug, review, '
                 'static-only respond or respond with --verify on a qualified Termux runtime')
     verified = state.get('verify') and isinstance(state.get('antigravity_runner'), dict)
     if state['mode'] == 'respond' and not (static_respond(state) or verified):
@@ -593,14 +511,8 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     reviewing = ran_discovery(state)
     limits = None
     if prompt is None:  # The first blind turn generates the supplemental context for this frozen run.
-        if scope:
-            raw_paths = git(repo, 'diff', '--name-only', '-z', '--no-renames', *SUBMODULE_DIFF, *NO_FILTERS,
-                            scope, '--', extra_env=LOCAL_OBJECTS)
-            changed = [os.fsdecode(path) for path in raw_paths.split(b'\0') if path]
-            extra.append(('base.files.json', (json.dumps(changed, indent=2) + '\n').encode()))
-        patches, limits = review_submodules(repo, scope)
-        if patches:
-            extra.append(('submodules.diff', patches))
+        review_files, limits = review_context(repo, scope)
+        extra.extend(review_files)
         prompt = review_prompt(scope)
     preamble = write_context(repo, context, scope, extra=extra)
     if evidence is not None:
@@ -613,7 +525,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     if reviewing:
         if (context / 'submodules.diff').is_file():
             preamble += f'Read {context / "submodules.diff"} for the local submodule patches.\n'
-        if limitation := review_coverage_note(state, limits):
+        if limitation := review_coverage_note(state, limits, 'counterpart'):
             preamble += limitation + '\n'
     prompt = (f'The repository to investigate is {repo}. Read files by absolute path. '
               f'You cannot list directories or search. {context / "files.txt"} is a JSON array of '

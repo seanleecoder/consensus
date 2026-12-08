@@ -17,7 +17,7 @@ from .config import NO_FILTERS, PINNED, SIDES, static_respond
 from .errors import Failed
 from .integrity import git, head
 from .protocol import since
-from .rendering import prompted_review, side_record
+from .rendering import prompted_review, side_harness, side_record
 
 POLICY = 1
 REQUESTED = ('auto', 'full')
@@ -127,9 +127,14 @@ def parent_chain(parent):
 def ineligible(state, parent):
     """Why narrowing is unsafe, or None. Unexpected Git failures raise instead."""
     repo, current = state['repo'], state['head']
-    if prompted_review(state):
-        return ('static-only Antigravity discovery uses the full branch' if static_respond(state)
-                else 'prompted Antigravity discovery uses the full branch')
+    prompted = [side for side in SIDES if prompted_review(state, side)]
+    if prompted:
+        if static_respond(state):
+            return 'static-only Antigravity discovery uses the full branch'
+        names = sorted({side_harness(state, side) for side in prompted})
+        if names == ['antigravity']:
+            return 'prompted Antigravity discovery uses the full branch'
+        return 'prompted ' + ' and '.join(name.capitalize() for name in names) + ' discovery uses the full branch'
     if state['discovery_scope'] == 'full':
         return 'full discovery selected (pass --discovery-scope auto to narrow)'
     if not parent:
@@ -140,7 +145,8 @@ def ineligible(state, parent):
     if any(previous.get('sides', {}).get(side, {}).get('phase') != 'inventory-complete' for side in SIDES):
         return "the previous run's discovery did not complete both inventories"
     if any(prompted_review(previous, side) for side in SIDES):
-        return ("the previous run's counterpart review was a prompted review without a native review command, "
+        sides = ' and '.join(side for side in SIDES if prompted_review(previous, side))
+        return (f"the previous run's {sides} review was a prompted review without a native review command, "
                 'so two native reviews did not cover the earlier branch')
     if previous.get('dirty') is not False:
         return 'the previous run reviewed uncommitted changes (or did not record whether it did)'
@@ -221,6 +227,15 @@ def delta_range(run, state):
     return target(data) if data and data['effective'] == 'delta' else None
 
 
+def prompted_lead(state):
+    """Who reviewed the full branch, natively or from the consensus prompt."""
+    if state.get('with') == 'antigravity' and not prompted_review(state, 'driver'):
+        return 'The driver’s native review and Antigravity’s prompted review targeted the full pinned base...HEAD'
+    kinds = [f'the {side}’s ({side_harness(state, side)}) {"prompted" if prompted_review(state, side) else "native"} '
+             'review' for side in SIDES]
+    return f'{kinds[0][0].upper()}{kinds[0][1:]} and {kinds[1]} targeted the full pinned base...HEAD'
+
+
 def describe(run, state):
     """One paragraph for prompts and reports: what fresh discovery targeted and what it did not."""
     data = manifest(run, state)
@@ -228,8 +243,8 @@ def describe(run, state):
         return (f'Native discovery covered the full pinned current base...HEAD scope '
                 f'{state["base_sha"]}...{state["head"]}, with native working-tree coverage.')
     if data['effective'] == 'full':
-        lead = ('The driver’s native review and Antigravity’s prompted review targeted the full pinned base...HEAD'
-                if prompted_review(state) else 'Native discovery covered the full pinned current base...HEAD')
+        lead = (prompted_lead(state) if any(prompted_review(state, side) for side in SIDES)
+                else 'Native discovery covered the full pinned current base...HEAD')
         return f'{lead} scope {target(data)} ({data["full_stat"]}); full selected because {data["reason"]}.'
     earlier = '; '.join(f'{c["scope"]} {c["range"]} (run {c["run"] or "unknown"})' for c in data['chain'][:-1])
     return (f'Native discovery targeted {target(data)} ({data["delta_stat"]}), the committed '

@@ -34,6 +34,7 @@ repositories. Run them after a CLI update and before a release:
 | `CONSENSUS_CAPTURE=1` | `tests.test_consensus.CodexCapture` |
 | `CONSENSUS_VERIFY=1` | `tests.test_consensus_verify_gates` |
 | `CONSENSUS_AGY=1` | `tests.test_antigravity_gates` ([docs](docs/antigravity.md)) |
+| `CONSENSUS_GROK=1` | `tests.test_grok_gates` ([docs](docs/grok.md#live-gates)) |
 
 ```bash
 CONSENSUS_VERIFY=1 agent-check --timeout 5400 -- python3 -B -m unittest tests.test_consensus_verify_gates -v

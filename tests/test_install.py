@@ -59,6 +59,30 @@ class Install(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn('unchanged', again.stdout)
 
+    def test_grok_skill_link_only_when_grok_is_installed(self):
+        grok = self.home / '.grok/skills/consensus'
+        self.assertEqual(self.install().returncode, 0)
+        self.assertFalse((self.home / '.grok').exists())  # Never creates Grok's home.
+        (self.home / '.grok').mkdir()
+        (self.home / '.grok/config.toml').write_text('[ui]\n')
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLinked(grok)
+        self.assertEqual(sorted(p.name for p in (self.home / '.grok').iterdir()), ['config.toml', 'skills'])
+        rolled = self.install('--rollback')
+        self.assertEqual(rolled.returncode, 0, rolled.stderr)
+        self.assertFalse(os.path.lexists(grok))
+        self.assertEqual((self.home / '.grok/config.toml').read_text(), '[ui]\n')
+
+    def test_a_foreign_grok_skill_entry_is_refused_before_any_change(self):
+        grok = self.home / '.grok/skills/consensus'
+        grok.mkdir(parents=True)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('refusing to replace a non-link entry', result.stderr + result.stdout)
+        self.assertFalse(os.path.lexists(self.claude))
+        self.assertTrue(grok.is_dir() and not grok.is_symlink())
+
     def test_the_installed_skill_runs_from_another_repository(self):
         self.assertEqual(self.install().returncode, 0)
         other = self.root / 'other'

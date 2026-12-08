@@ -132,12 +132,21 @@ movement ends the run as `stalled`.
   its run directory, so `new` and mutating commands refuse paths covered by the
   checkout snapshots, including Git directories outside the working tree.
   Plan, debug and unverified review can use a directory Git ignores as a whole,
-  with no overlapping tracked paths. Verification and Antigravity require an
-  external run directory. Mutating commands recheck the location before creating
+  with no overlapping tracked paths. Verification, Antigravity and Grok (either
+  side) require an external run directory. Mutating commands recheck the location before creating
   a missing lock. Read-only status, list and replay remain available.
 - One counterpart per run, one counterpart thread per run: every turn resumes the same
   session, so it remembers earlier rounds, its own /review included. The driver side's
   review has a session of its own, which only its listing resumes. `CONSENSUS_TIMEOUT`
   (seconds, default 900) bounds a turn.
+
+- Grok ([adapter](../docs/grok.md)): `ignored a tool restriction` means Grok
+  reported that a `--tools` entry names no tool, so its allowlist would be void; a
+  turn that called a tool outside its profile, or changed its staged run files, is
+  refused too. `inside a consensus turn on the same state root` means a
+  `consult.py` started by Grok's shell tried to change the run it serves. An ELF
+  `grok` on Android is refused: use the guarded wrapper. An auto-router warning
+  means `CONSENSUS_GROK_MODEL` was unset or `auto*`, so which model answered is
+  unknown.
 
 See [maintenance](maintenance.md) for extraction boundaries, replay, acceptance and deferred experiments.

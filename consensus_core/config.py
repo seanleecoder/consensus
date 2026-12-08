@@ -34,10 +34,13 @@ TIMEOUT = _timeout(os.environ.get('CONSENSUS_TIMEOUT'))
 
 # Opt-in per-provider model and effort overrides, read at each call: without one the
 # provider CLI's own default is used. Meant for cheaper live gates, or by choice.
-# Antigravity encodes effort in its model names.
+# Antigravity encodes effort in its model names. Grok's own default may be an auto router
+# (auto-smart), which picks a model per request; GROK_AUTO_ROUTER names those.
 MODEL_ENV = {'claude': 'CONSENSUS_CLAUDE_MODEL', 'codex': 'CONSENSUS_CODEX_MODEL',
-             'antigravity': 'CONSENSUS_AGY_MODEL'}
-EFFORT_ENV = {'claude': 'CONSENSUS_CLAUDE_EFFORT', 'codex': 'CONSENSUS_CODEX_EFFORT'}
+             'antigravity': 'CONSENSUS_AGY_MODEL', 'grok': 'CONSENSUS_GROK_MODEL'}
+EFFORT_ENV = {'claude': 'CONSENSUS_CLAUDE_EFFORT', 'codex': 'CONSENSUS_CODEX_EFFORT',
+              'grok': 'CONSENSUS_GROK_EFFORT'}
+GROK_AUTO_ROUTER = re.compile(r'auto(?:[-:\[].*)?', re.IGNORECASE | re.DOTALL)  # Matched with fullmatch.
 
 
 def _setting(name, pattern, what):
@@ -48,8 +51,8 @@ def _setting(name, pattern, what):
 
 
 def model_flags(provider):
-    model = _setting(MODEL_ENV[provider], r'[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}',
-                     'a model name (letters, digits and ._:/@[]-)')
+    model = _setting(MODEL_ENV[provider], r'[A-Za-z0-9][A-Za-z0-9._:/@\[\]=-]{0,127}',
+                     'a model name (letters, digits and ._:/@[]=-)')
     effort = _setting(EFFORT_ENV[provider], r'[a-z]{1,16}', 'an effort level such as low, medium or high') \
         if provider in EFFORT_ENV else ''
     flags = ['--model', model] if model else []
@@ -110,7 +113,13 @@ GROWTH_FACTOR, GROWTH_FLOOR = 2, 100
 
 ROUNDS = {'review': 6, 'respond': 6, 'plan': 3, 'debug': 3}  # Default --rounds.
 
-DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}
+DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}  # Grok drives only with an explicit --with.
+
+DRIVERS = ('claude', 'codex', 'grok')
+
+PROVIDERS = ('claude', 'codex', 'antigravity', 'grok')
+
+PROMPTED_PROVIDERS = ('antigravity', 'grok')  # No native review command: blind reviews are prompted.
 
 AGY_MODES = ('plan', 'debug', 'review', 'respond')
 
@@ -282,6 +291,23 @@ HARNESS_ENV = harness_config.ENV_ALLOWLIST
 def harness_env(base=harness_config.base_env, **extra):
     return base(**QUIET_GIT, **extra)
 
+
+# Grok Build (daemon route, Cursor login). The read-only profile has no shell: permission
+# modes do not limit run_terminal_cmd, so only verified turns get it, with --always-approve.
+GROK_TOOLS = 'read_file,grep,glob'
+GROK_VERIFY_TOOLS = GROK_TOOLS + ',run_terminal_cmd'
+GROK_DISALLOWED_TOOLS = 'search_tool,use_tool'
+GROK_FLAGS = ('--output-format', 'stream-json', '--no-wait-for-background', '--no-subagents', '--no-plan',
+              '--disable-web-search')
+GROK_DENY = ('Bash(git push*)', 'Bash(git remote*)', 'Bash(git fetch*)', 'Bash(*consult.py*)', 'MCPTool(*)')
+GROK_READ_TOOLS = ('Read', 'Grep', 'Glob')
+# Home-relative paths whose reads every Grok turn denies: credentials and harness transcripts.
+GROK_DENIED_HOME = ('.grok/auth*', '.grok/agent-host/**', '.claude/projects/**', '.codex/sessions/**')
+GROK_RULE_SYNTAX = frozenset('*?[](),\\')
+GROK_ISOLATION = {'GROK_SANDBOX': 'off', 'GROK_MEMORY': '0', 'GROK_WORKFLOWS': '0', 'GROK_DISABLE_AUTOUPDATER': '1',
+                  'GROK_TELEMETRY_ENABLED': '0',
+                  **{f'GROK_{source}_{kind}_ENABLED': 'false' for source in ('CLAUDE', 'CURSOR')
+                     for kind in ('SKILLS', 'HOOKS', 'RULES', 'MCPS', 'AGENTS')}}
 
 CODEX_DISABLED = ('apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_use_external', 'computer_use',
                   'in_app_browser', 'multi_agent', 'hooks')
@@ -603,8 +629,8 @@ A blocked item can agree ONLY if both retain it, the driver uses a discuss threa
 you approve wording that explains the limitation. Blocked withdrawal is incomplete;
 duplicate/out-of-scope withdrawals need independent static evidence and check=static.
 
-Claude receives only HARNESS_ENV ({environment}), plus protocol settings; Codex inherits
-the driver's environment. Claude may lack project variables or toolchain setup. Do not
+Claude and Grok receive only HARNESS_ENV ({environment}), plus protocol settings; Codex inherits
+the driver's environment. Claude and Grok may lack project variables or toolchain setup. Do not
 copy credentials or BUN_OPTIONS into it. PYTHONDONTWRITEBYTECODE=1 is set for this turn.
 Pass -B explicitly on Python probes, including with -I/-E: isolated/ignore-environment
 mode ignores PYTHONDONTWRITEBYTECODE and otherwise writes __pycache__ into the tree.
@@ -744,6 +770,61 @@ STATIC_ASSESS = swapped(ASSESS, ('check executed/static/blocked', 'check static/
 STATIC_RESOLUTION_GUIDANCE = swapped(RESOLUTION_GUIDANCE, (
     'with a bounded\nlocal command (for example git show <commit>:<path>)',
     'in the supplied historical context')) + STATIC_EVIDENCE
+
+# Grok Build has no native review command its blind review can trust (Bugbot guesses its
+# base), so it always runs the prompted review, with read_file, grep and glob and no shell.
+GROK_REVIEW = swapped(
+    AGY_REVIEW,
+    ('You cannot search or list directories: choose files from files.txt.',
+     'Use grep and glob to find callers, tests and related files. You have no shell: the context '
+     'directory holds the git state you need.'),
+    ('Put the review, as prose or Markdown, in the answer field.', 'Reply with the review as prose or Markdown.'))
+GROK_REVIEW_SCOPES = dict(AGY_REVIEW_SCOPES)
+GROK_REVIEWED = AGY_REVIEWED
+GROK_REVIEW_GUIDANCE = ("The driver ran its own built-in code review and you ran an independent review of the same "
+                        "changes from the consensus review prompt, with read_file, grep and glob and no shell. "
+                        + REVIEW_GUIDANCE)
+
+# When the driver (Grok) has no native review command, the texts that describe its review say so.
+DRIVER_PROMPTED_GUIDANCE = swapped(GUIDANCE['review'], (
+    'Both of you have run your own built-in code review of the same changes.',
+    'You ran your own built-in code review of the same changes; the driver has no native review command '
+    'and ran an independent review from the consensus review prompt.'))
+BOTH_PROMPTED_GUIDANCE = swapped(GUIDANCE['review'], (
+    'Both of you have run your own built-in code review of the same changes.',
+    'Neither of you has a native review command: each of you ran an independent review of the same '
+    'changes from the consensus review prompt.'))
+PROMPTED_DRIVER_REVIEWED = swapped(AGY_REVIEWED, (
+    'the driver ran its own built-in review.', 'neither has the driver, which also ran a consensus review prompt.'))
+PROMPTED_DRIVER_REVIEW = swapped(DRIVER_REVIEW, (
+    "The driver's own built-in review, verbatim.",
+    "The driver's review from the consensus review prompt (it has no native review command), verbatim."))
+
+GROK_NO_RECURSION = ('You are taking part in an active consensus run. Do not use the consensus skill and do '
+                     'not run consult.py: the run refuses it.\n\n')
+
+# Grok on this login refuses --json-schema: the schema travels in the prompt and the engine
+# validates the reply. Versioned: its sha is recorded per side, like review_prompt_sha.
+GROK_ANSWER_VERSION = 1
+GROK_ANSWER = """
+
+Answer format (consensus answer instructions v1): reply with exactly one JSON object that conforms
+to the JSON Schema below, and nothing else: no prose before or after it. A single ```json fence
+around the object is accepted. Use exactly the keys the schema names; every string field is present,
+"" when empty.
+<schema>
+{schema}
+</schema>
+"""
+
+GROK_SELF_CHECK = """
+Before replying, check your draft with this command (a protocol check, not evidence; it earns no
+execution credit and reads no run state):
+python3 -I -B {checker} {spec} <<'JSON'
+<your draft JSON>
+JSON
+It exits 0 when the draft passes, or names what to fix. Fix every problem and check again.
+"""
 
 ITEM = re.compile(r'^(\d+)\.\s', re.M)
 

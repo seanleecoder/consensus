@@ -84,7 +84,7 @@ def usage(provider, output):
     """Read only observed terminal usage; missing or malformed stays unknown.
 
     Codex input includes cached input. Claude input/cache-write/cache-read are
-    separate counters. Neither is a count of unique prompt bytes or session cost.
+    separate counters, and so are Grok's camelCase ones; Grok reports no cost. Neither is a count of unique prompt bytes or session cost.
     """
     result = {'uncached_input_tokens': None, 'cache_write_tokens': None,
               'cache_read_tokens': None, 'output_tokens': None,
@@ -103,6 +103,8 @@ def usage(provider, output):
         else:
             keys = ({'input_tokens': 'uncached_input_tokens', 'cached_input_tokens': 'cache_read_tokens',
                      'output_tokens': 'output_tokens'} if provider == 'codex' else
+                    {'inputTokens': 'uncached_input_tokens', 'cacheWriteTokens': 'cache_write_tokens',
+                     'cacheReadTokens': 'cache_read_tokens', 'outputTokens': 'output_tokens'} if provider == 'grok' else
                     {'input_tokens': 'uncached_input_tokens', 'cache_creation_input_tokens': 'cache_write_tokens',
                      'cache_read_input_tokens': 'cache_read_tokens', 'output_tokens': 'output_tokens'})
             invalid = any(k in raw and (type(raw[k]) is not int or raw[k] < 0) for k in keys)

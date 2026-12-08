@@ -355,8 +355,10 @@ def source_note(run, state):
                              str(run / PINNED[side]) for side in SIDES))
         else:
             selected = discovery.manifest(run, state)
-            pending = ('Discovery pending: the native and prompted reviews and both inventories must complete.'
-                       if prompted_review(state) else
+            prompted = sum(prompted_review(state, side) for side in SIDES)
+            pending = ('Discovery pending: both prompted reviews and both inventories must complete.' if prompted == 2
+                       else 'Discovery pending: the native and prompted reviews and both inventories must complete.'
+                       if prompted else
                        'Native discovery pending: both native reviews and inventories must complete.')
             parts.append(pending
                          + (f' Selected target: {selected["effective"]} {discovery.target(selected)}.'
@@ -576,12 +578,14 @@ def inventory(text, state, side, run):
     try:
         found = json.loads(text)
     except ValueError:
-        raise InvalidListing(f'{harness} listed its findings as something other than JSON: {text[:300]}') from None
+        raise InvalidListing(f'{harness} listed its findings as something other than JSON: {text[:300]}',
+                             'not-json') from None
     if not isinstance(found, dict) or set(found) != set(INVENTORY['required']) \
             or type(found['clean']) is not bool or not isinstance(found['candidates'], list):
-        raise InvalidListing(f'{harness} listed its findings in the wrong shape: {text[:300]}')
+        raise InvalidListing(f'{harness} listed its findings in the wrong shape: {text[:300]}', 'shape')
     if found['clean'] != (not found['candidates']):
-        raise InvalidListing(f'{harness} said clean={found["clean"]} with {len(found["candidates"])} candidate(s)')
+        raise InvalidListing(f'{harness} said clean={found["clean"]} with {len(found["candidates"])} candidate(s)',
+                             'shape')
     sha = state['sides'][side]['source_sha']
     listed_, problems = [], []
     for n, c in enumerate(found['candidates'], 1):
@@ -592,7 +596,7 @@ def inventory(text, state, side, run):
         except Failed as error:
             problems.append(str(error))
     if problems:
-        raise InvalidListing('; '.join(problems))
+        raise InvalidListing('; '.join(problems), 'fields')
     commits = reviewed_commits(run, state) if any(c['path'] for _, c in listed_) else []
     missing = []
     for what, c in listed_:

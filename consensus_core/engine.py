@@ -15,12 +15,14 @@ import check_env
 
 # Tests and copied-package fixtures also access the imported modules here.
 from . import (
-    agy_probes, agy_qualifications, antigravity, capture, config, discovery, integrity, metrics, process, projections, protocol,
-    providers, readiness, registry, sources,
+    agy_probes, agy_qualifications, antigravity, capture, config, discovery, grok, integrity, metrics, process, projections,
+    protocol, providers, readiness, registry, sources,
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
-    AGREED, ASSESS, ASSESSMENT, CANDIDATES, CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH,
+    AGREED, ASSESS, ASSESSMENT, BOTH_PROMPTED_GUIDANCE, CANDIDATES, CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH,
+    DRIVERS, DRIVER_PROMPTED_GUIDANCE, GROK_REVIEWED, GROK_REVIEW_GUIDANCE, PROMPTED_DRIVER_REVIEW,
+    PROMPTED_DRIVER_REVIEWED, PROMPTED_PROVIDERS,
     DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, NO_RECURRENCE, NO_RECURRENCE_ITEMS, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
     SOME_RECURRENCE, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
     MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, MERGE_BAR, NO_CONSENSUS, NO_GOAL,
@@ -50,7 +52,7 @@ from .registry import (
     pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    driver_note, earlier_note, listed, outcome, prompted_review, render, render_proposal, round_table,
+    driver_note, earlier_note, grok_model_note, listed, outcome, prompted_review, render, render_proposal, round_table,
     run_notes, static_respond_note, suggested, unverified_note, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
@@ -314,12 +316,11 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                                   fixed=FIXED[state['mode']]) + prompt
     briefing = prompt is not None and brief and side == 'counterpart'
     if briefing and not holder['briefed']:
-        prompted = prompted_review(state)
         static = static_respond(state)
         role = STATIC_ROLE if static else ROLE
-        guidance = (STATIC_RESPOND_GUIDANCE if static else AGY_REVIEW_GUIDANCE if prompted and state['mode'] == 'review'
+        guidance = (STATIC_RESPOND_GUIDANCE if static else review_guidance(state) if state['mode'] == 'review'
                     else GUIDANCE[state['mode']])
-        reviewed = AGY_REVIEWED if prompted else REVIEWED
+        reviewed = reviewed_note(state)
         prompt = role.format(mode=state['mode'], guidance=guidance, title=state['title'],
                              goal=goal_note(state)) \
             + (reviewed if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
@@ -349,6 +350,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
             options['evidence_phase'] = phase
             if phase == 'ask':
                 prompt += STATIC_EVIDENCE
+        if harness == 'grok':
+            options.update(side=side, **grok_inputs(run, state, prompt, schema, capture))
         if capture is not None and harness == 'antigravity':
             commits = reviewed_commits(Path(run), state)
             if state['mode'] == 'respond':
@@ -378,6 +381,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
             cancelled = not isinstance(error, Failed)
         raise
     finally:  # A turn that failed, timed out or was cancelled may still have written.
+        observed_model = state.pop('grok_turn_model', None)
         cleanup_warning = None
         if scratch:
             try:
@@ -418,6 +422,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                 if answered:
                     holder[key] = answered
                     holder['briefed'] = holder['briefed'] or briefing
+                    if observed_model is not None:
+                        state.setdefault('grok_models', []).append({**observed_model, 'side': side, 'phase': phase})
                     if capture is not None:
                         ledger = {'turn': state['execution_attempts'], 'phase': phase, 'provider': harness,
                                   'session': answered, 'scope': state['scope'],
@@ -432,16 +438,61 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                         state['executions'].append({'turn': ledger['turn'], 'sha': sha256(root / 'commands.json'),
                                                     'raw_sha': sha256(root / 'raw.ndjson')})
                 save(run, state)
+                if observed_model is not None and answered:
+                    warn_grok_model(run, state)
         finally:
             if cleanup_warning:
                 print(f'consult: {cleanup_warning}', file=sys.stderr)
     return text, notes
 
 
+def grok_inputs(run, state, prompt, schema, capture):
+    """What a Grok turn may read and check, from the registry the engine holds: the pinned
+    sources a respond phase names (staged as read-only copies), and on verified turns the
+    facts its draft check needs."""
+    sources, facts = [], None
+    if (prompt is not None and schema != INVENTORY and state['mode'] == 'respond' and state.get('supplied')):
+        sources = registry.assessment_source_paths(Path(run).resolve(), state, pinned_json(run, 'bundle'))
+    if capture is not None and candidate_mode(state):
+        facts = {'ids': [c['id'] for c in candidates(run, state)],
+                 'history': history_items(run) if state['mode'] == 'respond' else []}
+    return {'sources': sources, 'facts': facts}
+
+
+def warn_grok_model(run, state):
+    """The auto-router warning, once per run: on stderr, keeping stdout clean, and in the transcript."""
+    note = grok_model_note(state)
+    if note and not state.get('grok_model_warned'):
+        print(f'consult: warning: {note}', file=sys.stderr)
+        log(run, 'warning: Grok model', note)
+        state['grok_model_warned'] = True
+        save(run, state)
+
+
+def review_guidance(state):
+    """The review mode's guidance, naming which side ran a native or a prompted review."""
+    counterpart, driver_prompted = prompted_review(state), prompted_review(state, 'driver')
+    if counterpart and driver_prompted:
+        return BOTH_PROMPTED_GUIDANCE
+    if counterpart:
+        return GROK_REVIEW_GUIDANCE if state['with'] == 'grok' else AGY_REVIEW_GUIDANCE
+    return DRIVER_PROMPTED_GUIDANCE if driver_prompted else GUIDANCE['review']
+
+
+def reviewed_note(state):
+    """What the counterpart is reminded about its own earlier blind review."""
+    if not prompted_review(state):
+        return REVIEWED
+    if prompted_review(state, 'driver'):
+        return PROMPTED_DRIVER_REVIEWED
+    return GROK_REVIEWED if state['with'] == 'grok' else AGY_REVIEWED
+
+
 def driver():
     """The harness running this consult.py, from the marker each sets in its shell; None
-    when neither is set or both are (a harness started from the other inherits its marker)."""
-    found = [name for name, marker in (('claude', 'CLAUDECODE'), ('codex', 'CODEX_THREAD_ID')) if os.environ.get(marker)]
+    when none is set or several are (a harness started from another inherits its marker)."""
+    found = [name for name, marker in (('claude', 'CLAUDECODE'), ('codex', 'CODEX_THREAD_ID'),
+                                       ('grok', 'GROK_SESSION_ID')) if os.environ.get(marker)]
     return found[0] if len(found) == 1 else None
 
 
@@ -466,7 +517,7 @@ def cmd_new(args):
                 agy, runner, scope)
             counterpart_state['antigravity_runner'] = runner
     # After Antigravity's own, more specific repository refusals; before anything is created.
-    check_run_location(STATE_ROOT, repo, args.verify, args.counterpart)
+    check_run_location(STATE_ROOT, repo, args.verify, args.counterpart, args.driver)
     if args.counterpart == 'antigravity':
         agy_qualifications.check_grants((repo, *args.read))
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
@@ -541,12 +592,13 @@ def require_usable(state):
 INSIDE_REPO = 'run artifacts must live outside the repository; set XDG_STATE_HOME accordingly'
 
 
-def check_run_location(run, repo, verify, counterpart):
-    """Never put run artifacts in paths traversed by the repository snapshots."""
+def check_run_location(run, repo, verify, counterpart, driver=None):
+    """Never put run artifacts in paths traversed by the repository snapshots. Antigravity's
+    grants and Grok's read denials of the state root must not overlap the checkout either."""
     try:
         path, repo = Path(run).resolve(), Path(repo).resolve()
         in_checkout = path.is_relative_to(repo)
-        if not in_checkout or (not verify and counterpart != 'antigravity'):
+        if not in_checkout or (not verify and counterpart not in PROMPTED_PROVIDERS and driver != 'grok'):
             in_git = any(path.is_relative_to(directory) for directory in integrity.git_directories(repo))
             if not in_git and (not in_checkout or integrity.ignored_directory(repo, path.relative_to(repo))):
                 return
@@ -564,11 +616,11 @@ def active_run(run):
         # read-only first, so a live turn is not diagnosed as an interruption.
         state = load(run)
         require_usable(state)
-        check_run_location(run, state['repo'], state['verify'], state['with'])
+        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'])
     with locked(run, create=create_lock):
         state = load(run)
         require_usable(state)
-        check_run_location(run, state['repo'], state['verify'], state['with'])
+        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'])
         registry = candidates(run, state) if candidate_mode(state) else None
         try:
             yield state, registry
@@ -628,11 +680,11 @@ def findings(args, state, registry):
         text, notes = turn(run, state, None, None, side)
         source.parent.mkdir(exist_ok=True)
         atomic(source, text)
-        prompted = harness == 'antigravity'  # It has no native review command.
+        prompted = harness in PROMPTED_PROVIDERS  # It has no native review command.
         progress.update(phase='raw-complete', source_sha=sha256(source),
                         review_kind='prompted' if prompted else 'native')
         if prompted:
-            progress['review_prompt_sha'] = antigravity.REVIEW_PROMPT_SHA
+            progress['review_prompt_sha'] = (grok if harness == 'grok' else antigravity).REVIEW_PROMPT_SHA
         save(run, state)
         log(run, f'{side} ({harness}) runs a prompted blind review (no native review command)' if prompted
             else f'{side} ({harness}) runs its own /review', text + notes)
@@ -647,11 +699,8 @@ def findings(args, state, registry):
         saved = run / 'sources' / f'{side}-inventory-{attempt:03}.invalid.json'
         atomic(saved, text)
         progress['inventory_invalid'] = progress.get('inventory_invalid', 0) + 1
-        if isinstance(error, FindingLocation):
-            _, holder, key = side_of(state, side)
-            progress['retry_hint'] = {**binding, 'codes': [error.hint], 'session': holder[key], 'attempt': attempt}
-        else:
-            drop_inventory_hint(state, side)
+        _, holder, key = side_of(state, side)
+        progress['retry_hint'] = {**binding, 'codes': [error.hint], 'session': holder[key], 'attempt': attempt}
         ended = progress['inventory_invalid'] >= INVALID_LIMIT
         if ended:
             state['status'] = 'failed'
@@ -1045,7 +1094,8 @@ def review_candidates(run, state, registry):
     responding = state['mode'] == 'respond'
     if not state['rounds']:  # Round 1: audit for candidates the driver may have omitted.
         driver_review = (source_note(run, state) if responding else
-                         DRIVER_REVIEW.format(review=(run / 'sources/driver-review.md').read_text().strip()))
+                         (PROMPTED_DRIVER_REVIEW if prompted_review(state, 'driver') else DRIVER_REVIEW).format(
+                             review=(run / 'sources/driver-review.md').read_text().strip()))
     shown = projections.candidate_index(registry)
     prompt = CANDIDATES.format(revision=state['revision'], sha=state['plan_sha'], proposal=projections.proposal_text(proposal),
                                candidates=json.dumps(shown, indent=1), driver_review=driver_review,
@@ -1259,13 +1309,27 @@ def pending(state, registry, limit=None):
     return '\n'.join(lines)
 
 
+MUTATING = ('new', 'findings', 'supply', 'assess', 'register', 'ask', 'review')
+
+
+def counterpart_of_this_root():
+    """Whether CONSENSUS_COUNTERPART, which a Grok turn sets, names this STATE_ROOT."""
+    marker = os.environ.get('CONSENSUS_COUNTERPART')
+    if not marker:
+        return False
+    try:
+        return Path(marker).resolve() == STATE_ROOT.resolve()
+    except (OSError, RuntimeError):
+        return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = parser.add_subparsers(dest='verb', required=True)
     new = sub.add_parser('new')
     new.add_argument('--with', dest='counterpart', choices=sorted(TURN),
                      help='default: the harness that is not running this')
-    new.add_argument('--driver', choices=sorted(DEFAULT_WITH), help='override the uniquely detected driving harness')
+    new.add_argument('--driver', choices=sorted(DRIVERS), help='override the uniquely detected driving harness')
     new.add_argument('--mode', required=True, choices=sorted(GUIDANCE))
     new.add_argument('--title', required=True)
     new.add_argument('--rounds', type=int, help='default: 6 in review/respond, 3 otherwise')
@@ -1311,7 +1375,9 @@ def main(argv=None):
                 parser.error('--verify is supported only in review or respond mode')
             args.driver = args.driver or driver()
             if not args.driver:
-                parser.error('pass --driver claude|codex: cannot identify a unique driving harness')
+                parser.error('pass --driver claude|codex|grok: cannot identify a unique driving harness')
+            if args.driver not in DEFAULT_WITH and not args.counterpart:
+                parser.error(f'a {args.driver} driver needs an explicit --with claude|codex|antigravity')
             args.counterpart = args.counterpart or DEFAULT_WITH[args.driver]
             if args.counterpart == args.driver:
                 parser.error('driver and counterpart must be different harnesses')
@@ -1331,6 +1397,10 @@ def main(argv=None):
                 parser.error(str(error))
     except SystemExit as exit_:
         return USAGE if exit_.code else OK
+    if args.verb in MUTATING and counterpart_of_this_root():
+        print('consult: this consult.py runs inside a consensus turn on the same state root '
+              f'({STATE_ROOT}); a counterpart cannot start or change consensus runs there', file=sys.stderr)
+        return FAILED
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, cancel)
     try:
