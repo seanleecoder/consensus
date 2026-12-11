@@ -3,7 +3,9 @@ stream-json, plus unit checks of the adapter, capture and validator.
 
 The stream shapes come from Grok 2.0.13 probes on the daemon route (Cursor login): init,
 user, thinking, complete assistant messages, tool_call started/completed with call_id, and
-one terminal result whose result field concatenates every assistant message.
+one terminal result whose result field concatenates every assistant message. retry/starting
+lines (a model call Grok resent itself) follow the grok 2.0.13 headless docs: no probe has
+caught one yet.
 """
 import hashlib
 import io
@@ -106,7 +108,7 @@ result = {'type': 'result', 'subtype': 'success', 'duration_ms': 7, 'duration_ap
 result.update(spec.get('result', {}))
 if not spec.get('no_result'):
     stream.append(result)
-print(spec['raw'] if 'raw' in spec else '\n'.join(json.dumps(event) for event in stream))
+print(spec['raw'].replace('{session}', sid) if 'raw' in spec else '\n'.join(json.dumps(event) for event in stream))
 if spec.get('stderr'):
     print(spec['stderr'], file=sys.stderr)
 sys.exit(spec.get('exit', 0))
@@ -131,6 +133,19 @@ def read_call(id_, path):
     return [{'type': 'tool_call', 'subtype': 'completed', 'call_id': id_,
              'tool_call': {'readToolCall': {'args': {'path': path},
                                             'result': {'success': {'content': '', 'totalLines': 0, 'path': path}}}}}]
+
+
+def retry(session='s-1', attempt=1):
+    """A resent model call, as the grok 2.0.13 headless docs describe it. session None leaves
+    the session to the fake grok."""
+    event = {'type': 'retry', 'subtype': 'starting', 'attempt': attempt, 'is_resume': False,
+             'timestamp_ms': 1700000000000}
+    return {**event, 'session_id': session} if session else event
+
+
+def assistant(text, session='s-1'):
+    event = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': text}]}}
+    return {**event, 'session_id': session} if session else event
 
 
 # Shapes cut from probe-B2.out, probe-R3.out and probe-R4a.out.
@@ -277,9 +292,36 @@ class GrokUnit(unittest.TestCase):
         with self.assertRaisesRegex(consult.Failed, 'turn failed'):
             grok.accepted(failed, '', 's-1')
 
+    def test_resent_model_calls_are_accepted(self):
+        """Grok's own retry lines pass; every other acceptance check still applies to them."""
+        self.assertEqual(len(grok.accepted(self.stream(assistant('part'), retry()), '', 's-1')), 5)
+        self.assertEqual(len(grok.accepted(self.stream(retry(), retry(attempt=2), retry(attempt=3)), '', 's-1')), 6)
+        cases = [(self.stream({'type': 'compact', 'session_id': 's-1'}), 'unsupported event types'),
+                 (self.stream(retry(), {'type': 'compact', 'session_id': 's-1'}), r"unsupported event types \['compact'\]"),
+                 (self.stream(retry(), result=False), 'exactly one terminal result'),
+                 (self.stream(retry()).replace('"is_error": false', '"is_error": true'), 'turn failed'),
+                 (self.stream(retry('s-9')), 'expected s-1'),
+                 (self.stream(retry(), {'type': 'error', 'message': 'quota', 'session_id': 's-1'}),
+                  'reported an error: quota')]
+        for out, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(consult.Failed, message):
+                grok.accepted(out, '', 's-1')
+
     def test_answer_is_the_final_assistant_message(self):
         events = grok.accepted(self.stream(*read_call('r', '/x'), text='{"a": 1}'), '', 's-1')
         self.assertEqual(grok.final_message(events), '{"a": 1}')
+
+    def test_text_before_a_resend_is_never_the_answer(self):
+        """The held text Grok flushes before a retry line belongs to a failed or discarded call."""
+        events = grok.accepted(self.stream(assistant('{"a": 0}'), retry(), *read_call('r', '/x'),
+                                           text='{"a": 1}'), '', 's-1')
+        self.assertEqual(grok.final_message(events), '{"a": 1}')
+        events = [{'type': 'system', 'subtype': 'init', 'session_id': 's-1'}, assistant('{"a": 0}'), retry(),
+                  assistant('{"a": 1}'), retry(attempt=2), {'type': 'result', 'subtype': 'success'}]
+        self.assertEqual(grok.final_message(events), '')
+        self.assertEqual(grok.final_message(events[:4]), '{"a": 1}')
+        with self.assertRaisesRegex(consult.Failed, 'malformed assistant message'):
+            grok.final_message([retry(), {'type': 'assistant', 'message': {'content': 'x'}}])
 
     def test_tool_profile_audit(self):
         read_only = [*read_call('r', '/x'), *function_call('g', 'grep'), *function_call('l', 'glob')]
@@ -356,6 +398,19 @@ class GrokUnit(unittest.TestCase):
         self.assertIn('unsupported Grok tool: search_tool', unknown['limitations'])
         with self.assertRaisesRegex(consult.Failed, 'no execution capture for agy'):
             capture.command_events('agy', [])
+
+    def test_capture_ignores_resends_and_still_flags_unknown_events(self):
+        resent = capture.command_events('grok', [retry(), *shell_call('1', 'git status', SUCCESS), retry(attempt=2)])
+        self.assertEqual(resent['limitations'], [])
+        self.assertEqual([c['status'] for c in resent['commands']], ['completed'])
+        self.assertTrue(capture.has_execution([resent]))
+        for event, kind in (({'type': 'compact'}, 'compact'), ({'type': 'system', 'subtype': 'status'}, 'system')):
+            with self.subTest(kind=kind):
+                found = capture.command_events('grok', [event, *shell_call('1', 'git status', SUCCESS)])
+                self.assertEqual(found['limitations'], [f'unsupported Grok event: {kind}'])
+                self.assertFalse(capture.has_execution([found]))
+        self.assertEqual(config.GROK_PLAIN_EVENTS, config.GROK_EVENTS - {'system', 'tool_call'})
+        self.assertIs(grok.EVENTS, config.GROK_EVENTS)
 
     def test_validator_calls_earn_no_credit(self):
         validator = ('/c/grok_check.py', '/s/answer-spec.json')
@@ -530,6 +585,35 @@ class GrokConsult(GrokFixture, unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('invalid', err)
         self.assertEqual(self.state(run)['grok_models'][0]['model'], 'grok-4.6')
+
+    def test_a_resent_model_call_still_answers(self):
+        """A turn in which Grok resent a model call is an ordinary answer, never the text it discarded."""
+        run = self.plan_run()
+        discarded = json.dumps(fixtures.verdict(overall='object', positions=('agree', 'object')))
+        self.script('grok', {'text': fixtures.verdict(), 'events': [assistant(discarded, None), retry(None)]})
+        code, out, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, out + err)
+        state = self.state(run)
+        self.assertEqual(state.get('plan_invalid', 0), 0)
+        self.assertEqual([m['model'] for m in state['grok_models']], ['grok-4.6'])
+        self.assertIsNotNone(state['thread'])
+
+    def test_a_resend_with_no_answer_after_it_fails(self):
+        run = self.plan_run()
+        lines = [{'type': 'system', 'subtype': 'init', 'session_id': '{session}', 'model': 'grok-4.6', 'cwd': '/r'},
+                 assistant(json.dumps(fixtures.verdict()), '{session}'), retry('{session}'),
+                 {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'x', 'session_id': '{session}'}]
+        self.script('grok', {'text': '', 'raw': '\n'.join(json.dumps(line) for line in lines)},
+                    {'text': fixtures.verdict()})
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1, err)
+        self.assertIn('returned an empty answer', err)
+        state = self.state(run)
+        self.assertIsNone(state['thread'])
+        self.assertEqual(state['status'], 'open')
+        self.assertNotIn('grok_models', state)
+        code, out, err = self.consult('review', str(run))  # The run stays usable.
+        self.assertEqual(code, 0, out + err)
 
     def test_turn_failures(self):
         cases = [({'stderr': 'warning: --tools entry "x" names no tool'}, 'ignored a tool restriction'),

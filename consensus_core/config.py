@@ -297,6 +297,11 @@ def harness_env(base=harness_config.base_env, **extra):
 GROK_TOOLS = 'read_file,grep,glob'
 GROK_VERIFY_TOOLS = GROK_TOOLS + ',run_terminal_cmd'
 GROK_DISALLOWED_TOOLS = 'search_tool,use_tool'
+# stream-json event types a Grok turn may print. retry/starting: Grok resent a model call itself after a
+# 5xx, a dropped or refused connection or an empty or idle reply (grok 2.0.13 headless docs). The plain
+# kinds carry no tool call: capture skips them, and handles system/init and tool_call itself.
+GROK_EVENTS = frozenset({'system', 'user', 'thinking', 'assistant', 'tool_call', 'retry', 'result'})
+GROK_PLAIN_EVENTS = GROK_EVENTS - {'system', 'tool_call'}
 GROK_FLAGS = ('--output-format', 'stream-json', '--no-wait-for-background', '--no-subagents', '--no-plan',
               '--disable-web-search')
 GROK_DENY = ('Bash(git push*)', 'Bash(git remote*)', 'Bash(git fetch*)', 'Bash(*consult.py*)', 'MCPTool(*)')

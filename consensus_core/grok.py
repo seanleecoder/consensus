@@ -22,7 +22,7 @@ from . import discovery, harness_config
 from .capture import command_events, lenient_events, stream_events
 from .config import (
     GROK_ANSWER, GROK_ANSWER_VERSION, GROK_AUTO_ROUTER, GROK_DENIED_HOME, GROK_DENY, GROK_DISALLOWED_TOOLS,
-    GROK_FLAGS, GROK_ISOLATION, GROK_NO_RECURSION, GROK_READ_TOOLS, GROK_REVIEW, GROK_REVIEW_SCOPES,
+    GROK_EVENTS, GROK_FLAGS, GROK_ISOLATION, GROK_NO_RECURSION, GROK_READ_TOOLS, GROK_REVIEW, GROK_REVIEW_SCOPES,
     GROK_RULE_SYNTAX, GROK_SELF_CHECK, GROK_TOOLS, GROK_VERIFY_TOOLS, INVENTORY, MODEL_ENV, QUIET_GIT, model_flags,
 )
 from .discovery import ran_discovery
@@ -39,7 +39,7 @@ CHECKER = Path(__file__).resolve().parent / 'grok_check.py'
 
 READ_FUNCTIONS = frozenset({'glob', 'grep', 'list_dir'})
 VERIFY_FUNCTIONS = READ_FUNCTIONS | {'get_command_or_subagent_output'}
-EVENTS = ('system', 'user', 'thinking', 'assistant', 'tool_call', 'result')
+EVENTS = GROK_EVENTS
 VOIDED = re.compile(r'\bnames? no tool\b', re.IGNORECASE)
 FENCE = re.compile(r'```(?:json)?[ \t]*\n(.*?)\n?```', re.DOTALL)
 
@@ -141,9 +141,13 @@ def audit(events, verified):
 
 
 def final_message(events):
-    """The text of the last assistant message: the answer. result.result concatenates every
-    message, narration before tool calls included, and is never used."""
+    """The text of the last assistant message after the last retry: the answer. Before a retry
+    line Grok writes the held text of the failed or discarded model call as an assistant message,
+    which is never the answer: with no assistant message after the last retry, the answer is empty.
+    result.result concatenates every message, narration before tool calls included, and is never used."""
     for event in reversed(events):
+        if event.get('type') == 'retry':
+            return ''
         if event.get('type') != 'assistant':
             continue
         message = event.get('message')

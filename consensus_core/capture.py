@@ -5,7 +5,7 @@ import re
 
 import check_env
 
-from .config import CLAUDE_VERIFY_TOOLS
+from .config import CLAUDE_VERIFY_TOOLS, GROK_PLAIN_EVENTS
 from .errors import Failed
 from .storage import sha256
 
@@ -93,7 +93,7 @@ def grok_events(events, validator=None):
             cwd = event.get('cwd')
             continue
         if kind != 'tool_call':
-            if kind not in ('user', 'thinking', 'assistant', 'result'):
+            if kind not in GROK_PLAIN_EVENTS:
                 limitations.append(f'unsupported Grok event: {kind}')
             continue
         call, id_, phase = event.get('tool_call'), event.get('call_id'), event.get('subtype')

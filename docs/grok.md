@@ -41,7 +41,14 @@ These are limits of the Cursor login, found by probes, not choices:
   final assistant message, never the stream's `result.result` (which concatenates
   every message). It is accepted as the whole message, or as its sole code fence.
   The engine validates it as it validates every provider's answers, with the same
-  invalid-answer budget. On verified turns Grok is asked to check its draft with
+  invalid-answer budget. When Grok resends a failed model call (a 5xx, a dropped or
+  refused connection, an empty or idle reply), `stream-json` writes a
+  `retry`/`starting` line, after the held text of the failed call as an assistant
+  message. Such a turn is accepted under every other check, and its answer is the
+  last assistant message after the last `retry`: with none, it is empty and the turn
+  fails. A run that runs out of resends writes no `result` and still fails. The
+  shape is from the grok 2.0.13 headless docs; no probe has caught one yet.
+  On verified turns Grok is asked to check its draft with
   `consensus_core/grok_check.py` against a staged `answer-spec.json`. The checker
   reuses the protocol checks, reads no run state and takes no lock. Its runs are
   recorded with status `validator` and never earn execution credit.
@@ -98,7 +105,8 @@ Grok's `shellToolCall` events are correlated by `call_id`. Only `success` (exit 
 or `failure` with an integer `exitCode` and `isBackground: false` is a completed
 command. A background command (including a foreground one moved there by its
 timeout) is recorded as `background` and earns no credit. A refused command is
-`denied`; any other shape is `uncompleted` and adds a capture limitation.
+`denied`; any other shape is `uncompleted` and adds a capture limitation. A `retry`
+line adds none; an unknown event type, or a `system` event other than `init`, does.
 `--no-wait-for-background` ends the turn when the answer is complete and stops its
 background jobs. A command that backgrounds a process itself (`sleep 120 &`)
 returns at once and is an ordinary completed command, as it is for Claude and

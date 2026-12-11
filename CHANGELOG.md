@@ -21,6 +21,9 @@
 - `CONSENSUS_GROK_MODEL`/`CONSENSUS_GROK_EFFORT` select the model and effort; a
   run on an auto router warns on every report surface. Model names may contain
   `=`.
+- A Grok turn in which Grok resent a model call (`stream-json` `retry` lines) is
+  accepted instead of refused as an unsupported event, earns no capture
+  limitation, and answers only from text written after the last resend.
 - A rejected inventory listing now keeps a retry hint (`not-json`, `shape` or
   `fields`) for every provider.
 - `tools/install.py` links `~/.grok/skills/consensus` when `~/.grok` exists.
