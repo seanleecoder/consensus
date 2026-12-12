@@ -26,7 +26,11 @@ Linux and Termux.
 ## Live gates
 
 Opt-in gates make real, billed model calls against synthetic fixture
-repositories. Run them after a CLI update and before a release:
+repositories. Run full gates before a release and when investigating
+regressions. After an agy update, qualify verified Termux workflows on demand.
+Use the [Antigravity gate instructions](docs/antigravity.md#live-gates) for
+scope selection, the unverified read-only option and the measurement pilot.
+For other providers, run the relevant gates after a CLI update.
 
 | Variable | Module |
 |---|---|

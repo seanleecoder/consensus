@@ -59,6 +59,16 @@
 - `tools/install.py` links `~/.grok/skills/consensus` when `~/.grok` exists.
 - No archive format changes; the Antigravity review prompt digest is unchanged.
 
+## Unreleased — Antigravity qualification
+
+- `tools/qualify_agy.py` and `--check` accept repeatable `--workflow` selections.
+  Verified admission errors now give the command for the requested workflow.
+- A new local cache contract excludes standalone Grok modules and unrelated
+  offline fixtures. Local records need one fresh qualification. Verified
+  workflows reuse shared checks when only runner or archive checks change.
+- The opt-in `--pilot compact` and `--pilot full` runs measure fresh suites
+  without granting admission. See [live gates](docs/antigravity.md#live-gates).
+
 ## Unreleased — agent-check 0.2.0 compatibility
 
 - `harness_config` moved into `consensus_core/harness_config.py`, so the

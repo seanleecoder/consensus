@@ -68,6 +68,58 @@ class Qualification(unittest.TestCase):
         self.stage.assert_not_called()
         self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'review')['source'], 'local')
 
+    def test_scope_selection_controls_admission_status_and_remediation(self):
+        review = ['--workflow', 'review']
+        self.assertEqual(qualify_agy.main(['--check', *review]), 1)
+        self.stage.assert_not_called()
+        self.assertIn('--workflow review', self.errors.getvalue())
+        self.assertEqual(qualify_agy.main(review * 2), 0)
+        self.assertEqual(self.stages(), ['read-only', 'review'])
+        self.assertNotIn('all three', self.output.getvalue())
+        self.stage.reset_mock()
+        self.assertEqual(qualify_agy.main(['--check', *review]), 0)
+        self.assertEqual(qualify_agy.main(review), 0)
+        self.assertEqual(qualify_agy.main(['--check']), 1)
+        self.stage.assert_not_called()
+        with self.assertRaisesRegex(Failed, '--workflow respond-discover'):
+            qualifications.require_qualification(AGY, RUNNER, 'respond-discover')
+        self.assertEqual(qualify_agy.main([*review, '--workflow', 'respond-discover']), 0)
+        self.assertEqual(self.stages(), ['respond-discover'])
+        self.stage.reset_mock()
+        self.assertEqual(qualify_agy.main([]), 0)
+        self.assertEqual(self.stages(), ['respond'])
+
+    def test_pilots_run_fresh_and_cannot_promote_any_stage(self):
+        for profile in ('compact', 'full'):
+            with self.subTest(profile=profile):
+                self.stage.reset_mock()
+                self.assertEqual(qualify_agy.main(['--pilot', profile, '--workflow', 'respond']), 0)
+                shared = 'compact-read-only' if profile == 'compact' else 'read-only'
+                self.assertEqual(self.stages(), [shared, 'respond'])
+                path = self.stage.call_args.args[1].parent / 'pilot.json'
+                pilot = json.loads(path.read_text())
+                self.assertEqual((pilot['profile'], pilot['workflows']), (profile, ['respond']))
+                self.assertEqual((pilot['agy'], pilot['runner']), (AGY, RUNNER))
+                self.assertIsNone(qualifications.read_only_provenance(AGY))
+                with self.assertRaisesRegex(Failed, 'unqualified'):
+                    qualifications.require_qualification(AGY, RUNNER, 'respond')
+        self.assertEqual(qualify_agy.main([]), 0)
+        old = qualifications.require_qualification(AGY, RUNNER, 'respond')
+        self.stage.reset_mock()
+        self.stage.side_effect = lambda *a, **kw: self.write_stage(*a, **kw, status='gate-failed')
+        self.assertEqual(qualify_agy.main(['--pilot', 'compact']), 1)
+        self.assertEqual(self.stages(), ['compact-read-only'])
+        self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'respond'), old)
+
+    def test_verified_contract_change_reuses_shared_only(self):
+        self.assertEqual(qualify_agy.main([]), 0)
+        self.stage.reset_mock()
+        with mock.patch.object(qualifications, 'workflow_contract', return_value='changed'):
+            self.assertEqual(qualify_agy.main(['--workflow', 'review']), 0)
+            self.assertEqual(self.stages(), ['review'])
+            with self.assertRaisesRegex(Failed, 'unqualified'):
+                qualifications.require_qualification(AGY, RUNNER, 'respond')
+
     def test_runner_only_change_reuses_read_only_but_build_or_contract_change_does_not(self):
         self.assertEqual(qualify_agy.main([]), 0)
         self.stage.reset_mock()
@@ -188,6 +240,9 @@ class Qualification(unittest.TestCase):
             with mock.patch.object(Fixture, 'tearDownClass'):
                 code = gates.run_qualification('review', tmp)
                 self.assertTrue(qualify_agy.stage_passed(tmp, ('test_pass',), AGY, None, code))
+                counters = json.loads((tmp / 'measurements.json').read_text())
+                self.assertEqual(counters['provider_calls'], 0)
+                self.assertGreaterEqual(counters['seconds'], counters['cases']['test_pass']['seconds'])
 
     def test_mid_gate_identity_drift_refuses_promotion(self):
         def drift(stage, evidence, **kw):
@@ -226,7 +281,8 @@ class Qualification(unittest.TestCase):
 
     def test_malformed_record_and_symlink_are_refused_before_any_gates(self):
         with qualifications.job_lock() as root:
-            name, _ = qualifications.cache_entry('contract', AGY, None, runner=RUNNER, scope='review')
+            verified = qualifications.workflow_contract('contract')
+            name, _ = qualifications.cache_entry(verified, AGY, None, runner=RUNNER, scope='review')
             path = root / name
             path.write_text('broken')
             path.chmod(0o600)
@@ -324,10 +380,68 @@ class Qualification(unittest.TestCase):
                 qualifications.check_grants((path,))
         qualifications.check_grants((store.parent / 'unrelated',))
 
+    def test_empty_or_misclassified_compact_profile_is_refused(self):
+        for invalid in ((), ('test_missing_gate',), gates.COMPACT_GATES * 2):
+            with self.subTest(invalid=invalid), mock.patch.object(gates, 'COMPACT_GATES', invalid):
+                with self.assertRaisesRegex(ValueError, 'invalid compact'):
+                    gates.qualification_cases()
+        self.assertEqual(gates.qualification_cases()['compact-read-only'], gates.COMPACT_GATES)
+
     def test_new_live_gate_must_be_classified(self):
         with mock.patch.object(gates.AntigravityGates, 'test_new_gate', lambda _: None, create=True):
             with self.assertRaisesRegex(ValueError, 'test_new_gate'):
                 gates.qualification_cases()
+
+
+class GateContracts(unittest.TestCase):
+    def test_actual_contract_dependencies(self):
+        root = qualifications.agent_check.ROOT
+        original = Path.read_bytes
+
+        def contracts():
+            shared = qualifications.contract_digest()
+            return shared, qualifications.workflow_contract(shared)
+
+        baseline = contracts()
+        for relative, affected in (
+                ('consensus_core/grok.py', (False, False)),
+                ('consensus_core/grok_check.py', (False, False)),
+                ('tests/test_consensus.py', (False, False)),
+                ('tests/procfs.py', (True, True)),
+                ('consensus_core/antigravity.py', (True, True)),
+                ('consensus_core/engine.py', (True, True)),
+                ('agent-check/run-check.py', (True, True)),
+                ('consensus_core/replay.py', (False, True)),
+                ('consensus_core/aggregate.py', (False, True))):
+            with self.subTest(relative=relative):
+                target = root / relative
+                before = original(target)
+                self.assertTrue(before)
+
+                def changed(path):
+                    return before + b'\n# gate mutation\n' if path == target else original(path)
+
+                with mock.patch.object(Path, 'read_bytes', changed):
+                    self.assertNotEqual(target.read_bytes(), before)
+                    current = contracts()
+                self.assertEqual(tuple(a != b for a, b in zip(baseline, current)), affected)
+
+    def test_gate_measurements_count_native_exchanges_and_retry_phases(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run = root / 'agent-config/consensus/run'
+        run.mkdir(parents=True)
+        (run / 'state.json').write_text('{}')
+        events = [{'provider': 'codex', 'event': 'provider-call-start'},
+                  {'provider': 'antigravity', 'event': 'runtime-check-start'},
+                  {'provider': 'antigravity', 'event': 'phase-start', 'retry_cause': 'invalid'},
+                  {'provider': 'antigravity', 'event': 'provider-call-start'},
+                  {'provider': 'antigravity', 'event': 'provider-call', 'usage': {'output_tokens': 10}},
+                  {'provider': 'antigravity', 'event': 'provider-call-start'}]
+        (run / 'metrics.jsonl').write_text('\n'.join(json.dumps(row) for row in events))
+        case = mock.Mock(direct_calls=1, state_dirs={root})
+        self.assertEqual(gates.gate_measurements(case),
+                         {'provider_calls': 3, 'retry_phases': 1, 'observed_tokens': {'output_tokens': 10}})
+        self.assertIsNone(gates.gate_measurements(mock.Mock(direct_calls=1, state_dirs=set()))['observed_tokens'])
 
 
 class RunStage(unittest.TestCase):
