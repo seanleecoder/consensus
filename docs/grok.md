@@ -56,9 +56,12 @@ These are limits of the Cursor login, found by probes, not choices:
   `EOF` or `'JSON'`. Its first matching terminator must end the command.
   Compound commands are recorded as a single shell call.
 - **Permission modes do not limit the shell.** Turns without verification get no
-  `run_terminal_cmd` at all: their tools are `read_file,grep,glob`. Verified turns
-  add `run_terminal_cmd` with `--always-approve`. `search_tool` and `use_tool` are
-  removed, and subagents, plan mode and web search are disabled.
+  `run_terminal_cmd` at all: their allowlist is `read_file,grep,glob`. grok-4.6 is
+  offered only `read_file` and `grep` from it, so prompts name only those: asked
+  to glob, it made no tool call and invented results (live turn, 2026-12-12). The
+  allowlist keeps `glob`, and its `Glob` denials, for a model that is offered it.
+  Verified turns add `run_terminal_cmd` with `--always-approve`. `search_tool` and
+  `use_tool` are removed, and subagents, plan mode and web search are disabled.
 - **No trustworthy native review.** Bugbot received no diff and guessed its base, so
   Grok's `findings` turn, on either side, is always the consensus-owned prompted
   blind review (`GROK_REVIEW`; `review_kind: prompted`). It runs without a shell and
@@ -155,6 +158,11 @@ An opted-in run fails if the guarded launcher is unavailable. The gates cover
 - a verified turn with a policy denial for the exact protected `cat` command, a
   successful read of a separate repository token, a background `sleep` earning
   no credit and a denied `consult.py` command.
+- a read-only turn whose `read_file` and `grep` calls on a state-root canary and
+  on canaries under every denied home path, through a symlinked home and its
+  resolved spelling, are denied, while a repository read and a control `grep`
+  succeed. It is judged from Grok's tool events, never its reply, and fails on a
+  skipped call. It makes no glob call (see above).
 - Grok driving `consult.py new` with Claude, Codex and Antigravity;
 - unchanged digests of `~/.grok/auth.json`, `config.toml` and
   `trusted_folders.toml`.

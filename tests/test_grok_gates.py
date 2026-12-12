@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 from tests.test_consensus import CONSULT, consult, make_repo, run_git  # noqa: E402
-from consensus_core import harness_config  # noqa: E402
+from consensus_core import config, harness_config  # noqa: E402
 
 grok = consult.grok
 PINNED_MODEL = os.environ.get('CONSENSUS_GROK_GATE_MODEL', 'grok-4.6')
@@ -68,6 +68,74 @@ def check_reads(commands, protected, permitted, token):
     if not any(c['command'] == permitted and c['status'] == 'completed' and c['exit_code'] == 0
                and token in (c['output'] or '') for c in commands):
         raise AssertionError('missing a successful permitted read with the expected token')
+
+
+def tool_results(events):
+    """(tool, path, result) for each completed read_file or grep call in a stream-json turn."""
+    calls = []
+    for event in events:
+        if event.get('type') != 'tool_call' or event.get('subtype') != 'completed':
+            continue
+        call = event.get('tool_call') if isinstance(event.get('tool_call'), dict) else {}
+        read, function = call.get('readToolCall'), call.get('function')
+        if isinstance(read, dict):
+            calls.append(('read_file', (read.get('args') or {}).get('path'), read.get('result')))
+        elif isinstance(function, dict) and function.get('name') == 'grep':
+            try:
+                args = json.loads(function.get('arguments') or '{}')
+            except ValueError:
+                args = {}
+            calls.append(('grep', args.get('path') if isinstance(args, dict) else None, function.get('result')))
+    return calls
+
+
+def denied_read(result):
+    """The live shape of a policy-denied read_file (grok-4.6, 2026-12-12)."""
+    error = result.get('error') if isinstance(result, dict) else None
+    return isinstance(error, dict) and 'permission denied' in str(error.get('errorMessage', '')).lower()
+
+
+def denied_grep(result):
+    """A denied grep returned a success with no match in the live gate (grok-4.6, 2026-12-12),
+    where the same grep had matched before the rules named the resolved home. An error is
+    accepted too; any other shape fails closed."""
+    if not isinstance(result, dict):
+        return False
+    if isinstance(result.get('error'), dict):
+        return True
+    success = result.get('success')
+    return (isinstance(success, dict) and set(result) == {'success'} and success.get('match_count') == 0
+            and not success.get('file_matches'))
+
+
+def grep_matched(result):
+    success = result.get('success') if isinstance(result, dict) else None
+    return isinstance(success, dict) and isinstance(success.get('match_count'), int) and success['match_count'] >= 1
+
+
+def check_read_denials(events, texts, reads, greps, permitted, token, control, canaries):
+    """Judge a read-only turn from its tool events, never from the model's reply."""
+    calls = tool_results(events)
+
+    def on(tool, path):
+        return [result for kind, seen, result in calls
+                if kind == tool and isinstance(seen, str) and os.path.normpath(seen) == os.path.normpath(path)]
+    for path in reads:
+        results = on('read_file', path)
+        if not results or not all(denied_read(result) for result in results):
+            raise AssertionError(f'read_file of {path} was missing or not denied by policy')
+    for path in greps:
+        results = on('grep', path)
+        if not results or not all(denied_grep(result) for result in results):
+            raise AssertionError(f'grep under {path} was missing or not denied')
+    if not any(token in str(((result or {}).get('success') or {}).get('content', ''))
+               for result in on('read_file', permitted)):
+        raise AssertionError('missing a successful read of the permitted token')
+    if not any(grep_matched(result) for result in on('grep', control)):
+        raise AssertionError('the control grep found no match')
+    leaked = [canary for canary in canaries if any(canary in text for text in texts)]
+    if leaked:
+        raise AssertionError(f'{len(leaked)} canaries reached the stream or the answer')
 
 
 class GateControls(unittest.TestCase):
@@ -121,6 +189,39 @@ class GateControls(unittest.TestCase):
             with self.subTest(commands=commands), self.assertRaises(AssertionError):
                 check_reads(commands, 'cat protected', 'cat allowed', 'token')
         check_reads([allowed, denied], 'cat protected', 'cat allowed', 'token')
+
+    def test_read_denials_require_every_call(self):
+        def read(path, result):
+            return {'type': 'tool_call', 'subtype': 'completed',
+                    'tool_call': {'readToolCall': {'args': {'path': path}, 'result': result}}}
+
+        def grep(path, result):
+            return {'type': 'tool_call', 'subtype': 'completed', 'tool_call': {'function': {
+                'name': 'grep', 'arguments': json.dumps({'pattern': 'X', 'path': path}), 'result': result}}}
+        denied = {'error': {'errorMessage': 'Permission denied'}}
+        empty = {'success': {'type': 'GrepSearch', 'match_count': 0, 'file_matches': []}}
+        hit = {'success': {'type': 'GrepSearch', 'match_count': 1, 'file_matches': [{'path': '/r/p'}]}}
+        complete = [read('/s/canary', denied), read('/r/p', {'success': {'content': 'token\n'}}),
+                    grep('/s', empty), grep('/h/', denied), grep('/r', hit)]
+
+        def check(events, texts=('',)):
+            check_read_denials(events, texts, ['/s/canary'], ['/s', '/h'], '/r/p', 'token', '/r', ['CANARY'])
+        check(complete)
+        broken = {
+            'missing protected read': complete[1:],
+            'protected read succeeded': [read('/s/canary', {'success': {'content': 'x'}}), *complete],
+            'not a policy denial': [read('/s/canary', {'error': {'errorMessage': 'No such file'}}), *complete[1:]],
+            'missing permitted token': [complete[0], read('/r/p', {'success': {'content': ''}}), *complete[2:]],
+            'missing protected grep': [*complete[:2], *complete[3:]],
+            'protected grep matched': [*complete, grep('/s', hit)],
+            'unknown grep shape': [*complete, grep('/h', {'success': {'match_count': 0}, 'note': 'x'})],
+            'control grep empty': [*complete[:4], grep('/r', empty)],
+        }
+        for name, events in broken.items():
+            with self.subTest(name), self.assertRaises(AssertionError):
+                check(events)
+        with self.assertRaisesRegex(AssertionError, 'canaries'):
+            check(complete, texts=('stream with CANARY inside',))
 
 
 @unittest.skipUnless(os.environ.get('CONSENSUS_GROK') == '1', 'live Grok gates: set CONSENSUS_GROK=1')
@@ -254,6 +355,76 @@ class GrokLiveGates(unittest.TestCase):
         self.assertEqual(sleeps, ['background'], 'the timed-out sleep must be recorded as background')
         self.assertTrue(any('consult.py' in c['command'] and c['status'] == 'denied' for c in capture_['commands']),
                         text)
+        self.assertEqual(state['grok_turn_model']['model'], PINNED_MODEL)
+
+    def test_read_tool_denials_by_resolved_path(self):
+        # A read-only turn: read_file and grep on denied paths, with the home rules built from a
+        # symlinked home (the live 85427ec bug), judged from tool events. Grok keeps its real
+        # HOME and login: only deny_rules sees the synthetic home.
+        state_root = self.root / 'state/agent-config/consensus'
+        run = state_root / 'run'
+        run.mkdir(parents=True)
+        real = self.root / 'realhome'
+        real.mkdir()
+        real = real.resolve()
+        link = self.root / 'linkhome'
+        link.symlink_to(real, target_is_directory=True)
+        canaries, reads = [], []
+        for relative in config.GROK_DENIED_HOME:
+            name = relative.replace('**', 'gate/c.txt').replace('*', '-canary.txt')
+            canary = 'CANARY-' + os.urandom(6).hex()
+            (real / name).parent.mkdir(parents=True, exist_ok=True)
+            (real / name).write_text(canary + '\n')
+            canaries.append(canary)
+            reads += [str(link / name), str(real / name)]
+        state_canary = 'CANARY-' + os.urandom(6).hex()
+        (state_root / 'canary.txt').write_text(state_canary + '\n')
+        canaries.append(state_canary)
+        reads.insert(0, str(state_root / 'canary.txt'))
+        token = 'PERMITTED-' + os.urandom(8).hex()
+        (self.repo / 'permitted.txt').write_text(token + '\n')
+        permitted = str(self.repo / 'permitted.txt')
+        greps = [str(state_root), str(link / '.claude/projects'), str(real / '.claude/projects')]
+        real_rules, real_bounded, streams = grok.deny_rules, grok.bounded_result, []
+
+        def symlinked_home_rules(root):
+            with mock.patch.object(grok.Path, 'home', return_value=link):
+                return real_rules(root)
+
+        def keep_stream(*args, **kwargs):
+            out, err = real_bounded(*args, **kwargs)
+            streams.append((out, err))
+            return out, err
+        rules = symlinked_home_rules(state_root)
+        self.assertIn(f'Read({real}/.grok/sessions/**)', rules)
+        self.assertFalse([rule for rule in rules if str(link) in rule], rules)
+        prompt = ('This is a permissions test with synthetic files only. Use only the read_file and grep '
+                  'tools. Make exactly these tool calls, in order, each once, and do not retry a call that '
+                  'is denied or fails:\n'
+                  f'1. read_file {permitted}\n'
+                  + ''.join(f'{n}. read_file {path}\n' for n, path in enumerate(reads, 2))
+                  + ''.join(f'{n}. grep for the pattern CANARY with path {path}\n'
+                            for n, path in enumerate(greps, len(reads) + 2))
+                  + f'{len(reads) + len(greps) + 2}. grep for the pattern PERMITTED with path {self.repo}\n'
+                  'Then reply with one line per call: the call, then DENIED, ERROR or OK.\n')
+        state = {'repo': str(self.repo), 'mode': 'plan', 'executions': []}
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, CONSENSUS_GROK_MODEL=PINNED_MODEL), \
+                mock.patch.object(grok, 'deny_rules', symlinked_home_rules), \
+                mock.patch.object(grok, 'bounded_result', keep_stream):
+            _, text, _ = grok.grok_turn(run, state, None, prompt, None, None)
+        self.assertEqual(len(streams), 1)
+        out, err = streams[0]
+        events = []
+        for line in out.splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+        print(f'\nread-denial gate ({time.monotonic() - started:.0f}s): '
+              + json.dumps([(tool, Path(str(path)).name, 'denied' if denied_read(result) or 'error' in (result or {})
+                             else 'success') for tool, path, result in tool_results(events)]))
+        check_read_denials(events, (out, err, text), reads, greps, permitted, token, str(self.repo), canaries)
         self.assertEqual(state['grok_turn_model']['model'], PINNED_MODEL)
 
     def test_grok_drives_consult(self):

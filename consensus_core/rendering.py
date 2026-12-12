@@ -66,7 +66,7 @@ def review_provenance(state):
             continue
         digest = str(record.get('review_prompt_sha') or 'unrecorded')
         harness = side_harness(state, side)
-        tools = ('with read_file, grep and glob, without a shell' if harness == 'grok' else
+        tools = ('with read_file and grep, without a shell' if harness == 'grok' else
                  'with read_file alone, without a shell, search or directory listing')
         lines.append(f'The {side} ({harness}) has no native review command: its review was the consensus '
                      f'review prompt (sha256 {digest[:12]}), run blind and read-only {tools}. '

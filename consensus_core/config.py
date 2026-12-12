@@ -779,17 +779,17 @@ STATIC_RESOLUTION_GUIDANCE = swapped(RESOLUTION_GUIDANCE, (
     'in the supplied historical context')) + STATIC_EVIDENCE
 
 # Grok Build has no native review command its blind review can trust (Bugbot guesses its
-# base), so it always runs the prompted review, with read_file, grep and glob and no shell.
+# base), so it always runs the prompted review, with read_file and grep and no shell.
 GROK_REVIEW = swapped(
     AGY_REVIEW,
     ('You cannot search or list directories: choose files from files.txt.',
-     'Use grep and glob to find callers, tests and related files. You have no shell: the context '
+     'Use grep to find callers, tests and related files. You have no shell: the context '
      'directory holds the git state you need.'),
     ('Put the review, as prose or Markdown, in the answer field.', 'Reply with the review as prose or Markdown.'))
 GROK_REVIEW_SCOPES = dict(AGY_REVIEW_SCOPES)
 GROK_REVIEWED = AGY_REVIEWED
 GROK_REVIEW_GUIDANCE = ("The driver ran its own built-in code review and you ran an independent review of the same "
-                        "changes from the consensus review prompt, with read_file, grep and glob and no shell. "
+                        "changes from the consensus review prompt, with read_file and grep and no shell. "
                         + REVIEW_GUIDANCE)
 
 # When the driver (Grok) has no native review command, the texts that describe its review say so.

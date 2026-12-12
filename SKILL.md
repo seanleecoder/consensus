@@ -79,7 +79,7 @@ keep credentials and history out of the grants. See the
 Grok supports plan/debug, review (plain or `--verify`) and respond, as
 counterpart or driver. It has no trustworthy native review, so its `findings`
 turn, on either side, is always the consensus-owned blind prompt, read-only with
-read_file/grep/glob and no shell. Its answers are prompted and validated, not
+read_file/grep and no shell. Its answers are prompted and validated, not
 schema-enforced. Set `CONSENSUS_GROK_MODEL` (and optionally
 `CONSENSUS_GROK_EFFORT`) for a reproducible model: a run on Grok's auto router
 warns. See the [Grok adapter](docs/grok.md).

@@ -393,7 +393,7 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
         extra, limits = review_context(repo, scope)
         prompt = review_prompt(scope)
     shell = ('You have a shell (run_terminal_cmd) for this verification discussion.' if verified
-             else 'You have no shell: read with read_file, grep and glob.')
+             else 'You have no shell: read with read_file and grep.')
     preamble = write_context(repo, run / 'context', scope, shell, delta=discovery.delta_range(run, state), extra=extra)
     if ran_discovery(state):
         if blind and (run / 'context' / 'submodules.diff').is_file():

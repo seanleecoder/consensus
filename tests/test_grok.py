@@ -258,6 +258,13 @@ class GrokUnit(unittest.TestCase):
                 with self.assertRaisesRegex(consult.Failed, 'permission-rule syntax'):
                     grok.deny_rules(Path(tmp) / bad)
 
+    def test_texts_do_not_offer_glob(self):
+        # grok-4.6 is not offered glob; asked to glob it invented results. The allowlist keeps it.
+        for text in (config.GROK_REVIEW, config.GROK_REVIEW_GUIDANCE):
+            self.assertNotIn('glob', text.lower())
+        self.assertIn('glob', config.GROK_TOOLS.split(','))
+        self.assertIn('Glob', config.GROK_READ_TOOLS)
+
     def test_home_denials_name_the_resolved_home(self):
         # Grok matches rule text against the resolved requested path: a rule spelled through a
         # symlinked HOME denied nothing in a live grok-4.6 turn.
@@ -953,7 +960,9 @@ class GrokReview(GrokFixture, unittest.TestCase):
                 blind, listing_call = self.calls('grok')
                 prompt = blind['prompt']
                 self.assertIn('Run a code review of the changes in scope', prompt)
-                self.assertIn('Use grep and glob', prompt)
+                self.assertIn('Use grep to find callers', prompt)
+                self.assertIn('You have no shell: read with read_file and grep.', prompt)
+                self.assertNotIn('glob', prompt.lower())  # grok-4.6 is not offered glob.
                 self.assertNotIn('codex raw review', prompt)
                 self.assertNotIn('consensus answer instructions', prompt)  # Prose, not JSON.
                 self.assertEqual(blind['argv'][blind['argv'].index('--tools') + 1], 'read_file,grep,glob')
@@ -975,7 +984,8 @@ class GrokReview(GrokFixture, unittest.TestCase):
                 self.assertEqual(self.state(run)['thread'], session)
                 status = self.consult('status', str(run))[1]
                 self.assertIn('The counterpart (grok) has no native review command', status)
-                self.assertIn('read_file, grep and glob', status)
+                self.assertIn('with read_file and grep, without a shell', status)
+                self.assertNotIn('glob', status.lower())
                 self.propose(run, {'1': 'withdraw', '2': 'withdraw'})
                 self.queue('grok', fixtures.answer({'1': 'withdraw', '2': 'withdraw'}))
                 code, out, err = self.consult('review', str(run))
@@ -983,7 +993,7 @@ class GrokReview(GrokFixture, unittest.TestCase):
                 self.assertIn('MERGE VERDICT: READY TO MERGE' if based else 'MERGE VERDICT: ', out)
                 review_prompt = self.calls('grok')[-1]['prompt']
                 self.assertIn('you ran an independent review of the same changes from the consensus review prompt, '
-                              'with read_file, grep and glob', review_prompt)
+                              'with read_file and grep', review_prompt)
                 self.assertIn('the driver ran its own built-in review', review_prompt)
 
     def test_grok_driver_runs_a_prompted_driver_review(self):

@@ -9,12 +9,16 @@
   the engine and in the in-turn self-check; Grok's `prompt_bytes` now measure its
   prompt file; respond briefs and the static-only Next line no longer call a
   prompted review native; the missing-pin error no longer names Antigravity.
+- Grok's prompts and reports no longer offer glob: grok-4.6 is not given it, and
+  asked to glob it invented results. `--tools` still lists `glob` and the `Glob`
+  denials stay. A new live gate checks `read_file` and `grep` denials on the
+  state root and on a symlinked home, judged from Grok's tool events.
 - Grok Build (`grok`) is a fourth provider: a counterpart in plan, debug,
   review (plain or `--verify`) and respond, and a driver (`--driver grok`,
   detected from `GROK_SESSION_ID`, always with an explicit `--with`). See
   `docs/grok.md`.
 - Its blind review, on either side, is always the consensus-owned prompted
-  review, read-only with `read_file,grep,glob` and no shell. Prompted reviews are
+  review, read-only with `read_file` and `grep` and no shell. Prompted reviews are
   now tracked per side, so a Grok driver paired with Claude, Codex or Antigravity
   is described correctly and never counts as native discovery.
 - Answers are prompted and validated (Grok refuses `--json-schema`). Verified
