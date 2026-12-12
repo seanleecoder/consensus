@@ -20,7 +20,7 @@ from . import (
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
-    AGREED, ASSESS, ASSESSMENT, BOTH_PROMPTED_GUIDANCE, CANDIDATES, CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH,
+    AGREED, ASSESS, ASSESSMENT, BOTH_PROMPTED_GUIDANCE, BRANCH_RESPOND_GUIDANCE, CANDIDATES, CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH,
     DRIVERS, DRIVER_PROMPTED_GUIDANCE, GROK_REVIEWED, GROK_REVIEW_GUIDANCE, PROMPTED_DRIVER_REVIEW,
     PROMPTED_DRIVER_REVIEWED, PROMPTED_PROVIDERS,
     DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, NO_RECURRENCE, NO_RECURRENCE_ITEMS, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
@@ -318,8 +318,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
     if briefing and not holder['briefed']:
         static = static_respond(state)
         role = STATIC_ROLE if static else ROLE
-        guidance = (STATIC_RESPOND_GUIDANCE if static else review_guidance(state) if state['mode'] == 'review'
-                    else GUIDANCE[state['mode']])
+        guidance = (review_guidance(state) if state['mode'] == 'review'
+                    else respond_guidance(state) if state['mode'] == 'respond' else GUIDANCE[state['mode']])
         reviewed = reviewed_note(state)
         prompt = role.format(mode=state['mode'], guidance=guidance, title=state['title'],
                              goal=goal_note(state)) \
@@ -477,6 +477,15 @@ def review_guidance(state):
     if counterpart:
         return GROK_REVIEW_GUIDANCE if state['with'] == 'grok' else AGY_REVIEW_GUIDANCE
     return DRIVER_PROMPTED_GUIDANCE if driver_prompted else GUIDANCE['review']
+
+
+def respond_guidance(state):
+    """Respond guidance: 'Native discovery' only when both discovery reviews can be native."""
+    if static_respond(state):
+        return STATIC_RESPOND_GUIDANCE
+    if state.get('discover') and (prompted_review(state) or prompted_review(state, 'driver')):
+        return BRANCH_RESPOND_GUIDANCE
+    return GUIDANCE['respond']
 
 
 def reviewed_note(state):

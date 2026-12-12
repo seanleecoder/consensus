@@ -220,7 +220,9 @@ def next_action(state, kind):
         if state.get('branch_discovery'):
             coverage = 'Earlier native reviews cover the branch range.'
         elif discovery.based_discovery(state):
-            coverage = 'Full-branch native and prompted discovery completed.'
+            coverage = ('Full-branch prompted discovery completed.'
+                        if all(prompted_review(state, side) for side in SIDES)
+                        else 'Full-branch native and prompted discovery completed.')
         elif state.get('discover'):
             coverage = 'Full-branch discovery has coverage limits.'
         else:

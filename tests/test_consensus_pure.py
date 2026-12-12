@@ -122,6 +122,25 @@ class Protocol(unittest.TestCase):
         self.assertIn('no confirmed branch-wide discovery', reports.verdict_section(
             {'status': 'agreed', 'discovery_runs': 1, 'last': None}, [], {'items': []})[1])
 
+    def test_static_next_line_says_prompted_when_both_reviews_were(self):
+        def coverage(driver_kind):
+            sides = {'driver': {'phase': 'inventory-complete', 'review_kind': driver_kind, 'coverage_limits': []},
+                     'counterpart': {'phase': 'inventory-complete', 'review_kind': 'prompted', 'coverage_limits': []}}
+            state = {'mode': 'respond', 'format': consult.config.STATIC_RESPOND_FORMAT, 'discover': True,
+                     'base_sha': 'a' * 40, 'head': 'b' * 40, 'driver': 'grok', 'with': 'antigravity', 'sides': sides}
+            return reports.next_action(state, 'SCOPED')
+        prompted = coverage('prompted')
+        self.assertIn('Full-branch prompted discovery completed.', prompted)
+        self.assertNotIn('native', prompted)
+        self.assertIn('Full-branch native and prompted discovery completed.', coverage('native'))
+
+    def test_missing_source_pin_names_no_provider(self):
+        state = {'mode': 'respond', 'discover': False, 'supplied': None, 'initial': None, 'assessment': None}
+        with self.assertRaises(consult.Failed) as raised:
+            consult.registry.assessment_source_paths(Path('/run'), state, {'sources': []})
+        self.assertIn('missing a source pin', str(raised.exception))
+        self.assertNotIn('Antigravity', str(raised.exception))
+
     def test_blocker_summary_uses_the_agreed_location(self):
         registry = [{'id': '1', 'path': 'old.py', 'line': '10', 'claim': 'inherited issue'}]
         thread = {'tag': 'fix', 'title': 'Agree on the failure', 'path': 'new.py', 'line': '42'}

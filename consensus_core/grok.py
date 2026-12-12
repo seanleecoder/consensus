@@ -111,8 +111,10 @@ def check_checkout(repo, state_root):
 
 
 def deny_rules(state_root):
-    """--deny flags for every turn: deny beats allow and has no exceptions."""
-    home = Path.home()
+    """--deny flags for every turn: deny beats allow and has no exceptions. Grok resolves the
+    requested path and matches rule text literally, so a rule must name the resolved path: one
+    written through a symlink denies nothing."""
+    home = Path.home().resolve()
     roots = list(dict.fromkeys(str(path) for path in (state_root, Path(state_root).resolve())))
     for text in (*roots, str(home)):
         if set(text) & GROK_RULE_SYNTAX:
@@ -200,10 +202,10 @@ def answer_json(text):
     """The reply's JSON object text, unchanged: the whole message, or the content of its sole
     code fence (tag json or none). Anything else is returned as is, for the engine to reject."""
     stripped = text.strip()
-    fences = FENCE.findall(stripped)
     candidates = [stripped]
-    if len(fences) == 1 and FENCE.fullmatch(stripped):
-        candidates.append(fences[0].strip())
+    # fullmatch's group runs to the final closing fence, so fences inside JSON strings stay inside.
+    if fenced := FENCE.fullmatch(stripped):
+        candidates.append(fenced.group(1).strip())
     for candidate in candidates:
         try:
             value = json.loads(candidate)
@@ -410,12 +412,15 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
                 command = shlex.join(['python3', '-I', '-B', str(CHECKER), str(spec)])
                 text += GROK_SELF_CHECK.format(command=command)
             state.setdefault('grok_answer_sha', {})[side] = ANSWER_SHA
-        prompt_file = staging.write('prompt.md', staging.map(text).encode())
+        mapped = staging.map(text)
+        prompt_file = staging.write('prompt.md', mapped.encode())
         staging.seal()
         new_session = None if session else str(uuid.uuid4())
         argv = grok_argv(path, prompt_file, session, new_session, verified, state_root)
         try:
-            out, err = bounded_result(argv, '', str(repo), env, raw=capture['raw'] if verified else None)
+            # The prompt travels in --prompt-file: measure it, send nothing on stdin.
+            out, err = bounded_result(argv, mapped, str(repo), env, raw=capture['raw'] if verified else None,
+                                      stdin='')
         except Exited as failure:
             detail = error_message(lenient_events(failure.stdout or '')) or failure.stderr.strip()[-600:]
             raise Exited(f'grok exited {failure.code}: {detail or "no error event and nothing on stderr"}',

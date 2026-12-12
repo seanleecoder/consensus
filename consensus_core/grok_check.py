@@ -13,6 +13,7 @@ import sys
 # -I excludes the script's directory; load only this checkout's package, like consult.py.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from consensus_core import protocol  # noqa: E402
+from consensus_core.grok import answer_json  # noqa: E402  (the engine's own fence rule)
 from consensus_core.config import static_respond  # noqa: E402
 from consensus_core.errors import Failed  # noqa: E402
 
@@ -50,9 +51,8 @@ def schema_problems(value, schema, where='answer'):
 
 def check(spec, text):
     """Problems with the draft, [] when it passes."""
-    stripped = text.strip()
     try:
-        answer = json.loads(stripped)
+        answer = json.loads(answer_json(text))
     except ValueError as error:
         return [f'not a single JSON object ({error}); reply with the JSON object only']
     if not isinstance(answer, dict):

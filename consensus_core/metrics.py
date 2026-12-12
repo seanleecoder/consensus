@@ -180,7 +180,8 @@ def call(started, prompt, output, stderr, *, error=None, model=True, invocation_
     record.update(event='provider-call' if model else 'runtime-check', monotonic_start=started, monotonic_end=ended,
                   elapsed_seconds=ended - started, prompt_bytes=len(prompt.encode()),
                   output_bytes=len(output.encode()), error=error,
-                  prompt_bytes_basis='CLI stdin UTF-8 bytes; excludes system prompts and session history',
+                  prompt_bytes_basis=('CLI stdin or --prompt-file UTF-8 bytes; '
+                                      'excludes system prompts and session history'),
                   output_bytes_basis='native stdout stream UTF-8 bytes',
                   invocation_id=invocation_id, command_seconds=None, usage=usage(context['provider'], output))
     append(context['run'], 'metrics.jsonl', record)

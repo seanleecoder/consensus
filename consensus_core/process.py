@@ -105,7 +105,7 @@ class CappedStream:
         return self.data[:self.limit]
 
 
-def capture_result(argv, prompt, cwd, env, diagnostics, raw, model, timeout, limit):
+def capture_result(argv, prompt, cwd, env, diagnostics, raw, model, timeout, limit, stdin=None):
     """Bound both audit streams before they reach a file or subprocess.communicate()."""
     try:
         output = raw.open('wb', buffering=0)
@@ -122,7 +122,8 @@ def capture_result(argv, prompt, cwd, env, diagnostics, raw, model, timeout, lim
         try:
             with stdout as out_fd, stderr as err_fd:
                 launched = True
-                code, _, _ = grouped(argv, prompt, timeout, stdout_file=out_fd, stderr_file=err_fd,
+                code, _, _ = grouped(argv, prompt if stdin is None else stdin, timeout, stdout_file=out_fd,
+                                     stderr_file=err_fd,
                                      text=True, cwd=cwd, env=env)
         except (Cancelled, KeyboardInterrupt) as error:
             error.in_call = launched
@@ -162,12 +163,13 @@ def capture_result(argv, prompt, cwd, env, diagnostics, raw, model, timeout, lim
 
 
 def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, model=True, *,
-                   timeout=None, raw_limit=None):
+                   timeout=None, raw_limit=None, stdin=None):
     """A grouped, bounded call; optionally retain stderr, including on failure.
-    model=False marks a probe (not a model call) in telemetry."""
+    model=False marks a probe (not a model call) in telemetry. Telemetry measures prompt; the
+    child receives it on stdin unless stdin names other input (a prompt passed as a file)."""
     timeout = TIMEOUT if timeout is None else timeout
     if raw_limit is not None:
-        return capture_result(argv, prompt, cwd, env, diagnostics, raw, model, timeout, raw_limit)
+        return capture_result(argv, prompt, cwd, env, diagnostics, raw, model, timeout, raw_limit, stdin)
     try:
         stream = raw.open('w') if raw else nullcontext()
     except OSError as error:
@@ -177,7 +179,8 @@ def bounded_result(argv, prompt, cwd, env=None, diagnostics=None, raw=None, mode
             started = time.monotonic()
             invocation = metrics.start(started, prompt, model=model)
             try:
-                code, out, err = grouped(argv, prompt, timeout, stdout_file=output, text=True, cwd=cwd, env=env)
+                code, out, err = grouped(argv, prompt if stdin is None else stdin, timeout, stdout_file=output,
+                                         text=True, cwd=cwd, env=env)
             except (Cancelled, KeyboardInterrupt) as error:
                 # Interrupted inside the provider launch: the child may have started. Git and
                 # other setup commands also use grouped(), but are never a launch.

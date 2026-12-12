@@ -770,7 +770,9 @@ def swapped(text, *swaps):
 
 # Static-only Antigravity respond: the counterpart reads files and cannot run commands.
 STATIC_ROLE = swapped(ROLE, ('Read, search and run read-only commands freely.', 'Read files by absolute path.'))
-STATIC_RESPOND_GUIDANCE = swapped(GUIDANCE['respond'], ('Native discovery', 'Branch discovery'))
+# Respond guidance when discovery was not two native reviews: static-only, or a prompted side.
+BRANCH_RESPOND_GUIDANCE = swapped(GUIDANCE['respond'], ('Native discovery', 'Branch discovery'))
+STATIC_RESPOND_GUIDANCE = BRANCH_RESPOND_GUIDANCE
 STATIC_ASSESS = swapped(ASSESS, ('check executed/static/blocked', 'check static/blocked'))
 STATIC_RESOLUTION_GUIDANCE = swapped(RESOLUTION_GUIDANCE, (
     'with a bounded\nlocal command (for example git show <commit>:<path>)',

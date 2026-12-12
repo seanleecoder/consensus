@@ -247,8 +247,8 @@ class GrokUnit(unittest.TestCase):
                 denies = [argv[i + 1] for i, arg in enumerate(argv) if arg == '--deny']
                 for tool in ('Read', 'Grep', 'Glob'):  # Every turn, verified ones too (R4a).
                     self.assertIn(f'{tool}({root}/**)', denies)
-                    self.assertIn(f'{tool}({Path.home()}/.grok/agent-host/**)', denies)
-                    self.assertIn(f'{tool}({Path.home()}/.grok/sessions/**)', denies)
+                    self.assertIn(f'{tool}({Path.home().resolve()}/.grok/agent-host/**)', denies)
+                    self.assertIn(f'{tool}({Path.home().resolve()}/.grok/sessions/**)', denies)
                 for rule in ('Bash(git push*)', 'Bash(*consult.py*)', 'MCPTool(*)'):
                     self.assertIn(rule, denies)
                 self.assertFalse(any('skills' in rule for rule in denies))
@@ -257,6 +257,21 @@ class GrokUnit(unittest.TestCase):
             for bad in ('st*ate', 'st[a]te', 'st(a)te', 'a,b', 'a\\b', 'wh?'):
                 with self.assertRaisesRegex(consult.Failed, 'permission-rule syntax'):
                     grok.deny_rules(Path(tmp) / bad)
+
+    def test_home_denials_name_the_resolved_home(self):
+        # Grok matches rule text against the resolved requested path: a rule spelled through a
+        # symlinked HOME denied nothing in a live grok-4.6 turn.
+        with tempfile.TemporaryDirectory() as tmp:
+            real, link = Path(tmp) / 'real', Path(tmp) / 'link'
+            real.mkdir()
+            link.symlink_to(real, target_is_directory=True)
+            with mock.patch.object(grok.Path, 'home', return_value=link):
+                rules = grok.deny_rules(Path(tmp) / 'state')
+            denies = [rules[i + 1] for i, arg in enumerate(rules) if arg == '--deny']
+            for relative in config.GROK_DENIED_HOME:
+                for tool in config.GROK_READ_TOOLS:
+                    self.assertIn(f'{tool}({real.resolve()}/{relative})', denies)
+            self.assertFalse([rule for rule in denies if str(link) in rule], denies)
 
     def test_private_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -462,6 +477,8 @@ class GrokUnit(unittest.TestCase):
                  (f'```\n{whole}\n```', whole), (f'Here it is:\n{whole}', None), (f'{whole}\n{whole}', None),
                  (f'```json\n{whole}\n```\n```json\n{whole}\n```', None), (f'{whole} trailing', None),
                  ('[1, 2]', None)]
+        inner = json.dumps({'body': 'Use:\n```suggestion\nx\n```'})
+        cases.append((f'```json\n{inner}\n```', inner))  # A fence inside a JSON string stays inside.
         for text, expected in cases:
             with self.subTest(text=text):
                 self.assertEqual(grok.answer_json(text), expected or text)
@@ -613,6 +630,14 @@ class GrokCheck(unittest.TestCase):
                     self.assertEqual(bad.returncode, 1)
                     self.assertIn(message, bad.stdout)
 
+    def test_fenced_draft_passes_like_the_engine(self):
+        good = fixtures.answer({'1': 'retain'}, checks={'1': 'static'})['text']
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = self.spec(tmp, config.REVIEW_VERIFY_ANSWER, 'review')
+            draft = json.dumps({'revision': 2, 'proposal_sha': 'abc', **good})
+            ok = self.run_check(spec, f'```json\n{draft}\n```')
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
     def test_assessments_and_plain_schemas(self):
         item = {'id': '1', 'disposition': 'withdraw', 'reason': 'r', 'evidence': 'e', 'check': 'static',
                 'closure': '', 'duplicate_of': '', 'recurrence_of': '', 'unresolved_prerequisite': ''}
@@ -683,6 +708,20 @@ class GrokConsult(GrokFixture, unittest.TestCase):
         self.assertEqual(state['grok_models'], [{'model': 'grok-4.6', 'explicit': None, 'auto_router': False,
                                                  'side': 'counterpart', 'phase': 'review'}])
         self.assertNotIn('auto-routing', err)
+
+    def test_metrics_measure_the_prompt_file(self):
+        run = self.plan_run()
+        self.script('grok', {'text': fixtures.verdict()})
+        code, out, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, out + err)
+        call, = self.calls('grok')
+        self.assertEqual(call['stdin'], '')
+        records = [json.loads(line) for line in (run / 'metrics.jsonl').read_text().splitlines()]
+        calls = [r for r in records if r.get('event') in ('provider-call-start', 'provider-call')]
+        self.assertEqual(len(calls), 2, records)
+        for record in calls:
+            self.assertEqual(record['prompt_bytes'], len(call['prompt'].encode()))
+            self.assertGreater(record['prompt_bytes'], 0)
 
     def test_hook_inspection_precedes_model_calls(self):
         fake = self.home / 'fake'
@@ -988,6 +1027,17 @@ class GrokReview(GrokFixture, unittest.TestCase):
         self.assertIn('The counterpart (antigravity) has no native review command', notes)
         self.assertEqual(consult.review_guidance(state), config.BOTH_PROMPTED_GUIDANCE)
         self.assertEqual(consult.reviewed_note(state), config.PROMPTED_DRIVER_REVIEWED)
+
+    def test_respond_brief_names_branch_discovery_when_a_side_is_prompted(self):
+        base = {'mode': 'respond', 'format': config.RESPOND_FORMAT, 'discover': True}
+        for driver, counterpart in (('claude', 'grok'), ('grok', 'codex')):
+            with self.subTest(driver=driver, counterpart=counterpart):
+                guidance = consult.respond_guidance({**base, 'driver': driver, 'with': counterpart})
+                self.assertIn('Branch discovery', guidance)
+                self.assertNotIn('Native discovery', guidance)
+        for state in ({**base, 'driver': 'claude', 'with': 'grok', 'discover': False},
+                      {**base, 'driver': 'claude', 'with': 'codex'}):
+            self.assertEqual(consult.respond_guidance(state), config.GUIDANCE['respond'])
 
     def test_listing_rejections_keep_their_retry_hint(self):
         run = self.review_new('codex')

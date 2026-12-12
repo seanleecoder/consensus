@@ -374,7 +374,7 @@ def assessment_source_paths(run, state, bundle):
     if state['discover']:
         paths.extend(SIDES)
     if any(not pins.get(key) or Path(pin_path(key)).parent != Path('sources') for key in paths):
-        raise Failed('Antigravity assessment source is missing a source pin')
+        raise Failed('assessment source is missing a source pin')
     return [run / pin_path(key) for key in dict.fromkeys(paths)]
 
 
