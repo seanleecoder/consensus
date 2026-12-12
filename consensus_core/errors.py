@@ -64,6 +64,10 @@ class InvalidListing(Failed):
     """An inventory listing the validator rejected (JSON, shape or candidate fields). Unlike a
     provider or Git lookup failure, it counts toward the consecutive invalid-listing limit."""
 
+    def __init__(self, message, hint='invalid'):
+        super().__init__(message)
+        self.hint = hint  # The RETRY_HINTS code for the next listing of the same review.
+
 
 class TimedOut(Failed):
     """A provider process killed at CONSENSUS_TIMEOUT, inside the launch call."""

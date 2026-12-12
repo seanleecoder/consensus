@@ -7,7 +7,7 @@ from .capture import execution_history, execution_note
 from . import discovery
 from .config import (
     BLOCKING_TAGS, DEFAULT_WITH, GROWTH_FACTOR, GROWTH_FLOOR, MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, PINNED, RELATION_KEYS,
-    static_respond,
+    SIDES, static_respond,
 )
 from .protocol import checks_required, decisions, last_items
 from .readiness import pre_bundle_archive
@@ -73,7 +73,7 @@ def validation_index(run, state, registry, archived=False):
              lineage_note(run, state, archived)]
     if static_respond(state):
         lines.append(historical_evidence_note(run, state))
-    kind = 'discovery' if prompted_review(state) else 'native discovery'
+    kind = 'discovery' if any(prompted_review(state, side) for side in SIDES) else 'native discovery'
     if state['discover']:
         lines.append(f'Fresh {kind}: ' + discovery.describe(run, state)
                      + ' Both inventories required. Independent by session/prompt, not filesystem containment.')
@@ -220,7 +220,9 @@ def next_action(state, kind):
         if state.get('branch_discovery'):
             coverage = 'Earlier native reviews cover the branch range.'
         elif discovery.based_discovery(state):
-            coverage = 'Full-branch native and prompted discovery completed.'
+            coverage = ('Full-branch prompted discovery completed.'
+                        if all(prompted_review(state, side) for side in SIDES)
+                        else 'Full-branch native and prompted discovery completed.')
         elif state.get('discover'):
             coverage = 'Full-branch discovery has coverage limits.'
         else:
@@ -230,12 +232,18 @@ def next_action(state, kind):
                 + coverage + dirty)
     if kind == 'FIX' and (state.get('discovery_runs') or 0) < MAX_DISCOVERY_RUNS:
         driver, other = state.get('driver'), state.get('with')
-        if driver and other in DEFAULT_WITH:
+        if driver == 'grok' and other in DEFAULT_WITH:
+            swap = (f' (for example {other} driving with {DEFAULT_WITH[other]} as counterpart, so that both '
+                    'reviews are native)')
+        elif driver and other in DEFAULT_WITH:
             swap = f' (for example {other} driving with {driver} as counterpart)'
         elif driver in DEFAULT_WITH and other == 'antigravity':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as '
                     'counterpart for a verified follow-up with native discovery; Antigravity respond requires --static-only '
                     'or qualified Termux --verify)')
+        elif driver in DEFAULT_WITH and other == 'grok':
+            swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as counterpart, so that both '
+                    'reviews are native)')
         else:
             swap = ''
         return (FIX_FIRST + 'Then run a full-branch follow-up, `respond --previous RUN --discover --base REF`, '

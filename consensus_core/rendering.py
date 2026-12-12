@@ -2,7 +2,10 @@
 import json
 import textwrap
 
-from .config import AGY_PRIOR_VERIFIED_BUILDS, AGY_VERIFIED_SHA256, AGY_VERIFIED_VERSION, RELATION_KEYS, static_respond
+from .config import (
+    AGY_PRIOR_VERIFIED_BUILDS, AGY_VERIFIED_SHA256, AGY_VERIFIED_VERSION, GROK_AUTO_ROUTER, PROMPTED_PROVIDERS,
+    RELATION_KEYS, SIDES, static_respond,
+)
 from .protocol import decisions
 
 
@@ -31,13 +34,19 @@ def side_record(state, side):
     return record if isinstance(record, dict) else {}
 
 
+def side_harness(state, side):
+    """The harness on side: the counterpart ('with') or the driver."""
+    return state.get('with') if side == 'counterpart' else state.get('driver')
+
+
 def prompted_review(state, side='counterpart'):
     """Whether side's discovery review was the consensus-owned prompted review rather than a
-    native review command. Antigravity has none; a record without review_kind is native."""
+    native review command. Antigravity and Grok have none, on either side; a record without
+    review_kind is native unless its harness is one of those."""
     recorded = side_record(state, side).get('review_kind')
     if recorded is not None:
         return recorded == 'prompted'
-    return (side == 'counterpart' and state.get('with') == 'antigravity'
+    return (side_harness(state, side) in PROMPTED_PROVIDERS
             and (state.get('mode') == 'review' or (state.get('mode') == 'respond' and state.get('discover'))))
 
 
@@ -49,23 +58,55 @@ def static_respond_note(state):
 
 
 def review_provenance(state):
-    """The report line naming a prompted counterpart review, or ''."""
-    record = side_record(state, 'counterpart')
-    if not prompted_review(state) or record.get('phase') not in ('raw-complete', 'inventory-complete'):
-        return ''
-    digest = str(record.get('review_prompt_sha') or 'unrecorded')
-    return (f'The counterpart ({state.get("with")}) has no native review command: its review was the consensus '
-            f'review prompt (sha256 {digest[:12]}), run blind and read-only with read_file alone, without a '
-            'shell, search or directory listing. Its coverage can be narrower than a native review.')
+    """The report lines naming each side's prompted review, or ''."""
+    lines = []
+    for side in SIDES:
+        record = side_record(state, side)
+        if not prompted_review(state, side) or record.get('phase') not in ('raw-complete', 'inventory-complete'):
+            continue
+        digest = str(record.get('review_prompt_sha') or 'unrecorded')
+        harness = side_harness(state, side)
+        tools = ('with read_file and grep, without a shell' if harness == 'grok' else
+                 'with read_file alone, without a shell, search or directory listing')
+        lines.append(f'The {side} ({harness}) has no native review command: its review was the consensus '
+                     f'review prompt (sha256 {digest[:12]}), run blind and read-only {tools}. '
+                     'Its coverage can be narrower than a native review.')
+    return ' '.join(lines)
 
 
-def review_coverage_note(state, limits=None):
-    """Coverage limits recorded by the prompted review or prepared for its first turn."""
-    if limits is None:
-        limits = side_record(state, 'counterpart').get('coverage_limits')
-    if not isinstance(limits, list) or not limits or not all(isinstance(limit, str) for limit in limits):
+def review_coverage_note(state, limits=None, side=None):
+    """Coverage limits recorded by the prompted reviews, or prepared for side's first turn."""
+    notes = []
+    for side_ in (side,) if limits is not None else SIDES:
+        found = limits if limits is not None else side_record(state, side_).get('coverage_limits')
+        if not isinstance(found, list) or not found or not all(isinstance(limit, str) for limit in found):
+            continue
+        harness = side_harness(state, side_ or 'counterpart')
+        label = 'Antigravity review' if harness == 'antigravity' else f'The {side_ or "counterpart"} ({harness}) review'
+        notes.append(f'{label} has incomplete submodule coverage. ' + '. '.join(found) + '.')
+    return ' '.join(notes)
+
+
+def grok_model_note(state):
+    """The warning for Grok turns that ran on an auto router, which picks the model per request
+    (possibly not a Grok model), or on an unrecorded model without an explicit non-auto choice."""
+    models = state.get('grok_models')
+    if not isinstance(models, list):
         return ''
-    return 'Antigravity review has incomplete submodule coverage. ' + '. '.join(limits) + '.'
+    flagged = []
+    for record in models:
+        if not isinstance(record, dict):
+            continue
+        model, explicit = record.get('model'), record.get('explicit')
+        unknown = model == 'unknown' and not (isinstance(explicit, str) and explicit
+                                               and not GROK_AUTO_ROUTER.fullmatch(explicit))
+        if record.get('auto_router') is True or unknown:
+            flagged.append(str(model))
+    if not flagged:
+        return ''
+    return (f'Grok ran on an auto-routing model ({", ".join(dict.fromkeys(flagged))}): the router picks the model per '
+            'request, which may not be a Grok model, and only the router name is recorded. Set '
+            'CONSENSUS_GROK_MODEL to a specific model for reproducible runs.')
 
 
 def run_notes(state):
@@ -76,7 +117,8 @@ def run_notes(state):
             else 'seccomp-broker')
     runner = (f'Verified Antigravity checks use the native Termux {kind} runner for fixed Git history '
               'and single-process unittest probes.' if runner else '')
-    notes = [review_provenance(state), review_coverage_note(state), static_respond_note(state), runner]
+    notes = [review_provenance(state), review_coverage_note(state), static_respond_note(state), runner,
+             grok_model_note(state)]
     for label, key in (('read-only', 'antigravity_read_only_qualification'),
                        ('Termux', 'antigravity_verify_qualification')):
         qualification = state.get(key)
@@ -109,8 +151,9 @@ def outcome(run, state, plan, verdict, headline):
     parts = [f'# {headline}\n', f'{state["title"]} — {state["mode"]}, counterpart {state["with"]}, '
              f'{state["rounds"]} round(s), plan sha256 {state["plan_sha"][:12]}, '
              f'HEAD {(state["head"] or "none")[:12]}\n']
-    if warning := unverified_note(state):
-        parts.append(f'**Warning:** {warning}\n')
+    for warning in (unverified_note(state), grok_model_note(state)):
+        if warning:
+            parts.append(f'**Warning:** {warning}\n')
     if open_items:
         parts.append('## Still disputed\n\n' + '\n'.join(
             f'- **{i["id"]}** ({i["position"]}): {i["comment"]}\n  evidence: {i["evidence"]}'

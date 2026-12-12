@@ -2,10 +2,11 @@
 from pathlib import Path
 import json
 import re
+import shlex
 
 import check_env
 
-from .config import CLAUDE_VERIFY_TOOLS
+from .config import CLAUDE_VERIFY_TOOLS, GROK_PLAIN_EVENTS
 from .errors import Failed
 from .storage import sha256
 
@@ -70,9 +71,105 @@ def claude_denials(event):
     return found
 
 
-def command_events(provider, events):
+def grok_validator(command, validator):
+    """Recognize only the staged checker with a single stdin redirection."""
+    if not validator:
+        return False
+    header, newline, body = command.removesuffix('\n').partition('\n')
+    lexer = shlex.shlex(header, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    # The last four tokens are the checker, spec, redirection and its operand.
+    if not tokens or tokens[0] != 'python3' or tokens[-4:-2] != list(validator):
+        return False
+    if tokens[1:-4] not in (['-I', '-B'], ['-B', '-I'], ['-IB'], ['-BI']):
+        return False
+    redirect, delimiter = tokens[-2:]
+    if redirect == '<':
+        return not newline and bool(delimiter)
+    if redirect != '<<' or not delimiter or not newline:
+        return False
+    lines = body.split('\n')
+    return lines[-1] == delimiter and delimiter not in lines[:-1]
+
+
+def grok_events(events, validator=None):
+    """Grok's shellToolCall events, correlated by call_id. Only a success or an integer exit
+    with isBackground false completed; background and aborted commands never earn credit."""
+    commands, limitations = {}, []
+    cwd = None
+    for event in events:
+        kind = event.get('type')
+        if kind == 'system' and event.get('subtype') == 'init':
+            cwd = event.get('cwd')
+            continue
+        if kind != 'tool_call':
+            if kind not in GROK_PLAIN_EVENTS:
+                limitations.append(f'unsupported Grok event: {kind}')
+            continue
+        call, id_, phase = event.get('tool_call'), event.get('call_id'), event.get('subtype')
+        if not isinstance(call, dict) or not isinstance(id_, str) or phase not in ('started', 'completed'):
+            raise Failed('grok returned a malformed tool call event')
+        if 'readToolCall' in call:
+            continue
+        if 'function' in call:
+            function = call['function']
+            name = function.get('name') if isinstance(function, dict) else None
+            if name not in ('glob', 'grep', 'get_command_or_subagent_output'):
+                limitations.append(f'unsupported Grok tool: {name}')
+            continue
+        shell = call.get('shellToolCall')
+        if not isinstance(shell, dict):
+            limitations.append('unsupported Grok tool: ' + ','.join(sorted(map(str, call))))
+            continue
+        args = shell.get('args')
+        command = args.get('command') if isinstance(args, dict) else None
+        if not isinstance(command, str):
+            raise Failed('grok returned a malformed shell request')
+        record = commands.setdefault(id_, {'id': id_, 'command': command, 'cwd': cwd, 'output': None,
+                                           'exit_code': None, 'status': 'uncompleted', 'metadata': {}})
+        if phase == 'started':
+            continue
+        result = shell.get('result')
+        outcome = None
+        if isinstance(result, dict):
+            outcome = next((key for key in ('success', 'failure', 'spawnError') if isinstance(result.get(key), dict)), None)
+        detail = result[outcome] if outcome else {}
+        background = result.get('isBackground') if isinstance(result, dict) else None
+        code = 0 if outcome == 'success' else detail.get('exitCode') if outcome == 'failure' else None
+        record['metadata'] = {'outcome': outcome, 'isBackground': background,
+                              'outputTruncated': detail.get('outputTruncated'),
+                              'outputTotalBytes': detail.get('outputTotalBytes')}
+        record['metadata'].update({k: detail[k] for k in ('aborted', 'abortReason') if k in detail})
+        record['output'] = detail.get('stdout') if outcome != 'spawnError' else detail.get('error')
+        if outcome == 'spawnError':
+            record['status'] = 'denied'
+        elif outcome in ('success', 'failure') and background is True:
+            record['status'] = 'background'
+        elif detail.get('aborted') is True:
+            record['status'] = 'uncompleted'
+            record['exit_code'] = None
+        elif outcome in ('success', 'failure') and background is False and type(code) is int:
+            record['exit_code'] = code
+            record['status'] = 'validator' if grok_validator(command, validator) else 'completed'
+        else:
+            limitations.append(f'Grok shell call {id_} has no recognized completed execution')
+    if any(c['status'] == 'uncompleted' for c in commands.values()):
+        limitations.append('uncompleted command requests are not execution evidence')
+    return {'commands': list(commands.values()), 'limitations': list(dict.fromkeys(limitations))}
+
+
+def command_events(provider, events, validator=None):
     """Observed activity only. Missing metadata stays null; requests/denials are not
     executions. Unknown formats are visible and cannot certify an executed claim."""
+    if provider == 'grok':
+        return grok_events(events, validator)
+    if provider not in ('codex', 'claude'):
+        raise Failed(f'no execution capture for {provider}')
     commands, limitations = {}, []
     cwd = None
     if provider == 'codex':

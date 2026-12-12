@@ -18,6 +18,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 |---|---|---|
 | Claude Code ↔ Codex | review, respond, plan, debug | Supported |
 | Antigravity (`agy`) | plan, debug, review, static-only respond, and explicit verification on qualified native Termux runtimes | Experimental ([docs](docs/antigravity.md)) |
+| Grok Build (`grok`) | plan, debug, review (plain or `--verify`) and respond, as counterpart or driver; blind reviews are always prompted | Experimental ([live gates](docs/grok.md#live-gates)) |
 
 ## Requirements
 
@@ -114,8 +115,8 @@ see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
 | Variable | Effect |
 |---|---|
 | `CONSENSUS_TIMEOUT` | Seconds per provider turn. Unset or empty uses 900. |
-| `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CODEX_MODEL`, `CONSENSUS_AGY_MODEL` | Optional model passed as `--model` to that CLI; unset uses the CLI's default. |
-| `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude `--effort`, Codex `model_reasoning_effort`. Antigravity encodes effort in its model names. |
+| `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CODEX_MODEL`, `CONSENSUS_AGY_MODEL`, `CONSENSUS_GROK_MODEL` | Optional model passed as `--model` to that CLI; unset uses the CLI's default. A Grok run on an auto router (`auto-smart`) warns: the router picks the model per request. |
+| `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT`, `CONSENSUS_GROK_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude and Grok `--effort`, Codex `model_reasoning_effort`. Antigravity encodes effort in its model names. |
 | `XDG_STATE_HOME` | Parent of the run archive (default `~/.local/state`). |
 | `AGENT_CHECK_ROOT` | agent-check checkout for `tools/install.py` (default `../agent-check`). |
 

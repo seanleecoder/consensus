@@ -5,6 +5,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -210,6 +212,22 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
     def candidate(self, claim, path):
         return {'claim': claim, 'path': path, 'line': '3', 'excerpt': claim}
 
+    def test_context_replaces_fifo_and_refreshes_status(self):
+        context = self.home / 'context'
+        context.mkdir()
+        status = context / 'status.txt'
+        os.mkfifo(status)
+        # A regression would wait forever for a reader. Bound the writer in a separate process.
+        script = ('import sys\nfrom pathlib import Path\nfrom consensus_core.integrity import write_context\n'
+                  'write_context(sys.argv[1], Path(sys.argv[2]))')
+        subprocess.run([sys.executable, '-B', '-c', script, self.repo, context],
+                       cwd=fixtures.REPO, timeout=10, check=True)
+        self.assertTrue(status.is_file())
+        self.assertEqual(status.read_bytes(), consult.integrity.git(self.repo, 'status', '--untracked-files=all'))
+        (self.repo / 'new.txt').write_text('new\n')
+        consult.integrity.write_context(self.repo, context)
+        self.assertIn(b'new.txt', status.read_bytes())
+
     def test_old_submodule_anchor_and_other_finding_register_together(self):
         sub = fixtures.make_repo(self.home / 'source', {'gone.py': 'api\n', 'keep.py': 'keep\n'})
         name, child = add_submodule(self.repo, sub)
@@ -325,14 +343,15 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
         code, _, err = self.consult('findings', str(run))
         self.assertEqual(code, 1)
         self.assertIn("line 'three'", err)
-        self.assertNotIn('retry_hint', self.state(run)['sides']['counterpart'])  # Not location-only.
+        # A generic rejection keeps its protocol-owned hint, bound to the next listing.
+        self.assertEqual(self.state(run)['sides']['counterpart']['retry_hint']['codes'], ['fields'])
         self.assertEqual(self.consult('findings', str(run))[0], 1)
         self.assertEqual(self.state(run)['sides']['counterpart']['inventory_invalid'], 1)
         code, _, err = self.consult('findings', str(run))
         self.assertIn('outside the repository', err)
         self.assertIn('findings may be retried', err)
         state = self.state(run)
-        self.assertNotIn('retry_hint', state['sides']['counterpart'])
+        self.assertEqual(state['sides']['counterpart']['retry_hint']['codes'], ['fields'])
         self.assertEqual((state['status'], state['sides']['counterpart']['inventory_invalid']), ('open', 2))
         code, _, err = self.consult('findings', str(run))
         self.assertIn('That is 3 invalid listings in a row', err)

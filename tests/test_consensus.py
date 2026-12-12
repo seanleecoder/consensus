@@ -338,7 +338,8 @@ class ConsultFixture:
         self.env = {**os.environ, 'HOME': str(self.home), 'XDG_STATE_HOME': str(self.home / 'state'),
                     'PATH': f'{bin_}:{os.environ["PATH"]}', 'BUN_OPTIONS': '--preload ../x.js',
                     'CONSENSUS_TIMEOUT': '30'}
-        for marker in ('CLAUDECODE', 'CODEX_THREAD_ID'):  # This suite runs inside either harness.
+        # This suite runs inside any driving harness, or inside a Grok consensus turn.
+        for marker in ('CLAUDECODE', 'CODEX_THREAD_ID', 'GROK_SESSION_ID', 'CONSENSUS_COUNTERPART'):
             self.env.pop(marker, None)
 
     def script(self, name, *responses):
@@ -2933,7 +2934,7 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         review = {'mode': 'review', 'driver': 'codex', 'verify': False}
         cases = [({'mode': 'respond', 'driver': 'codex', 'verify': True}, None, 'q', None,
                   'requires static-only respond or respond with --verify on a qualified Termux runtime'),
-                 ({'mode': 'plan', 'driver': 'antigravity'}, None, 'q', None, 'Claude or Codex driver'),
+                 ({'mode': 'plan', 'driver': 'antigravity'}, None, 'q', None, 'Claude, Codex or Grok driver'),
                  ({**review, 'verify': True}, None, 'q', None, 'cannot verify'),
                  (review, None, 'q', {}, 'cannot verify'),
                  ({'mode': 'plan', 'driver': 'codex'}, None, None, None, 'first turn of a review thread'),
@@ -3223,7 +3224,7 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
         self.assertFalse(consult.dirty(self.repo))
         (self.repo / 'mid/nested/leaf.txt').write_text('hidden edit\n')
         # Probe: Git hides the leaf edit from the top-level diff, while dirty() still sees it.
-        hidden = consult.git(self.repo, 'diff', '--raw', *consult.antigravity.SUBMODULE_DIFF, 'HEAD')
+        hidden = consult.git(self.repo, 'diff', '--raw', *consult.config.SUBMODULE_DIFF, 'HEAD')
         self.assertEqual(hidden, b'')
         self.assertTrue(consult.dirty(self.repo))
 

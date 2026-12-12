@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from .config import (
-    AGY_MODES, ARCHIVE_FORMATS, DEFAULT_WITH, FORMAT, GUIDANCE, RESPOND_FORMAT, REVIEW_FORMAT,
+    AGY_MODES, ARCHIVE_FORMATS, DRIVERS, FORMAT, GUIDANCE, PROVIDERS, RESPOND_FORMAT, REVIEW_FORMAT,
     STATIC_RESPOND_FORMAT, TERMINAL, static_respond,
 )
 from .errors import Failed
@@ -21,8 +21,8 @@ def diagnostic_state(state):
     return (all(isinstance(state.get(k), str) and state[k] for k in strings)
             and isinstance(state.get('title'), str)
             and Path(state['repo']).is_absolute()
-            and state['driver'] in DEFAULT_WITH
-            and state['with'] in (*DEFAULT_WITH, 'antigravity')
+            and state['driver'] in DRIVERS
+            and state['with'] in PROVIDERS
             and state['driver'] != state['with']
             and (state['with'] != 'antigravity' or state['mode'] in AGY_MODES)
             and all(type(state.get(k)) is int and state[k] >= 0 for k in counters)

@@ -1,5 +1,64 @@
 # Changelog
 
+## Unreleased — Grok Build provider (experimental)
+
+- Standalone Grok draft checks earn no verification credit when the Python
+  flags are grouped or reordered. Grok rejects `list_dir` on both turn profiles.
+- The live Grok gate checks both the protected and control search patterns.
+  It rejects unrelated grep errors and still accepts the empty result observed
+  for protected searches on grok-4.6.
+- Grok verification scratch stays outside the checkout and state root. Staging
+  cleanup restores directory access without changing file modes. Git context
+  refreshes replace each destination atomically so a leftover FIFO cannot
+  stall a turn.
+- Grok's home read denials (credentials, Grok sessions, Claude and Codex
+  transcripts) now name the resolved home. Grok does not resolve symlinks in rule
+  text, so rules built from a symlinked `HOME` never denied reads through the
+  resolved path.
+- A single fenced Grok answer whose strings contain a code fence is unwrapped, in
+  the engine and in the in-turn self-check; Grok's `prompt_bytes` now measure its
+  prompt file; respond briefs and the static-only Next line no longer call a
+  prompted review native; the missing-pin error no longer names Antigravity.
+- Grok's prompts and reports no longer offer glob: grok-4.6 is not given it, and
+  asked to glob it invented results. `--tools` still lists `glob` and the `Glob`
+  denials stay. A new live gate checks `read_file` and `grep` denials on the
+  state root and on a symlinked home, judged from Grok's tool events.
+- Grok Build (`grok`) is a fourth provider: a counterpart in plan, debug,
+  review (plain or `--verify`) and respond, and a driver (`--driver grok`,
+  detected from `GROK_SESSION_ID`, always with an explicit `--with`). See
+  `docs/grok.md`.
+- Its blind review, on either side, is always the consensus-owned prompted
+  review, read-only with `read_file` and `grep` and no shell. Prompted reviews are
+  now tracked per side, so a Grok driver paired with Claude, Codex or Antigravity
+  is described correctly and never counts as native discovery.
+- Answers are prompted and validated (Grok refuses `--json-schema`). Verified
+  turns can self-check drafts with `consensus_core/grok_check.py`, whose runs earn
+  no execution credit. Grok shell calls are captured from `stream-json`; only
+  completed foreground calls count.
+- Every Grok turn denies reads of the state root, Grok credentials and harness
+  transcripts, and reads run files from a hash-checked staging copy.
+  `CONSENSUS_COUNTERPART` makes a nested `consult.py` refuse to mutate runs on
+  the same state root, even through a symlink or a changed default state directory.
+- Grok checks for active hooks before each launch and protects both Grok transcript
+  stores. Staging is owner-only and retries outside the state root when needed.
+  Aborted foreground commands and standalone draft checks earn no execution
+  credit. Live gates require a guarded launcher, valid verdicts and evidence of
+  both denied and successful reads.
+- Grok keeps the same absolute launcher path across directory changes and
+  recognizes standalone draft checks with custom heredoc delimiters. It refuses
+  checkouts inside the denied state root, skips overlapping cached scratch paths
+  on retry and rejects symlinks and special files before hashing staged data.
+- `CONSENSUS_GROK_MODEL`/`CONSENSUS_GROK_EFFORT` select the model and effort; a
+  run on an auto router warns on every report surface. Model names may contain
+  `=`.
+- A Grok turn in which Grok resent a model call (`stream-json` `retry` lines) is
+  accepted instead of refused as an unsupported event, earns no capture
+  limitation, and answers only from text written after the last resend.
+- A rejected inventory listing now keeps a retry hint (`not-json`, `shape` or
+  `fields`) for every provider.
+- `tools/install.py` links `~/.grok/skills/consensus` when `~/.grok` exists.
+- No archive format changes; the Antigravity review prompt digest is unchanged.
+
 ## Unreleased — agent-check 0.2.0 compatibility
 
 - `harness_config` moved into `consensus_core/harness_config.py`, so the

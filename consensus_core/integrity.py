@@ -176,6 +176,18 @@ def changes(before, after):
                   for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
+def write_context_file(path, data):
+    """Replace the entry without opening a previous destination, which could be a FIFO."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def write_context(repo, directory, scope=None, shell='You have no shell.', delta=None, extra=()):
     """A counterpart's view of git state, as files, and the preamble: a shell-free one has
     no shell to ask. With a scope range, also the committed changes in it, which a branch
@@ -188,9 +200,9 @@ def write_context(repo, directory, scope=None, shell='You have no shell.', delta
         return git(repo, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, *revisions, '--', extra_env=LOCAL_OBJECTS)
 
     if scope:
-        (directory / 'base.diff').write_bytes(patch(scope))
+        write_context_file(directory / 'base.diff', patch(scope))
     if delta:
-        (directory / 'delta.diff').write_bytes(patch(delta))
+        write_context_file(directory / 'delta.diff', patch(delta))
     else:
         (directory / 'delta.diff').unlink(missing_ok=True)
     status = git(repo, 'status', '--untracked-files=all', extra_env=LOCAL_OBJECTS)
@@ -201,10 +213,110 @@ def write_context(repo, directory, scope=None, shell='You have no shell.', delta
         diff = patch('--cached') + patch()
         log = b'no commits yet\n'
     for name, data in (('status.txt', status), ('diff.txt', diff), ('log.txt', log), *extra):
-        (directory / name).write_bytes(data)
+        write_context_file(directory / name, data)
     return CLAUDE_CONTEXT.format(shell=shell, context=directory,
                                  base=(CLAUDE_BASE.format(range=scope) if scope else '')
                                  + (CLAUDE_DELTA.format(range=delta) if delta else ''))
+
+
+class Uncovered(Failed):
+    """A changed submodule whose local patch cannot be produced; its message is the coverage limit."""
+
+
+def review_gitlinks(repo, revisions):
+    """Changed gitlinks with literal paths and the object IDs of their gitlink sides."""
+    raw = git(repo, 'diff', '--raw', '-z', '--no-abbrev', '--no-renames', *SUBMODULE_DIFF,
+              *NO_FILTERS, *revisions, '--', extra_env=LOCAL_OBJECTS)
+    entries = iter(raw.split(b'\0')[:-1])
+    for metadata, path in zip(entries, entries, strict=True):
+        before, after, old_id, new_id, _ = metadata.removeprefix(b':').split()
+        old = old_id.decode() if before == b'160000' else None
+        new = new_id.decode() if after == b'160000' else None
+        if old or new:
+            yield os.fsdecode(path), old, new
+
+
+def review_submodule_patch(repo, path, old_id, new_id, worktree):
+    """Produce a local patch and say whether deeper changes need coverage."""
+    if not old_id or not new_id:
+        raise Uncovered('submodule was added, removed or replaced')
+    submodule = repo / path
+    if submodule.resolve() != submodule or not submodule.is_dir():
+        raise Uncovered('submodule checkout is unavailable')
+    top = git(submodule, 'rev-parse', '--show-toplevel', extra_env=LOCAL_OBJECTS)
+    if Path(os.fsdecode(top.removesuffix(b'\n'))).resolve() != submodule:
+        raise Uncovered('submodule checkout is unavailable')
+    revisions = (old_id,) if worktree else (old_id, new_id)
+    deeper = next(review_gitlinks(submodule, revisions), None)
+    if worktree and not deeper:  # A nested ignore setting can hide a deeper gitlink from this diff.
+        deeper = any(dirty(submodule / child, root=repo) for child in staged_gitlinks(submodule))
+    untracked = worktree and git(submodule, 'ls-files', '-z', '--others', '--exclude-standard',
+                                 extra_env=LOCAL_OBJECTS)
+    patch = git(submodule, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, f'--src-prefix=a/{path}/',
+                f'--dst-prefix=b/{path}/', *revisions, '--', extra_env=LOCAL_OBJECTS)
+    return patch, deeper, untracked
+
+
+def staged_gitlinks(repo):
+    """Initialized submodule paths of repo's index."""
+    return initialized_gitlinks(repo, git(repo, 'ls-files', '--stage', '-z', extra_env=LOCAL_OBJECTS))
+
+
+def review_submodules(repo, scope):
+    """Build patches and explicit coverage limits for the same scopes as write_context."""
+    scopes = [('committed range', (scope,), False)] if scope else []
+    if head(repo):
+        scopes.append(('working tree', ('HEAD',), True))
+    else:
+        scopes.extend([('index', ('--cached',), False), ('working tree', (), True)])
+    patches, limits = [], []
+    for label, revisions, worktree in scopes:
+        emitted = set()
+        for path, old_id, new_id in review_gitlinks(repo, revisions):
+            emitted.add(path)
+            name = json.dumps(path)
+            try:
+                patch, deeper, untracked = review_submodule_patch(repo, path, old_id, new_id, worktree)
+            except Uncovered as error:
+                limits.append(f'{name} ({label}): {error}')
+                continue
+            except (Failed, OSError, RuntimeError):
+                limits.append(f'{name} ({label}): could not generate a local patch')
+                continue
+            if patch:
+                patches.append(f'Submodule {name} ({label})\n'.encode() + patch)
+            if deeper:
+                limits.append(f'{name} ({label}): deeper submodule changes lack patches')
+            if untracked:
+                limits.append(f'{name} ({label}): untracked submodule content is outside the patch')
+        if worktree:  # A nested ignore setting can hide a changed submodule from the top-level diff.
+            for path in staged_gitlinks(repo):
+                if path in emitted:
+                    continue
+                name = json.dumps(path)
+                try:
+                    changed = dirty(repo / path, root=repo)
+                except (Failed, OSError, RuntimeError):
+                    limits.append(f'{name} ({label}): could not check submodule working tree')
+                    continue
+                if changed:
+                    limits.append(f'{name} ({label}): deeper or hidden submodule changes lack patches')
+    return b'\n'.join(patches), limits
+
+
+def review_context(repo, scope):
+    """The prompted blind review's extra context files and its submodule coverage limits:
+    base.files.json for a based scope, and submodules.diff when any local patch exists."""
+    extra = []
+    if scope:
+        raw_paths = git(repo, 'diff', '--name-only', '-z', '--no-renames', *SUBMODULE_DIFF, *NO_FILTERS,
+                        scope, '--', extra_env=LOCAL_OBJECTS)
+        changed = [os.fsdecode(path) for path in raw_paths.split(b'\0') if path]
+        extra.append(('base.files.json', (json.dumps(changed, indent=2) + '\n').encode()))
+    patches, limits = review_submodules(repo, scope)
+    if patches:
+        extra.append(('submodules.diff', patches))
+    return extra, limits
 
 
 def git_directories(repo):

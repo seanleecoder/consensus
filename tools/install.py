@@ -1,4 +1,4 @@
-"""Install this checkout as the `consensus` skill for Claude Code, Codex and Antigravity.
+"""Install this checkout as the `consensus` skill for Claude Code, Codex, Antigravity and Grok.
 
     python3 -B tools/install.py              # link agent-check, then the skill
     python3 -B tools/install.py --rollback   # put back what the last install replaced
@@ -6,10 +6,11 @@
 Needs an agent-check checkout: AGENT_CHECK_ROOT, default a sibling ../agent-check.
 It is linked as `agent-check` at this repository's root (gitignored).
 
-Skill links: ~/.claude/skills/consensus, ~/.agents/skills/consensus, and, when
-agent-config has registered its Antigravity plugin, that plugin's
-skills/consensus (the only plugin layout verified with agy; a second plugin is
-not). Each must be absent, already this checkout, or a link to an older
+Skill links: ~/.claude/skills/consensus, ~/.agents/skills/consensus,
+~/.grok/skills/consensus when ~/.grok exists (Grok Build is installed; nothing
+else under ~/.grok is touched), and, when agent-config has registered its
+Antigravity plugin, that plugin's skills/consensus (the only plugin layout
+verified with agy; a second plugin is not). Each must be absent, already this checkout, or a link to an older
 `toolkit/skills/consensus` (agent-config's copy, possibly dangling), which is
 recorded and replaced. Anything else is refused before any change is made.
 The versioned record names the installing checkout and is replaced atomically
@@ -31,6 +32,8 @@ OLD_SUFFIX = ('toolkit', 'skills', 'consensus')
 
 def targets(home):
     found = [home / '.claude/skills/consensus', home / '.agents/skills/consensus']
+    if (home / '.grok').is_dir():
+        found.append(home / '.grok/skills/consensus')
     plugin = home / '.gemini/config/plugins/agent-config'
     if (plugin / 'plugin.json').is_file():
         found.append(plugin / 'skills/consensus')

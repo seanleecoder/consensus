@@ -102,8 +102,8 @@ Unknown counters remain unknown. Cache-read/write traffic is not unique prompt
 length. Provider total_cost_usd is session-cumulative and must never be summed as
 per-call cost. Native duration, wall time and command/test time are different
 measurements. No savings are promised without matched live observations.
-`prompt_bytes` measures actual CLI stdin, excluding provider system prompts and
-session history; `output_bytes` measures the native stdout stream. Decoded final
+`prompt_bytes` measures actual CLI stdin, or the prompt file for Grok's
+`--prompt-file`, excluding provider system prompts and session history; `output_bytes` measures the native stdout stream. Decoded final
 answer bytes are recorded separately. CLI elapsed time includes tool execution;
 phase elapsed time also includes setup and integrity checks. Command/test time
 stays unknown when native timestamps cannot establish it. Start checkpoints count

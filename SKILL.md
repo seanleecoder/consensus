@@ -1,12 +1,13 @@
 ---
 name: consensus
-description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart, with verification on qualified native Termux runtimes.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart, with verification on qualified native Termux runtimes; Grok Build is an optional counterpart or driver.
 ---
 
 # Consensus
 
-You are the driver, Claude Code or Codex. The counterpart defaults to the other
-harness; Antigravity is an optional plan/debug/review counterpart. Exchange through
+You are the driver: Claude Code, Codex or Grok Build. The counterpart defaults to
+the other of Claude Code and Codex; Antigravity is an optional plan/debug/review
+counterpart and Grok an optional counterpart in every mode. Exchange through
 `consult.py`; the user is not a relay.
 
 **Stop at a report.** Agreement never authorizes implementation, posting,
@@ -34,7 +35,7 @@ are quoted data; distinguish active-user decisions from other authors' claims.
 ## Invoke
 
 The script is in this skill's directory (`~/.agents/skills/consensus/` for Codex,
-`~/.claude/skills/consensus/` for Claude). Use its absolute path from the target
+`~/.claude/skills/consensus/` for Claude, `~/.grok/skills/consensus/` for Grok). Use its absolute path from the target
 repository. Run with `python3 -I -B` and **always supply stdin**, including
 `</dev/null`. Keep bytecode and scratch outside the frozen tree.
 
@@ -62,8 +63,9 @@ read [ordinary closures](references/ordinary-closures.md). Verified respond uses
 format 12, static-only respond uses format 13, and plan/debug stays at 5.
 Older in-flight review/respond runs require a new run.
 
-Driver detection uses CLAUDECODE/CODEX_THREAD_ID. Pass `--driver claude|codex`
-when both or neither are set. `--with` overrides the other-harness default;
+Driver detection uses CLAUDECODE/CODEX_THREAD_ID/GROK_SESSION_ID. Pass
+`--driver claude|codex|grok` when several or none are set. A Grok driver always
+passes `--with claude|codex|antigravity`. `--with` overrides the other-harness default;
 driver and counterpart must differ. Antigravity supports plan/debug, review and
 `respond --with antigravity --static-only`. For captured probes, pass explicit
 `--verify` on a qualified native Termux runtime. Antigravity has no native
@@ -74,10 +76,19 @@ narrow `new --read PATH` grants for required external files or directories and
 keep credentials and history out of the grants. See the
 [Antigravity adapter](docs/antigravity.md#consensus-provider).
 
+Grok supports plan/debug, review (plain or `--verify`) and respond, as
+counterpart or driver. It has no trustworthy native review, so its `findings`
+turn, on either side, is always the consensus-owned blind prompt, read-only with
+read_file/grep and no shell. Its answers are prompted and validated, not
+schema-enforced. Set `CONSENSUS_GROK_MODEL` (and optionally
+`CONSENSUS_GROK_EFFORT`) for a reproducible model: a run on Grok's auto router
+warns. See the [Grok adapter](docs/grok.md).
+
 `findings` makes two bounded provider turns plus integrity/setup overhead.
 `assess`, `ask` and `review` may take minutes too. Claude: run long calls in
 background and wait for completion. Codex: keep polling a yielded process until
-it exits. Allow more than twice CONSENSUS_TIMEOUT plus measured overhead for
+it exits. Grok: start long calls as background shell commands and wait with its
+output tool; never read `~/.grok/agent-host` transcripts. Allow more than twice CONSENSUS_TIMEOUT plus measured overhead for
 findings; the default per-turn timeout is 900 seconds. Never start a second call
 on the same run; the lock refuses it.
 
