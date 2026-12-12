@@ -152,9 +152,9 @@ unverified. The Termux verification runner has separate workflow qualifications
 for exact CLI and runner identities in `AGY_PROBE_QUALIFICATIONS`.
 
 A CLI update that changes these surfaces makes a call fail with a `consult:`
-error; it never turns into agreement. After updating a CLI, run the live gates
-(see [CONTRIBUTING.md](CONTRIBUTING.md)) or report the failure as an issue with
-the CLI version.
+error. After updating agy, [check or qualify the verified workflow you
+need](docs/antigravity.md#live-gates) on demand. For other CLI updates,
+run the [live gates](CONTRIBUTING.md) or report the failure with the CLI version.
 
 ## Contributing, security, license
 

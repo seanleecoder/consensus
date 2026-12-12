@@ -32,6 +32,9 @@ spec = importlib.util.spec_from_file_location('consult', CONSULT)
 consult = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(consult)
 consult = consult.engine
+# The entry point adds the repository to sys.path for direct test script runs.
+from tests.procfs import direct_children, process_info  # noqa: E402,F401 (verification gates)
+
 QUIET = {**os.environ, **consult.config.QUIET_GIT}  # What consult.py gives every git it starts.
 
 
@@ -222,30 +225,6 @@ else:
         print(spec['stderr'], file=sys.stderr)
 sys.exit(spec.get('exit', 0))
 '''
-
-
-def process_info(pid):
-    try:
-        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        return {'pid': pid, 'state': fields[0], 'parent': int(fields[1]), 'group': int(fields[2]),
-                'session': int(fields[3]), 'start': fields[19]}
-    except FileNotFoundError:
-        return None
-
-
-def direct_children(pid):
-    # Android need not expose /proc/PID/task/PID/children. Read stat only; never
-    # collect process command lines or environments from unrelated processes.
-    children = []
-    for path in Path('/proc').iterdir():
-        if path.name.isdigit():
-            try:
-                info = process_info(int(path.name))
-            except PermissionError:
-                continue
-            if info and info['parent'] == pid:
-                children.append(info['pid'])
-    return children
 
 
 def pid_alive(pid):

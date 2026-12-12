@@ -244,30 +244,45 @@ or malicious binaries.
 
 ### Live gates
 
-On native AArch64 Termux, run the local qualifier after upgrading agy. It uses
-the existing login and can make billed model calls against synthetic
-repositories. Hold the Termux wake lock for the live run.
+Run `agy update` on its own. Plan, debug, ordinary review and
+`respond --static-only` work on new builds with an unverified-isolation
+warning. Skipping live gates accepts the risk that a change to native
+permissions, hooks, MCP startup, session resume or stream reporting first
+shows up during real work. The adapter can audit only the reads agy reports.
+For sensitive checkouts use a qualified installation or another suitable
+provider.
+
+For captured verification on native AArch64 Termux, check the workflow you
+need. This command makes zero model calls. Exit 0 means the selected workflow
+is ready. On a miss the diagnostic prints the scoped qualification command.
 
 ```sh
-python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py --check
-python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py
+python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py --check --workflow review
 ```
 
-Add the qualifier to the end of your upgrade command to run it automatically.
-For example, define an opt-in shell function:
+Qualification uses the existing login and can make billed calls against
+synthetic repositories. Hold the Termux wake lock for the live run.
 
 ```sh
-upgrade_agy() {
-    agy update && python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py
-}
+python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py --workflow review
 ```
 
-A matching qualification exits immediately, including when a built-in entry
-already covers all three verification workflows. For a new binary the tool
-runs the shared read-only gates first. Local records are tied to the exact agy
-build, gate sources, and `CONSENSUS_AGY_MODEL` selection, including the CLI
-default when unset. A runner-only change can reuse a matching read-only result.
-An unusable matching record is reported before starting any billed gate.
+Use `review` for ordinary verified review, `respond` for candidate-only
+follow-up and `respond-discover` for a follow-up with discovery. Repeat
+`--workflow` to select several. Omitting it selects all three. Both `--check`
+and qualification report on the selection. A passing workflow never qualifies
+a different one.
+
+Matching qualifications return immediately. The first local qualification
+on a new build runs the shared read-only gates and the selected missing
+workflows. Later calls reuse matching stages. Local records bind the exact
+agy version and digest, gate sources and `CONSENSUS_AGY_MODEL` selection,
+including the CLI default when unset. Workflow records also bind the runner
+and archive checks. Runner-only changes can reuse the shared result.
+Standalone Grok adapter and unrelated offline fixture edits no longer
+invalidate local records. Shared engine, configuration and grant checks still
+do. The new contract requires fresh local records once. A malformed matching
+record stops the job before any billed gate.
 
 A required read-only failure or skip prevents the Termux gates from starting.
 The qualifier then runs each missing Termux workflow independently within one
@@ -281,12 +296,43 @@ any read-only and Termux records that already match.
 The local records and gate logs live under
 `${XDG_STATE_HOME:-$HOME/.local/state}/consensus/agy-qualification`. Use a
 state directory outside the reviewed checkout. A review startup only checks
-the qualification. If agy upgraded outside your wrapper, run the qualifier
-before starting a verified review. After a failure, consult the printed log
+the qualification. After a failure, consult the printed log
 and rerun once the cause clears. The qualifier keeps the five most recent
 unpublished attempts created under the current retention scheme. It preserves
 older legacy attempts and any attempt that published qualification evidence
 because a completed run can still refer to that evidence.
+
+#### Measuring the compact pilot
+
+Both commands below force fresh billed runs and save measurements only.
+Use the same workflow selection, build, runner, model and comparable
+conditions for a matched pair.
+
+```sh
+python3 -I -B tools/qualify_agy.py --pilot full --workflow review
+python3 -I -B tools/qualify_agy.py --pilot compact --workflow review
+```
+
+The compact pilot combines the allowed read controls, keeps the two denials
+separate, and retains cancellation, hooks, MCP, writes, private temporary
+files, resume, schemas and large-diff paging. It omits the lengthy plan/debug,
+ordinary review and static follow-up conversations from the shared stage.
+Both profiles exercise each selected verified lifecycle, including a control
+that exits successfully before unittest completion and receives no credit.
+
+Each attempt's `pilot.json` identifies the comparison conditions. Each stage's
+`measurements.json` gives elapsed seconds and counts per case. Calls count
+agy CLI launches, including cancellation and both exchanges for a probe.
+Retry counts cover Consensus retry phases. Internal provider retries and
+billing are outside these counters. Token counts include only observed
+counters from instrumented Consensus turns. Missing counters are unknown.
+Use the qualifier's printed stage times for elapsed time including agent-check.
+
+Keep full gates for admission, releases, relevant adapter or runner changes
+and suspected regressions. Consider a separate versioned qualification profile
+only after matched runs demonstrate equivalent boundary and workflow coverage
+with roughly half the elapsed time and provider calls. Pilot runs never
+create or refresh admission records.
 
 #### Maintainer live gates
 

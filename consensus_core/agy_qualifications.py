@@ -32,8 +32,9 @@ class LocalQualificationError(Failed):
     """A local qualification record exists but cannot be used (unsafe or malformed)."""
 
 
-def qualify_command():
-    return shlex.join([sys.executable, '-I', '-B', str(TOOL)])
+def qualify_command(scopes=()):
+    flags = [part for scope in scopes for part in ('--workflow', scope)]
+    return shlex.join([sys.executable, '-I', '-B', str(TOOL), *flags])
 
 
 def directory():
@@ -57,14 +58,31 @@ def check_grants(paths):
 def contract_digest():
     """A stable cache key for this gate contract, separate from archived run fingerprints."""
     root = agent_check.ROOT
-    gate_sources = (TOOL, root / 'tests/test_antigravity_gates.py', root / 'tests/test_consensus.py')
+    gate_sources = (TOOL, root / 'tests/test_antigravity_gates.py', root / 'tests/procfs.py')
+    # Default new runtime modules to shared. Grok's provider is never invoked by these
+    # gates. The runner binds termux_policy.py by digest. Keep agy_probes.py here
+    # because its overlap check protects read grants even without verification.
+    core = root / 'consensus_core'
+    separate = {core / name for name in ('grok.py', 'grok_check.py', 'termux_policy.py',
+                                         'aggregate.py', 'replay.py')}
     digest = hashlib.sha256()
     for path in (*metrics.runtime_sources(root), *gate_sources):
+        if path in separate:
+            continue
         record(digest, path.relative_to(root).as_posix(), path.read_bytes())
     record(digest, 'agent-check/run-check.py', (agent_check.LINK / 'run-check.py').read_bytes())
     record(digest, 'agent-check/check-guidance.md.in', check_env.GUIDANCE_TEMPLATE.read_bytes())
     for path in sorted(agent_check.LIB.glob('*.py')):
         record(digest, f'agent-check/lib/{path.name}', path.read_bytes())
+    return digest.hexdigest()
+
+
+def workflow_contract(shared):
+    """Only verified lifecycles run archive checks. Their key also binds scope and runner."""
+    digest = hashlib.sha256()
+    record(digest, 'shared', shared.encode())
+    for name in ('aggregate.py', 'replay.py'):
+        record(digest, name, (agent_check.ROOT / 'consensus_core' / name).read_bytes())
     return digest.hexdigest()
 
 
@@ -246,14 +264,15 @@ def require_qualification(agy, runner, scope):
     model = selected_model()
     try:
         root, contract = directory(), contract_digest()
+        verified = workflow_contract(contract)
     except FileNotFoundError:
         pass
     except (OSError, RuntimeError, Failed) as error:
         raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
     else:
         shared = load_local(root, contract, agy, model)
-        scoped = load_local(root, contract, agy, model, runner=runner, scope=scope)
+        scoped = load_local(root, verified, agy, model, runner=runner, scope=scope)
         if shared and scoped:
             return provenance(scoped)
     raise Failed(f'Antigravity verified workflow {scope} is unqualified on this Termux runtime. '
-                 f'Run {qualify_command()}')
+                 f'Run {qualify_command((scope,))}')
