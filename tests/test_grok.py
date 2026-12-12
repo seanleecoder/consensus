@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -29,9 +30,14 @@ config = consult.config
 capture = consult.capture
 CHECKER = Path(grok.__file__).resolve().parent / 'grok_check.py'
 
-GROK_FAKE = r'''import json, os, re, subprocess, sys, time
+GROK_FAKE = r'''import json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
 fake = Path(os.environ['HOME']) / 'fake'
+if sys.argv[1:] == ['inspect', '--json']:
+    inventory = fake / 'inspect.json'
+    print(inventory.read_text() if inventory.exists() else '{"hooks":[]}')
+    print('private diagnostics', file=sys.stderr)
+    sys.exit(1 if (fake / 'inspect-fails').exists() else 0)
 queue = json.loads((fake / 'grok.json').read_text())
 spec = queue.pop(0)
 (fake / 'grok.json').write_text(json.dumps(queue))
@@ -57,9 +63,9 @@ if spec.get('fence'):
     text = '```json\n' + text + '\n```'
 events = [dict(event) for event in spec.get('events', [])]
 if spec.get('validator') and found:
-    line = re.search(r"^python3 -I -B (\S+) (\S+) <<'JSON'$", prompt, re.M)
+    line = re.search(r"^python3 -I -B .+ <<'JSON'$", prompt, re.M)
     command = line[0] + '\n' + text + '\nJSON'
-    checked = subprocess.run([sys.executable, '-I', '-B', line[1], line[2]], input=text, text=True,
+    checked = subprocess.run([sys.executable, *shlex.split(line[0])[1:5]], input=text, text=True,
                              capture_output=True)
     record['validator'] = {'code': checked.returncode, 'out': checked.stdout + checked.stderr}
     if spec.get('validator') == 'chained':
@@ -242,6 +248,7 @@ class GrokUnit(unittest.TestCase):
                 for tool in ('Read', 'Grep', 'Glob'):  # Every turn, verified ones too (R4a).
                     self.assertIn(f'{tool}({root}/**)', denies)
                     self.assertIn(f'{tool}({Path.home()}/.grok/agent-host/**)', denies)
+                    self.assertIn(f'{tool}({Path.home()}/.grok/sessions/**)', denies)
                 for rule in ('Bash(git push*)', 'Bash(*consult.py*)', 'MCPTool(*)'):
                     self.assertIn(rule, denies)
                 self.assertFalse(any('skills' in rule for rule in denies))
@@ -250,6 +257,47 @@ class GrokUnit(unittest.TestCase):
             for bad in ('st*ate', 'st[a]te', 'st(a)te', 'a,b', 'a\\b', 'wh?'):
                 with self.assertRaisesRegex(consult.Failed, 'permission-rule syntax'):
                     grok.deny_rules(Path(tmp) / bad)
+
+    def test_private_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.umask(0)
+            try:
+                stage = grok.Staging(Path(tmp) / 'repo', Path(tmp) / 'state')
+                try:
+                    self.assertEqual(stage.root.stat().st_mode & 0o777, 0o700)
+                    copy = stage.write('context/diff', b'private')
+                    stage.seal()
+                    for directory in (stage.root, copy.parent):
+                        self.assertEqual(directory.stat().st_mode & 0o777, 0o500)
+                    self.assertEqual(copy.stat().st_mode & 0o777, 0o400)
+                    self.assertEqual(copy.read_bytes(), b'private')
+                    stage.check()
+                finally:
+                    stage.cleanup()
+            finally:
+                os.umask(old)
+            self.assertFalse(stage.root.exists())
+
+    def test_staging_avoids_state_even_via_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo, state, link = base / 'repo', base / 'state', base / 'link'
+            nested = state / 'tmp'
+            nested.mkdir(parents=True)
+            link.symlink_to(nested)
+            (base / 'tmp').mkdir()
+            for path in (nested, link):
+                with self.subTest(path=path), mock.patch.dict(os.environ, TMPDIR=str(path), PREFIX=str(base)):
+                    stage = grok.Staging(repo, state)
+                    try:
+                        self.assertEqual(stage.root.parent, base / 'tmp')
+                    finally:
+                        stage.cleanup()
+                    self.assertEqual(os.environ['TMPDIR'], str(path))
+                    os.environ['PREFIX'] = str(state)
+                    with self.assertRaisesRegex(consult.Failed, 'TMPDIR'):
+                        grok.Staging(repo, state)
+                    self.assertEqual(list(nested.iterdir()), [])
 
     def test_elf_grok_is_refused_on_android(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -384,6 +432,19 @@ class GrokUnit(unittest.TestCase):
         self.assertEqual(found['limitations'], [])
         self.assertTrue(next(c for c in found['commands'] if c['id'] == '5')['metadata']['outputTruncated'])
         self.assertEqual({c['cwd'] for c in found['commands']}, {'/repo'})
+        self.assertNotIn('aborted', found['commands'][1]['metadata'])
+        for reason in ('timeout', 'user'):
+            with self.subTest(reason=reason):
+                failure = {'exitCode': -1, 'aborted': True, 'abortReason': reason}
+                result = {'failure': failure, 'isBackground': False}
+                aborted = capture.command_events('grok', shell_call('a', 'test', result))
+                record, = aborted['commands']
+                self.assertEqual((record['status'], record['exit_code']), ('uncompleted', None))
+                self.assertTrue(record['metadata']['aborted'])
+                self.assertEqual(record['metadata']['abortReason'], reason)
+                self.assertTrue(aborted['limitations'])
+                self.assertFalse(capture.has_execution([aborted]))
+                self.assertTrue(capture.has_execution([aborted, found]))
         incomplete = [{'success': {'command': 'x'}}, {'failure': {'command': 'x'}, 'isBackground': False},
                       {'success': {'command': 'x'}, 'isBackground': None}, {'aborted': {}}, None]
         for result in incomplete:
@@ -417,9 +478,14 @@ class GrokUnit(unittest.TestCase):
         exact = "python3 -I -B /c/grok_check.py /s/answer-spec.json <<'JSON'\n{}\nJSON"
         chained = ['git status && ' + exact, exact + '\ngit status', exact + '\nJSON\nrm -rf x\nJSON',
                    exact.replace('/s/', '/t/')]
-        found = capture.command_events('grok', shell_call('v', exact, SUCCESS), validator=validator)
-        self.assertEqual(found['commands'][0]['status'], 'validator')
-        self.assertFalse(capture.has_execution([{**found}]))
+        quoted = ("/c's folder/grok_check.py", "/s's folder/answer-spec.json")
+        header = shlex.join(['python3', '-I', '-B', *quoted])
+        for command, paths in ((exact, validator), (header + " <<'JSON'\n{}\nJSON\n", quoted),
+                               (header + " < '/s/draft answer.json'", quoted)):
+            with self.subTest(command=command):
+                found = capture.command_events('grok', shell_call('v', command, SUCCESS), validator=paths)
+                self.assertEqual(found['commands'][0]['status'], 'validator')
+                self.assertFalse(capture.has_execution([found]))
         for command in chained:
             with self.subTest(command=command):
                 found = capture.command_events('grok', shell_call('v', command, SUCCESS), validator=validator)
@@ -547,6 +613,32 @@ class GrokConsult(GrokFixture, unittest.TestCase):
                                                  'side': 'counterpart', 'phase': 'review'}])
         self.assertNotIn('auto-routing', err)
 
+    def test_hook_inspection_precedes_model_calls(self):
+        fake = self.home / 'fake'
+        row = {'event': 'session_start', 'hookType': 'command', 'target': 'private command',
+               'source': {'type': 'user'}, 'waitsForFolderTrust': True}
+        disabled = {**row, 'disabled': True, 'vendor': 'claude', 'compatibilityStatus': 'disabled'}
+        self.script('grok', {'text': fixtures.verdict()})
+        bad = [{'hooks': [{**row, 'source': {'type': source}}]} for source in ('user', 'project', 'policy')]
+        bad += [{}, {'hooks': None}, {'hooks': [{'disabled': True}]}, {'hooks': [{**row, 'disabled': 1}]},
+                {'hooks': [], 'loadErrors': ['private error']}, 'private malformed', None]
+        for data in bad:
+            with self.subTest(data=data):
+                if data is None:
+                    (fake / 'inspect-fails').touch()
+                    data = {'hooks': []}
+                (fake / 'inspect.json').write_text(data if isinstance(data, str) else json.dumps(data))
+                code, out, err = self.consult('review', str(self.plan_run()))
+                self.assertEqual(code, 1, out + err)
+                self.assertIn('Grok hooks', err)
+                self.assertNotIn('private', out + err)
+                self.assertEqual(self.calls('grok'), [])
+        (fake / 'inspect-fails').unlink()
+        (fake / 'inspect.json').write_text(json.dumps({'hooks': [disabled]}))
+        code, out, err = self.consult('review', str(self.plan_run()))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.calls('grok')), 1)
+
     def test_resume_uses_the_session(self):
         run = self.plan_run()
         self.script('grok', {'text': fixtures.verdict(overall='object', positions=('agree', 'object'))},
@@ -670,6 +762,16 @@ class GrokConsult(GrokFixture, unittest.TestCase):
         for args in (('status', str(run)), ('list',)):
             self.assertEqual(self.consult(*args, env=inside)[0], 0, args)
         isolated = {**inside, 'XDG_STATE_HOME': str(self.home / 'other-state')}
+        alias = self.home / 'alias'
+        alias.symlink_to(run)
+        for target in (run, alias):
+            code, _, err = self.consult('review', str(target), env=isolated)
+            self.assertEqual(code, 1)
+            self.assertIn('inside a consensus turn on the same state root', err)
+            self.assertIn(root, err)
+        outside = {**self.env, 'XDG_STATE_HOME': isolated['XDG_STATE_HOME']}
+        for args in (('status', str(run)), ('list',), ('roots', str(run))):
+            self.assertEqual(self.consult(*args, env=isolated), self.consult(*args, env=outside))
         code, _, err = self.consult('new', '--with', 'codex', '--driver', 'claude', '--mode', 'plan', '--title', 'T',
                                     env=isolated)
         self.assertEqual(code, 0, err)

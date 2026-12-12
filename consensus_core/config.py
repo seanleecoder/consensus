@@ -307,7 +307,7 @@ GROK_FLAGS = ('--output-format', 'stream-json', '--no-wait-for-background', '--n
 GROK_DENY = ('Bash(git push*)', 'Bash(git remote*)', 'Bash(git fetch*)', 'Bash(*consult.py*)', 'MCPTool(*)')
 GROK_READ_TOOLS = ('Read', 'Grep', 'Glob')
 # Home-relative paths whose reads every Grok turn denies: credentials and harness transcripts.
-GROK_DENIED_HOME = ('.grok/auth*', '.grok/agent-host/**', '.claude/projects/**', '.codex/sessions/**')
+GROK_DENIED_HOME = ('.grok/auth*', '.grok/agent-host/**', '.grok/sessions/**', '.claude/projects/**', '.codex/sessions/**')
 GROK_RULE_SYNTAX = frozenset('*?[](),\\')
 GROK_ISOLATION = {'GROK_SANDBOX': 'off', 'GROK_MEMORY': '0', 'GROK_WORKFLOWS': '0', 'GROK_DISABLE_AUTOUPDATER': '1',
                   'GROK_TELEMETRY_ENABLED': '0',
@@ -825,7 +825,7 @@ around the object is accepted. Use exactly the keys the schema names; every stri
 GROK_SELF_CHECK = """
 Before replying, check your draft with this command (a protocol check, not evidence; it earns no
 execution credit and reads no run state):
-python3 -I -B {checker} {spec} <<'JSON'
+{command} <<'JSON'
 <your draft JSON>
 JSON
 It exits 0 when the draft passes, or names what to fix. Fix every problem and check again.

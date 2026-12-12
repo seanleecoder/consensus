@@ -143,8 +143,12 @@ movement ends the run as `stalled`.
 - Grok ([adapter](../docs/grok.md)): `ignored a tool restriction` means Grok
   reported that a `--tools` entry names no tool, so its allowlist would be void; a
   turn that called a tool outside its profile, or changed its staged run files, is
-  refused too. `inside a consensus turn on the same state root` means a
-  `consult.py` started by Grok's shell tried to change the run it serves. An ELF
+  refused too. For a hook refusal, check `grok inspect --json` in the repository
+  for active hooks or loading errors. Consensus leaves login and trust settings
+  alone. For staging failures, set `TMPDIR` to a writable directory outside Git
+  checkouts and the consensus state root. `inside a consensus turn on the same
+  state root` means a nested `consult.py` tried to mutate that root, including
+  through a symlink or explicit run path. An ELF
   `grok` on Android is refused: use the guarded wrapper. An auto-router warning
   means `CONSENSUS_GROK_MODEL` was unset or `auto*`, so which model answered is
   unknown.

@@ -1312,15 +1312,17 @@ def pending(state, registry, limit=None):
 MUTATING = ('new', 'findings', 'supply', 'assess', 'register', 'ask', 'review')
 
 
-def counterpart_of_this_root():
-    """Whether CONSENSUS_COUNTERPART, which a Grok turn sets, names this STATE_ROOT."""
+def protected_destination(args):
+    """Check the actual mutation target even if the child has a different default root."""
     marker = os.environ.get('CONSENSUS_COUNTERPART')
     if not marker:
-        return False
+        return None
+    target = STATE_ROOT if args.verb == 'new' else Path(args.run)
     try:
-        return Path(marker).resolve() == STATE_ROOT.resolve()
+        root = target.resolve() if args.verb == 'new' else target.resolve().parent
+        return root if Path(marker).resolve() == root else None
     except (OSError, RuntimeError):
-        return True
+        return target
 
 
 def main(argv=None):
@@ -1397,9 +1399,9 @@ def main(argv=None):
                 parser.error(str(error))
     except SystemExit as exit_:
         return USAGE if exit_.code else OK
-    if args.verb in MUTATING and counterpart_of_this_root():
+    if args.verb in MUTATING and (destination := protected_destination(args)):
         print('consult: this consult.py runs inside a consensus turn on the same state root '
-              f'({STATE_ROOT}); a counterpart cannot start or change consensus runs there', file=sys.stderr)
+              f'({destination}); a counterpart cannot start or change consensus runs there', file=sys.stderr)
         return FAILED
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, cancel)

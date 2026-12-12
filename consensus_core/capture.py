@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import re
+import shlex
 
 import check_env
 
@@ -71,20 +72,28 @@ def claude_denials(event):
 
 
 def grok_validator(command, validator):
-    """Whether command is exactly the turn's grok_check.py call: one heredoc, nothing chained."""
+    """Recognize only the staged checker with a single stdin redirection."""
     if not validator:
         return False
-    checker, spec = validator
-    head = f"python3 -I -B {checker} {spec} <<'JSON'\n"
-    if not command.startswith(head):
+    header, newline, body = command.removesuffix('\n').partition('\n')
+    lexer = shlex.shlex(header, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    try:
+        tokens = list(lexer)
+    except ValueError:
         return False
-    body = command[len(head):].removesuffix('\n').split('\n')
-    return len(body) >= 2 and body[-1] == 'JSON' and 'JSON' not in body[:-1]
+    if len(tokens) != 7 or tokens[:5] != ['python3', '-I', '-B', *validator]:
+        return False
+    if tokens[5] == '<':
+        return not newline and bool(tokens[6])
+    lines = body.split('\n')
+    return tokens[5:] == ['<<', 'JSON'] and lines[-1] == 'JSON' and 'JSON' not in lines[:-1]
 
 
 def grok_events(events, validator=None):
     """Grok's shellToolCall events, correlated by call_id. Only a success or an integer exit
-    with isBackground false completed; a background command never earns credit."""
+    with isBackground false completed; background and aborted commands never earn credit."""
     commands, limitations = {}, []
     cwd = None
     for event in events:
@@ -129,11 +138,15 @@ def grok_events(events, validator=None):
         record['metadata'] = {'outcome': outcome, 'isBackground': background,
                               'outputTruncated': detail.get('outputTruncated'),
                               'outputTotalBytes': detail.get('outputTotalBytes')}
+        record['metadata'].update({k: detail[k] for k in ('aborted', 'abortReason') if k in detail})
         record['output'] = detail.get('stdout') if outcome != 'spawnError' else detail.get('error')
         if outcome == 'spawnError':
             record['status'] = 'denied'
         elif outcome in ('success', 'failure') and background is True:
             record['status'] = 'background'
+        elif detail.get('aborted') is True:
+            record['status'] = 'uncompleted'
+            record['exit_code'] = None
         elif outcome in ('success', 'failure') and background is False and type(code) is int:
             record['exit_code'] = code
             record['status'] = 'validator' if grok_validator(command, validator) else 'completed'

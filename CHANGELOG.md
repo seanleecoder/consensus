@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — Grok Build provider (experimental, live gates pending)
+## Unreleased — Grok Build provider (experimental)
 
 - Grok Build (`grok`) is a fourth provider: a counterpart in plan, debug,
   review (plain or `--verify`) and respond, and a driver (`--driver grok`,
@@ -17,7 +17,12 @@
 - Every Grok turn denies reads of the state root, Grok credentials and harness
   transcripts, and reads run files from a hash-checked staging copy.
   `CONSENSUS_COUNTERPART` makes a nested `consult.py` refuse to mutate runs on
-  the same state root.
+  the same state root, even through a symlink or a changed default state directory.
+- Grok checks for active hooks before each launch and protects both Grok transcript
+  stores. Staging is owner-only and retries outside the state root when needed.
+  Aborted foreground commands and standalone draft checks earn no execution
+  credit. Live gates require a guarded launcher, valid verdicts and evidence of
+  both denied and successful reads.
 - `CONSENSUS_GROK_MODEL`/`CONSENSUS_GROK_EFFORT` select the model and effort; a
   run on an auto router warns on every report surface. Model names may contain
   `=`.

@@ -1,10 +1,10 @@
 # Grok Build as a consensus provider
 
-**Experimental; live gates pending.** Grok Build (`grok`) can be the counterpart in
+**Experimental.** Grok Build (`grok`) can be the counterpart in
 plan, debug, review (plain or `--verify`) and respond, and it can drive a run. The
 offline suite covers the adapter against probe-shaped streams from grok 2.0.13
-(daemon route, Cursor team login). Parity with Claude Code and Codex is not claimed
-until the [live gates](#live-gates) pass.
+(daemon route, Cursor team login). Use the [live gates](#live-gates) to check
+the installed version and login.
 
 ```sh
 # Claude Code or Codex driving, Grok as counterpart:
@@ -50,8 +50,9 @@ These are limits of the Cursor login, found by probes, not choices:
   shape is from the grok 2.0.13 headless docs; no probe has caught one yet.
   On verified turns Grok is asked to check its draft with
   `consensus_core/grok_check.py` against a staged `answer-spec.json`. The checker
-  reuses the protocol checks, reads no run state and takes no lock. Its runs are
-  recorded with status `validator` and never earn execution credit.
+  reuses the protocol checks, reads no run state and takes no lock. A standalone
+  checker command with a heredoc or input file is recorded as `validator` and earns
+  no execution credit. Compound commands are recorded as a single shell call.
 - **Permission modes do not limit the shell.** Turns without verification get no
   `run_terminal_cmd` at all: their tools are `read_file,grep,glob`. Verified turns
   add `run_terminal_cmd` with `--always-approve`. `search_tool` and `use_tool` are
@@ -71,18 +72,27 @@ Every Grok turn runs with an allowlisted environment and the following settings:
 
 - `GROK_SANDBOX=off`, memory, workflows, telemetry and the auto-updater off, and all
   ten `GROK_{CLAUDE,CURSOR}_{SKILLS,HOOKS,RULES,MCPS,AGENTS}_ENABLED=false`.
+- Before each launch, including a resume, the guarded executable runs
+  `grok inspect --json` in the same directory and environment. The turn proceeds
+  only if the hook list is empty or every entry is explicitly disabled. Waiting
+  for folder trust alone is insufficient. Inspection times out after 20 seconds
+  or `CONSENSUS_TIMEOUT`, whichever is shorter. Configuration may still change
+  between inspection and launch.
 - `--deny` rules for `Read`, `Grep` and `Glob` on the consensus state root, on
-  `~/.grok/auth*`, `~/.grok/agent-host/**`, `~/.claude/projects/**` and
+  `~/.grok/auth*`, `~/.grok/agent-host/**`, `~/.grok/sessions/**`, `~/.claude/projects/**` and
   `~/.codex/sessions/**`. Shell rules deny `git push`, `git remote`, `git fetch` and
   any command containing `consult.py`; `MCPTool(*)` is denied too. A state root or
   home path containing rule syntax (`*?[](),\`) is refused.
 - Run files are read from a fresh read-only staging copy outside the state root and
   the repository. It holds the context, the pinned sources the phase allows and the
   earlier execution ledgers. The prompt names the copies. Their hashes are checked
-  after the turn, and the copy is deleted.
+  after the turn, and the copy is deleted. The private root starts at `0700`.
+  Sealed directories are `0500` and files are `0400`. If scratch overlaps the
+  state root, consensus retries once without `TMPDIR` and checks the new path.
 - `CONSENSUS_COUNTERPART=<state root>` makes a `consult.py` started inside the turn
   refuse `new`, `findings`, `supply`, `assess`, `register`, `ask` and `review` on that
-  state root. The skill stays visible to Grok through `~/.agents/skills`, so the
+  state root. Existing runs are checked by resolved path even if the child has
+  a different `XDG_STATE_HOME`. The skill stays visible to Grok through `~/.agents/skills`, so the
   prompt also says not to use it.
 - A turn fails if stderr says a `--tools`/`--disallowed-tools` entry names no tool
   (Grok then drops the allowlist). It also fails on any tool call outside the turn's
@@ -94,8 +104,8 @@ Every Grok turn runs with an allowlisted environment and the following settings:
 
 Shell `--deny` rules match command text statically. On verified turns they are
 defence in depth, not containment. The repository tripwire and the staged-copy hash
-check stay the integrity checks. A concurrently running run's staging copy is a
-random sibling under `$TMPDIR` and stays readable. A draft that mentions `consult.py`
+check stay the integrity checks. Processes running as the same user can still
+read concurrent staging copies. A draft that mentions `consult.py`
 makes the validator's heredoc match the `consult.py` deny rule. Grok then replies
 without the self-check, and the engine still validates the answer.
 
@@ -103,7 +113,9 @@ without the self-check, and the engine still validates the answer.
 
 Grok's `shellToolCall` events are correlated by `call_id`. Only `success` (exit 0)
 or `failure` with an integer `exitCode` and `isBackground: false` is a completed
-command. A background command (including a foreground one moved there by its
+command, provided it was not aborted. A foreground abort is `uncompleted` even
+when the exit code is `-1`. The ledger retains `aborted` and `abortReason` when
+supplied and records a capture limitation. A background command (including a foreground one moved there by its
 timeout) is recorded as `background` and earns no credit. A refused command is
 `denied`; any other shape is `uncompleted` and adds a capture limitation. A `retry`
 line adds none; an unknown event type, or a `system` event other than `init`, does.
@@ -118,17 +130,20 @@ Codex; Grok does not track the process it started.
 Android:
 
 ```bash
-CONSENSUS_GROK=1 agent-check/run-check.py --timeout 5400 -- python3 -B -m unittest tests.test_grok_gates -v
+CONSENSUS_GROK=1 agent-check/run-check.py --timeout 5400 --blocked-exit 125 -- python3 -B -m unittest tests.test_grok_gates -v
 ```
 
-The gates cover:
+An opted-in run fails if the guarded launcher is unavailable. The gates cover
 
 - the model gate: an unset model, `auto-smart` and a pinned model with
   `CONSENSUS_GROK_EFFORT=low`, and the warning on every surface;
-- the invalid-answer rate over `CONSENSUS_GROK_REPEAT` plan runs;
+- the invalid-answer rate over `CONSENSUS_GROK_REPEAT` plan runs (positive integer,
+  default 3). Each run must produce one valid verdict. Saved rejections count
+  even after a successful retry.
 - a prompted blind review of committed and untracked seeded bugs;
-- a verified turn: a state-root canary that `cat` must not reveal, a background
-  `sleep` earning no credit and not holding the turn, and a denied `consult.py`;
+- a verified turn with a policy denial for the exact protected `cat` command, a
+  successful read of a separate repository token, a background `sleep` earning
+  no credit and a denied `consult.py` command.
 - Grok driving `consult.py new` with Claude, Codex and Antigravity;
 - unchanged digests of `~/.grok/auth.json`, `config.toml` and
   `trusted_folders.toml`.

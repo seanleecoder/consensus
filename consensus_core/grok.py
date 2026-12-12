@@ -11,8 +11,10 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import uuid
 
@@ -23,12 +25,13 @@ from .capture import command_events, lenient_events, stream_events
 from .config import (
     GROK_ANSWER, GROK_ANSWER_VERSION, GROK_AUTO_ROUTER, GROK_DENIED_HOME, GROK_DENY, GROK_DISALLOWED_TOOLS,
     GROK_EVENTS, GROK_FLAGS, GROK_ISOLATION, GROK_NO_RECURSION, GROK_READ_TOOLS, GROK_REVIEW, GROK_REVIEW_SCOPES,
-    GROK_RULE_SYNTAX, GROK_SELF_CHECK, GROK_TOOLS, GROK_VERIFY_TOOLS, INVENTORY, MODEL_ENV, QUIET_GIT, model_flags,
+    GROK_RULE_SYNTAX, GROK_SELF_CHECK, GROK_TOOLS, GROK_VERIFY_TOOLS, INVENTORY, MODEL_ENV, QUIET_GIT, TIMEOUT,
+    model_flags,
 )
 from .discovery import ran_discovery
 from .errors import Exited, Failed
 from .integrity import review_context, write_context
-from .process import bounded_result
+from .process import bounded_result, grouped
 from .rendering import denied_note, review_coverage_note
 from .storage import sha256_text
 
@@ -64,6 +67,26 @@ def executable(env):
             raise Failed(f'{path} is an ELF binary: on Android run Grok through its guarded wrapper '
                          '(see docs/grok.md); consensus never starts an unguarded Grok')
     return path
+
+
+def check_hooks(path, repo, env):
+    """Inspect in the launch context. Hook commands and diagnostics may contain private data."""
+    try:
+        code, out, _ = grouped([path, 'inspect', '--json'], cwd=repo, env=env, timeout=min(20, TIMEOUT))
+        inventory = json.loads(out) if code == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
+        inventory = None
+    hooks = inventory.get('hooks') if isinstance(inventory, dict) else None
+    if not isinstance(hooks, list) or inventory.get('errors') or inventory.get('loadErrors'):
+        raise Failed('cannot verify Grok hooks; check grok inspect --json in this repository')
+    for row in hooks:
+        source = row.get('source') if isinstance(row, dict) else None
+        if not (isinstance(row, dict) and row.get('disabled') is True
+                and all(isinstance(row.get(k), str) and row[k].strip() for k in ('event', 'hookType', 'target'))
+                and isinstance(source, dict) and isinstance(source.get('type'), str) and source['type'].strip()
+                and not row.get('error') and not row.get('loadError')
+                and row.get('compatibilityStatus', 'disabled') == 'disabled'):
+            raise Failed('active or ambiguous Grok hooks; disable them and check grok inspect --json')
 
 
 def grok_env(state_root, verified=False):
@@ -204,9 +227,24 @@ class Staging:
     """A per-turn read-only copy of the run files a Grok turn may read, outside the state root
     and the repository. The prompt names the copies; their hashes are checked after the turn."""
 
-    def __init__(self, repo):
-        self.scratch = check_env.scratch(outside=repo)
-        self.root = Path(self.scratch.name).resolve()
+    def __init__(self, repo, state_root):
+        fallback = {k: v for k, v in os.environ.items() if k != 'TMPDIR'}
+        try:
+            for env in (os.environ, fallback):
+                scratch = check_env.scratch(env=env, outside=repo)
+                try:
+                    root = Path(scratch.name).resolve(strict=True)
+                except (OSError, RuntimeError):
+                    scratch.cleanup()
+                    raise
+                if not (root.is_relative_to(state_root) or state_root.is_relative_to(root)):
+                    self.scratch, self.root = scratch, root
+                    break
+                scratch.cleanup()
+            else:
+                raise Failed('Grok staging overlaps the state root; set TMPDIR outside it and the repository')
+        except (OSError, RuntimeError):  # Includes check_env.Unavailable.
+            raise Failed('cannot stage Grok files; set TMPDIR outside the state root and repository') from None
         self.mapping, self.hashes = {}, {}
 
     def add(self, source, relative):
@@ -232,8 +270,8 @@ class Staging:
 
     def seal(self):
         for path in sorted(self.root.rglob('*'), reverse=True):
-            path.chmod(0o444 if path.is_file() else 0o555)
-        self.root.chmod(0o555)
+            path.chmod(0o400 if path.is_file() else 0o500)
+        self.root.chmod(0o500)
 
     def map(self, text):
         for source in sorted(self.mapping, key=len, reverse=True):
@@ -308,6 +346,7 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
         raise Failed('grok runs its prompted review only as the first turn of a review thread')
     env = grok_env(state_root, verified)
     path = executable(env)
+    check_hooks(path, repo, env)
     limits, extra = None, []
     if blind:
         extra, limits = review_context(repo, scope)
@@ -320,7 +359,7 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
             preamble += f'Read {run / "context" / "submodules.diff"} for the local submodule patches.\n'
         if limitation := review_coverage_note(state, limits, side) if limits is not None else review_coverage_note(state):
             preamble += limitation + '\n'
-    staging = Staging(repo)
+    staging = Staging(repo, state_root)
     try:
         stage_run_files(staging, run, state, blind, schema, verified, sources)
         text = (GROK_NO_RECURSION + f'The repository to investigate is {repo}. Run files outside it are read-only '
@@ -329,7 +368,8 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
             text += GROK_ANSWER.format(schema=json.dumps(schema))
             if verified:
                 spec = staging.write('answer-spec.json', json.dumps(answer_spec(state, schema, facts)).encode())
-                text += GROK_SELF_CHECK.format(checker=CHECKER, spec=spec)
+                command = shlex.join(['python3', '-I', '-B', str(CHECKER), str(spec)])
+                text += GROK_SELF_CHECK.format(command=command)
             state.setdefault('grok_answer_sha', {})[side] = ANSWER_SHA
         prompt_file = staging.write('prompt.md', staging.map(text).encode())
         staging.seal()
