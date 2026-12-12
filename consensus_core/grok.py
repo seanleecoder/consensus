@@ -111,9 +111,9 @@ def check_checkout(repo, state_root):
 
 
 def deny_rules(state_root):
-    """--deny flags for every turn: deny beats allow and has no exceptions. Grok resolves the
-    requested path and matches rule text literally, so a rule must name the resolved path: one
-    written through a symlink denies nothing."""
+    """--deny flags for every turn: deny beats allow and has no exceptions. Grok does not
+    resolve symlinks in rule text, so a rule must name the resolved path: one written through a
+    symlink never denies reads through the resolved path."""
     home = Path.home().resolve()
     roots = list(dict.fromkeys(str(path) for path in (state_root, Path(state_root).resolve())))
     for text in (*roots, str(home)):

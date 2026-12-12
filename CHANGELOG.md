@@ -3,8 +3,9 @@
 ## Unreleased — Grok Build provider (experimental)
 
 - Grok's home read denials (credentials, Grok sessions, Claude and Codex
-  transcripts) now name the resolved home. Grok matches rule text against the
-  resolved requested path, so rules built from a symlinked `HOME` denied nothing.
+  transcripts) now name the resolved home. Grok does not resolve symlinks in rule
+  text, so rules built from a symlinked `HOME` never denied reads through the
+  resolved path.
 - A single fenced Grok answer whose strings contain a code fence is unwrapped, in
   the engine and in the in-turn self-check; Grok's `prompt_bytes` now measure its
   prompt file; respond briefs and the static-only Next line no longer call a

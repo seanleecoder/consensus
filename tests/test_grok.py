@@ -266,8 +266,8 @@ class GrokUnit(unittest.TestCase):
         self.assertIn('Glob', config.GROK_READ_TOOLS)
 
     def test_home_denials_name_the_resolved_home(self):
-        # Grok matches rule text against the resolved requested path: a rule spelled through a
-        # symlinked HOME denied nothing in a live grok-4.6 turn.
+        # Grok does not resolve symlinks in rule text: in live grok-4.6 turns a rule spelled
+        # through a symlinked HOME never denied reads through the resolved path.
         with tempfile.TemporaryDirectory() as tmp:
             real, link = Path(tmp) / 'real', Path(tmp) / 'link'
             real.mkdir()

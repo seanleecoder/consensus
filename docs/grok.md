@@ -88,9 +88,10 @@ Every Grok turn runs with an allowlisted environment and the following settings:
   `~/.codex/sessions/**`. Shell rules deny `git push`, `git remote`, `git fetch` and
   any command containing `consult.py`; `MCPTool(*)` is denied too. A state root or
   home path containing rule syntax (`*?[](),\`) is refused. Rules name resolved
-  paths: Grok resolves the requested path and matches rule text literally, so a
-  rule written through a symlinked `HOME` or state root would deny nothing. When Grok is either
-  driver or counterpart, the resolved checkout and state root must be separate.
+  paths: Grok does not resolve symlinks in rule text, so a rule written through a
+  symlinked `HOME` or state root would never deny reads through the resolved path.
+  When Grok is either driver or counterpart, the resolved checkout and state root
+  must be separate.
   A checkout inside the state root would itself be covered by the read denials.
 - Run files are read from a fresh read-only staging copy outside the state root and
   the repository. It holds the context, the pinned sources the phase allows and the
