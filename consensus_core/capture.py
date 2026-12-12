@@ -83,12 +83,15 @@ def grok_validator(command, validator):
         tokens = list(lexer)
     except ValueError:
         return False
-    if len(tokens) != 7 or tokens[:5] != ['python3', '-I', '-B', *validator]:
+    # The last four tokens are the checker, spec, redirection and its operand.
+    if not tokens or tokens[0] != 'python3' or tokens[-4:-2] != list(validator):
         return False
-    if tokens[5] == '<':
-        return not newline and bool(tokens[6])
-    delimiter = tokens[6]
-    if tokens[5] != '<<' or not delimiter or not newline:
+    if tokens[1:-4] not in (['-I', '-B'], ['-B', '-I'], ['-IB'], ['-BI']):
+        return False
+    redirect, delimiter = tokens[-2:]
+    if redirect == '<':
+        return not newline and bool(delimiter)
+    if redirect != '<<' or not delimiter or not newline:
         return False
     lines = body.split('\n')
     return lines[-1] == delimiter and delimiter not in lines[:-1]
@@ -116,7 +119,7 @@ def grok_events(events, validator=None):
         if 'function' in call:
             function = call['function']
             name = function.get('name') if isinstance(function, dict) else None
-            if name not in ('glob', 'grep', 'list_dir', 'get_command_or_subagent_output'):
+            if name not in ('glob', 'grep', 'get_command_or_subagent_output'):
                 limitations.append(f'unsupported Grok tool: {name}')
             continue
         shell = call.get('shellToolCall')

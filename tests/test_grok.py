@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shlex
 import subprocess
@@ -292,13 +293,16 @@ class GrokUnit(unittest.TestCase):
                     for directory in (stage.root, copy.parent):
                         self.assertEqual(directory.stat().st_mode & 0o777, 0o500)
                     self.assertEqual(copy.stat().st_mode & 0o777, 0o400)
-                    self.assertEqual(copy.read_bytes(), b'private')
+                    # Watch the inode across unlink even on Android, where hard links may be unavailable.
+                    witness = self.enterContext(copy.open('rb'))
+                    self.assertEqual(witness.read(), b'private')
                     stage.check()
                 finally:
                     stage.cleanup()
             finally:
                 os.umask(old)
             self.assertFalse(stage.root.exists())
+            self.assertEqual(os.fstat(witness.fileno()).st_mode & 0o777, 0o400)
 
     def test_staging_rejects_non_regular_files_before_reading(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -466,13 +470,15 @@ class GrokUnit(unittest.TestCase):
         grok.audit(read_only, verified=False)
         grok.audit([*read_only, *shell_call('s', 'ls', SUCCESS), *function_call('o', 'get_command_or_subagent_output')],
                    verified=True)
+        listing = function_call('l', 'list_dir')
         for verified in (False, True):
-            for events in (function_call('a', 'spawn_subagent'), function_call('b', 'search_tool'),
+            for events in (listing, function_call('a', 'spawn_subagent'), function_call('b', 'search_tool'),
                            function_call('c', 'use_tool'), function_call('d', 'edit_file'),
                            [{'type': 'tool_call', 'call_id': 'e', 'tool_call': {'editToolCall': {}}}]):
                 with self.subTest(verified=verified, events=events[-1]), \
                         self.assertRaisesRegex(consult.Failed, 'outside this turn'):
                     grok.audit(events, verified)
+        self.assertIn('unsupported Grok tool: list_dir', capture.command_events('grok', listing)['limitations'])
         with self.assertRaisesRegex(consult.Failed, 'outside this turn'):
             grok.audit(shell_call('s', 'ls', SUCCESS), verified=False)
         with self.assertRaisesRegex(consult.Failed, 'outside this turn'):
@@ -567,21 +573,27 @@ class GrokUnit(unittest.TestCase):
 
     def test_validator_calls_earn_no_credit(self):
         validator = ('/c/grok_check.py', '/s/answer-spec.json')
-        exact = "python3 -I -B /c/grok_check.py /s/answer-spec.json <<'JSON'\n{}\nJSON"
-        eof = "python3 -I -B /c/grok_check.py /s/answer-spec.json <<EOF\n{}\nEOF"
-        chained = ['git status && ' + exact, exact + '\ngit status', exact + '\nJSON\nrm -rf x\nJSON',
-                   exact.replace('/s/', '/t/'), eof + '\ngit status\nEOF', eof + '\nWRONG']
+
+        def checker(flags, paths=validator, redirect="<<'JSON'\n{}\nJSON"):
+            return shlex.join(['python3', *flags.split(), *paths]) + ' ' + redirect
+
+        exact = checker('-I -B')
+        eof = checker('-I -B', redirect='<<EOF\n{}\nEOF')
+        other = ['git status && ' + exact, exact + '\ngit status', exact + '\nJSON\nrm -rf x\nJSON',
+                 checker('-IB', ('/c/grok_check.py', '/t/answer-spec.json')), checker('-IB -O'),
+                 checker('-B'), eof + '\ngit status\nEOF', eof + '\nWRONG']
         quoted = ("/c's folder/grok_check.py", "/s's folder/answer-spec.json")
-        header = shlex.join(['python3', '-I', '-B', *quoted])
-        for command, paths in ((exact, validator), (eof, validator), (header + " <<'JSON'\n{}\nJSON\n", quoted),
-                               (header + " <<'EOF'\n{}\nEOF\n", quoted),
-                               (header + ' <<"END_DRAFT"\nJSON\nEND_DRAFT', quoted),
-                               (header + " < '/s/draft answer.json'", quoted)):
-            with self.subTest(command=command):
-                found = capture.command_events('grok', shell_call('v', command, SUCCESS), validator=paths)
-                self.assertEqual(found['commands'][0]['status'], 'validator')
-                self.assertFalse(capture.has_execution([found]))
-        for command in chained:
+        for flags in ('-I -B', '-B -I', '-IB', '-BI'):
+            for paths, redirect in ((validator, "<<'JSON'\n{}\nJSON"), (validator, '<<EOF\n{}\nEOF'),
+                                    (quoted, "<<'JSON'\n{}\nJSON\n"), (quoted, "<<'EOF'\n{}\nEOF\n"),
+                                    (quoted, '<<"END_DRAFT"\nJSON\nEND_DRAFT'),
+                                    (quoted, "< '/s/draft answer.json'")):
+                command = checker(flags, paths, redirect)
+                with self.subTest(command=command):
+                    found = capture.command_events('grok', shell_call('v', command, SUCCESS), validator=paths)
+                    self.assertEqual(found['commands'][0]['status'], 'validator')
+                    self.assertFalse(capture.has_execution([found]))
+        for command in other:
             with self.subTest(command=command):
                 found = capture.command_events('grok', shell_call('v', command, SUCCESS), validator=validator)
                 self.assertEqual(found['commands'][0]['status'], 'completed')
@@ -1071,6 +1083,25 @@ class GrokVerification(GrokFixture, unittest.TestCase):
             self.assertEqual(code, 0, out + err)
         self.propose(run, {'1': 'retain', '2': 'retain'})
         return run
+
+    def test_verification_scratch_avoids_symlink_to_state(self):
+        run = self.verified_run()
+        nested = run.parent / 'tmp'
+        nested.mkdir()
+        link = self.home / 'tmp-link'
+        link.symlink_to(nested)
+        self.queue('grok', fixtures.answer({'1': 'retain', '2': 'retain'}, checks={'1': 'static', '2': 'static'}))
+        code, out, err = self.consult('review', str(run), env={**self.env, 'TMPDIR': str(link)})
+        self.assertEqual(code, 0, out + err)
+        call = self.calls('grok')[-1]
+        match = re.search(r'Use scratch (.+?) for fixtures and output', call['prompt'])
+        self.assertIsNotNone(match)
+        scratch = Path(match[1]).resolve()
+        self.assertNotEqual(scratch, Path(call['staging']).resolve())
+        self.assertFalse(scratch.is_relative_to(run.parent.resolve()))
+        self.assertFalse(scratch.is_relative_to(self.repo.resolve()))
+        self.assertFalse(scratch.exists())
+        self.assertEqual(list(nested.iterdir()), [])
 
     def test_verified_turn_captures_commands_and_runs_the_validator(self):
         run = self.verified_run()

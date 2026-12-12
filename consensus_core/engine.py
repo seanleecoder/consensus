@@ -290,7 +290,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         root = (Path(run) / 'executions' / f'{state["execution_attempts"]:03}').resolve()
         root.mkdir(parents=True)
         (root / 'raw.ndjson').touch()
-        scratch = verification_scratch(repo)
+        scratch = (grok.scratch_outside(repo, Path(run).resolve().parent) if harness == 'grok'
+                   else verification_scratch(repo))
         capture = {'raw': root / 'raw.ndjson', 'scratch': scratch.name}
         ledger_note = projections.execution_manifest(run, state, history)
         if harness == 'antigravity':

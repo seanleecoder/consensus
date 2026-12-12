@@ -2,6 +2,15 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Standalone Grok draft checks earn no verification credit when the Python
+  flags are grouped or reordered. Grok rejects `list_dir` on both turn profiles.
+- The live Grok gate checks both the protected and control search patterns.
+  It rejects unrelated grep errors and still accepts the empty result observed
+  for protected searches on grok-4.6.
+- Grok verification scratch stays outside the checkout and state root. Staging
+  cleanup restores directory access without changing file modes. Git context
+  refreshes replace each destination atomically so a leftover FIFO cannot
+  stall a turn.
 - Grok's home read denials (credentials, Grok sessions, Claude and Codex
   transcripts) now name the resolved home. Grok does not resolve symlinks in rule
   text, so rules built from a symlinked `HOME` never denied reads through the

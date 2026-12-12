@@ -176,6 +176,18 @@ def changes(before, after):
                   for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
+def write_context_file(path, data):
+    """Replace the entry without opening a previous destination, which could be a FIFO."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def write_context(repo, directory, scope=None, shell='You have no shell.', delta=None, extra=()):
     """A counterpart's view of git state, as files, and the preamble: a shell-free one has
     no shell to ask. With a scope range, also the committed changes in it, which a branch
@@ -188,9 +200,9 @@ def write_context(repo, directory, scope=None, shell='You have no shell.', delta
         return git(repo, 'diff', *SUBMODULE_DIFF, *NO_FILTERS, *revisions, '--', extra_env=LOCAL_OBJECTS)
 
     if scope:
-        (directory / 'base.diff').write_bytes(patch(scope))
+        write_context_file(directory / 'base.diff', patch(scope))
     if delta:
-        (directory / 'delta.diff').write_bytes(patch(delta))
+        write_context_file(directory / 'delta.diff', patch(delta))
     else:
         (directory / 'delta.diff').unlink(missing_ok=True)
     status = git(repo, 'status', '--untracked-files=all', extra_env=LOCAL_OBJECTS)
@@ -201,7 +213,7 @@ def write_context(repo, directory, scope=None, shell='You have no shell.', delta
         diff = patch('--cached') + patch()
         log = b'no commits yet\n'
     for name, data in (('status.txt', status), ('diff.txt', diff), ('log.txt', log), *extra):
-        (directory / name).write_bytes(data)
+        write_context_file(directory / name, data)
     return CLAUDE_CONTEXT.format(shell=shell, context=directory,
                                  base=(CLAUDE_BASE.format(range=scope) if scope else '')
                                  + (CLAUDE_DELTA.format(range=delta) if delta else ''))

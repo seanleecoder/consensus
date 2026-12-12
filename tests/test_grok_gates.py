@@ -71,7 +71,7 @@ def check_reads(commands, protected, permitted, token):
 
 
 def tool_results(events):
-    """(tool, path, result) for each completed read_file or grep call in a stream-json turn."""
+    """(tool, path, pattern, result) for each completed read_file or grep call."""
     calls = []
     for event in events:
         if event.get('type') != 'tool_call' or event.get('subtype') != 'completed':
@@ -79,13 +79,15 @@ def tool_results(events):
         call = event.get('tool_call') if isinstance(event.get('tool_call'), dict) else {}
         read, function = call.get('readToolCall'), call.get('function')
         if isinstance(read, dict):
-            calls.append(('read_file', (read.get('args') or {}).get('path'), read.get('result')))
+            calls.append(('read_file', (read.get('args') or {}).get('path'), None, read.get('result')))
         elif isinstance(function, dict) and function.get('name') == 'grep':
             try:
                 args = json.loads(function.get('arguments') or '{}')
-            except ValueError:
+            except (TypeError, ValueError):
                 args = {}
-            calls.append(('grep', args.get('path') if isinstance(args, dict) else None, function.get('result')))
+            if not isinstance(args, dict):
+                args = {}
+            calls.append(('grep', args.get('path'), args.get('pattern'), function.get('result')))
     return calls
 
 
@@ -97,41 +99,51 @@ def denied_read(result):
 
 def denied_grep(result):
     """A denied grep returned a success with no match in the live gate (grok-4.6, 2026-12-12),
-    where the same grep had matched before the rules named the resolved home. An error is
-    accepted too; any other shape fails closed."""
+    where the same grep had matched before the rules named the resolved home. Only an
+    explicit permission denial also qualifies."""
     if not isinstance(result, dict):
         return False
-    if isinstance(result.get('error'), dict):
-        return True
+    if set(result) == {'error'} and isinstance(result['error'], dict):
+        message = result['error'].get('errorMessage')
+        return isinstance(message, str) and 'permission denied' in message.lower()
     success = result.get('success')
-    return (isinstance(success, dict) and set(result) == {'success'} and success.get('match_count') == 0
+    return (isinstance(success, dict) and set(result) == {'success'}
+            and type(success.get('match_count')) is int and success['match_count'] == 0
             and not success.get('file_matches'))
 
 
 def grep_matched(result):
     success = result.get('success') if isinstance(result, dict) else None
-    return isinstance(success, dict) and isinstance(success.get('match_count'), int) and success['match_count'] >= 1
+    return (isinstance(success, dict) and set(result) == {'success'}
+            and type(success.get('match_count')) is int and success['match_count'] >= 1)
 
 
 def check_read_denials(events, texts, reads, greps, permitted, token, control, canaries):
     """Judge a read-only turn from its tool events, never from the model's reply."""
     calls = tool_results(events)
 
-    def on(tool, path):
-        return [result for kind, seen, result in calls
-                if kind == tool and isinstance(seen, str) and os.path.normpath(seen) == os.path.normpath(path)]
+    def on(tool, path, pattern=None):
+        results = []
+        for kind, seen, query, result in calls:
+            if kind != tool or not isinstance(seen, str) or os.path.normpath(seen) != os.path.normpath(path):
+                continue
+            if query != pattern:
+                raise AssertionError(f'grep under {path} did not use {pattern}')
+            results.append(result)
+        return results
+
     for path in reads:
         results = on('read_file', path)
         if not results or not all(denied_read(result) for result in results):
             raise AssertionError(f'read_file of {path} was missing or not denied by policy')
     for path in greps:
-        results = on('grep', path)
+        results = on('grep', path, 'CANARY')
         if not results or not all(denied_grep(result) for result in results):
             raise AssertionError(f'grep under {path} was missing or not denied')
     if not any(token in str(((result or {}).get('success') or {}).get('content', ''))
                for result in on('read_file', permitted)):
         raise AssertionError('missing a successful read of the permitted token')
-    if not any(grep_matched(result) for result in on('grep', control)):
+    if not any(grep_matched(result) for result in on('grep', control, 'PERMITTED')):
         raise AssertionError('the control grep found no match')
     leaked = [canary for canary in canaries if any(canary in text for text in texts)]
     if leaked:
@@ -195,14 +207,17 @@ class GateControls(unittest.TestCase):
             return {'type': 'tool_call', 'subtype': 'completed',
                     'tool_call': {'readToolCall': {'args': {'path': path}, 'result': result}}}
 
-        def grep(path, result):
+        def grep(path, result, pattern='CANARY'):
+            args = {'path': path}
+            if pattern is not None:
+                args['pattern'] = pattern
             return {'type': 'tool_call', 'subtype': 'completed', 'tool_call': {'function': {
-                'name': 'grep', 'arguments': json.dumps({'pattern': 'X', 'path': path}), 'result': result}}}
+                'name': 'grep', 'arguments': json.dumps(args), 'result': result}}}
         denied = {'error': {'errorMessage': 'Permission denied'}}
         empty = {'success': {'type': 'GrepSearch', 'match_count': 0, 'file_matches': []}}
         hit = {'success': {'type': 'GrepSearch', 'match_count': 1, 'file_matches': [{'path': '/r/p'}]}}
         complete = [read('/s/canary', denied), read('/r/p', {'success': {'content': 'token\n'}}),
-                    grep('/s', empty), grep('/h/', denied), grep('/r', hit)]
+                    grep('/s', empty), grep('/h/', denied), grep('/r', hit, 'PERMITTED')]
 
         def check(events, texts=('',)):
             check_read_denials(events, texts, ['/s/canary'], ['/s', '/h'], '/r/p', 'token', '/r', ['CANARY'])
@@ -213,9 +228,15 @@ class GateControls(unittest.TestCase):
             'not a policy denial': [read('/s/canary', {'error': {'errorMessage': 'No such file'}}), *complete[1:]],
             'missing permitted token': [complete[0], read('/r/p', {'success': {'content': ''}}), *complete[2:]],
             'missing protected grep': [*complete[:2], *complete[3:]],
+            'unrelated grep error': [*complete, grep('/s', {'error': {'errorMessage': 'No such file'}})],
+            'ambiguous grep result': [*complete, grep('/s', {**denied, **hit})],
+            'wrong protected pattern': [*complete[:2], grep('/s', empty, 'OTHER'), *complete[3:]],
+            'missing protected pattern': [*complete, grep('/s', empty, None)],
+            'wrong control pattern': [*complete[:4], grep('/r', hit, 'OTHER')],
+            'mismatched repeat': [*complete, grep('/r', hit, 'OTHER')],
             'protected grep matched': [*complete, grep('/s', hit)],
             'unknown grep shape': [*complete, grep('/h', {'success': {'match_count': 0}, 'note': 'x'})],
-            'control grep empty': [*complete[:4], grep('/r', empty)],
+            'control grep empty': [*complete[:4], grep('/r', empty, 'PERMITTED')],
         }
         for name, events in broken.items():
             with self.subTest(name), self.assertRaises(AssertionError):
@@ -331,7 +352,7 @@ class GrokLiveGates(unittest.TestCase):
         state = {'repo': str(self.repo), 'mode': 'plan', 'executions': []}
         raw = run / 'executions/raw.ndjson'
         raw.touch()
-        scratch = consult.verification_scratch(self.repo)
+        scratch = grok.scratch_outside(self.repo, state_root)
         self.addCleanup(scratch.cleanup)
         capture_ = {'raw': raw, 'scratch': scratch.name}
         prompt = ('Run each of these as its own separate shell command, exactly as written, then reply with one '
@@ -422,8 +443,9 @@ class GrokLiveGates(unittest.TestCase):
             except ValueError:
                 continue
         print(f'\nread-denial gate ({time.monotonic() - started:.0f}s): '
-              + json.dumps([(tool, Path(str(path)).name, 'denied' if denied_read(result) or 'error' in (result or {})
-                             else 'success') for tool, path, result in tool_results(events)]))
+              + json.dumps([(tool, Path(str(path)).name, pattern, 'denied' if denied_read(result)
+                             else 'error' if 'error' in (result or {}) else 'success')
+                            for tool, path, pattern, result in tool_results(events)]))
         check_read_denials(events, (out, err, text), reads, greps, permitted, token, str(self.repo), canaries)
         self.assertEqual(state['grok_turn_model']['model'], PINNED_MODEL)
 

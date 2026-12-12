@@ -40,7 +40,7 @@ REVIEW_PROMPT_SHA = sha256_text(json.dumps([GROK_REVIEW, GROK_REVIEW_SCOPES], so
 ANSWER_SHA = sha256_text(json.dumps([GROK_ANSWER_VERSION, GROK_ANSWER, GROK_SELF_CHECK]))
 CHECKER = Path(__file__).resolve().parent / 'grok_check.py'
 
-READ_FUNCTIONS = frozenset({'glob', 'grep', 'list_dir'})
+READ_FUNCTIONS = frozenset({'glob', 'grep'})
 VERIFY_FUNCTIONS = READ_FUNCTIONS | {'get_command_or_subagent_output'}
 EVENTS = GROK_EVENTS
 VOIDED = re.compile(r'\bnames? no tool\b', re.IGNORECASE)
@@ -239,31 +239,38 @@ def accepted(out, err, expected):
     return events
 
 
+def scratch_outside(repo, state_root):
+    """Allocate staging or verification scratch outside both the checkout and denied tree."""
+    try:
+        excluded = (Path(repo).resolve(), Path(state_root).resolve())
+        # On retry exclude the state root from every candidate, including tempfile's cache.
+        for outside in excluded:
+            scratch = check_env.scratch(outside=outside)
+            try:
+                root = Path(scratch.name).resolve(strict=True)
+            except (OSError, RuntimeError):
+                scratch.cleanup()
+                raise
+            if not any(root.is_relative_to(path) or path.is_relative_to(root) for path in excluded):
+                return scratch
+            scratch.cleanup()
+    except (OSError, RuntimeError) as error:  # Includes check_env.Unavailable.
+        raise Failed('cannot allocate Grok scratch; set TMPDIR outside the state root and repository') from error
+    raise Failed('Grok scratch overlaps the state root or repository; set TMPDIR outside both')
+
+
 class Staging:
     """A per-turn read-only copy of the run files a Grok turn may read, outside the state root
     and the repository. The prompt names the copies; their hashes are checked after the turn."""
 
     def __init__(self, repo, state_root):
+        self.scratch = scratch_outside(repo, state_root)
         try:
-            repo, state_root = Path(repo).resolve(), Path(state_root).resolve()
-            # scratch always excludes Git trees. On retry exclude the state root from
-            # every candidate, including tempfile's cached directory.
-            for outside in (repo, state_root):
-                scratch = check_env.scratch(outside=outside)
-                try:
-                    root = Path(scratch.name).resolve(strict=True)
-                    identity = root.lstat()
-                except (OSError, RuntimeError):
-                    scratch.cleanup()
-                    raise
-                if not any(root.is_relative_to(path) or path.is_relative_to(root) for path in (repo, state_root)):
-                    self.scratch, self.root, self.identity = scratch, root, identity
-                    break
-                scratch.cleanup()
-            else:
-                raise Failed('Grok staging overlaps the state root or repository; set TMPDIR outside both')
-        except (OSError, RuntimeError):  # Includes check_env.Unavailable.
-            raise Failed('cannot stage Grok files; set TMPDIR outside the state root and repository') from None
+            self.root = Path(self.scratch.name).resolve(strict=True)
+            self.identity = self.root.lstat()
+        except (OSError, RuntimeError) as error:
+            self.scratch.cleanup()
+            raise Failed('cannot stage Grok files; set TMPDIR outside the state root and repository') from error
         self.mapping, self.hashes = {}, {}
 
     def add(self, source, relative):
@@ -325,13 +332,11 @@ class Staging:
             self.root.unlink(missing_ok=True)
             self.scratch.cleanup()
             return
+        # Unlink needs directory access. Changing file modes would affect other hard links.
         for path in (self.root, *self.root.rglob('*')):
             try:
-                mode = path.lstat().st_mode
-                if stat.S_ISDIR(mode):
+                if stat.S_ISDIR(path.lstat().st_mode):
                     path.chmod(stat.S_IRWXU)
-                elif stat.S_ISREG(mode):
-                    path.chmod(stat.S_IRUSR | stat.S_IWUSR)
             except OSError:
                 pass
         self.scratch.cleanup()

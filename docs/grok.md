@@ -52,7 +52,9 @@ These are limits of the Cursor login, found by probes, not choices:
   `consensus_core/grok_check.py` against a staged `answer-spec.json`. The checker
   reuses the protocol checks, reads no run state and takes no lock. A standalone
   checker command with a heredoc or input file is recorded as `validator` and earns
-  no execution credit. The heredoc may use any nonempty delimiter, including
+  no execution credit. This includes `python3 -I -B`, `python3 -B -I`,
+  `python3 -IB` and `python3 -BI` with the same checker and staged spec.
+  The heredoc may use any nonempty delimiter, including
   `EOF` or `'JSON'`. Its first matching terminator must end the command.
   Compound commands are recorded as a single shell call.
 - **Permission modes do not limit the shell.** Turns without verification get no
@@ -99,9 +101,15 @@ Every Grok turn runs with an allowlisted environment and the following settings:
   after a turn, consensus rejects a replaced staging root, symlinks, FIFOs and
   other special files. It removes the copy after the check. The private root
   starts at `0700`. Sealed directories are `0500` and files are `0400`.
-  If scratch overlaps the state root, consensus retries with that root excluded
-  from all candidates, including Python's cached temporary directory. It checks
-  the new path against both the checkout and the state root before copying.
+  Cleanup restores write access to directories only, preserving file modes
+  even when a file has another hard link.
+- Grok uses separate directories for staging and writable verification scratch.
+  Both must be outside the checkout and state root. If a candidate overlaps
+  the state root, consensus retries with that root excluded from all candidates,
+  including Python's cached temporary directory.
+- Each Git context file is written to a fresh temporary file in the same
+  directory and then renamed into place. A named pipe left at a destination
+  cannot block the next refresh waiting for a reader.
 - `CONSENSUS_COUNTERPART=<state root>` makes a `consult.py` started inside the turn
   refuse `new`, `findings`, `supply`, `assess`, `register`, `ask` and `review` on that
   state root. Existing runs are checked by resolved path even if the child has
@@ -109,8 +117,8 @@ Every Grok turn runs with an allowlisted environment and the following settings:
   prompt also says not to use it.
 - A turn fails if stderr says a `--tools`/`--disallowed-tools` entry names no tool
   (Grok then drops the allowlist). It also fails on any tool call outside the turn's
-  profile: subagents, edits, web, MCP, `search_tool`/`use_tool`, or a shell on a
-  read-only turn.
+  profile, including subagents, edits, web, MCP, `list_dir`, `search_tool`,
+  `use_tool` or a shell on a read-only turn.
 - The adapter makes the selected launcher path absolute before changing directories.
   Hook inspection and the turn use that same path even with relative `PATH` entries.
   On Android the adapter refuses an ELF `grok` on `PATH`. Use the guarded
@@ -159,11 +167,14 @@ An opted-in run fails if the guarded launcher is unavailable. The gates cover
 - a verified turn with a policy denial for the exact protected `cat` command, a
   successful read of a separate repository token, a background `sleep` earning
   no credit and a denied `consult.py` command.
-- a read-only turn whose `read_file` and `grep` calls on a state-root canary and
-  on canaries under every denied home path, through a symlinked home and its
-  resolved spelling, are denied, while a repository read and a control `grep`
-  succeed. It is judged from Grok's tool events, never its reply, and fails on a
-  skipped call. It makes no glob call (see above).
+- a read-only turn that checks `read_file` denials on the state-root canary
+  and every protected home fixture through both home spellings. The gate
+  also checks that `grep` searches for `CANARY` under the state root and both
+  spellings of `.claude/projects`. It accepts an explicit permission denial or
+  the empty result observed with grok-4.6. An empty result alone cannot show
+  why the search returned no matches. The repository control must find
+  `PERMITTED` and return the expected token on a file read. Missing calls,
+  mismatched patterns and unrelated errors fail the gate. It makes no glob call.
 - Grok driving `consult.py new` with Claude, Codex and Antigravity;
 - unchanged digests of `~/.grok/auth.json`, `config.toml` and
   `trusted_folders.toml`.
