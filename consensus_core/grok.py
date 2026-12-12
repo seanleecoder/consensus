@@ -57,6 +57,11 @@ def executable(env):
     path = shutil.which('grok', path=env.get('PATH'))
     if not path:
         raise Failed('grok is not on PATH')
+    # Inspection and launch change cwd to the checkout. Keep the wrapper selected here.
+    try:
+        path = str(Path(path).absolute())
+    except OSError as error:
+        raise Failed(f'cannot make the Grok launcher path absolute: {error}') from None
     if android():
         try:
             with open(path, 'rb') as file:
@@ -94,6 +99,15 @@ def grok_env(state_root, verified=False):
     makes a consult.py started inside the turn refuse to mutate this state root."""
     return harness_config.base_env(**QUIET_GIT, **GROK_ISOLATION, CONSENSUS_COUNTERPART=str(state_root),
                                    **({'PYTHONDONTWRITEBYTECODE': '1'} if verified else {}))
+
+
+def check_checkout(repo, state_root):
+    """The resolved checkout must remain readable under the Grok state-root denial."""
+    if repo.is_relative_to(state_root):
+        raise Failed('Grok read denials cover the checkout inside the consensus state root; '
+                     'set XDG_STATE_HOME so the state root and checkout are disjoint')
+    if state_root.is_relative_to(repo):
+        raise Failed('run artifacts must live outside the repository; set XDG_STATE_HOME accordingly')
 
 
 def deny_rules(state_root):
@@ -228,21 +242,24 @@ class Staging:
     and the repository. The prompt names the copies; their hashes are checked after the turn."""
 
     def __init__(self, repo, state_root):
-        fallback = {k: v for k, v in os.environ.items() if k != 'TMPDIR'}
         try:
-            for env in (os.environ, fallback):
-                scratch = check_env.scratch(env=env, outside=repo)
+            repo, state_root = Path(repo).resolve(), Path(state_root).resolve()
+            # scratch always excludes Git trees. On retry exclude the state root from
+            # every candidate, including tempfile's cached directory.
+            for outside in (repo, state_root):
+                scratch = check_env.scratch(outside=outside)
                 try:
                     root = Path(scratch.name).resolve(strict=True)
+                    identity = root.lstat()
                 except (OSError, RuntimeError):
                     scratch.cleanup()
                     raise
-                if not (root.is_relative_to(state_root) or state_root.is_relative_to(root)):
-                    self.scratch, self.root = scratch, root
+                if not any(root.is_relative_to(path) or path.is_relative_to(root) for path in (repo, state_root)):
+                    self.scratch, self.root, self.identity = scratch, root, identity
                     break
                 scratch.cleanup()
             else:
-                raise Failed('Grok staging overlaps the state root; set TMPDIR outside it and the repository')
+                raise Failed('Grok staging overlaps the state root or repository; set TMPDIR outside both')
         except (OSError, RuntimeError):  # Includes check_env.Unavailable.
             raise Failed('cannot stage Grok files; set TMPDIR outside the state root and repository') from None
         self.mapping, self.hashes = {}, {}
@@ -279,19 +296,40 @@ class Staging:
         return text
 
     def check(self):
-        found = {path for path in self.root.rglob('*') if not path.is_dir()}
-        changed = sorted(str(path) for path, digest in self.hashes.items()
-                         if path not in found or hashlib.sha256(path.read_bytes()).hexdigest() != digest)
-        extra = sorted(str(path) for path in found - set(self.hashes))
+        refused = 'grok changed its staged run files during the turn; answer refused: '
+        try:
+            root = self.root.lstat()
+            if not stat.S_ISDIR(root.st_mode) or not os.path.samestat(root, self.identity):
+                raise Failed(refused + str(self.root))
+            found = set()
+            for path in self.root.rglob('*'):
+                mode = path.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    continue
+                if not stat.S_ISREG(mode):
+                    raise Failed(refused + str(path))
+                found.add(path)
+            changed = sorted(str(path) for path, digest in self.hashes.items()
+                             if path not in found or hashlib.sha256(path.read_bytes()).hexdigest() != digest)
+            extra = sorted(str(path) for path in found - self.hashes.keys())
+        except OSError as error:
+            raise Failed(refused + str(error)) from None
         if changed or extra:
-            raise Failed('grok changed its staged run files during the turn; answer refused: '
-                         + ', '.join(changed + extra))
+            raise Failed(refused + ', '.join(changed + extra))
 
     def cleanup(self):
+        # Never traverse a replacement link as the starting point of rglob.
+        if self.root.is_symlink() or not self.root.is_dir():
+            self.root.unlink(missing_ok=True)
+            self.scratch.cleanup()
+            return
         for path in (self.root, *self.root.rglob('*')):
             try:
-                if not path.is_symlink():
-                    path.chmod(stat.S_IRWXU if path.is_dir() else stat.S_IRUSR | stat.S_IWUSR)
+                mode = path.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    path.chmod(stat.S_IRWXU)
+                elif stat.S_ISREG(mode):
+                    path.chmod(stat.S_IRUSR | stat.S_IWUSR)
             except OSError:
                 pass
         self.scratch.cleanup()
@@ -340,6 +378,7 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
     run = Path(run).resolve()
     repo = Path(state['repo'])
     state_root = run.parent
+    check_checkout(repo.resolve(), state_root)
     verified = capture is not None
     blind = prompt is None
     if blind and (session or verified):

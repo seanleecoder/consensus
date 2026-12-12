@@ -52,7 +52,9 @@ These are limits of the Cursor login, found by probes, not choices:
   `consensus_core/grok_check.py` against a staged `answer-spec.json`. The checker
   reuses the protocol checks, reads no run state and takes no lock. A standalone
   checker command with a heredoc or input file is recorded as `validator` and earns
-  no execution credit. Compound commands are recorded as a single shell call.
+  no execution credit. The heredoc may use any nonempty delimiter, including
+  `EOF` or `'JSON'`. Its first matching terminator must end the command.
+  Compound commands are recorded as a single shell call.
 - **Permission modes do not limit the shell.** Turns without verification get no
   `run_terminal_cmd` at all: their tools are `read_file,grep,glob`. Verified turns
   add `run_terminal_cmd` with `--always-approve`. `search_tool` and `use_tool` are
@@ -82,13 +84,18 @@ Every Grok turn runs with an allowlisted environment and the following settings:
   `~/.grok/auth*`, `~/.grok/agent-host/**`, `~/.grok/sessions/**`, `~/.claude/projects/**` and
   `~/.codex/sessions/**`. Shell rules deny `git push`, `git remote`, `git fetch` and
   any command containing `consult.py`; `MCPTool(*)` is denied too. A state root or
-  home path containing rule syntax (`*?[](),\`) is refused.
+  home path containing rule syntax (`*?[](),\`) is refused. When Grok is either
+  driver or counterpart, the resolved checkout and state root must be separate.
+  A checkout inside the state root would itself be covered by the read denials.
 - Run files are read from a fresh read-only staging copy outside the state root and
   the repository. It holds the context, the pinned sources the phase allows and the
-  earlier execution ledgers. The prompt names the copies. Their hashes are checked
-  after the turn, and the copy is deleted. The private root starts at `0700`.
-  Sealed directories are `0500` and files are `0400`. If scratch overlaps the
-  state root, consensus retries once without `TMPDIR` and checks the new path.
+  earlier execution ledgers. The prompt names the copies. Before hashing them
+  after a turn, consensus rejects a replaced staging root, symlinks, FIFOs and
+  other special files. It removes the copy after the check. The private root
+  starts at `0700`. Sealed directories are `0500` and files are `0400`.
+  If scratch overlaps the state root, consensus retries with that root excluded
+  from all candidates, including Python's cached temporary directory. It checks
+  the new path against both the checkout and the state root before copying.
 - `CONSENSUS_COUNTERPART=<state root>` makes a `consult.py` started inside the turn
   refuse `new`, `findings`, `supply`, `assess`, `register`, `ask` and `review` on that
   state root. Existing runs are checked by resolved path even if the child has
@@ -98,7 +105,9 @@ Every Grok turn runs with an allowlisted environment and the following settings:
   (Grok then drops the allowlist). It also fails on any tool call outside the turn's
   profile: subagents, edits, web, MCP, `search_tool`/`use_tool`, or a shell on a
   read-only turn.
-- On Android the adapter refuses an ELF `grok` on `PATH`: run Grok through its guarded
+- The adapter makes the selected launcher path absolute before changing directories.
+  Hook inspection and the turn use that same path even with relative `PATH` entries.
+  On Android the adapter refuses an ELF `grok` on `PATH`. Use the guarded
   text wrapper. Consensus never passes `--sandbox` and never enables Landlock, which
   has rebooted this vendor kernel.
 

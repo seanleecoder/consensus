@@ -87,8 +87,11 @@ def grok_validator(command, validator):
         return False
     if tokens[5] == '<':
         return not newline and bool(tokens[6])
+    delimiter = tokens[6]
+    if tokens[5] != '<<' or not delimiter or not newline:
+        return False
     lines = body.split('\n')
-    return tokens[5:] == ['<<', 'JSON'] and lines[-1] == 'JSON' and 'JSON' not in lines[:-1]
+    return lines[-1] == delimiter and delimiter not in lines[:-1]
 
 
 def grok_events(events, validator=None):

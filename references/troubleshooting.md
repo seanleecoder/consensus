@@ -145,8 +145,13 @@ movement ends the run as `stalled`.
   turn that called a tool outside its profile, or changed its staged run files, is
   refused too. For a hook refusal, check `grok inspect --json` in the repository
   for active hooks or loading errors. Consensus leaves login and trust settings
-  alone. For staging failures, set `TMPDIR` to a writable directory outside Git
-  checkouts and the consensus state root. `inside a consensus turn on the same
+  alone. If Grok read denials cover the checkout, move the checkout outside
+  the consensus state root or choose a separate `XDG_STATE_HOME` for a new run.
+  Existing runs use the resolved parent of the run directory.
+  For staging failures, set `TMPDIR` to a writable directory outside Git
+  checkouts and the consensus state root. Consensus skips overlapping cached
+  directories on retry. A staged file replaced by a symlink or FIFO causes the
+  turn to fail before the file is opened. `inside a consensus turn on the same
   state root` means a nested `consult.py` tried to mutate that root, including
   through a symlink or explicit run path. An ELF
   `grok` on Android is refused: use the guarded wrapper. An auto-router warning

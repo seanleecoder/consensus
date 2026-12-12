@@ -23,6 +23,10 @@
   Aborted foreground commands and standalone draft checks earn no execution
   credit. Live gates require a guarded launcher, valid verdicts and evidence of
   both denied and successful reads.
+- Grok keeps the same absolute launcher path across directory changes and
+  recognizes standalone draft checks with custom heredoc delimiters. It refuses
+  checkouts inside the denied state root, skips overlapping cached scratch paths
+  on retry and rejects symlinks and special files before hashing staged data.
 - `CONSENSUS_GROK_MODEL`/`CONSENSUS_GROK_EFFORT` select the model and effort; a
   run on an auto router warns on every report surface. Model names may contain
   `=`.

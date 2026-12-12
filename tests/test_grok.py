@@ -278,6 +278,37 @@ class GrokUnit(unittest.TestCase):
                 os.umask(old)
             self.assertFalse(stage.root.exists())
 
+    def test_staging_rejects_non_regular_files_before_reading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / 'outside'
+            outside.write_bytes(b'original')
+            outside.chmod(0o644)
+            for kind in ('fifo', 'symlink', 'root-link'):
+                with self.subTest(kind=kind):
+                    stage = grok.Staging(base / 'repo', base / 'state')
+                    try:
+                        target = stage.write('prompt.md', b'original')
+                        stage.seal()
+                        stage.check()
+                        stage.root.chmod(0o700)
+                        target.unlink()
+                        if kind == 'fifo':
+                            os.mkfifo(target)
+                        elif kind == 'symlink':
+                            target.symlink_to(outside)
+                        else:
+                            stage.root.rmdir()
+                            stage.root.symlink_to(base)
+                        # A regression must fail immediately rather than wait for a FIFO writer.
+                        with mock.patch.object(Path, 'read_bytes', side_effect=AssertionError('unsafe read')):
+                            with self.assertRaisesRegex(consult.Failed, 'changed its staged run files'):
+                                stage.check()
+                    finally:
+                        stage.cleanup()
+                    self.assertFalse(stage.root.exists())
+                    self.assertEqual(outside.stat().st_mode & 0o777, 0o644)
+
     def test_staging_avoids_state_even_via_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -294,10 +325,28 @@ class GrokUnit(unittest.TestCase):
                     finally:
                         stage.cleanup()
                     self.assertEqual(os.environ['TMPDIR'], str(path))
-                    os.environ['PREFIX'] = str(state)
+                    self.assertEqual(list(nested.iterdir()), [])
+
+            # Keep the linked helper's search order, substituting a disposable final /tmp.
+            last = base / 'last'
+            last.mkdir()
+            with mock.patch.dict(os.environ, TMPDIR=str(link), PREFIX=str(state)), \
+                    mock.patch.object(tempfile, 'gettempdir', return_value=str(nested)), \
+                    mock.patch.object(grok.check_env, 'Path', side_effect=lambda p: last if p == '/tmp' else Path(p)):
+                stage = grok.Staging(repo, state)
+                try:
+                    self.assertEqual(stage.root.parent, last)
+                finally:
+                    stage.cleanup()
+                self.assertEqual(os.environ['TMPDIR'], str(link))
+                self.assertEqual(list(nested.iterdir()), [])
+            repo.mkdir()
+            for denied in (nested, repo):
+                with self.subTest(denied=denied), mock.patch.object(
+                        grok.check_env, 'scratch', side_effect=lambda **kw: tempfile.TemporaryDirectory(dir=denied)):
                     with self.assertRaisesRegex(consult.Failed, 'TMPDIR'):
                         grok.Staging(repo, state)
-                    self.assertEqual(list(nested.iterdir()), [])
+                    self.assertEqual(list(denied.iterdir()), [])
 
     def test_elf_grok_is_refused_on_android(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -313,6 +362,25 @@ class GrokUnit(unittest.TestCase):
                         self.assertEqual(grok.executable({'PATH': tmp}), str(path))
                 with mock.patch.object(grok, 'android', return_value=False):
                     self.assertEqual(grok.executable({'PATH': tmp}), str(path))
+
+            repo = Path(tmp) / 'repo'
+            wrapper, other = Path(tmp) / 'bin/grok', repo / 'bin/grok'
+            for launcher, data in ((wrapper, b'#!/bin/sh\n'), (other, b'\x7fELF')):
+                launcher.parent.mkdir(parents=True)
+                launcher.write_bytes(data)
+                launcher.chmod(0o755)
+            previous = Path.cwd()
+            try:
+                with mock.patch.object(grok, 'android', return_value=True):
+                    os.chdir(tmp)
+                    selected = Path(grok.executable({'PATH': 'bin'}))
+                    os.chdir(repo)
+                    self.assertTrue(selected.is_absolute())
+                    self.assertTrue(selected.samefile(wrapper))
+                    with self.assertRaisesRegex(consult.Failed, 'ELF binary'):
+                        grok.executable({'PATH': 'bin'})
+            finally:
+                os.chdir(previous)
 
     def stream(self, *middle, session='s-1', result=True, model='grok-4.6', text='answer'):
         events = [{'type': 'system', 'subtype': 'init', 'session_id': session, 'model': model, 'cwd': '/r'},
@@ -476,11 +544,14 @@ class GrokUnit(unittest.TestCase):
     def test_validator_calls_earn_no_credit(self):
         validator = ('/c/grok_check.py', '/s/answer-spec.json')
         exact = "python3 -I -B /c/grok_check.py /s/answer-spec.json <<'JSON'\n{}\nJSON"
+        eof = "python3 -I -B /c/grok_check.py /s/answer-spec.json <<EOF\n{}\nEOF"
         chained = ['git status && ' + exact, exact + '\ngit status', exact + '\nJSON\nrm -rf x\nJSON',
-                   exact.replace('/s/', '/t/')]
+                   exact.replace('/s/', '/t/'), eof + '\ngit status\nEOF', eof + '\nWRONG']
         quoted = ("/c's folder/grok_check.py", "/s's folder/answer-spec.json")
         header = shlex.join(['python3', '-I', '-B', *quoted])
-        for command, paths in ((exact, validator), (header + " <<'JSON'\n{}\nJSON\n", quoted),
+        for command, paths in ((exact, validator), (eof, validator), (header + " <<'JSON'\n{}\nJSON\n", quoted),
+                               (header + " <<'EOF'\n{}\nEOF\n", quoted),
+                               (header + ' <<"END_DRAFT"\nJSON\nEND_DRAFT', quoted),
                                (header + " < '/s/draft answer.json'", quoted)):
             with self.subTest(command=command):
                 found = capture.command_events('grok', shell_call('v', command, SUCCESS), validator=paths)
@@ -790,6 +861,36 @@ class GrokConsult(GrokFixture, unittest.TestCase):
         code, _, err = self.consult('new', '--with', 'claude', '--driver', 'codex', '--mode', 'plan', '--title', 'T',
                                     env=env)
         self.assertEqual(code, 0, err)
+
+        # Reverse overlap through a symlink, including an existing run opened with a
+        # different default root. Read-only status must still work without creating a lock.
+        state = self.home / 'denied'
+        self.repo = fixtures.make_repo(state / 'checkout')
+        alias = self.home / 'nested/agent-config/consensus'
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(state)
+        env = {**self.env, 'XDG_STATE_HOME': str(self.home / 'nested')}
+        for driver, counterpart in (('codex', 'grok'), ('grok', 'codex')):
+            code, _, err = self.consult('new', '--driver', driver, '--with', counterpart, '--mode', 'plan',
+                                        '--title', 'T', env=env)
+            self.assertEqual(code, 1, err)
+            self.assertIn('Grok read denials cover the checkout', err)
+            self.assertEqual(list(state.iterdir()), [self.repo])
+        code, _, err = self.consult('new', '--driver', 'codex', '--with', 'claude', '--mode', 'plan',
+                                    '--title', 'T', env=env)
+        self.assertEqual(code, 0, err)
+        run = self.plan_run().rename(state / 'moved')
+        (run / 'lock').unlink()
+        code, _, err = self.consult('ask', str(alias / 'moved'), stdin='q')
+        self.assertEqual(code, 1, err)
+        self.assertIn('Grok read denials cover the checkout', err)
+        self.assertFalse((run / 'lock').exists())
+        self.assertEqual(self.consult('status', str(run))[0], 0)
+        self.assertEqual(self.calls('grok'), [])
+        with mock.patch.object(grok, 'check_hooks') as inspect:
+            with self.assertRaisesRegex(consult.Failed, 'Grok read denials cover the checkout'):
+                grok.grok_turn(run, {'repo': str(self.repo)}, None, 'q', None, None)
+            inspect.assert_not_called()
 
 
 class GrokReview(GrokFixture, unittest.TestCase):

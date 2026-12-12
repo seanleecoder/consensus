@@ -517,7 +517,7 @@ def cmd_new(args):
                 agy, runner, scope)
             counterpart_state['antigravity_runner'] = runner
     # After Antigravity's own, more specific repository refusals; before anything is created.
-    check_run_location(STATE_ROOT, repo, args.verify, args.counterpart, args.driver)
+    check_run_location(STATE_ROOT, repo, args.verify, args.counterpart, args.driver, new=True)
     if args.counterpart == 'antigravity':
         agy_qualifications.check_grants((repo, *args.read))
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
@@ -592,19 +592,23 @@ def require_usable(state):
 INSIDE_REPO = 'run artifacts must live outside the repository; set XDG_STATE_HOME accordingly'
 
 
-def check_run_location(run, repo, verify, counterpart, driver=None):
+def check_run_location(run, repo, verify, counterpart, driver=None, *, new):
     """Never put run artifacts in paths traversed by the repository snapshots. Antigravity's
     grants and Grok's read denials of the state root must not overlap the checkout either."""
     try:
         path, repo = Path(run).resolve(), Path(repo).resolve()
         in_checkout = path.is_relative_to(repo)
-        if not in_checkout or (not verify and counterpart not in PROMPTED_PROVIDERS and driver != 'grok'):
-            in_git = any(path.is_relative_to(directory) for directory in integrity.git_directories(repo))
-            if not in_git and (not in_checkout or integrity.ignored_directory(repo, path.relative_to(repo))):
-                return
+        may_ignore = not verify and counterpart not in PROMPTED_PROVIDERS and driver != 'grok'
+        allowed = (not in_checkout or may_ignore) and not any(
+            path.is_relative_to(directory) for directory in integrity.git_directories(repo))
+        if allowed and in_checkout:
+            allowed = integrity.ignored_directory(repo, path.relative_to(repo))
     except (OSError, RuntimeError, Failed) as error:
         raise Failed(f'{INSIDE_REPO} ({error})') from None
-    raise Failed(INSIDE_REPO)
+    if not allowed:
+        raise Failed(INSIDE_REPO)
+    if 'grok' in (counterpart, driver):
+        grok.check_checkout(repo, path if new else path.parent)
 
 
 @contextmanager
@@ -616,11 +620,11 @@ def active_run(run):
         # read-only first, so a live turn is not diagnosed as an interruption.
         state = load(run)
         require_usable(state)
-        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'])
+        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'], new=False)
     with locked(run, create=create_lock):
         state = load(run)
         require_usable(state)
-        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'])
+        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'], new=False)
         registry = candidates(run, state) if candidate_mode(state) else None
         try:
             yield state, registry
