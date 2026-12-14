@@ -2,6 +2,8 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- The docs no longer tell drivers to pin a Grok model: unset follows the model
+  and effort in Grok's config.
 - Standalone Grok draft checks earn no verification credit when the Python
   flags are grouped or reordered. Grok rejects `list_dir` on both turn profiles.
 - The live Grok gate checks both the protected and control search patterns.

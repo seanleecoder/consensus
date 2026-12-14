@@ -155,7 +155,9 @@ movement ends the run as `stalled`.
   state root` means a nested `consult.py` tried to mutate that root, including
   through a symlink or explicit run path. An ELF
   `grok` on Android is refused: use the guarded wrapper. An auto-router warning
-  means `CONSENSUS_GROK_MODEL` was unset or `auto*`, so which model answered is
-  unknown.
+  means Grok ran on an auto router (`auto*`, from its config default or an
+  explicit value) or did not report its model without an explicit non-auto
+  `CONSENSUS_GROK_MODEL`, so which model answered is unknown. Leaving the
+  variable unset does not warn when Grok's configured default is a specific model.
 
 See [maintenance](maintenance.md) for extraction boundaries, replay, acceptance and deferred experiments.
