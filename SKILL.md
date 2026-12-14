@@ -80,9 +80,11 @@ Grok supports plan/debug, review (plain or `--verify`) and respond, as
 counterpart or driver. It has no trustworthy native review, so its `findings`
 turn, on either side, is always the consensus-owned blind prompt, read-only with
 read_file/grep and no shell. Its answers are prompted and validated, not
-schema-enforced. Set `CONSENSUS_GROK_MODEL` (and optionally
-`CONSENSUS_GROK_EFFORT`) for a reproducible model: a run on Grok's auto router
-warns. See the [Grok adapter](docs/grok.md).
+schema-enforced. Leave `CONSENSUS_GROK_MODEL` and `CONSENSUS_GROK_EFFORT` unset
+so Grok uses the model and effort configured in Grok. Set them only when the user
+asks for a specific model or effort, or when a run warns that Grok's default is an
+auto router; then ask the user which model to pin. Never copy a model name from
+these docs or the tests. See the [Grok adapter](docs/grok.md).
 
 `findings` makes two bounded provider turns plus integrity/setup overhead.
 `assess`, `ask` and `review` may take minutes too. Claude: run long calls in

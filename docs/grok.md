@@ -20,16 +20,18 @@ creates `~/.grok`, and consensus never changes Grok's login, `auth.json`,
 
 ## Model selection
 
-`CONSENSUS_GROK_MODEL` and `CONSENSUS_GROK_EFFORT` work like the other providers'
-variables: `--model` and `--effort` are passed only when set, otherwise Grok uses
-its own default. That default can be an **auto router** (`auto-smart`), which picks
+Leave `CONSENSUS_GROK_MODEL` and `CONSENSUS_GROK_EFFORT` unset by default. They
+work like the other providers' variables: `--model` and `--effort` are passed only
+when set, otherwise Grok uses its own default. That default can be an **auto router** (`auto-smart`), which picks
 a model per request, possibly not a Grok model; the stream's `init.model` then names
 only the router. Every answered Grok turn records `init.model` in
 `state.json` (`grok_models`). When a recorded model is an auto router, or is
 unrecorded without an explicit non-auto `CONSENSUS_GROK_MODEL`, the run warns once
 on stderr and in `transcript.md`, and the warning appears in `status`, `outcome.md`
-and `threads.md`. Set `CONSENSUS_GROK_MODEL` (for example `grok-4.6`) for
-reproducible runs.
+and `threads.md`. Unset follows `[models] default` and `default_reasoning_effort`
+in Grok's own config and does not warn when that default is a specific model. Set
+`CONSENSUS_GROK_MODEL` only to override it at the user's request or when that
+default is an auto router.
 
 ## What differs from Claude Code and Codex
 
@@ -179,4 +181,5 @@ An opted-in run fails if the guarded launcher is unavailable. The gates cover
 - unchanged digests of `~/.grok/auth.json`, `config.toml` and
   `trusted_folders.toml`.
 
-Every gate but the model gate pins `CONSENSUS_GROK_MODEL` (default `grok-4.6`).
+Every gate but the model gate pins `CONSENSUS_GROK_MODEL` (default `grok-4.6`)
+for test reproducibility, not as a recommendation for runs.
