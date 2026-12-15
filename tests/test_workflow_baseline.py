@@ -1,4 +1,7 @@
+import fcntl
+from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -6,12 +9,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from consensus_core import baseline
+from consensus_core import aggregate, replay
 from consensus_core.config import FORMAT, RESPOND_FORMAT, REVIEW_FORMAT
 from consensus_core.integrity import plan_digest
 from consensus_core.registry import source_pins
 from consensus_core.storage import dumps, sha256_text
-from tools import prompt_counts
+from tools import baseline, prompt_counts
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = 'synthetic-private-canary'
@@ -53,42 +56,47 @@ class ArchiveBaseline(unittest.TestCase):
         (run / 'state.json').write_text(dumps(state))
         return run
 
+    def cli(self, *args):
+        return subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'tools/aggregate.py'),
+                               *map(str, args)], capture_output=True, text=True)
+
     def test_selected_archive_totals_lineage_scope_and_no_disclosure_or_writes(self):
         review = self.run_archive(
             PRIVATE, 'review', registry=[
                 {'root_id': 'opaque-1', 'origin': 'driver-review'},
                 {'root_id': 'opaque-2', 'origin': 'counterpart-review'}],
             tags=['fix', 'discuss'], base_sha='private-base', allow_extra_followup=False, over_budget=[],
+            chain_depth=1, discovery_runs=1,
             sides={s: {'source_sha': None} for s in ('driver', 'counterpart')}, events=[
                 {'event': 'provider-call-start', 'invocation_id': 'a', 'phase': 'native-review'},
                 {'event': 'runtime-check', 'elapsed_seconds': 100, 'phase': 'native-review'},
                 {'event': 'provider-call', 'invocation_id': 'a', 'phase': 'native-review',
-                 'elapsed_seconds': 4, 'error': 'grok timed out after 4s (CONSENSUS_TIMEOUT)'},
+                 'elapsed_seconds': 4, 'error': '/opt/my tools/grok timed out after 4s (CONSENSUS_TIMEOUT)'},
                 {'event': 'provider-call', 'phase': 'review', 'elapsed_seconds': 3, 'error': None}])
+        alias = self.root / 'archive-link'
+        alias.symlink_to(self.root.resolve(), target_is_directory=True)
         respond = self.run_archive(
             'follow-up', 'respond', registry=[
                 {'root_id': 'opaque-1', 'origin': 'inherited', 'source_id': 'parent', 'parent_id': '1'},
-                {'root_id': 'opaque-2', 'origin': 'inherited', 'previous': {}},
+                {'root_id': 'opaque-2', 'origin': 'inherited', 'source_id': 'parent', 'previous': {}},
                 {'origin': 'supplied'}],
-            tags=['discuss', 'fix', 'fix'], previous=str(review), discover=False,
-            supplied=None, initial=None, assessment=None, allow_extra_followup=True,
-            over_budget=[PRIVATE], events=[
+            tags=['discuss', 'fix', 'fix'], previous=str(alias / review.name), discover=False,
+            supplied={'sha': 'synthetic'}, initial=None, assessment=None, allow_extra_followup=True,
+            chain_depth=4, discovery_runs=1, over_budget=[PRIVATE], events=[
                 {'event': 'provider-call-start', 'invocation_id': 'b', 'phase': 'review'},
                 '{' + PRIVATE,
                 {'event': 'provider-call', 'invocation_id': 'c', 'phase': 'assess',
                  'elapsed_seconds': 2, 'error': PRIVATE}])
         plan = self.run_archive('plan', 'plan', status='open')
         missing = self.root / 'missing'
-        inputs = [review, review / '.', respond, plan, missing]
+        inputs = [review, alias / review.name, respond, plan, missing]
 
         def contents():
             return {p.relative_to(self.root): (p.read_bytes(), p.stat().st_mtime_ns)
                     for p in self.root.rglob('*') if p.is_file()}
 
         before = contents()
-        result = subprocess.run(
-            [sys.executable, '-I', '-B', str(ROOT / 'tools/aggregate.py'), '--baseline',
-             *(arg for run in inputs for arg in ('--run', str(run)))], capture_output=True, text=True)
+        result = self.cli('--baseline', *(arg for run in inputs for arg in ('--run', run)))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(PRIVATE, result.stdout + result.stderr)
         self.assertNotIn(str(self.root), result.stdout + result.stderr)
@@ -99,9 +107,11 @@ class ArchiveBaseline(unittest.TestCase):
                                               'unreadable_inputs': 1, 'readable_runs': 3})
         cohort = report['cohort']
         self.assertEqual(cohort['modes'], {'review': 1, 'respond': 1, 'plan': 1})
-        self.assertEqual(cohort['attempts'], {'sum_observed': 4, 'known': 2, 'unknown': 1})
-        self.assertEqual(cohort['summed_call_seconds'], {'sum_observed': 9, 'known': 2, 'unknown': 1})
-        self.assertEqual(cohort['timeouts'], {'sum_observed': 1, 'known': 2, 'unknown': 1})
+        self.assertEqual(cohort['attempts'], {'sum_observed': 4, 'known': 1, 'partial': 1, 'unknown': 1})
+        self.assertEqual(cohort['summed_call_seconds'], {'sum_observed': 9, 'known': 1, 'partial': 1, 'unknown': 1,
+                                                       'calls_known': 3, 'calls_unknown': 1})
+        self.assertEqual(cohort['timeouts'], {'sum_observed': 1, 'known': 1, 'partial': 0, 'unknown': 2,
+                                             'calls_known': 2, 'calls_unknown': 2})
         self.assertEqual(cohort['telemetry'], {'observed': 1, 'partial': 1, 'unavailable': 1})
         self.assertEqual(cohort['over_budget_runs'], {'sum_observed': 1, 'known': 2, 'unknown': 0})
         chain, = report['chains']
@@ -111,6 +121,125 @@ class ArchiveBaseline(unittest.TestCase):
             {'new': 1, 'inherited': 1}, {'new': 1, 'reopened': 1}])
         self.assertEqual(chain['roots'][0]['outcomes'], {'fix': 1, 'discuss': 1})
         self.assertEqual(chain['unknown_root']['outcomes'], {'fix': 1})
+
+    def test_baseline_cli_requires_explicit_readable_runs(self):
+        self.assertIn('--baseline', self.cli('--help').stdout)
+        self.assertEqual(self.cli('--baseline', '--root', self.root).returncode, 2)
+        self.assertEqual(self.cli('--baseline', '--run', self.root).returncode, 1)
+        many = ('--run', self.root) * (aggregate.MAX_RUNS + 1)
+        self.assertEqual(self.cli('--baseline', *many).returncode, 2)
+        plan = self.run_archive('plan', 'plan', status='open')
+        self.assertEqual(self.cli('--baseline', '--run', plan).returncode, 0)
+
+    def test_bad_parent_is_unknown_but_valid_alias_roots(self):
+        review = self.run_archive('parent', 'review')
+        alias = self.root / 'alias'
+        alias.symlink_to(review, target_is_directory=True)
+        loop = self.root / 'loop'
+        loop.symlink_to(loop.name)
+        for i, (parent, kind) in enumerate(((str(review.resolve()), 'rooted'), (str(loop), 'unknown'),
+                                           ('relative-path', 'unknown'), ('/embedded\0nul', 'unknown'))):
+            with self.subTest(parent=parent):
+                child = self.run_archive(f'child-{i}', 'respond', previous=parent)
+                report = baseline.archive_baseline([alias, child])
+                self.assertEqual(report['coverage']['readable_runs'], 2)
+                self.assertEqual(len(report['chains']), 1 if kind == 'rooted' else 2)
+                self.assertIn(kind, {chain['lineage'] for chain in report['chains']})
+
+    def test_missing_budget_evaluation_is_unknown(self):
+        for i, (fields, expected) in enumerate((
+                ({'over_budget': [], 'chain_depth': None, 'supplied': None}, None),
+                ({'over_budget': [], 'chain_depth': 4, 'discovery_runs': 2, 'supplied': None}, None),
+                ({'over_budget': [], 'chain_depth': 2, 'discovery_runs': 1, 'supplied': {}}, 0),
+                ({'over_budget': ['authorized'], 'chain_depth': 4, 'discovery_runs': 2, 'supplied': {}}, 1),
+                ({'over_budget': [False], 'chain_depth': 4, 'discovery_runs': 2, 'supplied': {}}, None))):
+            with self.subTest(fields=fields):
+                run = self.run_archive(str(i), 'respond', previous=None, allow_extra_followup=True, **fields)
+                report = baseline.archive_baseline([run])
+                row, = report['chains'][0]['run_observations']
+                self.assertEqual(row['over_budget'], expected)
+                self.assertEqual(row['override_authorized'], 1)
+
+    def test_malformed_last_is_not_unanswered(self):
+        run = self.run_archive('last', 'review', registry=[{}], tags=['fix'],
+                               sides={s: {'source_sha': None} for s in ('driver', 'counterpart')})
+        path = run / 'state.json'
+        original = json.loads(path.read_text())
+        valid = {'driver': 'retain', 'counterpart': 'retain', 'status': 'incomplete'}
+        for last, expected in ((None, 'unsettled'), ({'items': {}}, 'unsettled'),
+                               ({'items': {'1': valid}}, 'unsettled'),
+                               ({'items': {'1': {**valid, 'status': 'bad'}}}, 'unknown'),
+                               *((last, 'unknown') for last in ({}, [], '', False, 0, {'items': []},
+                                                                 {'items': {'1': {}}}))):
+            with self.subTest(last=last):
+                path.write_text(dumps({**original, 'last': last}))
+                chain, = baseline.archive_baseline([run])['chains']
+                self.assertEqual(chain['unknown_root']['outcomes'], {expected: 1})
+
+    def test_legacy_unfinished_runs_contribute_only_call_telemetry(self):
+        old = self.run_archive('old-review', 'review', format=9, status='failed',
+                               registry=[{}], tags=['fix'], base_sha='old-head',
+                               sides={s: {'source_sha': None} for s in ('driver', 'counterpart')},
+                               events=[{'event': 'provider-call', 'phase': 'review', 'elapsed_seconds': 2,
+                                        'error': 'timeout'},
+                                       {'event': 'provider-call-start', 'phase': 'review', 'invocation_id': 'a'}])
+        unknown = self.run_archive('future', 'respond', format=99, status='failed')
+        wrong_mode = self.run_archive('wrong', 'review', format=10, status='failed')
+        missing_lock = self.run_archive('unlocked', 'review', format=7, status='open')
+        (missing_lock / 'lock').unlink()
+        held = self.run_archive('busy', 'respond', format=6, status='in-progress')
+        with (held / 'lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.cli('--baseline', '--run', old, '--run', unknown, '--run', wrong_mode,
+                              '--run', missing_lock, '--run', held)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(PRIVATE, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['coverage'], {'inputs': 5, 'duplicate_inputs': 0,
+                                              'readable_runs': 1, 'unreadable_inputs': 4})
+        self.assertEqual(report['chains'], [])
+        row, = report['legacy_attempt_only_observations']
+        self.assertEqual(row['status'], 'failed')
+        self.assertEqual(row['scope'], 'unknown')
+        self.assertIsNone(row['findings_observed'])
+        self.assertEqual(report['cohort']['attempts']['sum_observed'], 2)
+        self.assertEqual(report['cohort']['summed_call_seconds']['sum_observed'], 2)
+        self.assertEqual(report['cohort']['timeouts']['sum_observed'], 1)
+        self.assertEqual(report['cohort']['timeouts']['calls_unknown'], 1)
+        self.assertEqual(self.cli('--run', old).returncode, 1)
+        with self.assertRaisesRegex(ValueError, 'unsupported run format'):
+            replay.inspect(old)
+
+    def test_malformed_only_logs_are_not_clean_no_call_logs(self):
+        damaged = self.run_archive('malformed', 'plan', events=['{truncated', '[]'])
+        clean = self.run_archive('clean', 'plan', events=[{'event': 'phase-start'}])
+        cohort = baseline.archive_baseline([damaged, clean])['cohort']
+        self.assertEqual(cohort['telemetry'], {'malformed': 1, 'no-call-records': 1})
+        self.assertEqual(cohort['attempts'], {'sum_observed': None, 'known': 0, 'partial': 0, 'unknown': 2})
+        self.assertEqual(cohort['timeouts']['calls_unknown'], 0)
+
+    def test_timeout_observation_requires_positive_evidence(self):
+        for error, expected in (
+                ('timeout', 1), ('/my tools/grok timed out after 1.5e+02s (CONSENSUS_TIMEOUT)', 1),
+                ('grok timed out after 2s (CONSENSUS_TIMEOUT)', 1), (None, 0), ('exit -9', 0),
+                ('grok: stdout: exceeded the verification capture limit', None),
+                ('cannot capture grok timed out after 2s (CONSENSUS_TIMEOUT)', None),
+                ('grok timed out after 1e999s (CONSENSUS_TIMEOUT)', None), (17, None)):
+            with self.subTest(error=error):
+                self.assertEqual(baseline.timeout_observation({'event': 'provider-call', 'error': error}), expected)
+        self.assertIsNone(baseline.timeout_observation({'event': 'provider-call'}))
+        self.assertIsNone(baseline.timeout_observation({'event': 'provider-call-start', 'error': None}))
+
+    def test_partial_run_keeps_observed_timeout_without_counting_as_complete(self):
+        run = self.run_archive('partial', 'review', events=[
+            {'event': 'provider-call', 'phase': 'review', 'elapsed_seconds': 1, 'error': 'timeout'},
+            {'event': 'provider-call-start', 'phase': 'review', 'invocation_id': 'a'},
+        ])
+        report = baseline.archive_baseline([run])
+        for summary in (report['cohort'], report['chains'][0]):
+            self.assertEqual(summary['attempts'], {'sum_observed': 2, 'known': 1, 'partial': 0, 'unknown': 0})
+            self.assertEqual(summary['timeouts'], {'sum_observed': 1, 'known': 0, 'partial': 1, 'unknown': 0,
+                                                   'calls_known': 1, 'calls_unknown': 1})
 
     def test_legacy_and_missing_ancestors_are_not_guessed(self):
         run = self.run_archive('old', 'respond', format=5, registry=[{}], tags=['fix'],
@@ -180,11 +309,57 @@ class HistoryCounts(unittest.TestCase):
 
     def test_agent_host_is_never_opened_even_via_alias(self):
         allowed = self.history('sessions', json.dumps({'text': 'positive control'}))
-        prohibited = self.history('agent-host/sessions', json.dumps({'text': PRIVATE}))
-        alias = self.root / 'alias'
-        alias.symlink_to(prohibited.parent, target_is_directory=True)
-        with patch.object(Path, 'open', autospec=True) as opened:
-            blocked = prompt_counts.count_histories([prohibited, alias / prohibited.name])
-            opened.assert_not_called()
-        self.assertEqual(blocked['coverage']['unreadable_inputs'], 2)
+        for i, spelling in enumerate(('agent-host', 'Agent-Host', 'AGENT-HOST')):
+            with self.subTest(spelling=spelling):
+                prohibited = self.history(f'{spelling}/sessions-{i}', json.dumps({'text': PRIVATE}))
+                alias = self.root / f'alias-{i}'
+                alias.symlink_to(prohibited.parent, target_is_directory=True)
+                with patch.object(Path, 'open', autospec=True) as opened, \
+                        patch.object(Path, 'cwd', return_value=prohibited.parent):
+                    blocked = prompt_counts.count_histories([prohibited, alias / prohibited.name, prohibited.name])
+                    opened.assert_not_called()
+                self.assertEqual(blocked['coverage']['unreadable_inputs'], 3)
         self.assertEqual(prompt_counts.count_histories([allowed])['counts']['ambiguous_non_shell'], 1)
+
+    def test_live_append_to_repeated_paths_and_links_counts_first_snapshot(self):
+        row = json.dumps({'text': PRIVATE}) + '\n'
+        history = self.history('original', row)
+        symlink = self.root / 'alias'
+        symlink.symlink_to(history.parent, target_is_directory=True)
+        hardlink = self.root / 'hardlink' / history.name
+        hardlink.parent.mkdir()
+        other = self.history('different', json.dumps({'text': 'distinct source'}) + '\n')
+        read_history = prompt_counts.read_history
+        real_fstat = os.fstat
+        try:
+            os.link(history, hardlink)
+            identity_probe = nullcontext
+        except (AttributeError, OSError):
+            # Termux Python may not expose link(2). Give two actual opened file
+            # descriptors the same identity; their contents differ.
+            hardlink.write_text(json.dumps({'text': 'must not be counted'}) + '\n')
+            identity = history.stat()
+            alias_identity = hardlink.stat()
+
+            def identify_alias(fd):
+                actual = real_fstat(fd)
+                return identity if os.path.samestat(actual, alias_identity) else actual
+
+            def identity_probe():
+                return patch.object(prompt_counts.os, 'fstat', side_effect=identify_alias)
+
+        def append_after_snapshot(*args):
+            raw = read_history(*args)
+            if raw is not None:
+                with history.open('a') as stream:
+                    stream.write(row)
+            return raw
+
+        for alias in (history, symlink / history.name, hardlink):
+            with self.subTest(alias=alias):
+                history.write_text(row)
+                with identity_probe(), patch.object(prompt_counts, 'read_history', side_effect=append_after_snapshot):
+                    counts = prompt_counts.count_histories([history, alias, other])
+                self.assertEqual(counts['coverage']['duplicate_inputs'], 1)
+                self.assertEqual(counts['coverage']['readable_sources'], 2)
+                self.assertEqual(counts['coverage']['counted_rows'], 2)

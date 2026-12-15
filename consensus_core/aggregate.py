@@ -101,18 +101,7 @@ def main(argv=None):
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--run', action='append', help='a run directory; repeatable')
     group.add_argument('--root', type=Path, help='every directory directly under this one is a run')
-    parser.add_argument('--baseline', action='store_true',
-                        help='counts-only cohort and chain measurements; requires explicit --run inputs')
     args = parser.parse_args(argv)
-    if args.baseline:
-        if not args.run:
-            parser.error('--baseline needs explicit --run inputs')
-        if len(args.run) > MAX_RUNS:
-            parser.error(f'--baseline accepts at most {MAX_RUNS} runs')
-        from .baseline import archive_baseline
-        result = archive_baseline(args.run)
-        print(json.dumps(result, indent=1))
-        return 0 if result['coverage']['readable_runs'] else 1
     try:
         result = aggregate(args.run or runs_under(args.root))
     except (OSError, ValueError) as error:

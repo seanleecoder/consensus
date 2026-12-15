@@ -144,11 +144,18 @@ python3 -I -B tools/aggregate.py --baseline --run RUN_A --run RUN_B
 The baseline reports observed attempts, timeouts and summed provider CLI call
 seconds (not cost or wall time), plus review scope, overrides and candidate
 outcomes by chain and finding root. Chain and root numbers are local to the
-report. A chain is a fragment if its recorded parent is outside the selection.
-Missing or damaged metadata stays unknown. Cohort and chain coverage counts
-runs; each run's telemetry coverage counts call records, including starts with
-no observed result. Recorded outcomes are measurements, not merge decisions.
-The report contains no archive paths or finding text.
+report. A chain is a fragment if its recorded parent is outside the selection
+or available only for legacy telemetry. Recognized older unfinished runs
+contribute status and observed call telemetry, not chain or finding counts.
+
+Missing or damaged metadata stays unknown. For attempts, call seconds and
+timeouts, cohort and chain totals separate complete (`known`), `partial` and
+`unknown` runs. `sum_observed` includes usable data from partial runs, not an
+estimate of missing calls. Seconds and timeouts also report `calls_known` and
+`calls_unknown` for recorded attempts, including starts with no result. A log
+with malformed lines and no usable calls is `malformed`, not `no-call-records`.
+Recorded outcomes are measurements, not merge decisions. The report contains
+no archive paths or finding text.
 
 Prompt counts are a separate opt-in. Pass only known personal
 `prompt_history.jsonl` files from Grok's `sessions` directory:
@@ -159,11 +166,13 @@ python3 -I -B tools/prompt_counts.py --history "$PERSONAL_HISTORY" \
 ```
 
 Bounds are optional and use `[since, until)`; untimed rows are unknown for a
-bounded window. Byte-identical sources count once. Unreadable sources and
-unrecognized or partial rows have separate coverage counters. Shell rows,
-consensus boilerplate and explicitly marked headless rows are distinguished;
-unmarked rows are ambiguous, not verified human prompts. The tool doesn't
-discover histories, read `agent-host`, or print paths or prompt text.
+bounded window. Repeated paths, links to the same file, and byte-identical
+sources count once, even if a repeated live file grows between reads.
+Unreadable sources and unrecognized or partial rows have separate coverage
+counters. Shell rows, consensus boilerplate and explicitly marked headless
+rows are distinguished; unmarked rows are ambiguous, not verified human
+prompts. The tool doesn't discover histories, read paths with an `agent-host`
+component (matched case-insensitively), or print paths or prompt text.
 
 ## Supported CLI versions
 

@@ -5,7 +5,9 @@ from pathlib import Path
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 
 LIMIT = 16 * 1024 * 1024
@@ -24,17 +26,33 @@ def timestamp(value):
     raise ValueError('timestamp needs a timezone')
 
 
-def read_history(name):
+def in_agent_host(path):
+    return any(part.casefold() == 'agent-host' for part in path.parts)
+
+
+def read_history(name, seen_paths, seen_files):
+    """Return one bounded snapshot, or None for a previously read source."""
     name = Path(name)
-    if name.name != 'prompt_history.jsonl' or 'agent-host' in name.parts:
+    if name.name != 'prompt_history.jsonl' or in_agent_host(name.absolute()):
         raise ValueError('not a prompt history')
     source = name.resolve(strict=True)
-    if source.name != 'prompt_history.jsonl' or 'agent-host' in source.parts or not source.is_file():
+    if source.name != 'prompt_history.jsonl' or in_agent_host(source) or not source.is_file():
         raise ValueError('not a prompt history')
+    if source in seen_paths:
+        return None
     with source.open('rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('not a regular prompt history')
+        identity = (info.st_dev, info.st_ino)
+        if identity in seen_files:
+            seen_paths.add(source)
+            return None
         raw = stream.read(LIMIT + 1)
     if len(raw) > LIMIT:
         raise ValueError('history too large')
+    seen_paths.add(source)
+    seen_files.add(identity)
     return raw
 
 
@@ -52,18 +70,21 @@ def count_histories(histories, *, since=None, until=None):
     coverage = Counter(inputs=len(histories))
     counts = dict.fromkeys(('shell', 'non_shell', 'consensus_marker', 'explicit_headless',
                            'ambiguous_non_shell', 'ambiguous_plan_and_nonblocker'), 0)
-    seen = set()
+    seen_paths, seen_files, seen_digests = set(), set(), set()
     for history in histories:
         try:
-            raw = read_history(history)
+            raw = read_history(history, seen_paths, seen_files)
         except (OSError, ValueError, RuntimeError):
             coverage['unreadable_inputs'] += 1
             continue
-        digest = hashlib.sha256(raw).digest()
-        if digest in seen:
+        if raw is None:
             coverage['duplicate_inputs'] += 1
             continue
-        seen.add(digest)
+        digest = hashlib.sha256(raw).digest()
+        if digest in seen_digests:
+            coverage['duplicate_inputs'] += 1
+            continue
+        seen_digests.add(digest)
         coverage['readable_sources'] += 1
         for line in raw.splitlines():
             if not line.strip():
