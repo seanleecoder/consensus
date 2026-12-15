@@ -135,6 +135,36 @@ python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
 python3 -I -B tools/aggregate.py --root ~/.local/state/agent-config/consensus
 ```
 
+For a local baseline, explicitly select a personal archive cohort:
+
+```bash
+python3 -I -B tools/aggregate.py --baseline --run RUN_A --run RUN_B
+```
+
+The baseline reports observed attempts, timeouts and summed provider CLI call
+seconds (not cost or wall time), plus review scope, overrides and candidate
+outcomes by chain and finding root. Chain and root numbers are local to the
+report. A chain is a fragment if its recorded parent is outside the selection.
+Missing or damaged metadata stays unknown. Cohort and chain coverage counts
+runs; each run's telemetry coverage counts call records, including starts with
+no observed result. Recorded outcomes are measurements, not merge decisions.
+The report contains no archive paths or finding text.
+
+Prompt counts are a separate opt-in. Pass only known personal
+`prompt_history.jsonl` files from Grok's `sessions` directory:
+
+```bash
+python3 -I -B tools/prompt_counts.py --history "$PERSONAL_HISTORY" \
+  --since 2026-12-13T13:05:00Z --until 2026-12-15T09:00:00Z
+```
+
+Bounds are optional and use `[since, until)`; untimed rows are unknown for a
+bounded window. Byte-identical sources count once. Unreadable sources and
+unrecognized or partial rows have separate coverage counters. Shell rows,
+consensus boilerplate and explicitly marked headless rows are distinguished;
+unmarked rows are ambiguous, not verified human prompts. The tool doesn't
+discover histories, read `agent-host`, or print paths or prompt text.
+
 ## Supported CLI versions
 
 The adapters depend on specific CLI flags and JSON event shapes (for example
