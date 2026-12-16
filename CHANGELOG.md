@@ -2,6 +2,8 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Added an opt-in, counts-only archive baseline for selected runs and a separate
+  personal Grok prompt-history counter. Both run locally without provider calls.
 - The docs no longer tell drivers to pin a Grok model: unset follows the model
   and effort in Grok's config.
 - Standalone Grok draft checks earn no verification credit when the Python
