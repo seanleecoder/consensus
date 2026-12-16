@@ -130,6 +130,7 @@ agent-config is needed. Completed runs are never rewritten and stay readable;
 Read-only tools, no provider calls:
 
 ```bash
+python3 -I -B consult.py status RUN --chain            # archived review chain and current applicability
 python3 -I -B tools/replay.py --run RUN                 # pins, ledgers, telemetry
 python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
 python3 -I -B tools/aggregate.py --root ~/.local/state/agent-config/consensus

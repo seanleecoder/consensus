@@ -1,0 +1,243 @@
+"""Read-only view of the exact archived ancestry of a selected review/respond."""
+from pathlib import Path
+import json
+import os
+
+from . import discovery, integrity, reports
+from .config import LOCAL_OBJECTS, MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, PINNED
+from .errors import Failed
+from .metrics import number
+from .protocol import merge_policy, since
+from .readiness import completed_archive
+from .registry import ancestry, archive_snapshot, legacy_root
+from .replay import read, summarize
+
+UNREADABLE = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, OverflowError, Failed)
+UNKNOWN_CALLS = 'Provider calls: unknown; summed call time: unknown'
+
+
+def identity(saved):
+    return integrity.entry(json.dumps(saved, sort_keys=True))
+
+
+def pinned_chain(run, saved, files):
+    """Follow only parent copies pinned by the selected run, never sibling or live state."""
+    chain, seen, wanted = [], set(), None
+    for snapshot, sources, blobs in ancestry(saved, files):
+        state = snapshot['state']
+        digest = identity(snapshot)
+        repo = state.get('repo')
+        # Imports already checked checkout identity. A pinned edge must stay readable
+        # even after a rename (and even after the symlink used at import disappears).
+        if not completed_archive(state) or not isinstance(repo, str) or not Path(repo).is_absolute() or run in seen or (
+                wanted is not None and digest != wanted):
+            raise Failed('pinned parent does not match the recorded chain')
+        seen.add(run)
+        manifest = snapshot['files']
+        path = PINNED['discovery']
+        if path in manifest:
+            scope = discovery.validate_manifest(json.loads(blobs[manifest[path]]), state)['effective']
+        elif state['mode'] == 'review':
+            scope = 'full branch' if state.get('base_sha') else 'working tree'
+        elif state.get('discover') is True:
+            if since(state, 'pinned_scope'):
+                raise Failed('missing pinned discovery scope')
+            scope = 'full branch (legacy)'
+        elif state.get('discover') is False:
+            scope = 'candidates only'
+        else:
+            scope = 'unknown'
+        chain.append((run, snapshot, digest, scope))
+        path = PINNED['bundle']
+        bundle = json.loads(blobs[manifest[path]]) if path in manifest else {}
+        parent = bundle.get('parent')
+        if 'parent' not in sources:
+            if parent or state.get('previous'):
+                raise Failed('missing pinned parent snapshot')
+            break
+        previous = Path(parent['path'])
+        if not previous.is_absolute():
+            raise Failed('pinned parent path is not absolute')
+        run, wanted = previous, parent['digest']
+        if not wanted:
+            raise Failed('missing pinned parent digest')
+    return list(reversed(chain))
+
+
+def checkout_match(state, inherited_base=None):
+    """Only the exact checkout, refs, and scope hash can make a result current."""
+    try:
+        repo = Path(state['repo'])
+        if not repo.is_absolute() or not repo.is_dir():
+            return 'unknown', 'recorded checkout unavailable'
+        if any(os.environ.get(key) for key in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')):
+            return 'unknown', 'Git directory or index is overridden'
+        top = Path(os.fsdecode(integrity.git(repo, 'rev-parse', '--show-toplevel', extra_env=LOCAL_OBJECTS)
+                               .removesuffix(b'\n')))
+        if top != repo:
+            return 'unknown', 'recorded path is not the Git checkout root'
+        base = state.get('base')
+        inherited_ref, inherited_sha = inherited_base or (None, None)
+
+        def anchors():
+            return (integrity.head(repo, extra_env=LOCAL_OBJECTS),
+                    integrity.current_branch(repo, extra_env=LOCAL_OBJECTS),
+                    integrity.head(repo, base, extra_env=LOCAL_OBJECTS) if base else None,
+                    integrity.head(repo, inherited_ref, extra_env=LOCAL_OBJECTS) if inherited_ref else None)
+
+        head, branch, base_sha, resolved_inherited = before = anchors()
+        if state.get('head') and state['head'] != head:
+            return 'historical', 'HEAD changed'
+        if 'branch' in state and branch != state['branch']:
+            return 'historical', 'branch changed'
+        if base_sha and state.get('base_sha') and base_sha != state['base_sha']:
+            return 'historical', 'base ref moved'
+        if resolved_inherited and inherited_sha and resolved_inherited != inherited_sha:
+            return 'historical', 'inherited discovery base ref moved'
+        if (not head or not state.get('head') or 'branch' not in state or 'base_sha' not in state
+                or not state.get('scope') or (base and not base_sha) or base_sha != state['base_sha']
+                or type(state.get('dirty')) is not bool):
+            return 'unknown', 'snapshot pins or refs unavailable'
+        if inherited_base is not None and not (resolved_inherited and inherited_sha):
+            return 'unknown', 'inherited discovery base ref unavailable'
+        scope, ambiguous_index = integrity.scope_fingerprint(state, check_legacy_index=True)
+        if anchors() != before:
+            return 'unknown', 'checkout refs changed during inspection'
+        if scope != state['scope']:
+            return 'historical', 'index or working-tree snapshot changed'
+        if ambiguous_index:
+            return 'unknown', 'legacy index pin cannot verify intent-to-add'
+        return 'current', 'exact recorded snapshot matches'
+    except UNREADABLE:
+        return 'unknown', 'recorded checkout or snapshot unreadable'
+
+
+def provider_calls(run):
+    path = run / 'metrics.jsonl'
+    try:
+        if path.is_symlink() or not path.is_file():
+            return UNKNOWN_CALLS
+        phases = summarize([json.loads(line) for line in read(path).removesuffix('\n').split('\n')])
+        if not phases:
+            return UNKNOWN_CALLS
+        calls = sum(info['model_calls'] for info in phases.values())
+        times = [info['observed_elapsed_seconds'] for info in phases.values()
+                 if number(info['observed_elapsed_seconds'])]
+        partial = any(not number(info['elapsed_seconds']) for info in phases.values())
+        elapsed = (f'{sum(times):.1f}s' + (' (partial)' if partial else '')
+                   if times and number(sum(times)) else 'unknown')
+        return f'Provider calls: {calls} observed; summed call time: {elapsed}'
+    except UNREADABLE:
+        return UNKNOWN_CALLS
+
+
+def parent_calls(run, digest):
+    """Metrics aren't pinned. Attach them only if the live archive is the exact copied revision."""
+    try:
+        with archive_snapshot(run) as (saved, _):
+            if identity(saved) == digest:
+                return provider_calls(run)
+    except UNREADABLE:
+        pass
+    return UNKNOWN_CALLS
+
+
+def blocker_label(root, identifier, tag=None):
+    suffix = f', {tag}' if tag else ''
+    return f'ID {identifier} ({root}{suffix})'
+
+
+def blocker_changes(before, after):
+    if before is None or after is None:
+        return 'Blocker changes: unknown (requires two settled verdicts)'
+    changes = []
+    for root in sorted(before.keys() | after.keys()):
+        previous, current = before.get(root), after.get(root)
+        if previous is None:
+            changes.append('added ' + blocker_label(root, *current))
+        elif current is None:
+            changes.append('no longer blocking: ' + blocker_label(root, *previous))
+        elif previous != current:
+            changes.append(f'{blocker_label(root, *previous)} -> {blocker_label(root, *current)}')
+    return 'Blocker changes: ' + ('; '.join(changes) if changes else 'none')
+
+
+def chain_report(run):
+    try:
+        return render_chain(Path(run).resolve())
+    except UNREADABLE as error:
+        raise Failed(f'chain unknown: {error}; no current verdict') from None
+
+
+def render_chain(run):
+    with archive_snapshot(run) as (saved, files):
+        chain = pinned_chain(run, saved, files)
+        tip_calls = provider_calls(run)
+    lines = ['Review chain (selected run and its pinned ancestors only).',
+             'Recorded agreement is not merge readiness. No review or override is started.']
+    before, discoveries, anchor = None, 0, None
+    for depth, (path, snapshot, digest, scope) in enumerate(chain, 1):
+        state = snapshot['state']
+        if discoveries is not None:
+            if state['mode'] == 'respond' and type(state.get('discover')) is not bool:
+                discoveries = None
+            else:
+                discoveries += discovery.ran_discovery(state)
+        state = {**state, 'chain_depth': depth, 'discovery_runs': discoveries}
+        registry, proposal = snapshot['registry'], snapshot['proposal']
+        inherited_base = None
+        if not state.get('base') and state.get('branch_discovery') is True:
+            inherited_base = ((anchor['base'], anchor['base_sha']) if anchor and anchor['dirty'] is False
+                              else (None, None))
+        current, why = checkout_match(state, inherited_base)
+        boundary, new_anchor = discovery.inheritance_boundary(state)
+        if boundary:
+            anchor = new_anchor
+        if state['status'] != 'agreed' or merge_policy(state):
+            kind, verdict, ids = reports.merge_verdict(state, registry, proposal)
+        else:
+            kind, verdict, ids = None, 'UNKNOWN — LEGACY MERGE POLICY', []
+        roots = {item['id']: legacy_root(item, digest) for item in registry}
+        tags = {item['id']: (item.get('thread') or {}).get('tag') for item in proposal['items']}
+        blockers = ({roots[i]: (i, tags[i]) for i in ids}
+                    if kind not in (None, 'UNRESOLVED') else None)
+        branch = state.get('branch', 'unknown') or '(detached)'
+        base = state.get('base') or ('none' if 'base_sha' in state and state['base_sha'] is None else 'unknown')
+        dirty = {True: 'yes', False: 'no'}.get(state.get('dirty'), 'unknown')
+        inherited_line = []
+        if inherited_base is not None:
+            ref, sha = inherited_base
+            inherited_line = ['   Inherited discovery base: ' + (f'{ref} ({sha})' if ref and sha else 'unknown')]
+        lines += ['', f'{depth}. {json.dumps(str(path), ensure_ascii=False)}',
+                  f'   {state["mode"]}: {state["status"]}; revision {state["revision"]}; '
+                  f'{state.get("driver", "unknown")} → {state.get("with", "unknown")}; scope: {scope}',
+                  f'   Checkout: {json.dumps(state["repo"], ensure_ascii=False)}; branch: {branch}',
+                  f'   Base: {base} ({state.get("base_sha") or "—"}); HEAD: {state.get("head") or "unknown"}',
+                  *inherited_line,
+                  f'   Dirty: {dirty}; snapshot: {state.get("scope") or "unknown"}',
+                  f'   Snapshot: {current} ({why})',
+                  '   ' + (tip_calls if path == run else parent_calls(path, digest))]
+        if discoveries is not None:
+            lines += ['   ' + line for line in reports.chain_lines(state)]
+        else:
+            lines.append(f'   Chain: run {depth}/{MAX_CHAIN_DEPTH}, discovery unknown/{MAX_DISCOVERY_RUNS}.')
+        override = state.get('allow_extra_followup')
+        lines.append('   Override authorization: ' + ('recorded' if override is True
+                                                      else 'none' if override is False else 'unknown'))
+        lines.append(f'   Archived verdict: {verdict}')
+        label = 'Unresolved' if kind == 'UNRESOLVED' else 'Blockers'
+        known = kind is not None
+        listed = ', '.join(blocker_label(roots[i], i, tags.get(i) if blockers is not None else None) for i in ids)
+        lines.append(f'   {label}: ' + ((listed or 'none') if known else 'unknown'))
+        if depth > 1:
+            lines.append('   ' + blocker_changes(before, blockers))
+        before = blockers
+    if current != 'current':
+        next_ = 'The selected verdict is not current. Check the current change before acting on it.'
+    elif kind is None:
+        next_ = 'No merge recommendation is available for this legacy verdict.'
+    elif discoveries is None and kind == 'FIX':
+        next_ = 'Resolve the blocking IDs. Discovery budget is unknown; no follow-up is suggested.'
+    else:
+        next_ = reports.next_action(state, kind)
+    return '\n'.join([*lines, '', f'Owner decision: {next_}'])
