@@ -43,8 +43,8 @@ def head(repo, rev='HEAD', *, extra_env=None, base_env=None):
     return resolved.strip().decode() or None
 
 
-def current_branch(repo):
-    return git(repo, 'symbolic-ref', '--quiet', 'HEAD', quiet=True).decode().strip() or None
+def current_branch(repo, *, extra_env=None):
+    return git(repo, 'symbolic-ref', '--quiet', 'HEAD', quiet=True, extra_env=extra_env).decode().strip() or None
 
 
 def entry(*fields):
@@ -95,8 +95,9 @@ def walk(repo, scope, base_env=None):
     return manifest
 
 
-def repository_entries(repo, base_env=None):
-    paths = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', base_env=base_env)
+def repository_entries(repo, base_env=None, *, extra_env=None):
+    paths = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+                extra_env=extra_env, base_env=base_env)
     return (os.fsdecode(path) for path in paths.split(b'\0') if path)
 
 
@@ -126,8 +127,9 @@ def repository_files(repo):
 
 def add_repo(manifest, repo, prefix, scope, base_env=None):
     if scope:
-        manifest[prefix, 'HEAD'] = head(repo, base_env=base_env) or 'unborn'
-        manifest[prefix, 'stage'] = entry(git(repo, 'ls-files', '-z', '--stage', base_env=base_env))
+        manifest[prefix, 'HEAD'] = head(repo, extra_env=LOCAL_OBJECTS, base_env=base_env) or 'unborn'
+        manifest[prefix, 'stage'] = entry(git(repo, 'ls-files', '-z', '--stage',
+                                              extra_env=LOCAL_OBJECTS, base_env=base_env))
     else:
         # Git's own state as files, not as answers to queries: each query family missed
         # something (symrefs, intent-to-add, a middle stash entry's reflog).
@@ -136,7 +138,7 @@ def add_repo(manifest, repo, prefix, scope, base_env=None):
                    base_env=base_env).decode().splitlines()
         for gitdir in dict.fromkeys(dirs):
             add_tree(manifest, gitdir, prefix)
-    for name in repository_entries(repo, base_env):
+    for name in repository_entries(repo, base_env, extra_env=LOCAL_OBJECTS if scope else None):
         add_path(manifest, os.path.join(repo, name), prefix + name, scope, base_env)
 
 

@@ -203,6 +203,11 @@ def manifest(run, state):
         data = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise Failed(f'discovery manifest unreadable: {error}') from None
+    return validate_manifest(data, state)
+
+
+def validate_manifest(data, state):
+    """Validate a discovery record against its frozen state, including snapshot copies."""
     validate_shape(data)
     expected_start = data['parent_head'] if data['effective'] == 'delta' else state['base_sha']
     if (data['requested'] != state.get('discovery_scope') or data['end'] != state['head']

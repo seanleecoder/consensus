@@ -2,6 +2,8 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- `consult.py status RUN --chain` shows a selected review/respond chain, its
+  archived decisions and whether the reviewed snapshots match the checkout.
 - Updated rollout documentation across `README.md`, `CONTRIBUTING.md` and
   `docs/grok.md` covering `tools/platform_check.py`, `tools/disposable_copy.py`,
   `CONSENSUS_PREVENT_IDLE_SLEEP=1`, macOS cancellation coverage via

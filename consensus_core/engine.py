@@ -1263,6 +1263,10 @@ def cmd_list(args):
 
 
 def cmd_status(args):
+    if args.chain:
+        from .chain_view import chain_report
+        print(chain_report(args.run))
+        return OK
     state = load(args.run)
     if args.details:
         print(json.dumps(state, indent=1))
@@ -1389,7 +1393,9 @@ def main(argv=None):
                           'to the commits since a completed linear previous review when safe')
     for verb in ('findings', 'supply', 'assess', 'register', 'ask', 'review', 'status', 'roots'):
         sub.add_parser(verb).add_argument('run')
-    sub.choices['status'].add_argument('--details', action='store_true')
+    status_view = sub.choices['status'].add_mutually_exclusive_group()
+    status_view.add_argument('--details', action='store_true')
+    status_view.add_argument('--chain', action='store_true', help='show the selected completed run and pinned ancestry')
     listing = sub.add_parser('list', help='read-only lifecycle summary')
     listing.add_argument('--limit', type=int, default=20)
     sub.choices['findings'].add_argument('--side', choices=SIDES, default='counterpart',
