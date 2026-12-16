@@ -144,9 +144,11 @@ python3 -I -B tools/aggregate.py --baseline --run RUN_A --run RUN_B
 The baseline reports observed attempts, timeouts and summed provider CLI call
 seconds (not cost or wall time), plus review scope, overrides and candidate
 outcomes by chain and finding root. Chain and root numbers are local to the
-report. A chain is a fragment if its recorded parent is outside the selection
-or available only for legacy telemetry. Recognized older unfinished runs
-contribute status and observed call telemetry, not chain or finding counts.
+report. If a parent archive moved, the baseline can link it when exactly one
+selected run matches the child's pinned parent snapshot. Missing, ambiguous
+or unverifiable parents leave fragments, as do parents available only for
+legacy telemetry. Recognized older unfinished runs contribute status and
+observed call telemetry, not chain or finding counts.
 
 Missing or damaged metadata stays unknown. For attempts, call seconds and
 timeouts, cohort and chain totals separate complete (`known`), `partial` and

@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,9 +11,9 @@ import unittest
 from unittest.mock import patch
 
 from consensus_core import aggregate, replay
-from consensus_core.config import FORMAT, RESPOND_FORMAT, REVIEW_FORMAT
-from consensus_core.integrity import plan_digest
-from consensus_core.registry import source_pins
+from consensus_core.config import FORMAT, PINNED, RESPOND_FORMAT, REVIEW_FORMAT
+from consensus_core.integrity import entry, plan_digest
+from consensus_core.registry import pin_path, source_pins
 from consensus_core.storage import dumps, sha256_text
 from tools import baseline, prompt_counts
 
@@ -26,7 +27,8 @@ class ArchiveBaseline(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
 
-    def run_archive(self, name, mode, *, registry=None, tags=(), events=None, **extra):
+    def run_archive(self, name, mode, *, registry=None, tags=(), withdrawals=None,
+                    events=None, **extra):
         run = self.root / name
         run.mkdir()
         (run / 'lock').touch()
@@ -45,11 +47,22 @@ class ArchiveBaseline(unittest.TestCase):
             state.update(last={'items': rows}, rounds=1, revision=1, scope=PRIVATE)
             proposal = {'items': [{'id': c['id'], 'disposition': 'retain', 'thread': {'tag': tag, 'body': PRIVATE}}
                                   for c, tag in zip(registry, tags)]}
-            state.update(plan_sha=plan_digest(proposal, state['registry_sha'], source_pins(state), state['scope']))
+            for item in proposal['items']:
+                identifier = item['id']
+                if withdrawals is not None and identifier in withdrawals:
+                    item.update(disposition='withdraw', thread=None)
+                    row = rows[identifier]
+                    row.update(driver='withdraw', counterpart='withdraw')
+                    if (closure := withdrawals[identifier]) is not None:
+                        item['closure'] = closure
+                        row.update(driver_closure=closure, closure=closure)
+            pins = source_pins(state)
+            state.update(plan_sha=plan_digest(proposal, state['registry_sha'], pins, state['scope']))
+            (run / 'proposal.r1.json').write_text(dumps(proposal))
             (run / 'rounds').mkdir()
             (run / 'rounds/001.json').write_text(dumps({
                 'proposal': proposal, 'revision': 1, 'proposal_sha': state['plan_sha'], 'items': rows,
-                'registry_sha': state['registry_sha'], 'additions': []}))
+                'registry_sha': state['registry_sha'], 'additions': [], 'sources': pins, 'scope': state['scope']}))
         if events is not None:
             (run / 'metrics.jsonl').write_text(''.join(
                 (r if isinstance(r, str) else json.dumps(r)) + '\n' for r in events))
@@ -59,6 +72,35 @@ class ArchiveBaseline(unittest.TestCase):
     def cli(self, *args):
         return subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'tools/aggregate.py'),
                                *map(str, args)], capture_output=True, text=True)
+
+    def test_counts_only_cli_usage_errors_do_not_echo_arguments(self):
+        private_arg = str(self.root / PRIVATE)
+        history_cli = [sys.executable, '-I', '-B', str(ROOT / 'tools/prompt_counts.py')]
+        for args in (('--history', 'first', private_arg), ('--history', 'first', '--' + PRIVATE),
+                     ('--history', 'first', '--since', private_arg), ('--history',)):
+            with self.subTest(args=args):
+                result = subprocess.run([*history_cli, *args], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('usage: prompt_counts.py', result.stderr)
+                self.assertNotIn(PRIVATE, result.stderr)
+        self.assertIn('repeat --history FILE', subprocess.run(
+            [*history_cli, '--history', 'first', private_arg], capture_output=True, text=True).stderr)
+        self.assertIn('--history', subprocess.run([*history_cli, '--help'],
+                                                 capture_output=True, text=True, check=True).stdout)
+
+        for args in (('--run', 'first', private_arg), ('--' + PRIVATE,), ('--root', private_arg)):
+            with self.subTest(args=args):
+                result = self.cli('--baseline', *args)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('usage: aggregate.py', result.stderr)
+                self.assertIn('repeat --run DIR', result.stderr)
+                self.assertNotIn(PRIVATE, result.stderr)
+        plan = self.run_archive('legacy-cli', 'plan', status='open')
+        result = self.cli('--run', plan)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)['runs_excluded'], [{'run': str(plan), 'mode': 'plan'}])
 
     def test_selected_archive_totals_lineage_scope_and_no_disclosure_or_writes(self):
         review = self.run_archive(
@@ -146,6 +188,73 @@ class ArchiveBaseline(unittest.TestCase):
                 self.assertEqual(len(report['chains']), 1 if kind == 'rooted' else 2)
                 self.assertIn(kind, {chain['lineage'] for chain in report['chains']})
 
+    def test_relocated_chains_require_a_unique_verified_selected_parent(self):
+        manifest = 'sources/driver-review.md'
+        original_review = 'raw review ' + PRIVATE
+        review = self.run_archive('review', 'review', registry=[
+            {'root_id': 'opaque', 'origin': 'driver-review'}], tags=['fix'],
+            sides={'driver': {'source_sha': sha256_text(original_review)}, 'counterpart': {'source_sha': None}})
+        (review / 'sources').mkdir()
+        (review / manifest).write_text(original_review)
+
+        def linked(name, parent):
+            state = json.loads((parent / 'state.json').read_text())
+            snapshot = {'state': state, 'registry': json.loads((parent / 'candidates.json').read_text()),
+                        'proposal': json.loads((parent / 'proposal.r1.json').read_text()),
+                        'round': json.loads((parent / 'rounds/001.json').read_text()),
+                        'files': {pin_path(k): v for k, v in source_pins(state).items() if v}}
+            name_snapshot = 'sources/parent-snapshot.json'
+            snapshot_raw = dumps(snapshot)
+            bundle_raw = dumps({'parent': {'digest': entry(json.dumps(snapshot, sort_keys=True))}})
+            child = self.run_archive(name, 'respond', registry=[
+                {'root_id': 'opaque', 'origin': 'inherited', 'parent_id': '1'}],
+                tags=['discuss'], previous=str(parent.resolve()), discover=False,
+                supplied={}, initial=None, assessment=None,
+                artifacts={name_snapshot: sha256_text(snapshot_raw), 'bundle': sha256_text(bundle_raw)})
+            (child / 'sources').mkdir()
+            (child / name_snapshot).write_text(snapshot_raw)
+            (child / PINNED['bundle']).write_text(bundle_raw)
+            return child
+
+        child = linked('child', review)
+        grandchild = linked('grandchild', child)
+        before, = baseline.archive_baseline([review, child, grandchild])['chains']
+        self.assertEqual(before['lineage'], 'rooted')
+        self.assertEqual(before['roots'][0]['lineage'], {'new': 1, 'inherited': 2})
+        moved = self.root / 'moved'
+        moved.mkdir()
+        old_review = review
+        review, child, grandchild = (run.rename(moved / run.name) for run in (review, child, grandchild))
+
+        def contents():
+            return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in moved.rglob('*') if p.is_file()}
+
+        on_disk = contents()
+        result = self.cli('--baseline', '--run', review, '--run', child, '--run', grandchild)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after, = json.loads(result.stdout)['chains']
+        self.assertEqual(after, before)
+        self.assertNotIn(PRIVATE, result.stdout + result.stderr)
+        self.assertEqual(on_disk, contents())
+
+        def lineages(*runs):
+            return sorted(c['lineage'] for c in baseline.archive_baseline(runs)['chains'])
+
+        # A valid copy still at the original path is never used unless selected.
+        shutil.copytree(review, old_review)
+        self.assertEqual(lineages(child, grandchild), ['fragment'])
+        self.assertEqual(lineages(old_review, review, child, grandchild), ['rooted', 'rooted'])
+        duplicate = moved / 'copy'
+        shutil.copytree(review, duplicate)
+        self.assertEqual(lineages(review, duplicate, child, grandchild), ['fragment', 'rooted', 'rooted'])
+        (review / manifest).write_text('tampered blob')
+        self.assertEqual(lineages(review, child, grandchild), ['fragment', 'rooted'])
+        (review / manifest).write_text(original_review)
+        (child / 'sources/parent-snapshot.json').unlink()
+        # The child cannot resolve its parent, and its own missing blob also
+        # prevents the grandchild from verifying the child after the move.
+        self.assertEqual(lineages(review, child, grandchild), ['fragment', 'fragment', 'rooted'])
+
     def test_missing_budget_evaluation_is_unknown(self):
         for i, (fields, expected) in enumerate((
                 ({'over_budget': [], 'chain_depth': None, 'supplied': None}, None),
@@ -175,6 +284,60 @@ class ArchiveBaseline(unittest.TestCase):
                 path.write_text(dumps({**original, 'last': last}))
                 chain, = baseline.archive_baseline([run])['chains']
                 self.assertEqual(chain['unknown_root']['outcomes'], {expected: 1})
+
+    def test_settled_withdrawals_require_a_matching_final_round(self):
+        sides = {s: {'source_sha': None} for s in ('driver', 'counterpart')}
+        run = self.run_archive('withdrawals', 'review', registry=[{}, {}, {}], tags=['fix'] * 3,
+                               withdrawals={'2': 'fixed', '3': 'non-blocking'}, sides=sides)
+        legacy = self.run_archive('legacy-withdrawal', 'review', format=5, registry=[{}], tags=['fix'],
+                                  withdrawals={'1': None}, sides=sides)
+
+        def outcomes(run):
+            chain, = baseline.archive_baseline([run])['chains']
+            return chain['unknown_root']['outcomes']
+
+        self.assertEqual(outcomes(legacy), {'withdrawn': 1})
+        self.assertEqual(outcomes(run), {'fix': 1, 'withdrawn': 1, 'non-blocking': 1})
+        round_path = run / 'rounds/001.json'
+        saved = json.loads(round_path.read_text())
+        corrupted = {**saved, 'items': {**saved['items'], '2': saved['items']['1']}}
+        for raw in (None, '{"proposal":', dumps(corrupted), dumps({**saved, 'additions': ['2']})):
+            with self.subTest(raw=raw):
+                if raw is None:
+                    round_path.unlink()
+                else:
+                    round_path.write_text(raw)
+                self.assertEqual(outcomes(run), {'unknown': 3})
+
+        state_path = run / 'state.json'
+        state = json.loads(state_path.read_text())
+        del saved['proposal']['items'][1]['closure']
+        state['plan_sha'] = saved['proposal_sha'] = plan_digest(
+            saved['proposal'], state['registry_sha'], source_pins(state), state['scope'])
+        state_path.write_text(dumps(state))
+        round_path.write_text(dumps(saved))
+        self.assertEqual(outcomes(run), {'unknown': 3})
+
+    def test_pre_manifest_discovery_needs_a_completed_based_run(self):
+        raw = dumps({'effective': 'delta'})
+        pin = sha256_text(raw)
+        for i, (fmt, fields, expected) in enumerate((
+                (6, {}, 'full'),
+                (6, {'status': 'failed'}, 'unknown'),
+                (6, {'base_sha': None}, 'unknown'),
+                (6, {'base_sha': 1}, 'unknown'),
+                (6, {'discover': False}, 'candidates'),
+                (6, {'artifacts': {'discovery': 'wrong-hash'}}, 'unknown'),
+                (8, {}, 'unknown'),
+                (RESPOND_FORMAT, {'artifacts': None}, 'unknown'),
+                (RESPOND_FORMAT, {'artifacts': {'discovery': 'wrong-hash'}}, 'unknown'),
+                (RESPOND_FORMAT, {'artifacts': {'discovery': pin}}, 'delta'))):
+            with self.subTest(fmt=fmt, fields=fields):
+                state = {'format': fmt, 'previous': None, 'discover': True, 'base_sha': 'base', **fields}
+                run = self.run_archive(f'scope-{i}', 'respond', **state)
+                (run / 'sources').mkdir()
+                (run / PINNED['discovery']).write_text(raw)
+                self.assertEqual(baseline.archive_baseline([run])['cohort']['scopes'], {expected: 1})
 
     def test_legacy_unfinished_runs_contribute_only_call_telemetry(self):
         old = self.run_archive('old-review', 'review', format=9, status='failed',
@@ -217,6 +380,31 @@ class ArchiveBaseline(unittest.TestCase):
         self.assertEqual(cohort['telemetry'], {'malformed': 1, 'no-call-records': 1})
         self.assertEqual(cohort['attempts'], {'sum_observed': None, 'known': 0, 'partial': 0, 'unknown': 2})
         self.assertEqual(cohort['timeouts']['calls_unknown'], 0)
+
+    def test_invalid_utf8_does_not_discard_neighboring_call_rows(self):
+        run = self.run_archive('utf8', 'plan')
+        path = run / 'metrics.jsonl'
+
+        def event(**row):
+            return (json.dumps(row) + '\n').encode()
+
+        damaged = b'\xff\xfe\n'
+        path.write_bytes(event(event='provider-call-start', phase='review', invocation_id='a') + damaged
+                         + event(event='provider-call', phase='review', invocation_id='a',
+                                 elapsed_seconds=4, error='timeout')
+                         + event(event='provider-call', phase='ask', elapsed_seconds=2, error=None))
+        cohort = baseline.archive_baseline([run])['cohort']
+        self.assertEqual(cohort['telemetry'], {'partial': 1})
+        self.assertEqual(cohort['attempts'], {'sum_observed': 2, 'known': 0, 'partial': 1, 'unknown': 0})
+        self.assertEqual(cohort['attempts_observed_by_phase'], {'review': 1, 'ask': 1})
+        self.assertEqual(cohort['summed_call_seconds']['sum_observed'], 6)
+        self.assertEqual(cohort['timeouts']['sum_observed'], 1)
+        self.assertEqual(baseline.calls(run)['malformed_lines'], 1)
+        self.assertEqual(baseline.calls(run)['unfinished'], 0)
+        with patch.object(baseline, 'LIMIT', path.stat().st_size - 1):
+            self.assertEqual(baseline.calls(run), {'coverage': 'unavailable'})
+        path.write_bytes(damaged)
+        self.assertEqual(baseline.calls(run), {'coverage': 'malformed', 'malformed_lines': 1})
 
     def test_timeout_observation_requires_positive_evidence(self):
         for error, expected in (

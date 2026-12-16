@@ -124,8 +124,18 @@ def count_histories(histories, *, since=None, until=None):
             'basis': 'history rows, not verified human prompts or provider calls'}
 
 
+class HistoryParser(argparse.ArgumentParser):
+    def error(self, _message):
+        # argparse's diagnostics can quote the caller's raw arguments.
+        self.usage_error('invalid arguments; repeat --history FILE for each input')
+
+    def usage_error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, f'{self.prog}: error: {message}\n')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = HistoryParser(prog='prompt_counts.py', description=__doc__)
     parser.add_argument('--history', required=True, action='append', metavar='FILE',
                         help='explicit personal prompt_history.jsonl; repeat for additional sources')
     parser.add_argument('--since', metavar='ISO8601', help='inclusive start with UTC offset')
@@ -136,7 +146,7 @@ def main(argv=None):
         if since is not None and until is not None and since >= until:
             raise ValueError('empty window')
     except ValueError:
-        parser.error('use timezone-qualified ISO 8601 bounds with since < until')
+        parser.usage_error('use timezone-qualified ISO 8601 bounds with since < until')
     result = count_histories(args.history, since=since, until=until)
     print(json.dumps(result, indent=1))
     return 0 if result['coverage'].get('readable_sources') else 1

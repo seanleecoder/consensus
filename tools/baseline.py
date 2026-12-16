@@ -1,6 +1,7 @@
 """Counts-only projection of an explicitly selected local archive cohort."""
 from collections import Counter, defaultdict
 from pathlib import Path
+import hashlib
 import json
 import math
 import re
@@ -10,12 +11,12 @@ from consensus_core.config import (
     DISPOSITIONS, DRIVERS, GUIDANCE, PINNED, PROVIDERS, TAGS, TERMINAL,
 )
 from consensus_core.errors import Failed
-from consensus_core.integrity import plan_digest
+from consensus_core.integrity import entry, plan_digest
 from consensus_core.metrics import number
-from consensus_core.protocol import candidate_mode
-from consensus_core.readiness import expected_format, readable
-from consensus_core.registry import source_pins
-from consensus_core.replay import read
+from consensus_core.protocol import candidate_mode, closures_for, since
+from consensus_core.readiness import completed_archive, expected_format, readable
+from consensus_core.registry import pin_path, source_pins
+from consensus_core.replay import LIMIT, read
 from consensus_core.storage import dumps, locked, sha256_text
 
 UNREADABLE = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, Failed)
@@ -77,13 +78,16 @@ def calls(run):
     """Keep good lines in partial logs; one start/result pair is one attempt."""
     starts, ends, legacy, malformed = {}, {}, [], 0
     try:
-        raw = read(local_file(run, 'metrics.jsonl'))
+        with local_file(run, 'metrics.jsonl').open('rb') as source:
+            raw = source.read(LIMIT + 1)
     except UNREADABLE:
         return {'coverage': 'unavailable'}
+    if len(raw) > LIMIT:
+        return {'coverage': 'unavailable'}
     # NDJSON uses LF, not the Unicode line separators accepted by splitlines().
-    for line in raw.removesuffix('\n').split('\n') if raw else ():
+    for line in raw.removesuffix(b'\n').split(b'\n') if raw else ():
         try:
-            row = json.loads(line)
+            row = json.loads(line.decode('utf-8'))
             event = row['event']
             if not isinstance(event, str):
                 raise ValueError('invalid event')
@@ -132,31 +136,59 @@ def scope(run, state):
         return 'candidates'
     if state.get('discover') is not True:
         return 'unknown'
+    artifacts = state.get('artifacts', {})
+    if not isinstance(artifacts, dict):
+        return 'unknown'
+    if 'discovery' not in artifacts:
+        base = state.get('base_sha')
+        return ('full' if completed_archive(state) and not since(state, 'pinned_scope')
+                and isinstance(base, str) and base.strip() else 'unknown')
     try:
-        manifest = matched_json(run, PINNED['discovery'], state['artifacts']['discovery'])
+        manifest = matched_json(run, PINNED['discovery'], artifacts['discovery'])
         return manifest['effective'] if manifest['effective'] in ('full', 'delta') else 'unknown'
     except UNREADABLE:
         return 'unknown'
 
 
+def archive_registry(run, state):
+    registry = matched_json(run, 'candidates.json', state['registry_sha'])
+    if not isinstance(registry, list) or [c['id'] for c in registry] != [
+            str(i) for i in range(1, len(registry) + 1)]:
+        raise ValueError('invalid registry')
+    return registry
+
+
+def verified_round(run, state, registry, decisions, pins):
+    """Return a consistent last saved round, never a draft proposal or a stale round."""
+    rounds, revision = counter(state.get('rounds')), counter(state.get('revision'))
+    if not rounds or not revision or decisions is None:
+        raise ValueError('no final decisions')
+    saved = json.loads(read(local_file(run, f'rounds/{rounds:03}.json')))
+    proposal, additions = saved['proposal'], saved['additions']
+    if not isinstance(additions, list) or (additions and
+            [c['id'] for c in registry[-len(additions):]] != additions):
+        raise ValueError('invalid round additions')
+    before = registry[:-len(additions)] if additions else registry
+    expected = {c['id'] for c in before}
+    items = proposal['items']
+    sha = plan_digest(proposal, sha256_text(dumps(before)), pins, state['scope'])
+    if ((saved['proposal_sha'], state['plan_sha']) != (sha, sha) or counter(saved['revision']) != revision
+            or saved['registry_sha'] != state['registry_sha'] or saved['items'] != decisions
+            or not isinstance(items, list) or len(items) != len(expected)
+            or {item['id'] for item in items} != expected or set(decisions) != expected
+            or any(item['disposition'] != decisions[item['id']]['driver']
+                   or item.get('closure') != decisions[item['id']].get('driver_closure')
+                   for item in items)):
+        raise ValueError('round disagrees with archive')
+    return saved
+
+
 def final_tags(run, state, registry, decisions):
-    """Classify the last saved round, never a draft proposal or a stale round."""
     try:
-        rounds = state['rounds']
-        if type(rounds) is not int or rounds < 1:
-            return {}
-        saved = json.loads(read(local_file(run, f'rounds/{rounds:03}.json')))
-        proposal, additions = saved['proposal'], saved['additions']
-        before = [c for c in registry if c['id'] not in additions]
-        pins = source_pins(state)
-        sha = plan_digest(proposal, sha256_text(dumps(before)), pins, state['scope'])
-        if (saved['proposal_sha'], state['plan_sha']) != (sha, sha) or saved['revision'] != state['revision'] \
-                or saved['registry_sha'] != state['registry_sha'] or saved['items'] != decisions \
-                or {item['id'] for item in proposal['items']} != {c['id'] for c in before}:
-            return {}
-        return {item['id']: (item.get('thread') or {}).get('tag') for item in proposal['items']}
+        saved = verified_round(run, state, registry, decisions, source_pins(state))
+        return {item['id']: (item.get('thread') or {}).get('tag') for item in saved['proposal']['items']}
     except UNREADABLE:
-        return {}
+        return None
 
 
 def decision_rows(state):
@@ -168,7 +200,7 @@ def decision_rows(state):
     return None
 
 
-def finding_outcome(rows, identifier, tag):
+def finding_outcome(rows, identifier, tags, state):
     if rows is None:
         return 'unknown'
     if identifier not in rows:
@@ -179,9 +211,16 @@ def finding_outcome(rows, identifier, tag):
         return 'unknown'
     if row.get('status') in ('disputed', 'wording', 'incomplete'):
         return 'unsettled'
-    if row.get('status') == 'agreed' and row['driver'] == row['counterpart']:
+    if tags is not None and identifier in tags and row.get('status') == 'agreed' \
+            and row['driver'] == row['counterpart']:
         if row['driver'] == 'withdraw':
-            return 'non-blocking' if row.get('driver_closure') == row.get('closure') == 'non-blocking' else 'withdrawn'
+            if not since(state, 'structured') and 'closure' not in row and 'driver_closure' not in row:
+                return 'withdrawn'
+            closure = row.get('closure')
+            if closure != row.get('driver_closure') or closure not in closures_for(state):
+                return 'unknown'
+            return 'non-blocking' if closure == 'non-blocking' else 'withdrawn'
+        tag = tags[identifier]
         if tag in TAGS:
             return tag
     return 'unknown'
@@ -189,14 +228,11 @@ def finding_outcome(rows, identifier, tag):
 
 def findings(run, state):
     try:
-        registry = matched_json(run, 'candidates.json', state['registry_sha'])
-        if not isinstance(registry, list) or [c['id'] for c in registry] != [
-                str(i) for i in range(1, len(registry) + 1)]:
-            raise ValueError('invalid registry')
+        registry = archive_registry(run, state)
     except UNREADABLE:
         return None
     rows = decision_rows(state)
-    tags = final_tags(run, state, registry, rows) if rows is not None else {}
+    tags = final_tags(run, state, registry, rows)
     result = []
     for c in registry:
         origin = c.get('origin')
@@ -210,7 +246,7 @@ def findings(run, state):
                 kind = 'unknown'
         else:
             kind = 'new' if isinstance(origin, str) and origin in ORIGINS else 'unknown'
-        outcome = finding_outcome(rows, c['id'], tags.get(c['id']))
+        outcome = finding_outcome(rows, c['id'], tags, state)
         root = c.get('root_id')
         result.append((root if isinstance(root, str) and root else None, kind, outcome))
     return result
@@ -236,20 +272,104 @@ def previous(state):
         return False
 
 
-def chain_key(path, states, attempt_only):
+def verify_blob(path, expected):
+    """Hash a pinned file without buffering more than one chunk or exceeding LIMIT."""
+    digest, left = hashlib.sha256(), LIMIT
+    with path.open('rb') as source:
+        while chunk := source.read(min(64 * 1024, left + 1)):
+            left -= len(chunk)
+            if left < 0:
+                raise ValueError('archive artifact exceeds size limit')
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise ValueError('archive hash mismatch')
+
+
+def child_parent_digest(run, state):
+    pins = state['artifacts']
+    bundle = matched_json(run, PINNED['bundle'], pins['bundle'])
+    name = 'sources/parent-snapshot.json'
+    snapshot = matched_json(run, name, pins[name])
+    digest = entry(json.dumps(snapshot, sort_keys=True))
+    if (digest != bundle['parent']['digest'] or not completed_archive(snapshot['state'])
+            or snapshot['state']['repo'] != state['repo']):
+        raise ValueError('invalid parent snapshot')
+    return digest
+
+
+def selected_parent_digest(run, state, wanted):
+    registry = archive_registry(run, state)
+    decisions, pins = decision_rows(state), source_pins(state)
+    saved = verified_round(run, state, registry, decisions, pins)
+    proposal = json.loads(read(local_file(run, f'proposal.r{state["revision"]}.json')))
+    if (saved['proposal'] != proposal or saved['sources'] != pins or saved['scope'] != state['scope']
+            or (state['status'] == 'agreed' and
+                (saved['additions'] or any(row['status'] != 'agreed' for row in decisions.values())))):
+        raise ValueError('parent final round disagrees with archive')
+    blobs = {pin_path(k): digest for k, digest in pins.items() if digest}
+    snapshot = {'state': state, 'registry': registry, 'proposal': proposal, 'round': saved, 'files': blobs}
+    digest = entry(json.dumps(snapshot, sort_keys=True))
+    if digest not in wanted:
+        return None
+    for name, sha in blobs.items():
+        verify_blob(local_file(run, name), sha)
+    return digest
+
+
+def snapshot_identity(run, state, identify, *args):
+    """Relocation is optional evidence; a bad pin or busy archive leaves a fragment."""
+    try:
+        local_file(run, 'lock')
+        with locked(run, create=False):
+            current = json.loads(read(local_file(run, 'state.json')))
+            if current == state:
+                return identify(run, current, *args)
+    except UNREADABLE:
+        return None
+    return None
+
+
+def relocated_parents(states, parents, attempt_only):
+    requested, children = defaultdict(set), {}
+    for child, parent in parents.items():
+        if not isinstance(parent, Path) or parent in states:
+            continue
+        state = states[child]
+        digest = snapshot_identity(child, state, child_parent_digest)
+        if digest:
+            children[child] = (state['repo'], digest)
+            requested[state['repo']].add(digest)
+    matches = defaultdict(list)
+    for run, state in states.items():
+        wanted = requested.get(state['repo'])
+        if wanted and run not in attempt_only and completed_archive(state):
+            digest = snapshot_identity(run, state, selected_parent_digest, wanted)
+            if digest:
+                matches[state['repo'], digest].append(run)
+    links = {}
+    for child, key in children.items():
+        candidates = [p for p in matches[key] if p != child]
+        if len(candidates) == 1:
+            links[child] = candidates[0]
+    return links
+
+
+def chain_key(path, states, attempt_only, parents, relocated):
     """Follow recorded parents inside the cohort. Missing ancestors leave fragments."""
     seen = set()
     cursor = path
     while cursor not in seen:
         seen.add(cursor)
         state = states[cursor]
-        parent = previous(state)
+        parent = parents[cursor]
         if parent is False:
             break
         if parent is None:
             return ('rooted', cursor)
         if parent not in states:
-            return ('fragment', parent, state['repo'])
+            if cursor not in relocated:
+                return ('fragment', parent, state['repo'])
+            parent = relocated[cursor]
         if states[parent]['repo'] != state['repo'] or not candidate_mode(states[parent]):
             break
         if parent in attempt_only:
@@ -369,10 +489,12 @@ def archive_baseline(runs):
                 states[run], details[run] = state, row
         except UNREADABLE:
             coverage['unreadable_inputs'] += 1
+    parents = {run: previous(state) for run, state in states.items()
+               if run not in attempt_only and candidate_mode(state)}
+    relocated = relocated_parents(states, parents, attempt_only)
     grouped = defaultdict(list)
-    for run in sorted(details):
-        if run not in attempt_only and candidate_mode(states[run]):
-            grouped[chain_key(run, states, attempt_only)].append(details[run])
+    for run in sorted(parents):
+        grouped[chain_key(run, states, attempt_only, parents, relocated)].append(details[run])
     roots, chains = {}, []
     for n, (key, rows) in enumerate(grouped.items(), 1):
         by_root, unknown = defaultdict(list), []
