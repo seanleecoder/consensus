@@ -65,6 +65,16 @@ def native_discovery(state):
     return based_discovery(state) and not any(prompted_review(state, side) for side in SIDES)
 
 
+def inheritance_boundary(state):
+    """Return whether this run replaces earlier coverage and its native anchor, if any."""
+    if not (static_respond(state) or (ran_discovery(state) and state.get('base_sha'))):
+        return False, None
+    if not native_discovery(state):
+        return True, None
+    return True, {'base': state.get('base'), 'base_sha': state['base_sha'], 'head': state['head'],
+                  'dirty': state.get('dirty')}
+
+
 def inherited_branch_discovery(repo, anchor, current_head, current_base):
     """A committed discovery range can cover a linear fix on the same branch base."""
     if not anchor or anchor['dirty'] is not False or not current_head:
