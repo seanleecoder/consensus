@@ -219,12 +219,13 @@ def lineage(saved, files):
             'root_state': state}
 
 
-def parent_snapshot(parent, repo):
-    """Copy a consistent terminal record, without claiming legacy records are authenticated."""
+@contextmanager
+def archive_snapshot(parent, repo=None):
+    """Read a consistent terminal record and its pinned files under a read-only lock."""
     parent = Path(parent).resolve()
     with locked(parent, create=False):
         state = load(parent)
-        if Path(state['repo']).resolve() != Path(repo).resolve():
+        if repo is not None and Path(state['repo']).resolve() != Path(repo).resolve():
             raise Failed('previous run belongs to a different repository/checkout; use an explicit source snapshot')
         if not completed_archive(state):
             raise Failed('previous run must be a supported completed review/respond; use an explicit source snapshot')
@@ -235,7 +236,7 @@ def parent_snapshot(parent, repo):
         for c in registry:
             if not isinstance(c['claim'], str) or not c['claim'].strip():
                 raise Failed('previous registry has an invalid claim')
-            located(repo, c['path'], c['line'], 'previous candidate')
+            located(state['repo'] if repo is None else repo, c['path'], c['line'], 'previous candidate')
         last = json.loads((parent / 'rounds' / f'{state["rounds"]:03}.json').read_text())
         proposal = json.loads((parent / f'proposal.r{state["revision"]}.json').read_text())
         ids = [c['id'] for c in registry]
@@ -266,6 +267,14 @@ def parent_snapshot(parent, repo):
         # Keep exact bytes in flat, content-addressed blobs. Embedding all raw files
         # into each next snapshot would recursively duplicate the entire ancestry.
         saved = {'state': state, 'registry': registry, 'proposal': proposal, 'round': last, 'files': blobs}
+        yield saved, files
+
+
+def parent_snapshot(parent, repo):
+    """Copy a consistent terminal record, without claiming legacy records are authenticated."""
+    parent = Path(parent).resolve()
+    with archive_snapshot(parent, repo) as (saved, files):
+        state, registry, proposal, last = (saved[key] for key in ('state', 'registry', 'proposal', 'round'))
         digest = entry(json.dumps(saved, sort_keys=True))
         earlier = json.loads(files[PINNED['history']])['items'] if PINNED['history'] in files else []
         history = by_root(earlier)

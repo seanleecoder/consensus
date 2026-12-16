@@ -145,3 +145,26 @@ Below the verdict come the following lines:
 - the **Valid, non-blocking** section.
 
 `threads.md` lists non-blockers in a footer and never as paste blocks.
+
+## Inspect a completed chain
+
+Use `consult.py list` to find the completed review or respond archive you want
+to inspect, then run `python3 -I -B consult.py status RUN --chain </dev/null`.
+The view shows that run and its pinned ancestors, oldest first. Pick a tip
+explicitly when a chain forks; the command never picks a sibling or follows a
+newer run. It does not write archives or call providers.
+
+Each entry shows the archived verdict, review scope, provider-call telemetry,
+budget and any recorded override. Blocker changes use stable finding roots,
+since a finding's local ID can change between runs. Unresolved or legacy
+verdicts do not imply that previously listed blockers were fixed. An ancestor
+can still be displayed if its original archive moved; its optional call
+telemetry is unknown unless the original archive still matches the pinned copy.
+
+`current` means the recorded checkout, branch, HEAD, base and full scope
+fingerprint matched at inspection time. `historical` means a known mismatch;
+`unknown` means a checkout, ref or pin could not be verified. Same HEAD is not
+enough when staged entries or file contents differ. Committing previously
+reviewed dirty changes also changes the snapshot. The archived verdict remains
+visible, but only a current selected tip supplies a current next step. A damaged
+required pin is an error, and no archived override grants another run.

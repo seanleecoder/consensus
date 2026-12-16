@@ -2,6 +2,8 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- `consult.py status RUN --chain` shows a selected review/respond chain, its
+  archived decisions and whether the reviewed snapshots match the checkout.
 - Added an opt-in, counts-only archive baseline for selected runs and a separate
   personal Grok prompt-history counter. Both run locally without provider calls.
 - The docs no longer tell drivers to pin a Grok model: unset follows the model
