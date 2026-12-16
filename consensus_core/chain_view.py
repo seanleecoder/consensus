@@ -23,11 +23,13 @@ def identity(saved):
 def pinned_chain(run, saved, files):
     """Follow only parent copies pinned by the selected run, never sibling or live state."""
     chain, seen, wanted = [], set(), None
-    repo = saved['state']['repo']
     for snapshot, sources, blobs in ancestry(saved, files):
         state = snapshot['state']
         digest = identity(snapshot)
-        if not completed_archive(state) or state['repo'] != repo or run in seen or (
+        repo = state.get('repo')
+        # Imports already checked checkout identity. A pinned edge must stay readable
+        # even after a rename (and even after the symlink used at import disappears).
+        if not completed_archive(state) or not isinstance(repo, str) or not Path(repo).is_absolute() or run in seen or (
                 wanted is not None and digest != wanted):
             raise Failed('pinned parent does not match the recorded chain')
         seen.add(run)
@@ -62,7 +64,7 @@ def pinned_chain(run, saved, files):
     return list(reversed(chain))
 
 
-def checkout_match(state):
+def checkout_match(state, inherited_base=None):
     """Only the exact checkout, refs, and scope hash can make a result current."""
     try:
         repo = Path(state['repo'])
@@ -75,28 +77,36 @@ def checkout_match(state):
         if top != repo:
             return 'unknown', 'recorded path is not the Git checkout root'
         base = state.get('base')
+        inherited_ref, inherited_sha = inherited_base or (None, None)
 
         def anchors():
             return (integrity.head(repo, extra_env=LOCAL_OBJECTS),
                     integrity.current_branch(repo, extra_env=LOCAL_OBJECTS),
-                    integrity.head(repo, base, extra_env=LOCAL_OBJECTS) if base else None)
+                    integrity.head(repo, base, extra_env=LOCAL_OBJECTS) if base else None,
+                    integrity.head(repo, inherited_ref, extra_env=LOCAL_OBJECTS) if inherited_ref else None)
 
-        head, branch, base_sha = before = anchors()
+        head, branch, base_sha, resolved_inherited = before = anchors()
         if state.get('head') and state['head'] != head:
             return 'historical', 'HEAD changed'
         if 'branch' in state and branch != state['branch']:
             return 'historical', 'branch changed'
         if base_sha and state.get('base_sha') and base_sha != state['base_sha']:
             return 'historical', 'base ref moved'
+        if resolved_inherited and inherited_sha and resolved_inherited != inherited_sha:
+            return 'historical', 'inherited discovery base ref moved'
         if (not head or not state.get('head') or 'branch' not in state or 'base_sha' not in state
                 or not state.get('scope') or (base and not base_sha) or base_sha != state['base_sha']
                 or type(state.get('dirty')) is not bool):
             return 'unknown', 'snapshot pins or refs unavailable'
-        scope = integrity.scope_digest(state)
+        if inherited_base is not None and not (resolved_inherited and inherited_sha):
+            return 'unknown', 'inherited discovery base ref unavailable'
+        scope, ambiguous_index = integrity.scope_fingerprint(state, check_legacy_index=True)
         if anchors() != before:
             return 'unknown', 'checkout refs changed during inspection'
         if scope != state['scope']:
             return 'historical', 'index or working-tree snapshot changed'
+        if ambiguous_index:
+            return 'unknown', 'legacy index pin cannot verify intent-to-add'
         return 'current', 'exact recorded snapshot matches'
     except UNREADABLE:
         return 'unknown', 'recorded checkout or snapshot unreadable'
@@ -165,7 +175,7 @@ def render_chain(run):
         tip_calls = provider_calls(run)
     lines = ['Review chain (selected run and its pinned ancestors only).',
              'Recorded agreement is not merge readiness. No review or override is started.']
-    before, discoveries = None, 0
+    before, discoveries, anchor = None, 0, None
     for depth, (path, snapshot, digest, scope) in enumerate(chain, 1):
         state = snapshot['state']
         if discoveries is not None:
@@ -175,7 +185,14 @@ def render_chain(run):
                 discoveries += discovery.ran_discovery(state)
         state = {**state, 'chain_depth': depth, 'discovery_runs': discoveries}
         registry, proposal = snapshot['registry'], snapshot['proposal']
-        current, why = checkout_match(state)
+        inherited_base = None
+        if not state.get('base') and state.get('branch_discovery') is True:
+            inherited_base = ((anchor['base'], anchor['base_sha']) if anchor and anchor['dirty'] is False
+                              else (None, None))
+        current, why = checkout_match(state, inherited_base)
+        boundary, new_anchor = discovery.inheritance_boundary(state)
+        if boundary:
+            anchor = new_anchor
         if state['status'] != 'agreed' or merge_policy(state):
             kind, verdict, ids = reports.merge_verdict(state, registry, proposal)
         else:
@@ -187,11 +204,16 @@ def render_chain(run):
         branch = state.get('branch', 'unknown') or '(detached)'
         base = state.get('base') or ('none' if 'base_sha' in state and state['base_sha'] is None else 'unknown')
         dirty = {True: 'yes', False: 'no'}.get(state.get('dirty'), 'unknown')
+        inherited_line = []
+        if inherited_base is not None:
+            ref, sha = inherited_base
+            inherited_line = ['   Inherited discovery base: ' + (f'{ref} ({sha})' if ref and sha else 'unknown')]
         lines += ['', f'{depth}. {json.dumps(str(path), ensure_ascii=False)}',
                   f'   {state["mode"]}: {state["status"]}; revision {state["revision"]}; '
                   f'{state.get("driver", "unknown")} → {state.get("with", "unknown")}; scope: {scope}',
                   f'   Checkout: {json.dumps(state["repo"], ensure_ascii=False)}; branch: {branch}',
                   f'   Base: {base} ({state.get("base_sha") or "—"}); HEAD: {state.get("head") or "unknown"}',
+                  *inherited_line,
                   f'   Dirty: {dirty}; snapshot: {state.get("scope") or "unknown"}',
                   f'   Snapshot: {current} ({why})',
                   '   ' + (tip_calls if path == run else parent_calls(path, digest))]

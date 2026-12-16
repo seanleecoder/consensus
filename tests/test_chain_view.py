@@ -7,15 +7,17 @@ import unittest
 
 from tests.test_consensus import ConsultFixture, run_git, tree
 
-from consensus_core import integrity
+from consensus_core import discovery, integrity
 from consensus_core.config import PINNED, RESPOND_FORMAT, REVIEW_FORMAT
-from consensus_core.registry import archive_snapshot, source_pins
+from consensus_core.errors import Failed
+from consensus_core.registry import archive_snapshot, in_scope, load_parent, source_pins
 from consensus_core.storage import dumps, sha256_text
 
 
 class ChainView(ConsultFixture, unittest.TestCase):
     def archived(self, name, blockers=(), *, parent=None, disputed=False, based=True, legacy=False,
-                 override=False, discovery=None, mode=None, base_ref='HEAD'):
+                 override=False, discovery=None, mode=None, base_ref='HEAD', inherited=False,
+                 versioned=False):
         run = self.home / name
         run.mkdir()
         (run / 'lock').touch()
@@ -32,7 +34,11 @@ class ChainView(ConsultFixture, unittest.TestCase):
                  'over_budget': ['run exceeds chain depth'] if override else [],
                  'sides': {side: {'source_sha': None, 'phase': 'inventory-complete'}
                            for side in ('driver', 'counterpart')}}
-        state['scope'] = integrity.scope_digest(state)
+        if versioned:
+            state['scope'] = None
+            in_scope(state)
+        else:
+            state['scope'] = integrity.scope_digest(state)
         if legacy:
             del state['branch']
 
@@ -44,7 +50,7 @@ class ChainView(ConsultFixture, unittest.TestCase):
 
         if mode == 'respond':
             state.update(previous=str(parent) if parent else None, discover=bool(discovery), artifacts={},
-                         supplied=None, assessment=None, initial=None)
+                         supplied=None, assessment=None, initial=None, branch_discovery=inherited)
             bundle = {'sources': [], 'responses': []}
             if parent:
                 with archive_snapshot(parent) as (saved, files):
@@ -91,8 +97,11 @@ class ChainView(ConsultFixture, unittest.TestCase):
         return run
 
     def chain(self, run, *, cwd=None, status=0):
+        before = {path: tree(path) for path in (run, self.repo)}
         result = subprocess.run([sys.executable, '-I', '-B', str(self.entry), 'status', str(run), '--chain'],
                                 cwd=cwd or self.repo, env=self.env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(before, {path: tree(path) for path in before})
+        self.assertEqual(self.calls('codex'), [])
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout if status == 0 else result.stderr
 
@@ -166,6 +175,96 @@ class ChainView(ConsultFixture, unittest.TestCase):
         self.assertIn('Snapshot: unknown (snapshot pins or refs unavailable)', self.chain(report))
         run_git(self.repo, 'checkout', '-b', 'different-branch')
         self.assertIn('Snapshot: historical (branch changed)', self.chain(report))
+
+    def test_inherited_discovery_base_must_still_match(self):
+        older_base = integrity.head(self.repo)
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Discovery base')
+        run_git(self.repo, 'branch', 'review-base')
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Reviewed change')
+        root = self.archived('discovery', [('root-a', 'fix')], base_ref='review-base')
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Follow-up change')
+        anchor = load_parent(root, self.repo)['discovery_anchor']
+        self.assertTrue(discovery.inherited_branch_discovery(self.repo, anchor, integrity.head(self.repo), None))
+        child = self.archived('child', parent=root, based=False, inherited=True)
+        self.assertIn('Owner decision: Merge.', self.chain(child))
+
+        run_git(self.repo, 'branch', '-f', 'review-base', older_base)
+        out = self.chain(child)
+        self.assertIn('Snapshot: historical (inherited discovery base ref moved)', out)
+        self.assertIn('Inherited discovery base: review-base', out)
+        self.assertIn('Archived verdict: READY TO MERGE', out)
+        self.assertNotIn('Owner decision: Merge.', out)
+        run_git(self.repo, 'branch', '-D', 'review-base')
+        out = self.chain(child)
+        self.assertIn('Snapshot: unknown (inherited discovery base ref unavailable)', out)
+        self.assertIn('Archived verdict: READY TO MERGE', out)
+        self.assertNotIn('Owner decision: Merge.', out)
+
+        scoped = self.archived('scoped', parent=root, based=False)
+        self.assertIn('Snapshot: current', self.chain(scoped))
+        self.assertNotIn('Owner decision: Merge.', self.chain(scoped))
+        self.assertIn('Owner decision: Merge.', self.chain(self.archived('explicit', parent=root, inherited=True)))
+        working = self.archived('working-tree-only', based=False)
+        unanchored = self.archived('unanchored', parent=working, based=False, inherited=True)
+        self.assertIn('Snapshot: unknown (inherited discovery base ref unavailable)', self.chain(unanchored))
+
+    def test_intent_to_add_invalidates_versioned_scopes_and_makes_legacy_ambiguous(self):
+        path = 'empty\tfile.txt'
+        (self.repo / path).touch()
+        run_git(self.repo, 'add', '--', path)
+        staged = integrity.git(self.repo, 'ls-files', '-z', '--stage')
+        full = self.archived('full-add', versioned=True)
+        legacy_full = self.archived('legacy-full-add')
+        self.assertIn('Owner decision: Commit and push', self.chain(full))
+        legacy_unknown = 'Snapshot: unknown (legacy index pin cannot verify intent-to-add)'
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                if committed:
+                    run_git(self.repo, 'add', '--', path)
+                    run_git(self.repo, 'commit', '-qm', 'Commit the empty file')
+                    full = self.archived('clean', versioned=True)
+                    legacy_full = self.archived('legacy-clean')
+                    self.assertIn('Owner decision: Merge.', self.chain(full))
+                run_git(self.repo, 'rm', '--cached', '--', path)
+                run_git(self.repo, 'add', '-N', '--', path)
+                self.assertEqual(staged, integrity.git(self.repo, 'ls-files', '-z', '--stage'))
+                out = self.chain(full)
+                self.assertIn('Snapshot: historical (index or working-tree snapshot changed)', out)
+                self.assertIn('Owner decision: The selected verdict is not current', out)
+                self.assertIn(legacy_unknown, self.chain(legacy_full))
+                state = json.loads((full / 'state.json').read_text())
+                with self.assertRaisesRegex(Failed, 'the reviewed code changed'):
+                    in_scope(state)
+
+                ita = self.archived(f'ita-{committed}', mode='respond', versioned=True)
+                legacy_ita = self.archived(f'legacy-ita-{committed}')
+                self.assertIn('Snapshot: current', self.chain(ita))
+                run_git(self.repo, 'add', '--', path)
+                self.assertIn('Snapshot: historical', self.chain(ita))
+                self.assertIn(legacy_unknown, self.chain(legacy_ita))
+                self.assertIn('Snapshot: current', self.chain(full))
+                in_scope(state)  # The exact staged state was restored.
+
+    def test_renamed_checkout_keeps_pinned_history_after_alias_is_removed(self):
+        root = self.archived('original', [('root-a', 'fix')])
+        old = self.repo
+        self.repo = old.rename(self.home / 'renamed')
+        old.symlink_to(self.repo)
+        self.assertEqual(load_parent(root, self.repo)['saved']['state']['repo'], str(old))
+        child = self.archived('child', parent=root)
+        for exists in (True, False):
+            with self.subTest(alias=exists):
+                if not exists:
+                    old.unlink()
+                out = self.chain(child)
+                self.assertIn(f'Checkout: "{old}"', out)
+                self.assertIn(f'Checkout: "{self.repo}"', out)
+                self.assertIn('no longer blocking: ID 1 (root-a, fix)', out)
+                self.assertIn('Snapshot: current', out)
+        with self.assertRaisesRegex(Failed, 'different repository/checkout'):
+            load_parent(root, self.repo)
+        (child / 'sources/parent-snapshot.json').unlink()
+        self.assertIn('chain unknown:', self.chain(child, status=1))
 
     def test_unavailable_checkout_legacy_and_damaged_pins_are_not_current(self):
         clean = self.archived('clean-ready')

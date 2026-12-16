@@ -160,11 +160,17 @@ since a finding's local ID can change between runs. Unresolved or legacy
 verdicts do not imply that previously listed blockers were fixed. An ancestor
 can still be displayed if its original archive moved; its optional call
 telemetry is unknown unless the original archive still matches the pinned copy.
+Each run's recorded checkout is checked separately, so a renamed or unavailable
+ancestor checkout does not hide its pinned decisions.
 
 `current` means the recorded checkout, branch, HEAD, base and full scope
 fingerprint matched at inspection time. `historical` means a known mismatch;
-`unknown` means a checkout, ref or pin could not be verified. Same HEAD is not
-enough when staged entries or file contents differ. Committing previously
-reviewed dirty changes also changes the snapshot. The archived verdict remains
-visible, but only a current selected tip supplies a current next step. A damaged
-required pin is an error, and no archived override grants another run.
+`unknown` means a checkout, ref or pin could not be verified. A candidate-only
+follow-up without its own base must also match the pinned base from any discovery
+it inherited. Same HEAD is not enough when staged entries or file contents differ.
+New runs distinguish an intent-to-add entry (`git add -N`) from a staged empty
+file. An older fingerprint that cannot distinguish them reports `unknown` even
+if its hash matches. Committing previously reviewed dirty changes also changes
+the snapshot. The archived verdict remains visible, but only a current selected
+tip supplies a current next step. A damaged required pin is an error, and no
+archived override grants another run.
