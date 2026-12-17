@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 
-from . import antigravity, discovery, grok, harness_config
+from . import antigravity, discovery, grok, harness_config, platform_policy
 from .capture import claude_denials, command_events, lenient_events, stream_events
 from .config import (
     CLAUDE_REVIEW_ALLOWED, CLAUDE_REVIEW_TOOLS, CLAUDE_TOOLS, CLAUDE_VERIFY_TOOLS,
@@ -16,21 +16,22 @@ from .process import bounded_result
 from .rendering import denied_note
 
 
-def codex_flags(last):
+def codex_flags(last, phase='ask'):
     return ['--ignore-user-config', '--ignore-rules', *model_flags('codex'),
             *[arg for feature in CODEX_DISABLED for arg in ('--disable', feature)],
-            '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '--json', '-o', str(last)]
+            *platform_policy.codex_sandbox_args(phase), '--json', '-o', str(last)]
 
 
-def codex_argv(thread, last, schema_path):
-    argv = ['codex', 'exec', *(['resume', thread] if thread else []), *codex_flags(last)]
+def codex_argv(thread, last, schema_path, phase='ask'):
+    argv = ['codex', 'exec', *(['resume', thread] if thread else []), *codex_flags(last, phase)]
     return argv + (['--output-schema', str(schema_path)] if schema_path else []) + ['-']
 
 
 def codex_review_argv(base_sha, last):
     """Codex's /review, headless. It takes no instructions alongside --base (clap refuses
     both), and starts a thread that `exec resume` continues with the review in context."""
-    return ['codex', 'exec', 'review', *(['--base', base_sha] if base_sha else ['--uncommitted']), *codex_flags(last)]
+    return ['codex', 'exec', 'review', *(['--base', base_sha] if base_sha else ['--uncommitted']),
+            *codex_flags(last, 'native-review')]
 
 
 def codex_env():

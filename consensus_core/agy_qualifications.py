@@ -14,7 +14,7 @@ import tempfile
 
 import check_env
 
-from . import agent_check, agy_probes, config, metrics
+from . import agent_check, agy_probes, config, metrics, platform_policy
 from .errors import Failed
 from .storage import dumps, record, sha256_text
 
@@ -38,20 +38,24 @@ def qualify_command(scopes=()):
 
 
 def directory():
-    return config.state_home().resolve() / 'consensus/agy-qualification'
+    return platform_policy.canonical_path(config.state_home()) / 'consensus/agy-qualification'
 
 
 def protected_directory():
     root = directory()
     # Check both spellings so a replaced state directory cannot introduce a grant.
-    return root, root.resolve()
+    return root, platform_policy.canonical_path(root)
 
 
 def check_grants(paths):
     protected = protected_directory()
     for path in paths:
-        candidate = Path(path).resolve()
-        if any(agy_probes.overlaps(candidate, root) for root in protected):
+        try:
+            candidate = platform_policy.canonical_path(path)
+            overlapped = any(platform_policy.paths_overlap(candidate, root) for root in protected)
+        except (OSError, RuntimeError) as error:
+            raise Failed(f'cannot check Antigravity read grant {path}: {error}') from None
+        if overlapped:
             raise Failed(f'Antigravity read grant overlaps the local qualification directory: {candidate}')
 
 
@@ -110,7 +114,7 @@ def job_lock():
     if root != root.resolve():
         raise Failed(f'unsafe Antigravity qualification directory: {root}')
     # The reviewed checkout and completed run archive are never qualification storage.
-    if any(agy_probes.overlaps(root, path.resolve()) for path in (agent_check.ROOT, config.STATE_ROOT)):
+    if any(platform_policy.paths_overlap(root, path) for path in (agent_check.ROOT, config.STATE_ROOT)):
         raise Failed(f'Antigravity qualification directory overlaps the checkout or run archive: {root}')
     private_directory(root, create=True)
     with os.fdopen(private_file(root / 'lock', os.O_RDWR | os.O_CREAT), 'r+b') as handle:
@@ -208,7 +212,7 @@ def load_local(root, contract, agy, model, *, runner=None, scope=None):
             or dumps({field: data[field] for field in key}) != dumps(key)
             or not isinstance(data['evidence'], str)
             or not Path(data['evidence']).is_absolute()
-            or not Path(data['evidence']).is_relative_to(root)
+            or not platform_policy.path_within(Path(data['evidence']), root)
             or '..' in Path(data['evidence']).parts):
         raise LocalQualificationError(f'invalid Antigravity qualification record: {path}')
     return data

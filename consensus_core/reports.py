@@ -6,8 +6,8 @@ import textwrap
 from .capture import execution_history, execution_note
 from . import discovery
 from .config import (
-    BLOCKING_TAGS, DEFAULT_WITH, GROWTH_FACTOR, GROWTH_FLOOR, MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, PINNED, RELATION_KEYS,
-    SIDES, static_respond,
+    BLOCKING_TAGS, DEFAULT_WITH, GROWTH_FACTOR, GROWTH_FLOOR, MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, PINNED,
+    PROMPTED_PROVIDERS, RELATION_KEYS, SIDES, static_respond,
 )
 from .protocol import checks_required, decisions, last_items
 from .readiness import pre_bundle_archive
@@ -232,7 +232,7 @@ def next_action(state, kind):
                 + coverage + dirty)
     if kind == 'FIX' and (state.get('discovery_runs') or 0) < MAX_DISCOVERY_RUNS:
         driver, other = state.get('driver'), state.get('with')
-        if driver == 'grok' and other in DEFAULT_WITH:
+        if driver in PROMPTED_PROVIDERS and other in DEFAULT_WITH:
             swap = (f' (for example {other} driving with {DEFAULT_WITH[other]} as counterpart, so that both '
                     'reviews are native)')
         elif driver and other in DEFAULT_WITH:

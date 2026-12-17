@@ -4,7 +4,7 @@ from pathlib import Path
 import json
 import os
 
-from . import discovery, projections
+from . import discovery, platform_policy, projections
 from .capture import execution_history
 from .config import (
     ACTIVE_ROOT, ADDITION_KEYS, CANDIDATE_KEYS, DISPOSITIONS, INVENTORY, LINE,
@@ -224,7 +224,7 @@ def parent_snapshot(parent, repo):
     parent = Path(parent).resolve()
     with locked(parent, create=False):
         state = load(parent)
-        if Path(state['repo']).resolve() != Path(repo).resolve():
+        if not platform_policy.same_location(state['repo'], repo):
             raise Failed('previous run belongs to a different repository/checkout; use an explicit source snapshot')
         if not completed_archive(state):
             raise Failed('previous run must be a supported completed review/respond; use an explicit source snapshot')

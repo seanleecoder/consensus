@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from . import agy_probes, agy_qualifications, metrics
+from . import agy_probes, agy_qualifications, metrics, platform_policy
 from .capture import lenient_events, stream_events
 from .config import (
     AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DRIVERS, INVENTORY,
@@ -31,8 +31,9 @@ def antigravity_env(**extra):
 
 def antigravity_config(gemini):
     """Flags for a fresh global discovery root that uses the login in place."""
-    return ['--gemini_dir', str(gemini), '--app_data_dir',
-            os.path.relpath(Path.home() / '.gemini/antigravity-cli', gemini)]
+    base = platform_policy.canonical_path(gemini)
+    target = platform_policy.canonical_path(Path.home() / '.gemini/antigravity-cli')
+    return ['--gemini_dir', str(base), '--app_data_dir', os.path.relpath(target, base)]
 
 
 def antigravity_permissions(*roots, default_mode=False):
@@ -65,18 +66,21 @@ def antigravity_read_path(path, label='--read', *, strict=True, home_refusal=HOM
     grant that is that directory or one of its parents: it would cover the new run's sources."""
     description = f'{label} {path}'
     try:
-        resolved = Path(path).expanduser().resolve(strict=strict)
-        home = Path.home().resolve()
-        gemini = (home / '.gemini').resolve()
-        login = (gemini / 'antigravity-cli').resolve()
-        state = None if state_root is None else Path(state_root).expanduser().resolve()
+        resolved = platform_policy.canonical_path(path, strict=strict)
+        home = platform_policy.canonical_path(Path.home())
+        gemini = platform_policy.canonical_path(home / '.gemini')
+        login = platform_policy.canonical_path(gemini / 'antigravity-cli')
+        state = None if state_root is None else platform_policy.canonical_path(state_root)
+        covers_home = platform_policy.path_within(home, resolved, conservative=True)
+        covers_state = state is not None and platform_policy.path_within(state, resolved, conservative=True)
+        overlaps_login = any(platform_policy.paths_overlap(resolved, item) for item in (gemini, login))
     except (OSError, RuntimeError) as error:  # RuntimeError: a symlink loop on Python < 3.13.
         raise Failed(f'{description}: {getattr(error, "strerror", None) or error}') from None
-    if home.is_relative_to(resolved):
+    if covers_home:
         raise Failed(f'{description}: {home_refusal}')
-    if state is not None and state.is_relative_to(resolved):
+    if covers_state:
         raise Failed(f'{description}: {STATE_REFUSAL}')
-    if any(resolved.is_relative_to(path) or path.is_relative_to(resolved) for path in (gemini, login)):
+    if overlaps_login:
         raise Failed(f'{description}: the Antigravity login directory is never granted')
     if syntax := sorted(GRANT_SYNTAX.intersection(str(resolved))):
         raise Failed(f'{description}: the resolved path contains {" ".join(syntax)}, which agy could read '
@@ -129,10 +133,12 @@ def granted_read_target(target, grants):
     if '\0' in target or not target.startswith('/'):
         return False
     try:
-        resolved = Path(os.path.realpath(target))
-    except ValueError:  # Includes UnicodeEncodeError for a lone surrogate from a JSON escape.
+        resolved = platform_policy.canonical_path(target)
+        return any(platform_policy.same_location(resolved, root)
+                   or (platform_policy.path_within(resolved, root) and root.is_dir())
+                   for root in grants)
+    except (OSError, RuntimeError, ValueError):  # Includes UnicodeEncodeError for a lone surrogate from a JSON escape.
         return False
-    return any(resolved == root or (resolved.is_relative_to(root) and root.is_dir()) for root in grants)
 
 
 def antigravity_runtime():
@@ -142,11 +148,12 @@ def antigravity_runtime():
     if not executable:
         raise Failed('antigravity requires agy on PATH')
     try:
-        path = Path(executable).resolve(strict=True)
+        path = platform_policy.canonical_path(executable, strict=True)
         before = sha256(path)
         out = bounded([str(path), '--version'], '', tempfile.gettempdir(), antigravity_env(), model=False)
         after = sha256(path)
-        if before != after or Path(shutil.which('agy') or '').resolve() != path:
+        current = shutil.which('agy')
+        if before != after or not current or not platform_policy.same_location(Path(current), path):
             raise Failed('antigravity executable changed during verification')
     except OSError as error:
         raise Failed(f'cannot verify antigravity executable: {error}') from None
@@ -273,7 +280,7 @@ def quota_exhausted(stderr):
 
 def unsupported(state, session, prompt, capture):
     """Why this turn is outside what Antigravity supports, or None."""
-    if state.get('mode') not in AGY_MODES or state.get('driver') not in DRIVERS:
+    if state.get('mode') not in AGY_MODES or state.get('driver') not in DRIVERS or state.get('driver') == 'antigravity':
         return ('antigravity requires a Claude, Codex or Grok driver in plan, debug, review, '
                 'static-only respond or respond with --verify on a qualified Termux runtime')
     verified = state.get('verify') and isinstance(state.get('antigravity_runner'), dict)
@@ -339,7 +346,7 @@ def antigravity_exchange(run, workspace, runtime, session, prompt, schema, grant
     message = json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n'
     # Global MCP starts before inheritCustomizations takes effect. Use a fresh discovery root.
     with tempfile.TemporaryDirectory(prefix='consensus-agy-config-') as tmp:
-        gemini = Path(tmp)
+        gemini = platform_policy.canonical_path(tmp)
         (gemini / 'config').mkdir()
         private_tmp = gemini / 'tmp'
         private_tmp.mkdir(mode=0o700)
@@ -461,15 +468,15 @@ def archive_evidence(run, state, phase, historical):
 def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *, evidence=None, evidence_phase=None):
     if reason := unsupported(state, session, prompt, capture):
         raise Failed(reason)
-    run = Path(run).resolve()
-    repo, context = Path(state['repo']), context_grant(run)
+    run = platform_policy.canonical_path(run)
+    repo, context = platform_policy.canonical_path(state['repo']), context_grant(run)
     if state.get('verify') and ((capture is None) != (prompt is None or schema == INVENTORY)):
         raise Failed('Antigravity verification must run after both inventories')
     reads = explicit_reads(state)
     for grant in reads:
         try:
-            resolved = grant.resolve()
-            covers_run = run.is_relative_to(resolved) or resolved.is_relative_to(run)
+            resolved = platform_policy.canonical_path(grant)
+            covers_run = platform_policy.paths_overlap(run, resolved)
         except (OSError, RuntimeError) as error:
             raise Failed(f'cannot resolve saved Antigravity read grant {grant}: {error}') from None
         if covers_run:

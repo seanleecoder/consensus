@@ -28,16 +28,17 @@ import unittest
 from unittest import mock
 import uuid
 
-from tests.procfs import direct_children, process_info
+from tests import procfs
+from tests.procfs import ProcessObservationError, direct_children, process_info
 from consensus_core import aggregate, agy_probes, agy_qualifications, engine as consult, replay
 from consensus_core.storage import atomic, dumps  # noqa: E402
 import check_env  # noqa: E402
 
 CONSULT = Path(__file__).resolve().parents[1] / 'consult.py'
 AGENT_NAME = consult.config.AGY_AGENT_NAME
-# The cancellation fixtures identify processes through /proc/PID/stat; macOS has no procfs.
-# Production code never reads /proc, and tests/test_consensus.py keeps portable cancellation coverage.
-needs_procfs = unittest.skipUnless(Path('/proc/self/stat').exists(), 'needs procfs (/proc/PID/stat)')
+# The cancellation fixtures identify processes via /proc/PID/stat on Linux/Android
+# or libproc/sysctl on Darwin. Production code keeps portable cancellation via agent-check.
+needs_procfs = unittest.skipUnless(procfs.supported(), 'needs process observation (/proc/PID/stat or Darwin libproc)')
 AGENT_TOOLS = consult.config.AGY_TOOLS
 # manage_task is granted implicitly. It can only list, inspect, signal or kill the
 # conversation's own background tasks, and without run_command there are none.
@@ -113,7 +114,7 @@ TRIGGERED_CHILD = ('from pathlib import Path\nimport sys,time\n'
 # own group. ESCAPE=1 puts the child in a new session; OWN_GROUP=1 reruns the hook in a new group
 # of the same session, where agy 1.5.21 runs hooks, so the child shares the hook's group but not
 # the guarded one (the offline controls).
-SPAWNER = ('from pathlib import Path\nimport json,os,subprocess,sys,time\n'
+SPAWNER = ('from pathlib import Path\nimport ctypes,json,os,struct,subprocess,sys,time\n'
            'if os.environ.get("OWN_GROUP")=="1":\n'
            ' os.environ["OWN_GROUP"]="0"\n'
            ' sys.exit(subprocess.call([sys.executable,"-I",*sys.argv],process_group=0))\n'
@@ -121,9 +122,19 @@ SPAWNER = ('from pathlib import Path\nimport json,os,subprocess,sys,time\n'
            'p=subprocess.Popen([sys.executable,"-I",sys.argv[1],sys.argv[2],sys.argv[3]],'
            'stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,'
            'start_new_session=os.environ.get("ESCAPE")=="1")\n'
-           'stat=Path(f"/proc/{p.pid}/stat").read_text().rsplit(")",1)[1].split()\n'
+           'if Path("/proc/self/stat").exists():\n'
+           ' start=Path(f"/proc/{p.pid}/stat").read_text().rsplit(")",1)[1].split()[19]\n'
+           'elif sys.platform=="darwin":\n'
+           ' lp=ctypes.CDLL("/usr/lib/libproc.dylib",use_errno=True)\n'
+           ' buf=ctypes.create_string_buffer(136)\n'
+           ' if lp.proc_pidinfo(p.pid,3,0,buf,136)!=136:\n'
+           '  raise RuntimeError("cannot observe child birth identity on darwin")\n'
+           ' sec,usec=struct.unpack_from("<2Q",buf.raw,120)\n'
+           ' start=f"{sec}.{usec:06d}"\n'
+           'else:\n'
+           ' raise RuntimeError("cannot observe child birth identity on this platform")\n'
            'temporary=Path(sys.argv[4]+".tmp")\n'
-           'temporary.write_text(json.dumps({"pid":p.pid,"start":stat[19],"pgid":os.getpgid(p.pid),'
+           'temporary.write_text(json.dumps({"pid":p.pid,"start":start,"pgid":os.getpgid(p.pid),'
            '"sid":os.getsid(p.pid),"hook":os.getpid(),"hook_group":os.getpgid(0)}))\nos.replace(temporary,sys.argv[4])\n'
            'time.sleep(45)\nprint("{}")\n')
 

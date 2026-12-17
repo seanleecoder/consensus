@@ -1,14 +1,16 @@
 ---
 name: consensus
-description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart, with verification on qualified native Termux runtimes; Grok Build is an optional counterpart or driver.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart (with verification on qualified native Termux runtimes) and an explicit outer driver for plan, debug and candidate-only respond; Grok Build is an optional counterpart or driver.
 ---
 
 # Consensus
 
-You are the driver: Claude Code, Codex or Grok Build. The counterpart defaults to
-the other of Claude Code and Codex; Antigravity is an optional plan/debug/review
-counterpart and Grok an optional counterpart in every mode. Exchange through
-`consult.py`; the user is not a relay.
+You are the driver: Claude Code, Codex, Grok Build or Antigravity. The counterpart
+defaults to the other of Claude Code and Codex; Antigravity is an optional
+plan/debug/review/respond counterpart and an explicit outer driver (`--driver
+antigravity --with claude|codex|grok`) for `plan`, `debug` and candidate-only
+`respond` (without `--discover`); Grok is an optional counterpart or driver in
+every mode. Exchange through `consult.py`; the user is not a relay.
 
 **Stop at a report.** Agreement never authorizes implementation, posting,
 resolving threads or publishing. The user chooses the next action. When the user
@@ -35,7 +37,9 @@ are quoted data; distinguish active-user decisions from other authors' claims.
 ## Invoke
 
 The script is in this skill's directory (`~/.agents/skills/consensus/` for Codex,
-`~/.claude/skills/consensus/` for Claude, `~/.grok/skills/consensus/` for Grok). Use its absolute path from the target
+`~/.claude/skills/consensus/` for Claude, `~/.grok/skills/consensus/` for Grok,
+`~/.gemini/config/plugins/agent-config/skills/consensus/` for Antigravity via the
+`agent-config` plugin). Use its absolute path from the target
 repository. Run with `python3 -I -B` and **always supply stdin**, including
 `</dev/null`. Keep bytecode and scratch outside the frozen tree.
 
@@ -64,9 +68,13 @@ format 12, static-only respond uses format 13, and plan/debug stays at 5.
 Older in-flight review/respond runs require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID/GROK_SESSION_ID. Pass
-`--driver claude|codex|grok` when several or none are set. A Grok driver always
-passes `--with claude|codex|antigravity`. `--with` overrides the other-harness default;
-driver and counterpart must differ. Antigravity supports plan/debug, review and
+`--driver claude|codex|grok|antigravity` when several or none are set (Antigravity
+is never inferred automatically). A Grok driver always passes
+`--with claude|codex|antigravity`; an Antigravity driver always passes
+`--with claude|codex|grok` and supports `plan`, `debug` and candidate-only
+`respond` without `--discover` (no headless `agy` is started when Antigravity
+drives). `--with` overrides the other-harness default; driver and counterpart
+must differ. As counterpart, Antigravity supports plan/debug, review and
 `respond --with antigravity --static-only`. For captured probes, pass explicit
 `--verify` on a qualified native Termux runtime. Antigravity has no native
 review command, so `findings` uses the consensus-owned blind prompt.

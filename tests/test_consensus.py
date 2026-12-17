@@ -2775,7 +2775,15 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn('pass --driver', err)
         for extra, message in ((('--driver', 'codex', '--with', 'codex', '--mode', 'plan'), 'must be different'),
-                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'plan'), 'invalid choice'),
+                               (('--driver', 'antigravity', '--mode', 'plan'), 'explicit --with claude|codex|grok'),
+                               (('--driver', 'antigravity', '--with', 'antigravity', '--mode', 'plan'), 'must be different'),
+                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'review'),
+                                'currently supports plan, debug and candidate-only respond'),
+                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'respond',
+                                 '--discover', '--base', 'HEAD'),
+                                'currently supports plan, debug and candidate-only respond'),
+                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'plan', '--read', str(self.home)),
+                                '--read applies only to an antigravity counterpart'),
                                (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond'),
                                 'cannot be a respond counterpart'),
                                (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond',
@@ -3618,6 +3626,132 @@ class Scope(TempRoot, unittest.TestCase):
                 act(repo)
                 self.assertNotEqual(consult.snapshot(str(repo)), snapshot)  # Control: git's files did change.
                 self.assertEqual(self.digest(repo), digest)
+
+
+class AntigravityDriver(ConsultFixture, unittest.TestCase):
+    """Explicit --driver antigravity --with claude|codex|grok in plan, debug and candidate-only respond."""
+    queue = Consult.queue
+
+    def env_without_agy(self):
+        """PATH with claude/codex/grok fakes but no agy executable at all."""
+        no_agy = self.home / 'bin-no-agy'
+        no_agy.mkdir(exist_ok=True)
+        for name in ('claude', 'codex', 'grok'):
+            src = self.home / 'bin' / name
+            dst = no_agy / name
+            if src.exists() and not dst.exists():
+                dst.symlink_to(src)
+        return {**self.env, 'PATH': f'{no_agy}:/usr/bin:/bin'}
+
+    def test_plan_and_debug_work_without_agy_on_path_and_skip_agy_runtime(self):
+        env = self.env_without_agy()
+        self.assertIsNone(shutil.which('agy', path=env['PATH']))
+        for mode in ('plan', 'debug'):
+            for counterpart in ('claude', 'codex'):
+                with self.subTest(mode=mode, counterpart=counterpart):
+                    code, out, err = self.consult('new', '--driver', 'antigravity', '--with', counterpart,
+                                                  '--mode', mode, '--title', f'AGY {mode} {counterpart}', env=env)
+                    self.assertEqual(code, 0, err)
+                    run = Path(out.strip())
+                    state = self.state(run)
+                    self.assertEqual((state['driver'], state['with'], state['mode']),
+                                     ('antigravity', counterpart, mode))
+                    for key in ('antigravity_runtime', 'antigravity_reads',
+                                'antigravity_read_only_qualification', 'antigravity_verify_qualification',
+                                'antigravity_runner'):
+                        self.assertNotIn(key, state)
+                    (run / 'plan.md').write_text('1. Step one\n2. Step two\n')
+                    self.queue(counterpart, {'text': verdict()})
+                    code, _, err = self.consult('review', str(run), env=env)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(self.state(run)['status'], 'agreed')
+                    from consensus_core import replay
+                    self.assertEqual(self.consult('status', str(run), env=env)[0], 0)
+                    report = replay.run_report(run)
+                    self.assertEqual((report['driver'], report['counterpart'], report['status']),
+                                     ('antigravity', counterpart, 'agreed'))
+        self.assertEqual(self.calls('agy'), [])
+
+    def test_candidate_only_respond_works_without_agy_on_path_and_replays_cleanly(self):
+        env = self.env_without_agy()
+        code, out, err = self.consult('new', '--driver', 'antigravity', '--with', 'codex',
+                                      '--mode', 'respond', '--title', 'AGY Respond', env=env)
+        self.assertEqual(code, 0, err)
+        run = Path(out.strip())
+        state = self.state(run)
+        self.assertEqual((state['driver'], state['with'], state['verify'], state['discover']),
+                         ('antigravity', 'codex', True, False))
+        self.assertNotIn('antigravity_runtime', state)
+        self.assertNotIn('antigravity_runner', state)
+        self.assertIsNone(consult.readiness.unusable(state))
+
+        envelope = {
+            'source': {'kind': 'pasted', 'label': 'External review', 'url': '', 'head': '', 'retrieval': 'pasted'},
+            'raw': 'Finding 1: bug in tracked.txt',
+            'items': [{'ref': 'f1', 'claim': 'bug in tracked.txt', 'excerpt': 'bug in tracked.txt',
+                       'path': 'tracked.txt', 'line': '1', 'side': 'new', 'commit': '', 'url': ''}],
+        }
+        code, _, err = self.consult('supply', str(run), stdin=json.dumps(envelope), env=env)
+        self.assertEqual(code, 0, err)
+        proposal = {'items': [{
+            'id': '1', 'disposition': 'withdraw', 'reason': 'source refutes it', 'evidence': 'tracked.txt:1',
+            'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '', 'thread': None,
+        }]}
+        (run / 'proposal.json').write_text(json.dumps(proposal))
+        assessed = {'items': [{
+            'id': '1', 'disposition': 'withdraw', 'reason': 'confirmed', 'evidence': 'tracked.txt:1',
+            'check': 'static', 'unresolved_prerequisite': '', 'closure': 'refuted',
+            'duplicate_of': '', 'recurrence_of': '',
+        }], 'additions': []}
+        self.queue('codex', {'text': json.dumps(assessed)})
+        code, _, err = self.consult('assess', str(run), env=env)
+        self.assertEqual(code, 0, err)
+        replied = {
+            'revision': 1, 'proposal_sha': 'AUTO', 'items': [{
+                'id': '1', 'disposition': 'withdraw', 'reason': 'agreed', 'evidence': 'tracked.txt:1',
+                'wording': 'approve', 'suggestion': '', 'check': 'static', 'unresolved_prerequisite': '',
+                'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '',
+            }], 'additions': [],
+        }
+        # Compute exact proposal_sha so the fake codex reply matches the frozen revision.
+        state = self.state(run)
+        replied['proposal_sha'] = consult.plan_digest(
+            proposal, state['registry_sha'], consult.source_pins(state), state['scope'])
+        self.queue('codex', {'text': json.dumps(replied)})
+        code, _, err = self.consult('review', str(run), env=env)
+        self.assertEqual(code, 0, err)
+        final_state = self.state(run)
+        self.assertEqual(final_state['status'], 'agreed')
+        self.assertTrue(consult.readiness.completed_archive(final_state))
+        self.assertEqual(self.consult('list', env=env)[0], 0)
+        from consensus_core import aggregate, replay
+        report = replay.run_report(run)
+        self.assertEqual((report['driver'], report['counterpart'], report['status']),
+                         ('antigravity', 'codex', 'agreed'))
+        agg = aggregate.aggregate([run])
+        self.assertEqual(agg['runs_read'], 1)
+        self.assertEqual(agg['runs_refused'], [])
+        self.assertEqual(self.calls('agy'), [])
+
+    def test_driver_is_never_inferred_for_antigravity_and_refuses_artifacts_in_checkout(self):
+        with mock.patch.dict(os.environ, {'AGY_SESSION': 'x', 'ANTIGRAVITY_CLI': '1'}, clear=True):
+            self.assertIsNone(consult.driver())
+        self.assertIsNotNone(consult.antigravity.unsupported(
+            {'mode': 'review', 'driver': 'antigravity', 'with': 'claude'}, None, None, None))
+        from consensus_core import reports
+        # Next action when antigravity drives with claude recommends native claude/codex follow-up.
+        action = reports.next_action({'driver': 'antigravity', 'with': 'claude', 'discovery_runs': 0}, 'FIX')
+        self.assertIn('claude driving with codex as counterpart', action)
+        # Run artifacts inside an ignored checkout directory are refused for antigravity driver.
+        run_git(self.repo, 'config', 'core.excludesFile', '/dev/null')
+        (self.repo / '.gitignore').write_text('state/\n')
+        run_git(self.repo, 'add', '.gitignore')
+        run_git(self.repo, 'commit', '-qm', 'ignore state')
+        env = {**self.env_without_agy(), 'XDG_STATE_HOME': str(self.repo / 'state')}
+        code, _, err = self.consult('new', '--driver', 'antigravity', '--with', 'codex',
+                                    '--mode', 'plan', '--title', 'T', env=env)
+        self.assertEqual(code, 1)
+        self.assertIn('outside the repository', err)
 
 
 @unittest.skipUnless(os.environ.get('CONSENSUS_CAPTURE') == '1' and shutil.which('codex'),

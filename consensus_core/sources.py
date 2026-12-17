@@ -2,9 +2,11 @@
 import errno
 import json
 import os
+from pathlib import Path
 import re
 import stat
 
+from . import platform_policy
 from .config import LINE, LOCAL_OBJECTS, RESPONSE_KEYS, SOURCE_KEYS
 from .errors import Failed, FindingLocation, LookupFailed
 from .integrity import entry, git, head
@@ -28,6 +30,27 @@ def located(repo, path, line, what):
         relative = os.path.relpath(full, root)
         if relative != os.pardir and not relative.startswith(os.pardir + os.sep):
             return '' if relative == os.curdir else relative
+    if os.path.isabs(path):
+        try:
+            repo_stat = os.stat(repo)
+        except OSError:
+            repo_stat = None
+        if repo_stat is not None:
+            current, tail, matched = Path(full), [], None
+            while True:
+                try:
+                    info = os.stat(current)
+                except OSError:
+                    pass
+                else:
+                    if os.path.samestat(info, repo_stat):
+                        matched = tuple(reversed(tail))
+                if current.parent == current:
+                    break
+                tail.append(current.name)
+                current = current.parent
+            if matched is not None:
+                return '/'.join(matched)
     raise Failed(f'{what}: path {path!r} is outside the repository {repo}')
 
 
@@ -45,16 +68,27 @@ def worktree_mode(repo, path):
 
 
 def worktree_entries(repo, path):
-    """Walk relative components in order, stopping at an absent entry or symlinked parent."""
-    current = ''
+    """Walk relative components in order, stopping at an absent entry or symlinked parent.
+    Requires exact directory-entry names so case-insensitive or normalizing filesystems do
+    not accept a differently spelled worktree file as a fresh anchor."""
+    parent, current = repo, ''
     for part in path.split('/'):
         current = os.path.join(current, part)
         mode = worktree_mode(repo, current)
         if mode is None:
             return
+        try:
+            exact = platform_policy.exact_directory_entry(parent, part)
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                return
+            raise Failed(f'cannot check {current!r} in {repo}: {error.strerror or error}') from None
+        if not exact:
+            return
         yield current, mode
         if not stat.S_ISDIR(mode):
             return
+        parent = os.path.join(repo, current)
 
 
 def in_worktree(repo, path):

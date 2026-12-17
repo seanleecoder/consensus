@@ -113,15 +113,18 @@ GROWTH_FACTOR, GROWTH_FLOOR = 2, 100
 
 ROUNDS = {'review': 6, 'respond': 6, 'plan': 3, 'debug': 3}  # Default --rounds.
 
-DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}  # Grok drives only with an explicit --with.
+DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}  # Grok and Antigravity drive only with an explicit --with.
 
-DRIVERS = ('claude', 'codex', 'grok')
+DRIVERS = ('claude', 'codex', 'grok', 'antigravity')
 
 PROVIDERS = ('claude', 'codex', 'antigravity', 'grok')
 
 PROMPTED_PROVIDERS = ('antigravity', 'grok')  # No native review command: blind reviews are prompted.
 
 AGY_MODES = ('plan', 'debug', 'review', 'respond')
+
+# Outer-driver modes that do not invoke a driver-side headless agy (candidate-only respond excludes --discover).
+AGY_DRIVER_MODES = ('plan', 'debug', 'respond')
 
 QUIET_GIT = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_CONFIG_COUNT': '2',
              'GIT_CONFIG_KEY_0': 'core.fsmonitor', 'GIT_CONFIG_VALUE_0': 'false',

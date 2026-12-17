@@ -1189,6 +1189,25 @@ class GrokRespond(GrokFixture, unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.state(run)['status'], 'agreed')
 
+    def test_antigravity_driver_with_grok_works_without_agy_on_path(self):
+        import shutil
+        no_agy = self.home / 'bin-no-agy'
+        no_agy.mkdir(exist_ok=True)
+        (no_agy / 'grok').symlink_to(self.home / 'bin/grok')
+        env = {**self.env, 'PATH': f'{no_agy}:/usr/bin:/bin'}
+        self.assertIsNone(shutil.which('agy', path=env['PATH']))
+        code, out, err = self.consult('new', '--driver', 'antigravity', '--with', 'grok',
+                                      '--mode', 'plan', '--title', 'AGY Grok Plan', env=env)
+        self.assertEqual(code, 0, err)
+        run = Path(out.strip())
+        self.assertEqual((self.state(run)['driver'], self.state(run)['with']), ('antigravity', 'grok'))
+        self.assertNotIn('antigravity_runtime', self.state(run))
+        (run / 'plan.md').write_text('1. Step one\n2. Step two\n')
+        self.queue('grok', {'text': fixtures.verdict()})
+        code, out, err = self.consult('review', str(run), env=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.state(run)['status'], 'agreed')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -201,6 +201,30 @@ class Presence(unittest.TestCase):
         self.assertTrue(sources.present(str(repo), 'new.py', []))
         self.assertFalse(sources.present(str(repo), 'old.py', []))
 
+    def test_worktree_names_require_exact_case_and_unicode_and_located_handles_aliases(self):
+        import unicodedata
+        (self.repo / 'README.md').write_text('readme\n')
+        commit_all(self.repo, 'readme')
+        self.assertTrue(sources.in_worktree(str(self.repo), 'README.md'))
+        self.assertFalse(sources.in_worktree(str(self.repo), 'readme.md'))
+        self.assertFalse(self.present('readme.md', [consult.head(self.repo)]))
+        nfc = 'caf\u00e9.py'
+        nfd = unicodedata.normalize('NFD', nfc)
+        (self.repo / nfc).write_text('u = 1\n')
+        actual = next(name for name in os.listdir(self.repo) if name in (nfc, nfd))
+        other = nfd if actual == nfc else nfc
+        self.assertTrue(sources.in_worktree(str(self.repo), actual))
+        self.assertFalse(sources.in_worktree(str(self.repo), other))
+        # Symlinked repo alias (models /tmp vs /private/tmp): located() normalizes exact tail.
+        alias = self.home / 'repo-alias'
+        alias.symlink_to(self.repo)
+        self.assertEqual(sources.located(str(self.repo.resolve()), str(alias / 'README.md'), '1', 'c'), 'README.md')
+        self.assertEqual(sources.located(str(alias), str(self.repo.resolve() / 'README.md'), '1', 'c'), 'README.md')
+        # A symlink inside the repo pointing back to the repo must not strip its own prefix.
+        (self.repo / 'selflink').symlink_to(self.repo)
+        self.assertEqual(sources.located(str(alias), str(self.repo.resolve() / 'selflink/README.md'), '1', 'c'),
+                         'selflink/README.md')
+
 
 class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
     """The saved live failure: a listing naming bot/labels.py, which does not exist."""
