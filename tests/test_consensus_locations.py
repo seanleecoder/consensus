@@ -225,6 +225,53 @@ class Presence(unittest.TestCase):
         self.assertEqual(sources.located(str(alias), str(self.repo.resolve() / 'selflink/README.md'), '1', 'c'),
                          'selflink/README.md')
 
+    def test_search_only_directory_recovers_tracked_anchors_and_preserves_lookup_failure_for_untracked(self):
+        lim = self.repo / 'lim'
+        lim.mkdir()
+        (lim / 'Tracked.txt').write_text('tracked\n')
+        commit_all(self.repo, 'tracked in lim')
+        (lim / 'untracked.txt').write_text('untracked\n')
+
+        # Readable control: both tracked and untracked present, wrong-case absent.
+        self.assertTrue(self.present('lim/Tracked.txt'))
+        self.assertTrue(self.present('lim/untracked.txt'))
+        self.assertFalse(self.present('lim/tracked.txt'))
+
+        def assert_search_only_behavior():
+            # Tracked file recovers via exact literal Git index match.
+            self.assertTrue(self.present('lim/Tracked.txt'))
+            # Untracked file preserves lookup failure rather than asserting absence.
+            with self.assertRaises(sources.LookupFailed):
+                sources.fresh_location(str(self.repo), 'lim/untracked.txt', [], 'candidate')
+            # Wrong-case name is never silently accepted.
+            try:
+                found = self.present('lim/tracked.txt')
+            except consult.Failed:
+                found = False
+            self.assertFalse(found)
+
+        # Mocked enumeration denial works even when running as root.
+        real_exact = sources.platform_policy.exact_directory_entry
+
+        def deny_lim(parent_dir, name):
+            if Path(parent_dir).name == 'lim':
+                raise PermissionError(13, 'Permission denied', str(parent_dir))
+            return real_exact(parent_dir, name)
+
+        with mock.patch.object(sources.platform_policy, 'exact_directory_entry', side_effect=deny_lim):
+            assert_search_only_behavior()
+
+        # Real 0o100 search-only directory + 0o000 inaccessible parent control.
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            lim.chmod(0o100)
+            try:
+                assert_search_only_behavior()
+                lim.chmod(0o000)
+                with self.assertRaises(sources.LookupFailed):
+                    sources.fresh_location(str(self.repo), 'lim/Tracked.txt', [], 'candidate')
+            finally:
+                lim.chmod(0o700)
+
 
 class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
     """The saved live failure: a listing naming bot/labels.py, which does not exist."""

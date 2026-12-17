@@ -244,6 +244,9 @@ def next_action(state, kind):
         elif driver in DEFAULT_WITH and other == 'grok':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as counterpart, so that both '
                     'reviews are native)')
+        elif driver == 'antigravity' and other == 'grok':
+            swap = (' (for example claude driving with codex as counterpart, so that both reviews are native; '
+                    'an Antigravity driver does not run discovery)')
         else:
             swap = ''
         return (FIX_FIRST + 'Then run a full-branch follow-up, `respond --previous RUN --discover --base REF`, '

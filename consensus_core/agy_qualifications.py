@@ -48,12 +48,15 @@ def protected_directory():
 
 
 def check_grants(paths):
-    protected = protected_directory()
+    try:
+        protected = protected_directory()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise Failed(f'cannot check Antigravity qualification directory: {error}') from None
     for path in paths:
         try:
             candidate = platform_policy.canonical_path(path)
             overlapped = any(platform_policy.paths_overlap(candidate, root) for root in protected)
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             raise Failed(f'cannot check Antigravity read grant {path}: {error}') from None
         if overlapped:
             raise Failed(f'Antigravity read grant overlaps the local qualification directory: {candidate}')
@@ -110,14 +113,20 @@ def private_file(path, flags):
 
 @contextmanager
 def job_lock():
-    root = directory()
-    if root != root.resolve():
-        raise Failed(f'unsafe Antigravity qualification directory: {root}')
-    # The reviewed checkout and completed run archive are never qualification storage.
-    if any(platform_policy.paths_overlap(root, path) for path in (agent_check.ROOT, config.STATE_ROOT)):
-        raise Failed(f'Antigravity qualification directory overlaps the checkout or run archive: {root}')
-    private_directory(root, create=True)
-    with os.fdopen(private_file(root / 'lock', os.O_RDWR | os.O_CREAT), 'r+b') as handle:
+    try:
+        root = directory()
+        if root != root.resolve():
+            raise Failed(f'unsafe Antigravity qualification directory: {root}')
+        # The reviewed checkout and completed run archive are never qualification storage.
+        if any(platform_policy.paths_overlap(root, path) for path in (agent_check.ROOT, config.STATE_ROOT)):
+            raise Failed(f'Antigravity qualification directory overlaps the checkout or run archive: {root}')
+        private_directory(root, create=True)
+        descriptor = private_file(root / 'lock', os.O_RDWR | os.O_CREAT)
+    except Failed:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise Failed(f'cannot initialize Antigravity qualification directory: {error}') from None
+    with os.fdopen(descriptor, 'r+b') as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -210,10 +219,27 @@ def load_local(root, contract, agy, model, *, runner=None, scope=None):
         raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
     if (not isinstance(data, dict) or set(data) != {*key, 'evidence'}
             or dumps({field: data[field] for field in key}) != dumps(key)
-            or not isinstance(data['evidence'], str)
-            or not Path(data['evidence']).is_absolute()
-            or not platform_policy.path_within(Path(data['evidence']), root)
-            or '..' in Path(data['evidence']).parts):
+            or not isinstance(data['evidence'], str)):
+        raise LocalQualificationError(f'invalid Antigravity qualification record: {path}')
+    evidence = Path(data['evidence'])
+    if not evidence.is_absolute() or '..' in evidence.parts or not evidence.is_relative_to(root):
+        raise LocalQualificationError(f'invalid Antigravity qualification record: {path}')
+    try:
+        current = root
+        for part in evidence.relative_to(root).parts:
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(info.st_mode):
+                raise LocalQualificationError(f'invalid Antigravity qualification record: {path}')
+        within = platform_policy.path_within(evidence, root, conservative=True)
+    except LocalQualificationError:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
+    if not within:
         raise LocalQualificationError(f'invalid Antigravity qualification record: {path}')
     return data
 

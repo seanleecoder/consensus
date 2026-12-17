@@ -12,21 +12,31 @@ import errno
 import fcntl
 import os
 from pathlib import Path
+import stat
 import sys
 import unicodedata
 
-from .config import AGY_MODES, DRIVERS, PROVIDERS
+from .config import AGY_DRIVER_MODES, AGY_MODES, DRIVERS, PROVIDERS
 
 WORKFLOW_STATES = ('advertised', 'observed', 'qualified', 'blocked')
-AGY_DRIVER_MODES = ('plan', 'debug', 'respond')  # Candidate-only respond (without --discover).
+_DARWIN_F_GETPATH_SIZE = 1024  # macOS MAXPATHLEN and CPython 3.11-3.13 fcntl bytes buffer cap.
 _DARWIN_PC_CASE_SENSITIVE = 11  # _PC_CASE_SENSITIVE in Darwin <sys/unistd.h>
 _LIBC = None
 
 
+def agy_driver_phases():
+    """Map config.AGY_DRIVER_MODES to workflow phase names so CLI and policy share one source."""
+    return tuple('respond-candidate-only' if mode == 'respond' else mode for mode in AGY_DRIVER_MODES)
+
+
 def is_android(platform_name=None, *, has_android_api=None):
-    name = sys.platform if platform_name is None else platform_name
-    api = hasattr(sys, 'getandroidapilevel') if has_android_api is None else has_android_api
-    return name == 'android' or bool(api)
+    if platform_name is None:
+        name = sys.platform
+        api = hasattr(sys, 'getandroidapilevel') if has_android_api is None else has_android_api
+        return name == 'android' or bool(api)
+    if has_android_api is not None:
+        return platform_name == 'android' or bool(has_android_api)
+    return platform_name == 'android'
 
 
 def is_darwin(platform_name=None):
@@ -60,7 +70,8 @@ def _libc():
 
 
 def _darwin_f_getpath(path):
-    """On Darwin, return the kernel's canonical on-disk path for an existing entry, or None."""
+    """On Darwin, return the kernel's canonical on-disk path for an existing directory or
+    single-link regular file, or None. Uses a 1024-byte buffer compatible with Python 3.11+."""
     if not is_darwin() or not hasattr(fcntl, 'F_GETPATH'):
         return None
     flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
@@ -69,13 +80,40 @@ def _darwin_f_getpath(path):
     except OSError:
         return None
     try:
-        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b'\0' * 4096)
-    except OSError:
+        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b'\0' * _DARWIN_F_GETPATH_SIZE)
+    except (OSError, ValueError):
         return None
     finally:
         os.close(fd)
     text = os.fsdecode(raw.split(b'\0', 1)[0])
     return Path(text) if text else None
+
+
+def _canonical_entry_name(parent_dir, requested_name, target_stat):
+    """Preserve requested_name for a multiply-linked file; replace an alias spelling only when
+    parent_dir has a unique entry matching both the alias spelling and filesystem identity."""
+    try:
+        entries = list(os.scandir(parent_dir))
+    except OSError:
+        return requested_name
+    for entry in entries:
+        if entry.name == requested_name:
+            return requested_name
+    if volume_case_insensitive(parent_dir) is not True:
+        return requested_name
+    norm = (lambda text: unicodedata.normalize('NFD', text).casefold()) if is_darwin() else str.casefold
+    wanted = norm(requested_name)
+    matches = []
+    for entry in entries:
+        if norm(entry.name) != wanted:
+            continue
+        try:
+            entry_stat = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if os.path.samestat(entry_stat, target_stat):
+            matches.append(entry.name)
+    return matches[0] if len(matches) == 1 else requested_name
 
 
 def existing_anchor(path):
@@ -101,15 +139,32 @@ def existing_anchor(path):
 
 
 def canonical_path(path, *, strict=False):
-    """Expand and resolve path, canonicalizing on-disk spelling on Darwin when readable."""
+    """Expand and resolve path, canonicalizing on-disk spelling on Darwin when readable.
+
+    Limits F_GETPATH to directories and single-link regular files: never opens FIFOs,
+    sockets or devices, and never lets a different hard link replace the selected entry.
+    """
     resolved = Path(path).expanduser().resolve(strict=strict)
     if not is_darwin():
         return resolved
     try:
-        anchor, tail, _ = existing_anchor(resolved)
+        anchor, tail, info = existing_anchor(resolved)
     except OSError:
         return resolved
-    canonical = _darwin_f_getpath(anchor)
+    if stat.S_ISDIR(info.st_mode):
+        canonical = _darwin_f_getpath(anchor)
+    elif stat.S_ISREG(info.st_mode):
+        if info.st_nlink <= 1:
+            canonical = _darwin_f_getpath(anchor)
+        else:
+            parent_canon = _darwin_f_getpath(anchor.parent) if anchor.parent != anchor else anchor
+            parent_dir = parent_canon or anchor.parent
+            name = _canonical_entry_name(parent_dir, anchor.name, info)
+            canonical = parent_dir / name if anchor.parent != anchor else parent_dir
+    else:
+        # Special files (FIFO, socket, device): canonicalize parent directory only, never open leaf.
+        parent_canon = _darwin_f_getpath(anchor.parent) if anchor.parent != anchor else None
+        canonical = (parent_canon / anchor.name) if parent_canon is not None else None
     if canonical is None:
         return resolved
     return canonical.joinpath(*tail) if tail else canonical
@@ -289,7 +344,7 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
                 'blocked_reason': f'{provider} is not registered as a driver', 'notes': notes,
             }
         if provider == 'antigravity':
-            if phase in ('plan', 'debug', 'respond-candidate-only'):
+            if phase in agy_driver_phases():
                 return {
                     'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
                     'supported': True, 'workflow_status': 'advertised',

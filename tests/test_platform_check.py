@@ -59,6 +59,97 @@ class PlatformPolicyTests(unittest.TestCase):
         self.assertEqual(codex_darwin['isolation_enforcement'], 'unverified-cli-sandbox')
         self.assertFalse(any('Termux' in note for note in codex_darwin['notes']))
 
+    def test_explicit_platform_overrides_ignore_host_android_marker(self):
+        # Simulate an Android Python interpreter exposing sys.getandroidapilevel.
+        with mock.patch.object(sys, 'getandroidapilevel', lambda: 34, create=True):
+            with mock.patch.object(sys, 'platform', 'linux'):
+                self.assertEqual(platform_policy.platform_kind(), 'android')
+                self.assertTrue(platform_policy.is_android())
+                self.assertEqual(platform_policy.platform_kind('darwin'), 'darwin')
+                self.assertFalse(platform_policy.is_android('darwin'))
+                self.assertEqual(platform_policy.platform_kind('linux'), 'linux')
+                self.assertFalse(platform_policy.is_android('linux'))
+                self.assertEqual(platform_policy.platform_kind('linux', has_android_api=True), 'android')
+                p = platform_policy.provider_policy('antigravity', 'review', platform_name='darwin', verify=True)
+                self.assertFalse(p['supported'])
+                self.assertEqual(p['platform'], 'darwin')
+
+    def test_single_source_agy_driver_modes(self):
+        self.assertIs(platform_policy.AGY_DRIVER_MODES, config.AGY_DRIVER_MODES)
+        self.assertEqual(platform_policy.agy_driver_phases(), ('plan', 'debug', 'respond-candidate-only'))
+
+    def test_darwin_f_getpath_buffer_fallback_special_files_and_hard_links(self):
+        self.assertEqual(platform_policy._DARWIN_F_GETPATH_SIZE, 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            d1, d2 = root / 'DirOne', root / 'DirTwo'
+            d1.mkdir()
+            d2.mkdir()
+            regular = d1 / 'Single.txt'
+            regular.write_text('solo\n')
+            # Real Darwin canonical_path call succeeds without ValueError on Python 3.11-3.15.
+            canon = platform_policy.canonical_path(regular)
+            self.assertEqual(canon.name, 'Single.txt')
+            # Fallback on ValueError and OSError preserves resolved path + missing suffix and closes fd.
+            if sys.platform == 'darwin':
+                missing = d1 / 'missing/leaf.txt'
+                for exc in (ValueError('fcntl string arg too long'), OSError('EIO')):
+                    opened, closed = [], []
+                    real_open, real_close = os.open, os.close
+
+                    def spy_open(p, *a, **kw):
+                        fd = real_open(p, *a, **kw)
+                        opened.append((Path(p), fd))
+                        return fd
+
+                    def spy_close(fd):
+                        closed.append(fd)
+                        return real_close(fd)
+
+                    with (self.subTest(exc=type(exc).__name__),
+                          mock.patch('fcntl.fcntl', side_effect=exc),
+                          mock.patch('os.open', side_effect=spy_open),
+                          mock.patch('os.close', side_effect=spy_close)):
+                        result = platform_policy.canonical_path(missing)
+                        self.assertEqual(result, missing.resolve())
+                        self.assertTrue(opened)
+                        self.assertEqual([fd for _, fd in opened], closed)
+
+                # FIFO must never be opened by canonical_path; positive control opens regular file.
+                fifo = d1 / 'pipe.fifo'
+                os.mkfifo(fifo)
+                opened_paths = []
+                real_open = os.open
+
+                def track_open(p, *a, **kw):
+                    opened_paths.append(Path(p))
+                    return real_open(p, *a, **kw)
+
+                with mock.patch('os.open', side_effect=track_open):
+                    self.assertEqual(platform_policy.canonical_path(regular).name, 'Single.txt')
+                    self.assertTrue(any(p.name == 'Single.txt' for p in opened_paths),
+                                    'positive control: single-link regular file uses F_GETPATH')
+                    opened_paths.clear()
+                    fifo_canon = platform_policy.canonical_path(fifo)
+                    self.assertEqual(fifo_canon.name, 'pipe.fifo')
+                    self.assertFalse(any(p.name == 'pipe.fifo' for p in opened_paths),
+                                     'FIFO leaf must never be opened during path canonicalization')
+
+            # Multiply-linked files in same and different parents keep their own selected names.
+            link_a = d1 / 'Alpha.txt'
+            link_b = d1 / 'Beta.txt'
+            link_c = d2 / 'Gamma.txt'
+            link_a.write_text('shared\n')
+            os.link(link_a, link_b)
+            os.link(link_a, link_c)
+            self.assertEqual(platform_policy.canonical_path(link_a).name, 'Alpha.txt')
+            self.assertEqual(platform_policy.canonical_path(link_b).name, 'Beta.txt')
+            self.assertEqual(platform_policy.canonical_path(link_c).name, 'Gamma.txt')
+            self.assertEqual(platform_policy.canonical_path(link_c).parent.name, 'DirTwo')
+            if platform_policy.volume_case_insensitive(d1) is True:
+                self.assertEqual(platform_policy.canonical_path(d1 / 'alpha.txt').name, 'Alpha.txt')
+                self.assertEqual(platform_policy.canonical_path(d1 / 'beta.txt').name, 'Beta.txt')
+
     def test_path_identity_handles_symlinks_private_aliases_and_missing_descendants(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -289,16 +380,132 @@ class PlatformCheckToolTests(unittest.TestCase):
         self.assertEqual(report['workflows']['driver']['antigravity']['plan']['status'], 'advertised')
         self.assertEqual(report['workflows']['counterpart']['antigravity']['plan']['status'], 'blocked')
 
-    def test_android_elf_grok_is_reported_blocked(self):
+    def test_android_grok_probes_skip_elf_and_unreadable_but_probe_text_wrapper(self):
+        # Direct ELF: default probe_cli=True must never spawn --version or --help.
         elf = self.bin / 'grok'
         elf.write_bytes(b'\x7fELF\x02\x01\x01\x00' + b'\x00' * 16)
         elf.chmod(0o700)
         env = {'HOME': str(self.home), 'PATH': str(self.bin), 'XDG_STATE_HOME': str(self.root / 'state')}
-        report = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='android', probe_cli=False)
+        with mock.patch.object(platform_check, '_run_readonly', return_value=(0, '2.0.21', '')) as run_spy:
+            report = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='android', probe_cli=True)
+            self.assertEqual(run_spy.call_args_list, [])
         self.assertTrue(report['clis']['grok']['elf_binary'])
+        self.assertIn('guarded wrapper', report['clis']['grok']['launcher_blocked_reason'])
         self.assertEqual(report['workflows']['driver']['grok']['plan']['status'], 'blocked')
         self.assertEqual(report['workflows']['counterpart']['grok']['plan']['status'], 'blocked')
         self.assertTrue(report['host']['android_guidance_applicable'])
+
+        # Unreadable launcher: also blocked with zero subprocesses.
+        with (mock.patch.object(platform_check, '_is_elf', return_value=None),
+              mock.patch.object(platform_check, '_run_readonly', return_value=(0, '2.0.21', '')) as run_spy):
+            report = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='android', probe_cli=True)
+            self.assertEqual(run_spy.call_args_list, [])
+        self.assertEqual(report['workflows']['driver']['grok']['plan']['status'], 'blocked')
+        self.assertEqual(report['workflows']['counterpart']['grok']['plan']['status'], 'blocked')
+
+        # Positive control: readable fake text wrapper runs both --version and --help.
+        elf.write_text('#!/bin/sh\necho wrapper\n')
+        elf.chmod(0o700)
+        with mock.patch.object(platform_check, '_run_readonly', return_value=(0, '2.0.21 --tools', '')) as run_spy:
+            report = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='android', probe_cli=True)
+            flags = [call.args[0][1] for call in run_spy.call_args_list]
+        self.assertEqual(flags, ['--version', '--help'])
+        self.assertFalse(report['clis']['grok']['elf_binary'])
+        self.assertEqual(report['workflows']['driver']['grok']['plan']['status'], 'observed')
+        self.assertEqual(report['workflows']['counterpart']['grok']['plan']['status'], 'observed')
+
+    def test_verified_respond_workflows_report_shell_access_for_claude_and_grok(self):
+        env = {'HOME': str(self.home), 'PATH': str(self.bin), 'XDG_STATE_HOME': str(self.root / 'state')}
+        report = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=False)
+        cp = report['workflows']['counterpart']
+        expected = {
+            'claude': ('claude-dontAsk-bash-allowlisted-env', 'claude-dontAsk-read-only-tools-allowlisted-env'),
+            'grok': ('grok-shell-always-approve-deny-rules-staging', 'grok-read-only-no-shell-deny-rules-staging'),
+        }
+        for provider, (shell_mech, ro_mech) in expected.items():
+            for wf in ('review-verify', 'respond', 'respond-discover'):
+                policy = cp[provider][wf]['policy']
+                self.assertEqual(policy['isolation_mechanism'], shell_mech, (provider, wf))
+                self.assertEqual(policy['isolation_enforcement'], 'detection-tripwire-only', (provider, wf))
+                if wf in ('respond', 'respond-discover'):
+                    self.assertEqual(policy.get('policy_scope'), 'most-permissive-phase')
+            # Read-only control stays read-only.
+            plan_policy = cp[provider]['plan']['policy']
+            self.assertEqual(plan_policy['isolation_mechanism'], ro_mech)
+            self.assertEqual(plan_policy['isolation_enforcement'], 'read-only-tools-only')
+        # Codex and Antigravity routing remain unchanged.
+        self.assertEqual(cp['codex']['respond']['policy']['isolation_mechanism'], 'codex-read-only-never-approve')
+        self.assertEqual(cp['antigravity']['respond']['status'], 'blocked')
+
+    def test_scratch_diagnostics_guard_denied_paths_and_missing_tmpdir(self):
+        # Missing default temporary directory when TMPDIR is unset: clean partial report, exit 0.
+        env = {'HOME': str(self.home), 'PATH': str(self.bin), 'XDG_STATE_HOME': str(self.root / 'state')}
+        with mock.patch.object(tempfile, 'gettempdir', side_effect=FileNotFoundError('No usable temporary directory')):
+            report = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=False)
+            self.assertFalse(report['scratch']['tmpdir']['available'])
+            self.assertIn('No usable temporary directory', report['scratch']['tmpdir']['error'])
+            self.assertTrue(report['scratch']['state_root']['available'])
+            summary = platform_check.format_summary(report)
+            self.assertIn('tmpdir:', summary)
+        # Healthy control with TMPDIR set.
+        healthy = platform_check.collect_report(
+            env={**env, 'TMPDIR': str(self.root)}, home=self.home, repo=self.repo, plat='darwin', probe_cli=False)
+        self.assertTrue(healthy['scratch']['tmpdir']['available'])
+
+        # Denied state parent: state_root unavailable and checkout overlap must be None (never False).
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            locked = self.root / 'locked-state'
+            locked.mkdir()
+            locked.chmod(0)
+            try:
+                bad_env = {'HOME': str(self.home), 'PATH': str(self.bin),
+                           'XDG_STATE_HOME': str(locked / 'sub'), 'TMPDIR': str(self.root)}
+                report = platform_check.collect_report(env=bad_env, home=self.home, repo=self.repo,
+                                                       plat='darwin', probe_cli=False)
+                self.assertFalse(report['scratch']['state_root']['available'])
+                self.assertIsNone(report['scratch']['checkout']['state_overlaps_checkout'])
+                self.assertTrue(report['scratch']['checkout']['overlap_error'])
+                self.assertTrue(report['scratch']['tmpdir']['available'])
+                self.assertIn('Scratch diagnostics:', platform_check.format_summary(report))
+            finally:
+                locked.chmod(0o700)
+
+    def test_missing_agent_check_link_emits_parseable_report_and_nonzero_exit(self):
+        copy = self.root / 'copied-checkout'
+        shutil.copytree(platform_check.REPO, copy, symlinks=True,
+                        ignore=shutil.ignore_patterns('.git', '__pycache__', 'agent-check', 'tests'))
+        script = copy / 'tools/platform_check.py'
+        state_home = self.root / 'never-created'
+        env = {'HOME': str(self.home), 'PATH': str(self.bin), 'XDG_STATE_HOME': str(state_home),
+               'TMPDIR': str(self.root)}
+        for mode_label, link_setup in (('absent', lambda: None),
+                                       ('dangling', lambda: (copy / 'agent-check').symlink_to(self.root / 'missing-ac'))):
+            with self.subTest(mode=mode_label):
+                if os.path.lexists(copy / 'agent-check'):
+                    (copy / 'agent-check').unlink()
+                link_setup()
+                res = subprocess.run([sys.executable, '-I', '-B', str(script), '--json', '--no-cli-probe'],
+                                     env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertEqual(res.stderr, '')
+                data = json.loads(res.stdout)
+                self.assertFalse(data['host']['agent_check']['available'])
+                self.assertEqual(data['model_calls'], 0)
+                self.assertIn('tools/install.py', data['install_guidance'])
+                text_res = subprocess.run([sys.executable, '-I', '-B', str(script), '--no-cli-probe'],
+                                          env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(text_res.returncode, 1)
+                self.assertIn('tools/install.py', text_res.stdout)
+                self.assertFalse(state_home.exists())
+        # Healthy control: link restored -> exit 0 and agent_check.available=True.
+        if os.path.lexists(copy / 'agent-check'):
+            (copy / 'agent-check').unlink()
+        (copy / 'agent-check').symlink_to((platform_check.REPO / 'agent-check').resolve())
+        ok = subprocess.run([sys.executable, '-I', '-B', str(script), '--json', '--no-cli-probe',
+                             '--repo', str(self.repo)],
+                            env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue(json.loads(ok.stdout)['host']['agent_check']['available'])
 
     def test_cli_entrypoint_json_output(self):
         buf = io.StringIO()

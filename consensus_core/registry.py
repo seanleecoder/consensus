@@ -224,7 +224,12 @@ def parent_snapshot(parent, repo):
     parent = Path(parent).resolve()
     with locked(parent, create=False):
         state = load(parent)
-        if not platform_policy.same_location(state['repo'], repo):
+        try:
+            same_repo = (isinstance(state.get('repo'), str) and bool(state['repo'])
+                         and platform_policy.same_location(state['repo'], repo))
+        except (OSError, RuntimeError, ValueError) as error:
+            raise Failed(f'cannot verify previous run repository: {error}') from None
+        if not same_repo:
             raise Failed('previous run belongs to a different repository/checkout; use an explicit source snapshot')
         if not completed_archive(state):
             raise Failed('previous run must be a supported completed review/respond; use an explicit source snapshot')

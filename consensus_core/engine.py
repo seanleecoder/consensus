@@ -234,8 +234,8 @@ def earlier_runs(repo, base_sha):
         try:
             same_repo = (isinstance(recorded_repo, str) and bool(recorded_repo)
                          and platform_policy.same_location(recorded_repo, repo))
-        except (OSError, RuntimeError):
-            same_repo = recorded_repo == repo
+        except (OSError, RuntimeError, ValueError):
+            same_repo = False
         if not same_repo:
             continue
         if branch and state.get('branch') and state['branch'] != branch:

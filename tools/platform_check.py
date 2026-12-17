@@ -5,6 +5,12 @@ Inspects the local host without making model calls, changing user settings,
 reading credential contents or creating state directories. Separates
 advertised, observed, qualified and blocked status per provider, role and
 workflow.
+
+Exit codes:
+  0: Normal report emitted (including partial scratch diagnostics where an
+     individual path or temp directory is unavailable).
+  1: Required external dependency (`agent-check`) is missing or dangling; a
+     minimal parseable report with install guidance is emitted.
 """
 import argparse
 import hashlib
@@ -22,10 +28,24 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from consensus_core import (  # noqa: E402
-    agent_check, agy_probes, agy_qualifications, config, engine, platform_policy,
-)
-import check_env  # noqa: E402
+AGENT_CHECK_LINK = REPO / 'agent-check'
+
+
+def _agent_check_probe(link=AGENT_CHECK_LINK):
+    try:
+        resolved = link.resolve()
+        available = (resolved / 'lib' / 'check_env.py').is_file()
+        return available, str(resolved) if resolved.exists() else None
+    except (OSError, RuntimeError):
+        return False, None
+
+
+AGENT_CHECK_AVAILABLE, _AGENT_CHECK_RESOLVED = _agent_check_probe()
+if AGENT_CHECK_AVAILABLE:
+    from consensus_core import (  # noqa: E402
+        agent_check, agy_probes, agy_qualifications, config, engine, platform_policy,
+    )
+    import check_env  # noqa: E402
 
 CLI_BINARIES = {
     'claude': 'claude',
@@ -43,6 +63,49 @@ ADVERTISED_FLAG_TOKENS = {
 
 DRIVER_MARKERS = (('claude', 'CLAUDECODE'), ('codex', 'CODEX_THREAD_ID'), ('grok', 'GROK_SESSION_ID'))
 NESTED_SANDBOX_ENV = ('SANDBOX_EXEC', 'APP_SANDBOX_CONTAINER_ID', 'TERMUX_VERSION', 'PREFIX', 'CODEX_SANDBOX')
+
+
+def _missing_agent_check_report(link=AGENT_CHECK_LINK):
+    install_guidance = (
+        f'agent-check is missing at {link}: clone it (default: beside this checkout) and run '
+        f'python3 -B {REPO / "tools/install.py"} (AGENT_CHECK_ROOT names another checkout)'
+    )
+    sys_plat = sys.platform
+    plat = ('android' if sys_plat == 'android' or hasattr(sys, 'getandroidapilevel')
+            else 'darwin' if sys_plat == 'darwin'
+            else 'linux' if sys_plat.startswith('linux') else sys_plat)
+    return {
+        'format': 1,
+        'model_calls': 0,
+        'settings_modified': False,
+        'prerequisites_missing': ['agent-check'],
+        'install_guidance': install_guidance,
+        'host': {
+            'platform': plat,
+            'sys_platform': sys_plat,
+            'os_release': platform.release(),
+            'machine': platform.machine(),
+            'mac_version': platform.mac_ver()[0] if plat == 'darwin' else None,
+            'python': {
+                'executable': sys.executable,
+                'resolved': str(Path(sys.executable).resolve()),
+                'version': platform.python_version(),
+            },
+            'agent_check': {
+                'link': str(link),
+                'resolved': _AGENT_CHECK_RESOLVED,
+                'available': False,
+                'lib_helpers': [],
+                'guidance_template': None,
+            },
+        },
+        'clis': {},
+        'skill_discovery': {},
+        'launch_context': {},
+        'scratch': {},
+        'agy_qualification': {'read_only': None, 'verified': {}},
+        'workflows': {'driver': {}, 'counterpart': {}},
+    }
 
 
 def _run_readonly(argv, *, timeout=10, env=None):
@@ -179,12 +242,29 @@ def inspect_cli(provider, *, env=None, plat=None, probe_cli=True):
     try:
         resolved = platform_policy.canonical_path(found, strict=True)
         record['resolved'] = str(resolved)
-    except OSError as error:
+    except (OSError, RuntimeError, ValueError) as error:
         record['probe_error'] = str(error)
+        if provider == 'grok' and plat == 'android':
+            record['elf_binary'] = None
+            record['launcher_blocked_reason'] = (
+                f'Android grok launcher could not be resolved ({error}); guarded wrapper required'
+            )
         return record
-    record['sha256'] = _file_sha256(resolved)
+    # On Android, classify the resolved Grok launcher BEFORE any --version/--help subprocess.
     if provider == 'grok' and plat == 'android':
-        record['elf_binary'] = _is_elf(found)
+        elf = _is_elf(resolved)
+        record['elf_binary'] = elf
+        if elf is True:
+            record['launcher_blocked_reason'] = (
+                'Android direct ELF grok binary is refused; guarded wrapper required'
+            )
+            return record
+        if elf is None:
+            record['launcher_blocked_reason'] = (
+                'Android grok launcher could not be inspected; guarded wrapper required'
+            )
+            return record
+    record['sha256'] = _file_sha256(resolved)
     if not probe_cli:
         return record
     # Model-free --version and --help inspection only; never modifies settings.
@@ -271,47 +351,132 @@ def inspect_launch_context(home, env=None):
 def inspect_scratch(home, env=None, repo=None):
     env = os.environ if env is None else env
     home_raw = Path(home)
-    home_resolved = platform_policy.canonical_path(home_raw)
-    state_home = Path(env.get('XDG_STATE_HOME') or home_raw / '.local/state')
-    state_root = state_home / 'agent-config/consensus'
-    state_resolved = platform_policy.canonical_path(state_root)
-    state_anchor, _, _ = platform_policy.existing_anchor(state_resolved)
-
-    tmpdir_raw = Path(env.get('TMPDIR') or tempfile.gettempdir())
-    tmpdir_resolved = platform_policy.canonical_path(tmpdir_raw)
-    tmpdir_anchor, _, _ = platform_policy.existing_anchor(tmpdir_resolved)
-
-    checkout_info = None
-    if repo is not None:
-        repo_raw = Path(repo)
-        repo_resolved = platform_policy.canonical_path(repo_raw)
-        overlaps = platform_policy.paths_overlap(state_root, repo_raw)
-        checkout_info = {
-            'raw': str(repo_raw),
-            'canonical': str(repo_resolved),
-            'case_insensitive': platform_policy.volume_case_insensitive(repo_resolved),
-            'state_overlaps_checkout': overlaps,
-        }
-
-    return {
-        'home': {
+    try:
+        home_resolved = platform_policy.canonical_path(home_raw)
+        home_info = {
+            'available': True,
             'raw': str(home_raw),
             'canonical': str(home_resolved),
             'symlinked': str(home_raw) != str(home_raw.resolve()),
-        },
-        'state_root': {
+            'error': None,
+        }
+    except (OSError, RuntimeError, ValueError) as error:
+        home_info = {
+            'available': False,
+            'raw': str(home_raw),
+            'canonical': None,
+            'symlinked': None,
+            'error': str(error),
+        }
+
+    state_home = Path(env.get('XDG_STATE_HOME') or home_raw / '.local/state')
+    state_root = state_home / 'agent-config/consensus'
+    try:
+        state_resolved = platform_policy.canonical_path(state_root)
+        state_anchor, _, _ = platform_policy.existing_anchor(state_resolved)
+        state_info = {
+            'available': True,
             'raw': str(state_root),
             'canonical': str(state_resolved),
             'exists': state_root.exists(),
             'case_insensitive': platform_policy.volume_case_insensitive(state_anchor),
-        },
-        'tmpdir': {
-            'raw': str(tmpdir_raw),
-            'canonical': str(tmpdir_resolved),
-            'symlinked': str(tmpdir_raw) != str(tmpdir_raw.resolve()),
-            'private_alias': str(tmpdir_resolved).startswith('/private/') and not str(tmpdir_raw).startswith('/private/'),
-            'case_insensitive': platform_policy.volume_case_insensitive(tmpdir_anchor),
-        },
+            'error': None,
+        }
+    except (OSError, RuntimeError, ValueError) as error:
+        state_info = {
+            'available': False,
+            'raw': str(state_root),
+            'canonical': None,
+            'exists': None,
+            'case_insensitive': None,
+            'error': str(error),
+        }
+
+    tmpdir_value = env.get('TMPDIR')
+    tmpdir_error = None
+    if not tmpdir_value:
+        try:
+            tmpdir_value = tempfile.gettempdir()
+        except (OSError, RuntimeError, ValueError) as error:
+            tmpdir_error = str(error)
+    if tmpdir_error is not None:
+        tmpdir_info = {
+            'available': False,
+            'raw': None,
+            'canonical': None,
+            'symlinked': None,
+            'private_alias': None,
+            'case_insensitive': None,
+            'error': tmpdir_error,
+        }
+    else:
+        tmpdir_raw = Path(tmpdir_value)
+        try:
+            tmpdir_resolved = platform_policy.canonical_path(tmpdir_raw)
+            tmpdir_anchor, _, _ = platform_policy.existing_anchor(tmpdir_resolved)
+            tmpdir_info = {
+                'available': True,
+                'raw': str(tmpdir_raw),
+                'canonical': str(tmpdir_resolved),
+                'symlinked': str(tmpdir_raw) != str(tmpdir_raw.resolve()),
+                'private_alias': (str(tmpdir_resolved).startswith('/private/')
+                                  and not str(tmpdir_raw).startswith('/private/')),
+                'case_insensitive': platform_policy.volume_case_insensitive(tmpdir_anchor),
+                'error': None,
+            }
+        except (OSError, RuntimeError, ValueError) as error:
+            tmpdir_info = {
+                'available': False,
+                'raw': str(tmpdir_raw),
+                'canonical': None,
+                'symlinked': None,
+                'private_alias': None,
+                'case_insensitive': None,
+                'error': str(error),
+            }
+
+    checkout_info = None
+    if repo is not None:
+        repo_raw = Path(repo)
+        try:
+            repo_resolved = platform_policy.canonical_path(repo_raw)
+            repo_anchor, _, _ = platform_policy.existing_anchor(repo_resolved)
+            case_insensitive = platform_policy.volume_case_insensitive(repo_anchor)
+        except (OSError, RuntimeError, ValueError) as error:
+            checkout_info = {
+                'available': False,
+                'raw': str(repo_raw),
+                'canonical': None,
+                'case_insensitive': None,
+                'state_overlaps_checkout': None,
+                'error': str(error),
+                'overlap_error': f'checkout unavailable: {error}',
+            }
+        else:
+            if not state_info['available']:
+                overlaps = None
+                overlap_error = f'state_root unavailable: {state_info["error"]}'
+            else:
+                try:
+                    overlaps = platform_policy.paths_overlap(state_root, repo_raw)
+                    overlap_error = None
+                except (OSError, RuntimeError, ValueError) as error:
+                    overlaps = None
+                    overlap_error = str(error)
+            checkout_info = {
+                'available': True,
+                'raw': str(repo_raw),
+                'canonical': str(repo_resolved),
+                'case_insensitive': case_insensitive,
+                'state_overlaps_checkout': overlaps,
+                'error': None,
+                'overlap_error': overlap_error,
+            }
+
+    return {
+        'home': home_info,
+        'state_root': state_info,
+        'tmpdir': tmpdir_info,
         'checkout': checkout_info,
     }
 
@@ -342,12 +507,13 @@ def inspect_workflows(clis, skills, *, plat=None):
     agy_qual = _agy_qualification_status(clis['antigravity'], plat)
     workflows = {}
 
-    # Driver role workflows.
+    # Driver role workflows; Antigravity modes derive from config.AGY_DRIVER_MODES plus blocked discovery.
+    agy_driver_phases = tuple(dict.fromkeys((*platform_policy.agy_driver_phases(), 'review', 'respond-discover')))
     driver_specs = (
         ('claude', ('plan', 'debug', 'review', 'respond', 'respond-discover')),
         ('codex', ('plan', 'debug', 'review', 'respond', 'respond-discover')),
         ('grok', ('plan', 'debug', 'review', 'respond', 'respond-discover')),
-        ('antigravity', ('plan', 'debug', 'respond-candidate-only', 'review', 'respond-discover')),
+        ('antigravity', agy_driver_phases),
     )
     workflows['driver'] = {}
     for provider, phases in driver_specs:
@@ -365,11 +531,13 @@ def inspect_workflows(clis, skills, *, plat=None):
                 observed.append('skill-linked-to-checkout')
             if not policy['supported']:
                 blocked.append(policy['blocked_reason'])
-            elif provider == 'grok' and plat == 'android' and cli.get('elf_binary'):
+            elif provider == 'grok' and plat == 'android' and cli.get('launcher_blocked_reason'):
+                blocked.append(cli['launcher_blocked_reason'])
+            elif provider == 'grok' and plat == 'android' and cli.get('elf_binary') is True:
                 blocked.append('Android direct ELF grok binary is refused; guarded wrapper required')
             elif provider != 'antigravity' and not cli['found']:
                 blocked.append(f'{cli["binary"]} not found on PATH')
-            # Antigravity outer driver does not need headless agy on PATH for plan/debug/respond-candidate-only.
+            # Antigravity outer driver does not need headless agy on PATH for AGY_DRIVER_MODES.
             status = 'blocked' if blocked else ('observed' if observed else 'advertised')
             workflows['driver'][provider][phase] = {
                 'status': status,
@@ -397,9 +565,26 @@ def inspect_workflows(clis, skills, *, plat=None):
         cli = clis[provider]
         workflows['counterpart'][provider] = {}
         for name, verify, static_only in specs:
-            phase = 'respond' if name.startswith('respond') else 'review' if name.startswith('review') else name
+            # For Claude and Grok verified respond workflows, report the captured assessment phase
+            # (most permissive phase with shell access) while keeping discovery turns read-only.
+            most_permissive = provider in ('claude', 'grok') and verify and name in ('respond', 'respond-discover')
+            if most_permissive:
+                phase = 'assess'
+            else:
+                phase = 'respond' if name.startswith('respond') else 'review' if name.startswith('review') else name
             policy = platform_policy.provider_policy(
                 provider, phase, role='counterpart', platform_name=plat, verify=verify, static_only=static_only)
+            if most_permissive:
+                scope_note = (
+                    'Policy reflects the most permissive phase (assess/ask/review); discovery turns remain read-only.'
+                    if name == 'respond-discover'
+                    else 'Policy reflects the most permissive phase (assess/ask/review).'
+                )
+                policy = {
+                    **policy,
+                    'policy_scope': 'most-permissive-phase',
+                    'notes': [*policy['notes'], scope_note],
+                }
             advertised = list(cli['advertised_flags'])
             observed = []
             blocked = []
@@ -409,7 +594,9 @@ def inspect_workflows(clis, skills, *, plat=None):
                 observed.append(f'cli:{cli["binary"]}={cli["version"] or "unknown"}')
             else:
                 blocked.append(f'{cli["binary"]} not found on PATH')
-            if provider == 'grok' and plat == 'android' and cli.get('elf_binary'):
+            if provider == 'grok' and plat == 'android' and cli.get('launcher_blocked_reason'):
+                blocked.append(cli['launcher_blocked_reason'])
+            elif provider == 'grok' and plat == 'android' and cli.get('elf_binary') is True:
                 blocked.append('Android direct ELF grok binary is refused; guarded wrapper required')
             if not policy['supported']:
                 blocked.append(policy['blocked_reason'])
@@ -450,6 +637,8 @@ def inspect_workflows(clis, skills, *, plat=None):
 
 
 def collect_report(*, env=None, home=None, repo=None, plat=None, probe_cli=True, checkout=REPO):
+    if not AGENT_CHECK_AVAILABLE:
+        return _missing_agent_check_report()
     env = os.environ if env is None else env
     home = Path(home or env.get('HOME') or Path.home())
     plat = platform_policy.platform_kind() if plat is None else plat
@@ -485,20 +674,38 @@ def format_summary(report):
         f'Platform: {host["platform"]} ({host["sys_platform"]} {host["os_release"]}, {host["machine"]})'
         + (f', macOS {host["mac_version"]}' if host.get('mac_version') else ''),
         f'Python: {host["python"]["version"]} ({host["python"]["resolved"]})',
+    ]
+    if report.get('prerequisites_missing'):
+        lines.append('Prerequisites missing: ' + ', '.join(report['prerequisites_missing']))
+        if report.get('install_guidance'):
+            lines.append('Install: ' + report['install_guidance'])
+        return '\n'.join(lines)
+    lines.extend([
         f'Git: {host["git"]["version"] or "missing"}'
         + (' [Apple Git]' if host['git'].get('is_apple_git') else ''),
         f'UTF-8 locale ready: {host["locale"]["utf8_ready"]} '
         f'(fs={host["locale"]["filesystem_encoding"]}, pref={host["locale"]["preferred_encoding"]})',
         f'Process observation: {host["process_observation"]["available"]} ({host["process_observation"]["backend"]})',
         'CLIs:',
-    ]
+    ])
     for provider, cli in report['clis'].items():
         if cli['found']:
             flags = ', '.join(cli['advertised_flags']) or 'none probed'
+            note = f' [blocked: {cli["launcher_blocked_reason"]}]' if cli.get('launcher_blocked_reason') else ''
             lines.append(f'  - {provider} ({cli["binary"]}): {cli["version"] or "unknown"} '
-                         f'[advertised: {flags}]')
+                         f'[advertised: {flags}]{note}')
         else:
             lines.append(f'  - {provider} ({cli["binary"]}): missing')
+    scratch_errors = []
+    for section, info in (report.get('scratch') or {}).items():
+        if isinstance(info, dict):
+            if info.get('error'):
+                scratch_errors.append(f'{section}: {info["error"]}')
+            if info.get('overlap_error') and info['overlap_error'] != f'checkout unavailable: {info.get("error")}':
+                scratch_errors.append(f'{section} overlap: {info["overlap_error"]}')
+    if scratch_errors:
+        lines.append('Scratch diagnostics:')
+        lines.extend(f'  - {item}' for item in scratch_errors)
     lines.append('Workflows (status distinguishes advertised / observed / qualified / blocked):')
     for role in ('driver', 'counterpart'):
         for provider, entries in report['workflows'][role].items():
@@ -516,7 +723,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     report = collect_report(repo=args.repo, probe_cli=not args.no_cli_probe)
     print(json.dumps(report, indent=2) if args.as_json else format_summary(report))
-    return 0
+    return 1 if report.get('prerequisites_missing') else 0
 
 
 if __name__ == '__main__':

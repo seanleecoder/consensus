@@ -379,6 +379,72 @@ class Qualification(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(Failed, 'overlaps the local qualification'):
                 qualifications.check_grants((path,))
         qualifications.check_grants((store.parent / 'unrelated',))
+        with self.assertRaisesRegex(Failed, 'cannot check Antigravity read grant'):
+            qualifications.check_grants(('bad\x00path',))
+
+    def test_evidence_symlinks_and_inaccessible_paths_are_converted_to_qualification_errors(self):
+        with qualifications.job_lock() as root:
+            real_evidence = root / 'attempt-v2-1/read-only'
+            real_evidence.mkdir(parents=True)
+            name, key = qualifications.cache_entry('contract', AGY, None)
+            receipt = root / name
+
+            def write_receipt(evidence_path):
+                receipt.write_text(dumps({**key, 'evidence': str(evidence_path)}))
+                receipt.chmod(0o600)
+
+            # Valid control passes.
+            write_receipt(real_evidence)
+            self.assertEqual(qualifications.load_local(root, 'contract', AGY, None)['evidence'], str(real_evidence))
+
+            # Outside symlink pointing into the store must be rejected lexically.
+            outside_link = root.parent / 'outside-link'
+            outside_link.symlink_to(root)
+            write_receipt(outside_link / 'attempt-v2-1/read-only')
+            with self.assertRaises(qualifications.LocalQualificationError):
+                qualifications.load_local(root, 'contract', AGY, None)
+
+            # Inside symlink pointing out of the store must be rejected after resolution.
+            outside_dir = root.parent / 'outside-dir'
+            outside_dir.mkdir()
+            inside_link = root / 'escape-link'
+            inside_link.symlink_to(outside_dir)
+            write_receipt(inside_link / 'read-only')
+            with self.assertRaises(qualifications.LocalQualificationError):
+                qualifications.load_local(root, 'contract', AGY, None)
+
+            # Embedded NUL in evidence raises LocalQualificationError, not raw ValueError.
+            write_receipt(str(root / 'bad\x00evidence'))
+            with self.assertRaises(qualifications.LocalQualificationError):
+                qualifications.load_local(root, 'contract', AGY, None)
+
+            # Inaccessible path inside root raises LocalQualificationError, not raw PermissionError.
+            if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+                locked = root / 'locked'
+                locked.mkdir(mode=0o700)
+                locked.chmod(0)
+                try:
+                    write_receipt(locked / 'evidence')
+                    with self.assertRaises(qualifications.LocalQualificationError):
+                        qualifications.load_local(root, 'contract', AGY, None)
+                finally:
+                    locked.chmod(0o700)
+
+        # job_lock converts setup OSError to Failed, without swallowing body OSError.
+        with self.assertRaisesRegex(OSError, 'body error'):
+            with qualifications.job_lock():
+                raise OSError('body error')
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            blocked = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'denied'
+            blocked.mkdir()
+            blocked.chmod(0)
+            try:
+                with (mock.patch.dict(os.environ, XDG_STATE_HOME=str(blocked / 'state')),
+                      self.assertRaisesRegex(Failed, 'cannot initialize Antigravity qualification')):
+                    with qualifications.job_lock():
+                        pass
+            finally:
+                blocked.chmod(0o700)
 
     def test_empty_or_misclassified_compact_profile_is_refused(self):
         for invalid in ((), ('test_missing_gate',), gates.COMPACT_GATES * 2):

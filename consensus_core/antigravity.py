@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import time
+import unicodedata
 
 from . import agy_probes, agy_qualifications, metrics, platform_policy
 from .capture import lenient_events, stream_events
@@ -128,15 +129,40 @@ def read_targets(events):
             yield target
 
 
+def _file_entry_matches(parent_dir, target_name, grant_name):
+    if target_name == grant_name:
+        return True
+    if platform_policy.volume_case_insensitive(parent_dir) is not True:
+        return False
+    norm = (lambda text: unicodedata.normalize('NFD', text).casefold()) if platform_policy.is_darwin() else str.casefold
+    return norm(target_name) == norm(grant_name)
+
+
+def _matches_file_grant(resolved, grant):
+    """Match a single-path file grant by canonical parent and entry name, never inode alone,
+    and never follow a grant path that has been replaced by a symlink."""
+    if grant.is_symlink():
+        return False
+    if resolved == grant:
+        return True
+    if not _file_entry_matches(resolved.parent, resolved.name, grant.name):
+        return False
+    return platform_policy.same_location(resolved.parent, grant.parent)
+
+
 def granted_read_target(target, grants):
     """Place only absolute paths the filesystem can represent. A file grant covers one path."""
     if '\0' in target or not target.startswith('/'):
         return False
     try:
         resolved = platform_policy.canonical_path(target)
-        return any(platform_policy.same_location(resolved, root)
-                   or (platform_policy.path_within(resolved, root) and root.is_dir())
-                   for root in grants)
+        for root in grants:
+            if not root.is_symlink() and root.is_dir():
+                if platform_policy.path_within(resolved, root):
+                    return True
+            elif _matches_file_grant(resolved, root):
+                return True
+        return False
     except (OSError, RuntimeError, ValueError):  # Includes UnicodeEncodeError for a lone surrogate from a JSON escape.
         return False
 

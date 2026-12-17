@@ -3739,9 +3739,59 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         self.assertIsNotNone(consult.antigravity.unsupported(
             {'mode': 'review', 'driver': 'antigravity', 'with': 'claude'}, None, None, None))
         from consensus_core import reports
-        # Next action when antigravity drives with claude recommends native claude/codex follow-up.
+        # Next action when antigravity drives with claude or grok recommends native claude/codex follow-up.
         action = reports.next_action({'driver': 'antigravity', 'with': 'claude', 'discovery_runs': 0}, 'FIX')
         self.assertIn('claude driving with codex as counterpart', action)
+        grok_action = reports.next_action({'driver': 'antigravity', 'with': 'grok', 'discovery_runs': 0}, 'FIX')
+        self.assertIn('claude driving with codex as counterpart', grok_action)
+        self.assertIn('does not run discovery', grok_action)
+
+    def test_single_path_file_grant_rejects_hard_links_and_replaced_grants(self):
+        from consensus_core import antigravity as agy_mod, platform_policy
+        d1 = self.home / 'grant-d1'
+        d2 = self.home / 'grant-d2'
+        d1.mkdir()
+        d2.mkdir()
+        granted = platform_policy.canonical_path(d1 / 'Extra.txt')
+        granted.write_text('secret\n')
+        unrelated = d1 / 'other.txt'
+        unrelated.write_text('other\n')
+        same_parent_hl = d1 / 'hardlink.txt'
+        diff_parent_hl = d2 / 'Extra.txt'
+        os.link(granted, same_parent_hl)
+        os.link(granted, diff_parent_hl)
+        symlink_to_granted = d2 / 'sym.txt'
+        symlink_to_granted.symlink_to(granted)
+
+        # Single-file grant: granted path, symlink to it, and supported case alias pass; hard links and unrelated fail.
+        self.assertTrue(agy_mod.granted_read_target(str(granted), [granted]))
+        self.assertTrue(agy_mod.granted_read_target(str(symlink_to_granted), [granted]))
+        if platform_policy.volume_case_insensitive(d1) is True:
+            self.assertTrue(agy_mod.granted_read_target(str(d1 / 'extra.txt'), [granted]))
+        self.assertFalse(agy_mod.granted_read_target(str(unrelated), [granted]))
+        self.assertFalse(agy_mod.granted_read_target(str(same_parent_hl), [granted]))
+        self.assertFalse(agy_mod.granted_read_target(str(diff_parent_hl), [granted]))
+
+        # Reported read through an ungranted hard link triggers Aborted in boundary_violation.
+        stream = json.dumps({'event': 'step_update', 'step_update': {
+            'tool_name': 'read_file', 'tool_info': {'parameters': {'Path': str(diff_parent_hl)}},
+        }})
+        violation = agy_mod.boundary_violation(stream, '', [granted])
+        self.assertIsInstance(violation, consult.Aborted)
+
+        # Directory grant control admits files in d1 and rejects d2.
+        dir_grant = platform_policy.canonical_path(d1)
+        self.assertTrue(agy_mod.granted_read_target(str(granted), [dir_grant]))
+        self.assertTrue(agy_mod.granted_read_target(str(unrelated), [dir_grant]))
+        self.assertFalse(agy_mod.granted_read_target(str(diff_parent_hl), [dir_grant]))
+
+        # Replacing the saved file grant with a symlink must not authorize its new target.
+        outside = d2 / 'outside.txt'
+        outside.write_text('outside\n')
+        granted.unlink()
+        granted.symlink_to(outside)
+        self.assertFalse(agy_mod.granted_read_target(str(outside), [granted]))
+        self.assertFalse(agy_mod.granted_read_target(str(granted), [granted]))
         # Run artifacts inside an ignored checkout directory are refused for antigravity driver.
         run_git(self.repo, 'config', 'core.excludesFile', '/dev/null')
         (self.repo / '.gitignore').write_text('state/\n')
