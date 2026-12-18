@@ -43,7 +43,7 @@ def _agent_check_probe(link=AGENT_CHECK_LINK):
 AGENT_CHECK_AVAILABLE, _AGENT_CHECK_RESOLVED = _agent_check_probe()
 if AGENT_CHECK_AVAILABLE:
     from consensus_core import (  # noqa: E402
-        agent_check, agy_probes, agy_qualifications, config, engine, platform_policy,
+        agent_check, agy_probes, agy_qualifications, antigravity, config, engine, platform_policy,
     )
     import check_env  # noqa: E402
 
@@ -148,6 +148,14 @@ def _process_observation_status(plat):
     return {'available': False, 'backend': 'none'}
 
 
+def _safe_canonical(path):
+    """Return (canonical_str, None) or (None, error_str) on path inspection errors."""
+    try:
+        return str(platform_policy.canonical_path(path)), None
+    except (OSError, RuntimeError, ValueError) as error:
+        return None, str(error)
+
+
 def inspect_host(env=None, *, plat=None):
     env = os.environ if env is None else env
     plat = platform_policy.platform_kind() if plat is None else plat
@@ -183,6 +191,8 @@ def inspect_host(env=None, *, plat=None):
 
     lib_files = sorted(f'lib/{p.name}' for p in agent_check.LIB.glob('*.py')) if agent_check.LIB.is_dir() else []
     guidance_present = check_env.GUIDANCE_TEMPLATE.is_file()
+    python_resolved, python_error = _safe_canonical(sys.executable)
+    git_resolved, git_error = _safe_canonical(git_path) if git_path else (None, None)
 
     return {
         'platform': plat,
@@ -192,13 +202,15 @@ def inspect_host(env=None, *, plat=None):
         'mac_version': platform.mac_ver()[0] if plat == 'darwin' else None,
         'python': {
             'executable': sys.executable,
-            'resolved': str(platform_policy.canonical_path(sys.executable)),
+            'resolved': python_resolved,
+            'error': python_error,
             'version': platform.python_version(),
         },
         'git': {
             'found': bool(git_path),
             'path': git_path,
-            'resolved': str(platform_policy.canonical_path(git_path)) if git_path else None,
+            'resolved': git_resolved,
+            'error': git_error,
             'version': git_version,
             'is_apple_git': is_apple_git,
         },
@@ -270,7 +282,14 @@ def inspect_cli(provider, *, env=None, plat=None, probe_cli=True):
     # Model-free --version and --help inspection only; never modifies settings.
     code, out, err = _run_readonly([str(resolved), '--version'], env=env)
     if code == 0 and out.strip():
-        record['version'] = out.strip().splitlines()[0]
+        if provider == 'antigravity':
+            parsed = antigravity.parse_agy_version(out)
+            if parsed is not None:
+                record['version'] = parsed
+            else:
+                record['probe_error'] = f'cannot read the agy version: {out.strip()[:200]!r}'
+        else:
+            record['version'] = out.strip().splitlines()[0]
     else:
         record['probe_error'] = (err.strip() or out.strip() or f'exit {code}')[:200]
     help_code, help_out, help_err = _run_readonly([str(resolved), '--help'], env=env)
@@ -281,40 +300,77 @@ def inspect_cli(provider, *, env=None, plat=None, probe_cli=True):
 
 
 def _classify_skill_link(target, checkout):
-    if not os.path.lexists(target):
-        return {'path': str(target), 'status': 'absent', 'target': None, 'resolves_to_checkout': False}
-    if not target.is_symlink():
-        return {'path': str(target), 'status': 'non-link', 'target': None, 'resolves_to_checkout': False}
-    raw_link = os.readlink(target)
-    if not target.exists():
-        return {'path': str(target), 'status': 'dangling', 'target': raw_link, 'resolves_to_checkout': False}
-    matches = platform_policy.same_location(target, checkout)
+    raw_link = None
+    try:
+        if not os.path.lexists(target):
+            return {'path': str(target), 'status': 'absent', 'target': None, 'resolves_to_checkout': False}
+        if not target.is_symlink():
+            return {'path': str(target), 'status': 'non-link', 'target': None, 'resolves_to_checkout': False}
+        raw_link = os.readlink(target)
+        if not target.exists():
+            return {'path': str(target), 'status': 'dangling', 'target': raw_link, 'resolves_to_checkout': False}
+        matches = platform_policy.same_location(target, checkout)
+        resolved = str(platform_policy.canonical_path(target))
+    except (OSError, RuntimeError, ValueError) as error:
+        return {
+            'path': str(target), 'status': 'error', 'target': raw_link,
+            'error': str(error), 'resolves_to_checkout': False,
+        }
     return {
         'path': str(target),
         'status': 'linked-to-checkout' if matches else 'linked-elsewhere',
         'target': raw_link,
-        'resolved': str(platform_policy.canonical_path(target)),
+        'resolved': resolved,
         'resolves_to_checkout': matches,
     }
 
 
+def _skill_link_error(target, error):
+    return {'path': str(target), 'status': 'error', 'target': None, 'error': error, 'resolves_to_checkout': False}
+
+
 def inspect_skills(home, checkout=REPO):
     home = Path(home)
-    checkout = platform_policy.canonical_path(checkout)
+    checkout_resolved, checkout_error = _safe_canonical(checkout)
     plugin_root = home / '.gemini/config/plugins/agent-config'
     plugin_json = plugin_root / 'plugin.json'
+    try:
+        grok_home_present = (home / '.grok').is_dir()
+    except OSError:
+        grok_home_present = False
+    try:
+        plugin_json_present = plugin_json.is_file()
+    except OSError:
+        plugin_json_present = False
+    if checkout_error is not None:
+        return {
+            'checkout': str(checkout),
+            'error': checkout_error,
+            'claude': _skill_link_error(home / '.claude/skills/consensus', checkout_error),
+            'codex': _skill_link_error(home / '.agents/skills/consensus', checkout_error),
+            'grok': {
+                'home_present': grok_home_present,
+                **_skill_link_error(home / '.grok/skills/consensus', checkout_error),
+            },
+            'antigravity_plugin': {
+                'plugin_dir': str(plugin_root),
+                'plugin_json_present': plugin_json_present,
+                **_skill_link_error(plugin_root / 'skills/consensus', checkout_error),
+            },
+        }
+    canonical_checkout = Path(checkout_resolved)
     return {
-        'checkout': str(checkout),
-        'claude': _classify_skill_link(home / '.claude/skills/consensus', checkout),
-        'codex': _classify_skill_link(home / '.agents/skills/consensus', checkout),
+        'checkout': checkout_resolved,
+        'claude': _classify_skill_link(home / '.claude/skills/consensus', canonical_checkout),
+        'codex': _classify_skill_link(home / '.agents/skills/consensus', canonical_checkout),
         'grok': {
-            'home_present': (home / '.grok').is_dir(),
-            **_classify_skill_link(home / '.grok/skills/consensus', checkout),
+            'home_present': grok_home_present,
+            **_classify_skill_link(home / '.grok/skills/consensus', canonical_checkout),
         },
         'antigravity_plugin': {
             'plugin_dir': str(plugin_root),
-            'plugin_json_present': plugin_json.is_file(),
-            **_classify_skill_link(plugin_root / 'skills/consensus', checkout),
+            'plugin_json_present': plugin_json_present,
+            **_classify_skill_link(plugin_root / 'skills/consensus', canonical_checkout),
         },
     }
 
@@ -412,16 +468,17 @@ def inspect_scratch(home, env=None, repo=None):
     else:
         tmpdir_raw = Path(tmpdir_value)
         try:
-            tmpdir_resolved = platform_policy.canonical_path(tmpdir_raw)
-            tmpdir_anchor, _, _ = platform_policy.existing_anchor(tmpdir_resolved)
+            tmpdir_resolved = platform_policy.canonical_path(tmpdir_raw, strict=True)
+            if not tmpdir_resolved.is_dir():
+                raise NotADirectoryError(f'TMPDIR is not a directory: {tmpdir_raw}')
             tmpdir_info = {
                 'available': True,
                 'raw': str(tmpdir_raw),
                 'canonical': str(tmpdir_resolved),
-                'symlinked': str(tmpdir_raw) != str(tmpdir_raw.resolve()),
+                'symlinked': str(tmpdir_raw) != str(tmpdir_raw.resolve(strict=True)),
                 'private_alias': (str(tmpdir_resolved).startswith('/private/')
                                   and not str(tmpdir_raw).startswith('/private/')),
-                'case_insensitive': platform_policy.volume_case_insensitive(tmpdir_anchor),
+                'case_insensitive': platform_policy.volume_case_insensitive(tmpdir_resolved),
                 'error': None,
             }
         except (OSError, RuntimeError, ValueError) as error:
@@ -601,6 +658,8 @@ def inspect_workflows(clis, skills, *, plat=None):
             if not policy['supported']:
                 blocked.append(policy['blocked_reason'])
             if provider == 'antigravity':
+                if cli['found'] and cli.get('probe_error'):
+                    blocked.append(cli['probe_error'])
                 if verify:
                     scope = 'review' if name == 'review-verify' else name
                     entry = agy_qual['verified'].get(scope)
@@ -673,7 +732,7 @@ def format_summary(report):
     lines = [
         f'Platform: {host["platform"]} ({host["sys_platform"]} {host["os_release"]}, {host["machine"]})'
         + (f', macOS {host["mac_version"]}' if host.get('mac_version') else ''),
-        f'Python: {host["python"]["version"]} ({host["python"]["resolved"]})',
+        f'Python: {host["python"]["version"]} ({host["python"]["resolved"] or host["python"]["executable"]})',
     ]
     if report.get('prerequisites_missing'):
         lines.append('Prerequisites missing: ' + ', '.join(report['prerequisites_missing']))

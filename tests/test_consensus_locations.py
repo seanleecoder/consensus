@@ -272,6 +272,48 @@ class Presence(unittest.TestCase):
             finally:
                 lim.chmod(0o700)
 
+        # Initialized submodule containing a search-only directory: tracked recovers, untracked fails lookup.
+        sub_src = fixtures.make_repo(self.home / 'sub-search-only', {'keep.py': 'k\n'})
+        sub_name, sub_dir = add_submodule(self.repo, sub_src)
+        sub_lim = sub_dir / 'sublim'
+        sub_lim.mkdir()
+        (sub_lim / 'SubTracked.txt').write_text('st\n')
+        commit_all(sub_dir, 'sub tracked')
+        sub_base = commit_all(self.repo, 'add sub')
+        (sub_lim / 'subuntracked.txt').write_text('su\n')
+        sub_tracked = f'{sub_name}/sublim/SubTracked.txt'
+        sub_untracked = f'{sub_name}/sublim/subuntracked.txt'
+        sub_wrong_case = f'{sub_name}/sublim/subtracked.txt'
+
+        # Readable control inside submodule.
+        self.assertTrue(self.present(sub_tracked, [sub_base]))
+        self.assertTrue(self.present(sub_untracked, [sub_base]))
+        self.assertFalse(self.present(sub_wrong_case, [sub_base]))
+
+        def assert_submodule_search_only():
+            self.assertTrue(self.present(sub_tracked, [sub_base]))
+            with self.assertRaises(sources.LookupFailed):
+                sources.fresh_location(str(self.repo), sub_untracked, [sub_base], 'candidate')
+            try:
+                found = self.present(sub_wrong_case, [sub_base])
+            except consult.Failed:
+                found = False
+            self.assertFalse(found)
+
+        def deny_sublim(parent_dir, name):
+            if Path(parent_dir).name == 'sublim':
+                raise PermissionError(13, 'Permission denied', str(parent_dir))
+            return real_exact(parent_dir, name)
+
+        with mock.patch.object(sources.platform_policy, 'exact_directory_entry', side_effect=deny_sublim):
+            assert_submodule_search_only()
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            sub_lim.chmod(0o100)
+            try:
+                assert_submodule_search_only()
+            finally:
+                sub_lim.chmod(0o700)
+
 
 class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
     """The saved live failure: a listing naming bot/labels.py, which does not exist."""

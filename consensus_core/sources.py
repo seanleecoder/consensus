@@ -170,9 +170,16 @@ def present(repo, path, commits):
         deferred = error
     if in_index(repo, path) or any(in_commit(repo, c, path) for c in commits):
         return True
+    try:
+        if in_submodule(repo, path, commits):
+            return True
+    except _DirectoryListDenied:
+        if deferred is not None:
+            raise deferred
+        raise
     if deferred is not None:
         raise deferred
-    return in_submodule(repo, path, commits)
+    return False
 
 
 def fresh_location(repo, path, commits, what):

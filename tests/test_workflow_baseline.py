@@ -255,6 +255,69 @@ class ArchiveBaseline(unittest.TestCase):
         # prevents the grandchild from verifying the child after the move.
         self.assertEqual(lineages(review, child, grandchild), ['fragment', 'fragment', 'rooted'])
 
+    def test_baseline_links_repo_aliases_and_rejects_different_or_empty_repos(self):
+        repo_a = self.root / 'repo-a'
+        repo_b = self.root / 'repo-b'
+        repo_a.mkdir()
+        repo_b.mkdir()
+        alias_a = self.root / 'repo-a-alias'
+        alias_a.symlink_to(repo_a, target_is_directory=True)
+
+        self.assertTrue(baseline.same_repo(str(repo_a), str(alias_a)))
+        self.assertFalse(baseline.same_repo(str(repo_a), str(repo_b)))
+        self.assertFalse(baseline.same_repo('', ''))
+        self.assertFalse(baseline.same_repo('', str(repo_a)))
+        self.assertFalse(baseline.same_repo('relative/a', 'relative/b'))
+        self.assertFalse(baseline.same_repo('/bad\x00repo', str(repo_a)))
+        self.assertFalse(baseline.same_repo(None, str(repo_a)))
+
+        def linked_child(name, parent, repo_str):
+            state = json.loads((parent / 'state.json').read_text())
+            snapshot = {'state': state, 'registry': json.loads((parent / 'candidates.json').read_text()),
+                        'proposal': json.loads((parent / 'proposal.r1.json').read_text()),
+                        'round': json.loads((parent / 'rounds/001.json').read_text()),
+                        'files': {pin_path(k): v for k, v in source_pins(state).items() if v}}
+            snap_name = 'sources/parent-snapshot.json'
+            snap_raw = dumps(snapshot)
+            bundle_raw = dumps({'parent': {'digest': entry(json.dumps(snapshot, sort_keys=True))}})
+            child = self.run_archive(
+                name, 'respond', repo=repo_str,
+                registry=[{'root_id': 'r1', 'origin': 'inherited', 'parent_id': '1'}],
+                tags=['discuss'], previous=str(parent.resolve()), discover=False,
+                supplied={}, initial=None, assessment=None,
+                artifacts={snap_name: sha256_text(snap_raw), 'bundle': sha256_text(bundle_raw)})
+            (child / 'sources').mkdir()
+            (child / snap_name).write_text(snap_raw)
+            (child / PINNED['bundle']).write_text(bundle_raw)
+            return child
+
+        # Direct chain recorded through symlink alias links into one rooted chain.
+        parent = self.run_archive('alias-parent', 'review', repo=str(repo_a),
+                                  registry=[{'root_id': 'r1', 'origin': 'driver-review'}], tags=['fix'],
+                                  sides={s: {'source_sha': None} for s in ('driver', 'counterpart')})
+        direct_child = linked_child('alias-direct', parent, str(alias_a))
+        chains = baseline.archive_baseline([parent, direct_child])['chains']
+        self.assertEqual(len(chains), 1)
+        self.assertEqual((chains[0]['lineage'], chains[0]['runs']), ('rooted', 2))
+
+        # Relocated chain recorded through symlink alias also links into one rooted chain.
+        moved = self.root / 'moved-alias'
+        moved.mkdir()
+        moved_parent = parent.rename(moved / parent.name)
+        moved_child = direct_child.rename(moved / direct_child.name)
+        relocated_chains = baseline.archive_baseline([moved_parent, moved_child])['chains']
+        self.assertEqual(len(relocated_chains), 1)
+        self.assertEqual((relocated_chains[0]['lineage'], relocated_chains[0]['runs']), ('rooted', 2))
+
+        # Different checkouts and empty recorded repo must never link (direct or relocated).
+        diff_child = linked_child('diff-repo-child', moved_parent, str(repo_b))
+        empty_child = linked_child('empty-repo-child', moved_parent, '')
+        for bad in (diff_child, empty_child):
+            with self.subTest(bad=bad.name):
+                res = baseline.archive_baseline([moved_parent, bad])['chains']
+                self.assertEqual(len(res), 2)
+                self.assertIn('unknown', {c['lineage'] for c in res})
+
     def test_missing_budget_evaluation_is_unknown(self):
         for i, (fields, expected) in enumerate((
                 ({'over_budget': [], 'chain_depth': None, 'supplied': None}, None),

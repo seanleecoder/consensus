@@ -303,7 +303,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         capture = {'raw': root / 'raw.ndjson', 'scratch': scratch.name}
         ledger_note = projections.execution_manifest(run, state, history)
         if harness == 'antigravity':
-            capture['reads'] = [root.parent / f'{turn["turn"]:03}' / 'commands.json' for turn in history]
+            canonical_run = platform_policy.canonical_path(run)
+            capture['reads'] = [canonical_run / 'executions' / f'{turn["turn"]:03}' / 'commands.json' for turn in history]
             prompt += agy_probes.VERIFY_GUIDANCE + ledger_note
         else:
             prompt += VERIFY[state['mode']].format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
@@ -369,7 +370,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                 commits.extend(source['source'].get('head') for source in bundle['sources'])
                 commits.extend(item.get('orig_commit') for item in candidates(run, state))
             else:
-                capture['reads'].extend(Path(run).resolve() / PINNED[side_] for side_ in SIDES)
+                capture['reads'].extend(platform_policy.canonical_path(run) / PINNED[side_] for side_ in SIDES)
             capture['commits'] = agy_probes.allowed_commits(commits)
         thread, text, notes = TURN[harness](run, state, session, prompt, schema, scope, capture=capture, **options)
         if not thread or (session and thread != session):
@@ -617,7 +618,7 @@ def check_run_location(run, repo, verify, counterpart, driver=None, *, new):
         path = platform_policy.canonical_path(run)
         repo_path = platform_policy.canonical_path(repo)
         in_checkout = platform_policy.path_within(path, repo_path, conservative=True)
-        may_ignore = not verify and counterpart not in PROMPTED_PROVIDERS and driver not in PROMPTED_PROVIDERS
+        may_ignore = not verify and counterpart not in PROMPTED_PROVIDERS and driver != 'grok'
         allowed = (not in_checkout or may_ignore) and not any(
             platform_policy.path_within(path, directory, conservative=True)
             for directory in integrity.git_directories(repo_path))

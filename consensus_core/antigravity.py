@@ -7,7 +7,6 @@ import shutil
 import sys
 import tempfile
 import time
-import unicodedata
 
 from . import agy_probes, agy_qualifications, metrics, platform_policy
 from .capture import lenient_events, stream_events
@@ -129,42 +128,48 @@ def read_targets(events):
             yield target
 
 
-def _file_entry_matches(parent_dir, target_name, grant_name):
-    if target_name == grant_name:
-        return True
-    if platform_policy.volume_case_insensitive(parent_dir) is not True:
-        return False
-    norm = (lambda text: unicodedata.normalize('NFD', text).casefold()) if platform_policy.is_darwin() else str.casefold
-    return norm(target_name) == norm(grant_name)
+def grant_roots(grants):
+    """Canonical (path, is_dir) pairs for grants whose leaf and parents are not symlinks."""
+    roots = []
+    for grant in grants:
+        try:
+            path = Path(grant)
+            if path.is_symlink() or path.resolve() != path:
+                continue
+            roots.append((platform_policy.canonical_path(path), path.is_dir()))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return tuple(roots)
 
 
-def _matches_file_grant(resolved, grant):
-    """Match a single-path file grant by canonical parent and entry name, never inode alone,
-    and never follow a grant path that has been replaced by a symlink."""
-    if grant.is_symlink():
-        return False
-    if resolved == grant:
-        return True
-    if not _file_entry_matches(resolved.parent, resolved.name, grant.name):
-        return False
-    return platform_policy.same_location(resolved.parent, grant.parent)
+def _matches_roots(candidate, roots):
+    return any(candidate == root or (is_dir and candidate.is_relative_to(root))
+               for root, is_dir in roots)
 
 
-def granted_read_target(target, grants):
+def granted_read_target(target, grants, *, roots=None):
     """Place only absolute paths the filesystem can represent. A file grant covers one path."""
     if '\0' in target or not target.startswith('/'):
         return False
-    try:
-        resolved = platform_policy.canonical_path(target)
-        for root in grants:
-            if not root.is_symlink() and root.is_dir():
-                if platform_policy.path_within(resolved, root):
-                    return True
-            elif _matches_file_grant(resolved, root):
-                return True
+    resolved_roots = grant_roots(grants) if roots is None else roots
+    if not resolved_roots:
         return False
+    try:
+        real = Path(os.path.realpath(target))
+        if _matches_roots(real, resolved_roots):
+            return True
+        canonical = platform_policy.canonical_path(target)
     except (OSError, RuntimeError, ValueError):  # Includes UnicodeEncodeError for a lone surrogate from a JSON escape.
         return False
+    return canonical != real and _matches_roots(canonical, resolved_roots)
+
+
+def parse_agy_version(output):
+    """Return the single-line agy version string, or None if empty or multi-line."""
+    version = (output or '').strip()
+    if not version or '\n' in version:
+        return None
+    return version
 
 
 def antigravity_runtime():
@@ -183,9 +188,9 @@ def antigravity_runtime():
             raise Failed('antigravity executable changed during verification')
     except OSError as error:
         raise Failed(f'cannot verify antigravity executable: {error}') from None
-    version = out.strip()
-    if not version or '\n' in version:
-        raise Failed(f'cannot read the agy version: {version[:200]!r}')
+    version = parse_agy_version(out)
+    if version is None:
+        raise Failed(f'cannot read the agy version: {out.strip()[:200]!r}')
     return {'path': str(path), 'version': version, 'sha256': after}
 
 
@@ -207,8 +212,9 @@ def boundary_violation(out, err, grants):
     a resumed conversation may already hold the contents. A denial is not tied to its path,
     so a denied attempt aborts it too. It runs before any other check of the stream."""
     events = lenient_events(out)
+    roots = grant_roots(grants)
     named = [json.dumps(target) for target in dict.fromkeys(read_targets(events))
-             if not granted_read_target(target, grants)]
+             if not granted_read_target(target, grants, roots=roots)]
     if not named:
         return None
     results = [event.get('result') for event in events if event.get('event') == 'result']
@@ -537,8 +543,9 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     if static_respond(state):
         isolate_legacy_evidence(run, context)
     # read_file cannot list or search: give the counterpart the paths to choose from.
+    roots = grant_roots(grants)
     paths = (str(repo / name) for name in repository_files(repo))
-    files = (path for path in paths if granted_read_target(path, grants) and not os.path.isdir(path))
+    files = (path for path in paths if granted_read_target(path, grants, roots=roots) and not os.path.isdir(path))
     inventory = json.dumps(sorted(files), indent=2) + '\n'
     extra = [('files.txt', inventory.encode())]
     reviewing = ran_discovery(state)

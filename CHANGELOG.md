@@ -2,6 +2,15 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Added explicit `--driver antigravity --with claude|codex|grok` support for
+  `plan`, `debug` and candidate-only `respond` (without `--discover`), skipping
+  headless `agy` startup when Antigravity drives.
+- Added model-free `tools/platform_check.py` and `consensus_core/platform_policy.py`
+  to report host/CLI/skill/scratch readiness and per-provider isolation policies
+  without making model calls or changing settings.
+- Hardened macOS path handling, single-path Antigravity read grants, exact
+  worktree location checks and Darwin process observation (`tests/procfs.py`)
+  for case-insensitive volumes, `/private` aliases and symlinked roots.
 - Added an opt-in, counts-only archive baseline for selected runs and a separate
   personal Grok prompt-history counter. Both run locally without provider calls.
 - The docs no longer tell drivers to pin a Grok model: unset follows the model

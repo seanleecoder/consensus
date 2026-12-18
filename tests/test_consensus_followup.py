@@ -2572,6 +2572,47 @@ os.execv({real_git!r}, [{real_git!r}, *args])
             self.assertNotIn(f'{relative}/sources/', prompt)
             self.assertNotIn(f'{alias}/sources/', prompt)
 
+    def test_case_variant_run_path_uses_one_evidence_spelling_and_refuses_source_symlinks(self):
+        from consensus_core import platform_policy
+        bundle = self.envelope(claims=('supplied claim',))
+        run = self.static_run()
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(bundle)))
+        choices = {'1': 'retain'}
+        self.propose(run, choices)
+        canonical_run = platform_policy.canonical_path(run)
+        # Positive control: exact canonical spelling succeeds.
+        self.assert_ok(self.assess(str(canonical_run), choices))
+        # On case-insensitive volumes, reviewing/assessing via a differently cased run path uses one canonical spelling.
+        if platform_policy.volume_case_insensitive(canonical_run) is True:
+            run2 = self.static_run()
+            self.assert_ok(self.consult('supply', str(run2), stdin=json.dumps(bundle)))
+            self.propose(run2, choices)
+            canon2 = platform_policy.canonical_path(run2)
+            variant = canon2.with_name(canon2.name.swapcase())
+            self.assertNotEqual(str(variant), str(canon2))
+            self.assertTrue(os.path.samefile(variant, canon2))
+            self.assert_ok(self.assess(str(variant), choices))
+            call = self.calls('agy')[-1]
+            prompt = fixtures.Antigravity.prompt(call)
+            grants = self.grants(call)
+            expected_source = str(canon2 / 'sources/raw-001.txt')
+            self.assertIn(f'read_file({expected_source})', grants)
+            self.assertIn(expected_source, prompt)
+            self.assertNotIn(str(variant / 'sources/'), prompt)
+            self.assertNotIn(f'read_file({variant / "sources/raw-001.txt"})', grants)
+        # Control: a symlinked source file inside sources/ is still refused by exact_evidence.
+        run3 = self.static_run()
+        self.assert_ok(self.consult('supply', str(run3), stdin=json.dumps(bundle)))
+        self.propose(run3, choices)
+        raw_source = run3 / 'sources/raw-001.txt'
+        outside = self.home / 'copied-raw.txt'
+        outside.write_bytes(raw_source.read_bytes())
+        raw_source.unlink()
+        raw_source.symlink_to(outside)
+        code, _, err = self.assess(str(run3), choices)
+        self.assertEqual(code, 1)
+        self.assertIn('not an exact regular file', err)
+
     def test_discovery_blindness_full_fallback_and_blocked_report(self):
         base = consult.head(self.repo)
         submodule = fixtures.make_repo(self.home / 'submodule')

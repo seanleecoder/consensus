@@ -3733,7 +3733,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         self.assertEqual(agg['runs_refused'], [])
         self.assertEqual(self.calls('agy'), [])
 
-    def test_driver_is_never_inferred_for_antigravity_and_refuses_artifacts_in_checkout(self):
+    def test_driver_is_never_inferred_for_antigravity_and_followup_advice_names_valid_pair(self):
         with mock.patch.dict(os.environ, {'AGY_SESSION': 'x', 'ANTIGRAVITY_CLI': '1'}, clear=True):
             self.assertIsNone(consult.driver())
         self.assertIsNotNone(consult.antigravity.unsupported(
@@ -3792,16 +3792,128 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         granted.symlink_to(outside)
         self.assertFalse(agy_mod.granted_read_target(str(outside), [granted]))
         self.assertFalse(agy_mod.granted_read_target(str(granted), [granted]))
-        # Run artifacts inside an ignored checkout directory are refused for antigravity driver.
+
+    def test_antigravity_driver_allows_ignored_state_for_plan_but_refuses_unignored_grok_and_respond(self):
         run_git(self.repo, 'config', 'core.excludesFile', '/dev/null')
         (self.repo / '.gitignore').write_text('state/\n')
         run_git(self.repo, 'add', '.gitignore')
         run_git(self.repo, 'commit', '-qm', 'ignore state')
-        env = {**self.env_without_agy(), 'XDG_STATE_HOME': str(self.repo / 'state')}
-        code, _, err = self.consult('new', '--driver', 'antigravity', '--with', 'codex',
-                                    '--mode', 'plan', '--title', 'T', env=env)
-        self.assertEqual(code, 1)
-        self.assertIn('outside the repository', err)
+        ignored_env = {**self.env_without_agy(), 'XDG_STATE_HOME': str(self.repo / 'state')}
+        # Ignored state directory is accepted for plan with Codex (same as Claude/Codex drivers).
+        code, out, err = self.consult('new', '--driver', 'antigravity', '--with', 'codex',
+                                      '--mode', 'plan', '--title', 'T', env=ignored_env)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(Path(out.strip()).is_dir())
+        # Still refused when state is not ignored, with Grok as counterpart, or in respond (which verifies).
+        unignored_env = {**self.env_without_agy(), 'XDG_STATE_HOME': str(self.repo / 'unignored-state')}
+        for args, env in (
+            (('--with', 'codex', '--mode', 'plan'), unignored_env),
+            (('--with', 'grok', '--mode', 'plan'), ignored_env),
+            (('--with', 'codex', '--mode', 'respond'), ignored_env),
+        ):
+            with self.subTest(args=args, ignored=env is ignored_env):
+                code, _, err = self.consult('new', '--driver', 'antigravity', *args, '--title', 'T', env=env)
+                self.assertEqual(code, 1)
+                self.assertIn('outside the repository', err)
+
+    def test_case_sensitive_file_grant_rejects_opposite_case_next_to_parent_symlink(self):
+        from consensus_core import antigravity as agy_mod, platform_policy
+        base = platform_policy.canonical_path(self.home / 'cs-check')
+        base.mkdir()
+        # No volume probe is ever made during granted_read_target.
+        parent = base / 'grantdir'
+        parent.mkdir()
+        a_file = parent / 'a.txt'
+        a_file.write_text('a\n')
+        other = parent / 'other.txt'
+        other.write_text('other\n')
+        with mock.patch.object(platform_policy, 'volume_case_insensitive',
+                               side_effect=AssertionError('granted_read_target must not probe volume sensitivity')):
+            self.assertTrue(agy_mod.granted_read_target(str(a_file), [a_file]))
+            self.assertFalse(agy_mod.granted_read_target(str(other), [a_file]))
+        if platform_policy.volume_case_insensitive(parent) is False:
+            # Opposite-case parent symlink must not trick file grant into accepting A.txt (distinct or hard-linked).
+            (base / 'GRANTDIR').symlink_to(parent)
+            upper = parent / 'A.txt'
+            upper.write_text('distinct\n')
+            self.assertTrue(agy_mod.granted_read_target(str(a_file), [a_file]))
+            self.assertFalse(agy_mod.granted_read_target(str(upper), [a_file]))
+            upper.unlink()
+            os.link(a_file, upper)
+            self.assertFalse(agy_mod.granted_read_target(str(upper), [a_file]))
+
+    def test_grants_reject_symlinked_parent_replacement_and_self_referencing_symlink(self):
+        from consensus_core import antigravity as agy_mod, platform_policy
+        base = platform_policy.canonical_path(self.home / 'parent-swap')
+        base.mkdir()
+        parent = base / 'RealParent'
+        sub = parent / 'SubDir'
+        sub.mkdir(parents=True)
+        file_grant = sub / 'Extra.txt'
+        file_grant.write_text('inside\n')
+        dir_grant = sub
+
+        # Before replacement: both directory and file grants match; case spelling of real path matches on APFS.
+        self.assertTrue(agy_mod.granted_read_target(str(file_grant), [dir_grant]))
+        self.assertTrue(agy_mod.granted_read_target(str(file_grant), [file_grant]))
+        if platform_policy.volume_case_insensitive(sub) is True:
+            case_grant = sub / 'extra.txt'
+            case_dir = parent / 'subdir'
+            self.assertTrue(agy_mod.granted_read_target(str(file_grant), [case_grant]))
+            self.assertTrue(agy_mod.granted_read_target(str(case_grant), [file_grant]))
+            self.assertTrue(agy_mod.granted_read_target(str(file_grant), [case_dir]))
+
+        # Self-referencing symlink grant is dropped without dropping a valid sibling grant.
+        loop_link = base / 'loop.txt'
+        loop_link.symlink_to(loop_link)
+        self.assertFalse(agy_mod.granted_read_target(str(loop_link), [loop_link]))
+        self.assertTrue(agy_mod.granted_read_target(str(file_grant), [loop_link, file_grant]))
+
+        # After replacing the parent directory with a symlink to another tree, both grants are refused.
+        other_tree = base / 'MovedTree'
+        (other_tree / 'SubDir').mkdir(parents=True)
+        moved_file = other_tree / 'SubDir/Extra.txt'
+        moved_file.write_text('moved\n')
+        shutil.rmtree(parent)
+        parent.symlink_to(other_tree)
+        self.assertFalse(agy_mod.granted_read_target(str(file_grant), [dir_grant]))
+        self.assertFalse(agy_mod.granted_read_target(str(moved_file), [dir_grant]))
+        self.assertFalse(agy_mod.granted_read_target(str(file_grant), [file_grant]))
+        self.assertFalse(agy_mod.granted_read_target(str(moved_file), [file_grant]))
+
+    def test_inventory_skips_canonical_path_for_regular_files_but_checks_escaping_symlinks(self):
+        from consensus_core import antigravity as agy_mod, platform_policy
+        repo = platform_policy.canonical_path(self.repo)
+        (repo / 'sub').mkdir()
+        (repo / 'sub/mod.py').write_text('x = 1\n')
+        outside = platform_policy.canonical_path(self.home / 'outside-secret.txt')
+        outside.write_text('secret\n')
+        escaping = repo / 'escape.txt'
+        escaping.symlink_to(outside)
+
+        run = platform_policy.canonical_path(self.home / 'inv-run')
+        run.mkdir()
+        runtime = {'path': '/fake/agy', 'version': '1.5.32', 'sha256': '0' * 64}
+        state = {'mode': 'plan', 'driver': 'codex', 'with': 'antigravity', 'repo': str(repo),
+                 'verify': False, 'antigravity_runtime': runtime, 'antigravity_reads': []}
+        seen = []
+        real_canon = platform_policy.canonical_path
+
+        def spy_canon(path, *args, **kwargs):
+            seen.append(str(path))
+            return real_canon(path, *args, **kwargs)
+
+        with (mock.patch.object(agy_mod, 'antigravity_runtime', return_value=runtime),
+              mock.patch.object(agy_mod, 'antigravity_exchange', return_value=('t-1', 'ok', '')),
+              mock.patch.object(platform_policy, 'canonical_path', side_effect=spy_canon)):
+            agy_mod.antigravity_turn(run, state, None, 'prompt', None, None)
+
+        files = json.loads((run / 'context/files.txt').read_text())
+        self.assertEqual(files, sorted([str(repo / 'tracked.txt'), str(repo / 'sub/mod.py')]))
+        self.assertNotIn(str(escaping), files)
+        self.assertNotIn(str(repo / 'tracked.txt'), seen)
+        self.assertNotIn(str(repo / 'sub/mod.py'), seen)
+        self.assertIn(str(escaping), seen)
 
 
 @unittest.skipUnless(os.environ.get('CONSENSUS_CAPTURE') == '1' and shutil.which('codex'),

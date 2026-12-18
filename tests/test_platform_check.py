@@ -262,10 +262,14 @@ class PlatformPolicyTests(unittest.TestCase):
                 grok.check_checkout(state_alias / 'sub', repo)
             with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(root / 'state')}):
                 qual_dir = agy_qualifications.directory()
+                self.assertEqual(str(qual_dir).count('agy-qualification'), 1)
+                variant = Path(str(qual_dir).replace('agy-qualification', 'AGY-QUALIFICATION'))
+                self.assertNotEqual(variant, qual_dir)
                 with mock.patch.object(platform_policy, 'volume_case_insensitive', return_value=True):
-                    variant = Path(str(qual_dir).replace('agy-qualification', 'AGY-QUALIFICATION'))
                     with self.assertRaisesRegex(Failed, 'overlaps the local qualification'):
                         agy_qualifications.check_grants((variant,))
+                with mock.patch.object(platform_policy, 'volume_case_insensitive', return_value=False):
+                    agy_qualifications.check_grants((variant,))
 
 
 class PlatformCheckToolTests(unittest.TestCase):
@@ -452,6 +456,20 @@ class PlatformCheckToolTests(unittest.TestCase):
             env={**env, 'TMPDIR': str(self.root)}, home=self.home, repo=self.repo, plat='darwin', probe_cli=False)
         self.assertTrue(healthy['scratch']['tmpdir']['available'])
 
+        # Unusable TMPDIR values: missing path, dangling symlink and regular file are unavailable without creating files.
+        missing_tmp = self.root / 'does-not-exist-tmp'
+        dangling_tmp = self.root / 'dangling-tmp'
+        dangling_tmp.symlink_to(self.root / 'no-such-target')
+        file_tmp = self.root / 'regular-file-tmp'
+        file_tmp.write_text('not a dir\n')
+        for label, bad_tmp in (('missing', missing_tmp), ('dangling', dangling_tmp), ('file', file_tmp)):
+            with self.subTest(tmpdir=label):
+                report = platform_check.collect_report(
+                    env={**env, 'TMPDIR': str(bad_tmp)}, home=self.home, repo=self.repo, plat='darwin', probe_cli=False)
+                self.assertFalse(report['scratch']['tmpdir']['available'])
+                self.assertTrue(report['scratch']['tmpdir']['error'])
+        self.assertFalse(missing_tmp.exists())
+
         # Denied state parent: state_root unavailable and checkout overlap must be None (never False).
         if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
             locked = self.root / 'locked-state'
@@ -506,6 +524,72 @@ class PlatformCheckToolTests(unittest.TestCase):
                             env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertTrue(json.loads(ok.stdout)['host']['agent_check']['available'])
+
+    def test_unreadable_paths_keep_readiness_report_alive_and_fall_back_summary(self):
+        # Healthy control link.
+        (self.home / '.claude/skills').mkdir(parents=True)
+        (self.home / '.claude/skills/consensus').symlink_to(platform_check.REPO)
+        ok_skills = platform_check.inspect_skills(self.home, checkout=platform_check.REPO)
+        self.assertEqual(ok_skills['claude']['status'], 'linked-to-checkout')
+        self.assertTrue(ok_skills['claude']['resolves_to_checkout'])
+
+        # Real unreadable target directory for a skill link: 3.13 raises ('error'), 3.15 sees 'dangling'.
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            denied = self.root / 'no-search'
+            denied.mkdir()
+            (denied / 'target').mkdir()
+            (self.home / '.agents/skills').mkdir(parents=True)
+            (self.home / '.agents/skills/consensus').symlink_to(denied / 'target')
+            denied.chmod(0)
+            try:
+                skills = platform_check.inspect_skills(self.home, checkout=platform_check.REPO)
+                self.assertIn(skills['codex']['status'], ('error', 'dangling'))
+                self.assertFalse(skills['codex']['resolves_to_checkout'])
+                self.assertEqual(skills['claude']['status'], 'linked-to-checkout')
+            finally:
+                denied.chmod(0o700)
+
+        # Mocked path errors in inspect_host, inspect_skills and _classify_skill_link never crash report or summary.
+        real_canon = platform_policy.canonical_path
+
+        def fail_canon(path, *a, **kw):
+            if str(path) in (sys.executable, str(platform_check.REPO)):
+                raise PermissionError(13, 'denied', str(path))
+            return real_canon(path, *a, **kw)
+
+        env = {'HOME': str(self.home), 'PATH': str(self.bin), 'XDG_STATE_HOME': str(self.root / 'state'),
+               'TMPDIR': str(self.root)}
+        with mock.patch.object(platform_policy, 'canonical_path', side_effect=fail_canon):
+            report = platform_check.collect_report(env=env, home=self.home, repo=self.repo,
+                                                   plat='darwin', probe_cli=False)
+        self.assertIsNone(report['host']['python']['resolved'])
+        self.assertTrue(report['host']['python']['error'])
+        self.assertEqual(report['skill_discovery']['claude']['status'], 'error')
+        self.assertFalse(report['skill_discovery']['claude']['resolves_to_checkout'])
+        summary = platform_check.format_summary(report)
+        self.assertIn(sys.executable, summary)
+
+    def test_multiline_agy_version_blocks_counterpart_but_leaves_driver_unchanged(self):
+        env = {'HOME': str(self.home), 'PATH': str(self.bin), 'XDG_STATE_HOME': str(self.root / 'state'),
+               'TMPDIR': str(self.root)}
+        # Two-line output whose first line matches AGY_VERIFIED_VERSION must be rejected.
+        self.make_cli('agy', f'{config.AGY_VERIFIED_VERSION}\nextra banner', '--sandbox --agent')
+        bad = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)
+        self.assertIsNone(bad['clis']['antigravity']['version'])
+        self.assertIn('cannot read the agy version', bad['clis']['antigravity']['probe_error'])
+        for wf in ('plan', 'debug', 'review', 'respond-static'):
+            entry = bad['workflows']['counterpart']['antigravity'][wf]
+            self.assertEqual(entry['status'], 'blocked', wf)
+            self.assertIn(bad['clis']['antigravity']['probe_error'], entry['blocked_reasons'])
+        for wf in ('plan', 'debug', 'respond-candidate-only'):
+            self.assertNotEqual(bad['workflows']['driver']['antigravity'][wf]['status'], 'blocked', wf)
+
+        # Positive control: clean one-line version succeeds and leaves read-only counterpart workflows unblocked.
+        self.make_cli('agy', '1.5.32', '--sandbox --agent')
+        good = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)
+        self.assertEqual(good['clis']['antigravity']['version'], '1.5.32')
+        self.assertIsNone(good['clis']['antigravity']['probe_error'])
+        self.assertEqual(good['workflows']['counterpart']['antigravity']['plan']['status'], 'observed')
 
     def test_cli_entrypoint_json_output(self):
         buf = io.StringIO()
