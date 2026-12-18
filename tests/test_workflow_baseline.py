@@ -258,10 +258,18 @@ class ArchiveBaseline(unittest.TestCase):
     def test_baseline_links_repo_aliases_and_rejects_different_or_empty_repos(self):
         repo_a = self.root / 'repo-a'
         repo_b = self.root / 'repo-b'
+        repo_c = self.root / 'repo-c'
         repo_a.mkdir()
         repo_b.mkdir()
+        repo_c.mkdir()
         alias_a = self.root / 'repo-a-alias'
         alias_a.symlink_to(repo_a, target_is_directory=True)
+        not_dir = self.root / 'not-a-dir'
+        not_dir.write_text('x\n')
+        loop = self.root / 'repo-loop'
+        loop.symlink_to(loop.name)
+        dangling = self.root / 'repo-dangling'
+        dangling.symlink_to(self.root / 'never-existed')
 
         self.assertTrue(baseline.same_repo(str(repo_a), str(alias_a)))
         self.assertFalse(baseline.same_repo(str(repo_a), str(repo_b)))
@@ -270,8 +278,21 @@ class ArchiveBaseline(unittest.TestCase):
         self.assertFalse(baseline.same_repo('relative/a', 'relative/b'))
         self.assertFalse(baseline.same_repo('/bad\x00repo', str(repo_a)))
         self.assertFalse(baseline.same_repo(None, str(repo_a)))
+        self.assertEqual(baseline.repo_relation(str(repo_a), str(alias_a)), 'same')
+        self.assertEqual(baseline.repo_relation(str(repo_a), str(dangling)), 'unavailable')
+        self.assertEqual(baseline.repo_relation(str(repo_a), str(repo_b)), 'incompatible')
+        self.assertEqual(baseline.repo_relation(str(repo_a), str(not_dir)), 'incompatible')
+        self.assertEqual(baseline.repo_relation(str(repo_a), str(loop)), 'incompatible')
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            locked_dir = self.root / 'locked-repo-parent'
+            locked_dir.mkdir()
+            locked_dir.chmod(0)
+            try:
+                self.assertEqual(baseline.repo_relation(str(repo_a), str(locked_dir / 'sub')), 'incompatible')
+            finally:
+                locked_dir.chmod(0o700)
 
-        def linked_child(name, parent, repo_str):
+        def linked_child(name, parent, repo_str, *, previous_path=None):
             state = json.loads((parent / 'state.json').read_text())
             snapshot = {'state': state, 'registry': json.loads((parent / 'candidates.json').read_text()),
                         'proposal': json.loads((parent / 'proposal.r1.json').read_text()),
@@ -283,7 +304,7 @@ class ArchiveBaseline(unittest.TestCase):
             child = self.run_archive(
                 name, 'respond', repo=repo_str,
                 registry=[{'root_id': 'r1', 'origin': 'inherited', 'parent_id': '1'}],
-                tags=['discuss'], previous=str(parent.resolve()), discover=False,
+                tags=['discuss'], previous=str((previous_path or parent).resolve()), discover=False,
                 supplied={}, initial=None, assessment=None,
                 artifacts={snap_name: sha256_text(snap_raw), 'bundle': sha256_text(bundle_raw)})
             (child / 'sources').mkdir()
@@ -291,32 +312,98 @@ class ArchiveBaseline(unittest.TestCase):
             (child / PINNED['bundle']).write_text(bundle_raw)
             return child
 
-        # Direct chain recorded through symlink alias links into one rooted chain.
+        manifest = 'sources/driver-review.md'
+        original_review = 'raw review ' + PRIVATE
         parent = self.run_archive('alias-parent', 'review', repo=str(repo_a),
                                   registry=[{'root_id': 'r1', 'origin': 'driver-review'}], tags=['fix'],
-                                  sides={s: {'source_sha': None} for s in ('driver', 'counterpart')})
+                                  sides={'driver': {'source_sha': sha256_text(original_review)},
+                                         'counterpart': {'source_sha': None}})
+        (parent / 'sources').mkdir()
+        (parent / manifest).write_text(original_review)
         direct_child = linked_child('alias-direct', parent, str(alias_a))
+
+        # Live alias: direct pair links into one rooted chain.
         chains = baseline.archive_baseline([parent, direct_child])['chains']
         self.assertEqual(len(chains), 1)
         self.assertEqual((chains[0]['lineage'], chains[0]['runs']), ('rooted', 2))
 
-        # Relocated chain recorded through symlink alias also links into one rooted chain.
+        # Relocated pair prepared alongside direct pair.
         moved = self.root / 'moved-alias'
         moved.mkdir()
-        moved_parent = parent.rename(moved / parent.name)
-        moved_child = direct_child.rename(moved / direct_child.name)
+        moved_parent = shutil.copytree(parent, moved / parent.name)
+        moved_child = shutil.copytree(direct_child, moved / direct_child.name)
         relocated_chains = baseline.archive_baseline([moved_parent, moved_child])['chains']
         self.assertEqual(len(relocated_chains), 1)
         self.assertEqual((relocated_chains[0]['lineage'], relocated_chains[0]['runs']), ('rooted', 2))
 
-        # Different checkouts and empty recorded repo must never link (direct or relocated).
+        # Siblings pointing to the same unselected parent (one via repo_a, one via alias_a),
+        # plus a third sibling with a different parent digest at the same previous path.
+        sibling_real = linked_child('sibling-real', parent, str(repo_a))
+        sibling_alias = linked_child('sibling-alias', parent, str(alias_a))
+        other_parent = self.run_archive('other-parent', 'review', repo=str(repo_a),
+                                        registry=[{'root_id': 'r2', 'origin': 'driver-review'}], tags=['fix'],
+                                        sides={s: {'source_sha': None} for s in ('driver', 'counterpart')})
+        sibling_diff = linked_child('sibling-diff', other_parent, str(alias_a), previous_path=parent)
+
+        # Distinct live checkouts and empty recorded repo must never link (direct or relocated).
         diff_child = linked_child('diff-repo-child', moved_parent, str(repo_b))
         empty_child = linked_child('empty-repo-child', moved_parent, '')
-        for bad in (diff_child, empty_child):
-            with self.subTest(bad=bad.name):
-                res = baseline.archive_baseline([moved_parent, bad])['chains']
+        distinct_parent = self.run_archive('distinct-parent', 'review', repo=str(repo_b),
+                                           registry=[{'root_id': 'r1', 'origin': 'driver-review'}], tags=['fix'],
+                                           sides={s: {'source_sha': None} for s in ('driver', 'counterpart')})
+        distinct_live_child = linked_child('distinct-live-child', distinct_parent, str(repo_c))
+        for bad_pair in ((moved_parent, diff_child), (moved_parent, empty_child),
+                         (distinct_parent, distinct_live_child)):
+            with self.subTest(bad=bad_pair[1].name):
+                res = baseline.archive_baseline(bad_pair)['chains']
                 self.assertEqual(len(res), 2)
                 self.assertIn('unknown', {c['lineage'] for c in res})
+
+        def snapshot_tree(*dirs):
+            return {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                    for d in dirs for p in d.rglob('*') if p.is_file()}
+
+        # Retire the alias first (missing), then retire the checkout too (both gone):
+        # direct and moved valid pairs still recover into 1 rooted chain; archives stay untouched.
+        for stage, retire in (('alias-retired', lambda: alias_a.unlink()),
+                              ('checkout-retired', lambda: repo_a.rmdir())):
+            retire()
+            with self.subTest(stage=stage):
+                watched = (parent, direct_child, moved_parent, moved_child, sibling_real, sibling_alias, sibling_diff)
+                before_disk = snapshot_tree(*watched)
+                for label, pair in (('direct', (parent, direct_child)), ('moved', (moved_parent, moved_child))):
+                    report = baseline.archive_baseline(pair)
+                    self.assertEqual(len(report['chains']), 1, label)
+                    self.assertEqual((report['chains'][0]['lineage'], report['chains'][0]['runs']), ('rooted', 2))
+                    serialized = json.dumps(report)
+                    self.assertNotIn(PRIVATE, serialized)
+                    self.assertNotIn(str(parent), serialized)
+
+                # Retired-alias siblings group into one fragment (never promoted to rooted);
+                # a sibling with a different parent digest stays a separate fragment.
+                sib_chains = baseline.archive_baseline([sibling_real, sibling_alias])['chains']
+                self.assertEqual([(c['lineage'], c['runs']) for c in sib_chains], [('fragment', 2)])
+                diff_sib_chains = baseline.archive_baseline([sibling_real, sibling_alias, sibling_diff])['chains']
+                self.assertEqual(sorted((c['lineage'], c['runs']) for c in diff_sib_chains),
+                                 [('fragment', 1), ('fragment', 2)])
+
+                # Duplicate moved parent leaves moved_child as a fragment.
+                dup_parent = moved / f'dup-{stage}'
+                shutil.copytree(moved_parent, dup_parent)
+                try:
+                    dup_chains = baseline.archive_baseline([moved_parent, dup_parent, moved_child])['chains']
+                    self.assertEqual(sorted(c['lineage'] for c in dup_chains), ['fragment', 'rooted', 'rooted'])
+                finally:
+                    shutil.rmtree(dup_parent)
+
+                # Archive bytes and mtimes are completely unchanged.
+                self.assertEqual(before_disk, snapshot_tree(*watched))
+
+        # Damaged parent blob breaks direct fallback recovery without rewriting or linking.
+        (parent / manifest).write_text('tampered blob')
+        damaged = baseline.archive_baseline([parent, direct_child])['chains']
+        self.assertEqual(len(damaged), 2)
+        self.assertEqual(sorted(c['lineage'] for c in damaged), ['rooted', 'unknown'])
 
     def test_missing_budget_evaluation_is_unknown(self):
         for i, (fields, expected) in enumerate((

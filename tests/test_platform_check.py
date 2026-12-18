@@ -12,7 +12,7 @@ import unicodedata
 import unittest
 from unittest import mock
 
-from consensus_core import agy_qualifications, antigravity, config, grok, platform_policy
+from consensus_core import agy_probes, agy_qualifications, antigravity, config, grok, platform_policy
 from consensus_core.errors import Failed
 from tests import procfs
 from tools import platform_check
@@ -716,6 +716,255 @@ class PlatformCheckToolTests(unittest.TestCase):
         self.assertEqual(summary_res.stderr, '')
         self.assertIn('UTF-8 locale ready: False', summary_res.stdout)
         self.assertIn('grok 2.0.21', summary_res.stdout)
+
+    def test_special_provider_launchers_are_rejected_without_blocking(self):
+        if not hasattr(os, 'mkfifo'):
+            self.skipTest('FIFO creation requires POSIX mkfifo')
+        fifo_bin = self.root / 'fifo-bin'
+        fifo_bin.mkdir()
+        for name in ('claude', 'grok', 'agy'):
+            fifo = fifo_bin / name
+            os.mkfifo(fifo, 0o700)
+            self.assertIsNone(platform_check._is_elf(fifo))
+            self.assertIsNone(platform_check._file_sha256(fifo))
+
+        env = {'HOME': str(self.home), 'PATH': str(fifo_bin),
+               'XDG_STATE_HOME': str(self.root / 'state'), 'TMPDIR': str(self.root)}
+        for plat, probe_cli in (('darwin', True), ('darwin', False), ('android', True), ('android', False)):
+            with self.subTest(plat=plat, probe_cli=probe_cli):
+                with (mock.patch.object(platform_check, '_is_elf', wraps=platform_check._is_elf) as elf_spy,
+                      mock.patch.object(platform_check, '_file_sha256', wraps=platform_check._file_sha256) as sha_spy,
+                      mock.patch.object(platform_check, '_run_readonly',
+                                        side_effect=AssertionError('FIFO launcher must never spawn')) as run_spy):
+                    report = platform_check.collect_report(
+                        env=env, home=self.home, repo=self.repo, plat=plat, probe_cli=probe_cli)
+                self.assertEqual(elf_spy.call_args_list, [])
+                self.assertEqual(sha_spy.call_args_list, [])
+                self.assertEqual(run_spy.call_args_list, [])
+                for provider in ('claude', 'grok', 'antigravity'):
+                    cli = report['clis'][provider]
+                    self.assertTrue(cli['found'], provider)
+                    self.assertIn('not a regular file', cli['probe_error'] or '', provider)
+                    self.assertIn('not a regular file', cli.get('launcher_blocked_reason') or '', provider)
+                    cp_plan = report['workflows']['counterpart'][provider]['plan']
+                    self.assertEqual(cp_plan['status'], 'blocked', (plat, provider))
+                    self.assertEqual(len(cp_plan['blocked_reasons']), len(set(cp_plan['blocked_reasons'])))
+                # CLI-dependent drivers are blocked, while Antigravity outer-driver modes stay unblocked.
+                self.assertEqual(report['workflows']['driver']['claude']['plan']['status'], 'blocked')
+                self.assertEqual(report['workflows']['driver']['grok']['plan']['status'], 'blocked')
+                self.assertNotEqual(report['workflows']['driver']['antigravity']['plan']['status'], 'blocked')
+                summary = platform_check.format_summary(report)
+                self.assertIn('not a regular file', summary)
+
+        # Positive control: regular launchers run header/hash/probe checks cleanly.
+        self.make_cli('claude', '2.1.352', '--tools --json-schema')
+        self.make_cli('grok', '2.0.21', '--sandbox --tools')
+        ctrl_env = {'HOME': str(self.home), 'PATH': str(self.bin),
+                    'XDG_STATE_HOME': str(self.root / 'state'), 'TMPDIR': str(self.root)}
+        with (mock.patch.object(platform_check, '_is_elf', wraps=platform_check._is_elf) as elf_spy,
+              mock.patch.object(platform_check, '_file_sha256', wraps=platform_check._file_sha256) as sha_spy,
+              mock.patch.object(platform_check, '_run_readonly',
+                                wraps=platform_check._run_readonly) as run_spy):
+            ctrl = platform_check.collect_report(
+                env=ctrl_env, home=self.home, repo=self.repo, plat='android', probe_cli=True)
+        self.assertGreaterEqual(len(elf_spy.call_args_list), 1)
+        self.assertGreaterEqual(len(sha_spy.call_args_list), 2)
+        self.assertGreaterEqual(len(run_spy.call_args_list), 4)
+        self.assertEqual(ctrl['workflows']['counterpart']['claude']['plan']['status'], 'observed')
+        self.assertEqual(ctrl['workflows']['counterpart']['grok']['plan']['status'], 'observed')
+
+    def test_cli_probes_suppress_background_updates_only_for_agy_and_grok(self):
+        self.make_cli('agy', '1.5.32', '--sandbox --agent')
+        self.make_cli('grok', '2.0.21', '--sandbox --tools')
+        self.make_cli('claude', '2.1.352', '--tools --json-schema')
+        os_before = dict(os.environ)
+
+        for label, extra in (('unset', {}),
+                             ('conflicting', {'AGY_CLI_DISABLE_AUTO_UPDATE': 'false', 'GROK_DISABLE_AUTOUPDATER': '0'})):
+            with self.subTest(inputs=label):
+                caller_env = {
+                    'HOME': str(self.home),
+                    'PATH': str(self.bin),
+                    'LANG': 'en_US.UTF-8',
+                    **extra,
+                }
+                snapshot = dict(caller_env)
+                for provider in ('antigravity', 'grok', 'claude'):
+                    seen_envs = []
+
+                    def fake_run(argv, *, timeout=10, env=None):
+                        seen_envs.append((argv[1], dict(env)))
+                        if argv[1] == '--version':
+                            return 0, '1.5.32\n', ''
+                        return 0, '--sandbox --tools\n', ''
+
+                    with mock.patch.object(platform_check, '_run_readonly', side_effect=fake_run):
+                        platform_check.inspect_cli(provider, env=caller_env, plat='darwin', probe_cli=True)
+                    self.assertEqual([flag for flag, _ in seen_envs], ['--version', '--help'])
+                    for flag, passed in seen_envs:
+                        self.assertEqual(passed['HOME'], str(self.home))
+                        self.assertEqual(passed['PATH'], str(self.bin))
+                        self.assertEqual(passed['LANG'], 'en_US.UTF-8')
+                        self.assertNotIn('GROK_SANDBOX', passed)
+                        if provider == 'antigravity':
+                            self.assertEqual(passed.get('AGY_CLI_DISABLE_AUTO_UPDATE'), 'true', flag)
+                            self.assertEqual(passed.get('GROK_DISABLE_AUTOUPDATER'), extra.get('GROK_DISABLE_AUTOUPDATER'))
+                        elif provider == 'grok':
+                            self.assertEqual(passed.get('GROK_DISABLE_AUTOUPDATER'), '1', flag)
+                            self.assertEqual(passed.get('AGY_CLI_DISABLE_AUTO_UPDATE'),
+                                             extra.get('AGY_CLI_DISABLE_AUTO_UPDATE'))
+                        else:
+                            self.assertEqual(passed.get('AGY_CLI_DISABLE_AUTO_UPDATE'),
+                                             extra.get('AGY_CLI_DISABLE_AUTO_UPDATE'))
+                            self.assertEqual(passed.get('GROK_DISABLE_AUTOUPDATER'), extra.get('GROK_DISABLE_AUTOUPDATER'))
+                self.assertEqual(caller_env, snapshot)
+        self.assertEqual(dict(os.environ), os_before)
+
+    def test_probed_agy_identity_mismatch_invalidates_report_and_skips_qualification(self):
+        agy_path = self.make_cli('agy', '1.5.32', '--sandbox --agent')
+        env = {'HOME': str(self.home), 'PATH': str(self.bin),
+               'XDG_STATE_HOME': str(self.root / 'state'), 'TMPDIR': str(self.root)}
+        fake_ro = {'source': 'local', 'model': 'default', 'version': '1.5.32'}
+        fake_verified = {'source': 'local', 'workflow': 'review', 'version': '1.5.32'}
+
+        # Stable qualified control.
+        with (mock.patch.object(agy_qualifications, 'read_only_provenance', return_value=fake_ro) as ro_spy,
+              mock.patch.object(agy_probes, 'identity', return_value={'sha256': 'r'}),
+              mock.patch.object(agy_qualifications, 'require_qualification', return_value=fake_verified)):
+            ok = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)
+        self.assertEqual(ro_spy.call_count, 1)
+        self.assertIsNone(ok['clis']['antigravity']['probe_error'])
+        self.assertEqual(ok['clis']['antigravity']['version'], '1.5.32')
+        self.assertTrue(ok['clis']['antigravity']['sha256'])
+        self.assertEqual(ok['workflows']['counterpart']['antigravity']['plan']['status'], 'qualified')
+
+        # Unreadable initial digest fails closed before any probe or qualification lookup.
+        with (mock.patch.object(platform_check, '_file_sha256', return_value=None),
+              mock.patch.object(platform_check, '_run_readonly',
+                                side_effect=AssertionError('must not probe without initial digest')),
+              mock.patch.object(agy_qualifications, 'read_only_provenance', return_value=fake_ro) as ro_spy):
+            unreadable = platform_check.collect_report(
+                env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)
+        self.assertEqual(ro_spy.call_count, 0)
+        self.assertIn('cannot read agy executable digest', unreadable['clis']['antigravity']['probe_error'])
+        self.assertIsNone(unreadable['clis']['antigravity']['version'])
+        self.assertEqual(unreadable['workflows']['counterpart']['antigravity']['plan']['status'], 'blocked')
+        self.assertNotEqual(unreadable['workflows']['driver']['antigravity']['plan']['status'], 'blocked')
+
+        # Same-version byte change during --version skips --help; byte change during --help invalidates too.
+        for mutate_on in ('--version', '--help'):
+            with self.subTest(mutate_on=mutate_on):
+                self.make_cli('agy', '1.5.32', '--sandbox --agent')
+                seen_flags = []
+
+                def mutating_run(argv, *, timeout=10, env=None):
+                    seen_flags.append(argv[1])
+                    if argv[1] == mutate_on:
+                        with agy_path.open('a') as handle:
+                            handle.write('# mutated bytes during probe\n')
+                    return (0, '1.5.32\n', '') if argv[1] == '--version' else (0, '--sandbox --agent\n', '')
+
+                with (mock.patch.object(platform_check, '_run_readonly', side_effect=mutating_run),
+                      mock.patch.object(agy_qualifications, 'read_only_provenance', return_value=fake_ro) as ro_spy,
+                      mock.patch.object(agy_qualifications, 'require_qualification', return_value=fake_verified) as ver_spy):
+                    bad = platform_check.collect_report(
+                        env=env, home=self.home, repo=self.repo, plat='android', probe_cli=True)
+                self.assertEqual(seen_flags, ['--version'] if mutate_on == '--version' else ['--version', '--help'])
+                self.assertEqual(ro_spy.call_count, 0)
+                self.assertEqual(ver_spy.call_count, 0)
+                cli = bad['clis']['antigravity']
+                self.assertIn('digest changed', cli['probe_error'])
+                self.assertIsNone(cli['version'])
+                self.assertIsNone(cli['sha256'])
+                self.assertIsNone(cli['resolved'])
+                self.assertEqual(cli['advertised_flags'], [])
+                self.assertIsNone(bad['agy_qualification']['read_only'])
+                self.assertEqual(bad['agy_qualification']['verified'], {})
+                self.assertEqual(bad['workflows']['counterpart']['antigravity']['plan']['status'], 'blocked')
+                self.assertFalse(bad['workflows']['counterpart']['antigravity']['plan']['qualified'])
+                self.assertNotEqual(bad['workflows']['driver']['antigravity']['plan']['status'], 'blocked')
+
+        # Switched PATH selection during --version invalidates identity and skips --help.
+        alt_bin = self.root / 'alt-bin'
+        alt_bin.mkdir()
+        self.make_cli('agy', '1.5.32', '--sandbox --agent')
+        switched_env = {**env, 'PATH': f'{alt_bin}:{self.bin}'}
+        seen_flags = []
+
+        def switching_run(argv, *, timeout=10, env=None):
+            seen_flags.append(argv[1])
+            alt_agy = alt_bin / 'agy'
+            alt_agy.write_text(agy_path.read_text())
+            alt_agy.chmod(0o700)
+            return 0, '1.5.32\n', ''
+
+        with (mock.patch.object(platform_check, '_run_readonly', side_effect=switching_run),
+              mock.patch.object(agy_qualifications, 'read_only_provenance', return_value=fake_ro) as ro_spy):
+            switched = platform_check.collect_report(
+                env=switched_env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)
+        self.assertEqual(seen_flags, ['--version'])
+        self.assertEqual(ro_spy.call_count, 0)
+        self.assertIn('PATH selection changed', switched['clis']['antigravity']['probe_error'])
+        self.assertIsNone(switched['clis']['antigravity']['version'])
+        self.assertEqual(switched['workflows']['counterpart']['antigravity']['plan']['status'], 'blocked')
+
+    def test_scratch_checkout_requires_existing_directory_and_creates_nothing(self):
+        env = {'HOME': str(self.home), 'PATH': str(self.bin),
+               'XDG_STATE_HOME': str(self.root / 'state'), 'TMPDIR': str(self.root)}
+        missing_repo = self.root / 'missing-checkout'
+        dangling_repo = self.root / 'dangling-checkout'
+        dangling_repo.symlink_to(self.root / 'no-such-checkout')
+        file_repo = self.root / 'file-checkout'
+        file_repo.write_text('not a directory\n')
+        invalid_cases = [('missing', missing_repo), ('dangling', dangling_repo), ('file', file_repo)]
+        denied_parent = None
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            denied_parent = self.root / 'denied-checkout-parent'
+            denied_parent.mkdir()
+            (denied_parent / 'inner').mkdir()
+            denied_parent.chmod(0)
+            invalid_cases.append(('permission', denied_parent / 'inner'))
+        try:
+            for label, bad_repo in invalid_cases:
+                with self.subTest(checkout=label):
+                    report = platform_check.collect_report(
+                        env=env, home=self.home, repo=bad_repo, plat='darwin', probe_cli=False)
+                    info = report['scratch']['checkout']
+                    self.assertFalse(info['available'])
+                    self.assertIsNone(info['canonical'])
+                    self.assertIsNone(info['case_insensitive'])
+                    self.assertIsNone(info['state_overlaps_checkout'])
+                    self.assertTrue(info['error'])
+                    self.assertTrue(info['overlap_error'])
+                    summary = platform_check.format_summary(report)
+                    self.assertIn('Scratch diagnostics:', summary)
+                    self.assertIn('checkout:', summary)
+            # CLI exits 0 for partial reports (both JSON and text) and never creates the missing path.
+            for extra in (['--json'], []):
+                buf = io.StringIO()
+                with (mock.patch.dict(os.environ, env, clear=False),
+                      mock.patch('sys.stdout', buf)):
+                    code = platform_check.main([*extra, '--no-cli-probe', '--repo', str(missing_repo)])
+                self.assertEqual(code, 0)
+            self.assertFalse(missing_repo.exists())
+        finally:
+            if denied_parent is not None:
+                denied_parent.chmod(0o700)
+
+        # Positive controls: existing plain directory (no .git required) and symlink to existing directory.
+        plain_dir = self.root / 'plain-dir'
+        plain_dir.mkdir()
+        dir_link = self.root / 'dir-link'
+        dir_link.symlink_to(plain_dir, target_is_directory=True)
+        for label, good_repo in (('directory', plain_dir), ('symlink', dir_link)):
+            with self.subTest(checkout=label):
+                ok = platform_check.collect_report(
+                    env=env, home=self.home, repo=good_repo, plat='darwin', probe_cli=False)
+                info = ok['scratch']['checkout']
+                self.assertTrue(info['available'])
+                self.assertEqual(info['canonical'], str(platform_policy.canonical_path(plain_dir)))
+                self.assertFalse(info['state_overlaps_checkout'])
+                self.assertIsNone(info['error'])
 
 
 class ProcessObservationTests(unittest.TestCase):

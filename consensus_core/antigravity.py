@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -25,8 +26,11 @@ from .rendering import denied_note, review_coverage_note, side_record
 from .storage import atomic, dumps, log, save, sha256, sha256_text
 
 
+AGY_AUTO_UPDATE_ENV = {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}
+
+
 def antigravity_env(**extra):
-    return harness_env(AGY_CLI_DISABLE_AUTO_UPDATE='true', AGENT_NOTIFY='0', **extra)
+    return harness_env(**AGY_AUTO_UPDATE_ENV, AGENT_NOTIFY='0', **extra)
 
 
 def antigravity_config(gemini):
@@ -53,6 +57,10 @@ STATE_GRANT = 'Antigravity state directory (set XDG_STATE_HOME to change it)'
 GRANT_SYNTAX = frozenset('*?[]{}()\\,')
 
 HOME_REFUSAL = 'grant specific files or directories, not the home directory or its parents'
+REPOSITORY_HOME_REFUSAL = (
+    'Antigravity cannot read a repository at the home directory or one of its parents, '
+    'since that would grant ~/.gemini; run from a narrower checkout'
+)
 
 STATE_REFUSAL = ('a grant that covers the consensus state directory would expose the run\'s own driver '
                  'review and proposal; grant specific files instead')
@@ -96,12 +104,46 @@ def context_grant(run):
 def antigravity_new(repo, state_root, reads):
     """A new run's repository and Antigravity state fields. Refuses ungrantable paths before
     anything is created; a run name adds only [a-z0-9_-] to state_root."""
-    repo = str(antigravity_read_path(repo, REPOSITORY_GRANT, home_refusal=(
-        'Antigravity cannot read a repository at the home directory or one of its parents, '
-        'since that would grant ~/.gemini; run from a narrower checkout')))
+    repo = str(antigravity_read_path(repo, REPOSITORY_GRANT, home_refusal=REPOSITORY_HOME_REFUSAL))
     antigravity_read_path(context_grant(state_root / 'run'), STATE_GRANT, strict=False)
     # Reads are fixed for the run, like its scope, and were validated in main() as a usage error.
     return repo, {'antigravity_runtime': antigravity_runtime(), 'antigravity_reads': list(dict.fromkeys(reads))}
+
+
+def saved_repository(state):
+    """Validate the stored checkout path on every turn before granting access or launching agy."""
+    raw = state.get('repo')
+    if not isinstance(raw, str) or not raw or '\0' in raw or not os.path.isabs(raw):
+        raise Failed('saved Antigravity repository path is malformed; start a new run')
+    if '..' in raw.split('/'):
+        raise Failed(f'saved Antigravity repository path {raw} contains parent traversal; start a new run')
+    path = Path(raw)
+    current = Path(path.anchor)
+    try:
+        root_info = os.lstat(current)
+    except OSError as error:
+        raise Failed(
+            f'saved Antigravity repository path {raw} is inaccessible at {current} '
+            f'({getattr(error, "strerror", None) or error}); start a new run'
+        ) from None
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise Failed(f'saved Antigravity repository path {raw} is not a directory at {current}; start a new run')
+    for part in path.parts[1:]:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError as error:
+            raise Failed(
+                f'saved Antigravity repository path {raw} is missing or inaccessible at {current} '
+                f'({getattr(error, "strerror", None) or error}); start a new run'
+            ) from None
+        if stat.S_ISLNK(info.st_mode):
+            raise Failed(
+                f'saved Antigravity repository path {raw} was redirected by symlink {current}; start a new run'
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise Failed(f'saved Antigravity repository path {raw} is not a directory at {current}; start a new run')
+    return antigravity_read_path(path, REPOSITORY_GRANT, strict=True, home_refusal=REPOSITORY_HOME_REFUSAL)
 
 
 def explicit_reads(state):
@@ -500,8 +542,9 @@ def archive_evidence(run, state, phase, historical):
 def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *, evidence=None, evidence_phase=None):
     if reason := unsupported(state, session, prompt, capture):
         raise Failed(reason)
+    repo = saved_repository(state)
     run = platform_policy.canonical_path(run)
-    repo, context = platform_policy.canonical_path(state['repo']), context_grant(run)
+    context = context_grant(run)
     if state.get('verify') and ((capture is None) != (prompt is None or schema == INVENTORY)):
         raise Failed('Antigravity verification must run after both inventories')
     reads = explicit_reads(state)

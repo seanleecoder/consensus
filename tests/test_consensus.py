@@ -2877,7 +2877,8 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         run = self.home / 'initialization-error'
         run.mkdir()
         runtime = {'path': 'unused-agy'}
-        state = {'mode': 'plan', 'driver': 'codex', 'repo': str(self.repo), 'antigravity_runtime': runtime}
+        repo = str(consult.platform_policy.canonical_path(self.repo))
+        state = {'mode': 'plan', 'driver': 'codex', 'repo': repo, 'antigravity_runtime': runtime}
         original = consult.Failed('git init failed')
         with mock.patch.object(consult.antigravity, 'antigravity_runtime', return_value=runtime) as check, \
                 mock.patch.object(consult.antigravity, 'git', side_effect=original):
@@ -2888,7 +2889,8 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
 
     def test_failed_native_calls_preserve_the_error_without_extra_checks(self):
         runtime = {'path': 'unused-agy'}
-        state = {'mode': 'plan', 'driver': 'codex', 'repo': str(self.repo), 'antigravity_runtime': runtime}
+        repo = str(consult.platform_policy.canonical_path(self.repo))
+        state = {'mode': 'plan', 'driver': 'codex', 'repo': repo, 'antigravity_runtime': runtime}
         errors = (consult.Failed('original native failure'), consult.Failed('original timeout'),
                   consult.Cancelled('SIGTERM'), KeyboardInterrupt())
         for index, original in enumerate(errors):
@@ -2931,8 +2933,73 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                 with self.assertRaisesRegex(consult.Failed, message):
                     turn(self.home, state, session, prompt, None, None, capture=capture)
         # Positive control: the supported first review turn gets past the guard to the runtime check.
+        repo = str(consult.platform_policy.canonical_path(self.repo))
         with self.assertRaisesRegex(consult.Failed, 'runtime is missing'):
-            turn(self.home, {**review, 'repo': str(self.repo)}, None, None, None, None)
+            turn(self.home, {**review, 'repo': repo}, None, None, None, None)
+
+    def test_redirected_checkout_or_ancestor_symlink_is_refused_before_launch(self):
+        def run_in(cwd, *args, stdin=''):
+            result = subprocess.run(
+                [sys.executable, '-I', '-B', str(self.entry), *args],
+                input=stdin, capture_output=True, text=True, cwd=cwd, env=self.env,
+            )
+            return result.returncode, result.stdout, result.stderr
+
+        # Positive control: creating and resuming from an unchanged symlinked entry point succeeds.
+        stable_repo = make_repo(self.home / 'stable/repo')
+        stable_entry = self.home / 'stable-entry'
+        stable_entry.symlink_to(stable_repo, target_is_directory=True)
+        code, out, err = run_in(stable_entry, *self.NEW)
+        self.assertEqual(code, 0, err)
+        stable_run = Path(out.strip())
+        (stable_run / 'plan.md').write_text('1. a\n2. b\n')
+        self.script('agy', {'text': 'view'}, {'text': verdict()})
+        self.assertEqual(run_in(stable_entry, 'ask', str(stable_run), stdin='q')[0], 0)
+        code, _, err = run_in(stable_entry, 'review', str(stable_run))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.state(stable_run)['status'], 'agreed')
+
+        # Subcases: replacing either the checkout itself or an ancestor with a compatibility symlink
+        # must fail before another agy launch and without refreshing context/files.txt.
+        for label, move_ancestor in (('leaf-symlink', False), ('ancestor-symlink', True)):
+            with self.subTest(redirect=label):
+                base = self.home / f'case-{label}'
+                checkout = make_repo(base / 'nested/repo')
+                code, out, err = run_in(checkout, *self.NEW)
+                self.assertEqual(code, 0, err)
+                run = Path(out.strip())
+                (run / 'plan.md').write_text('1. a\n2. b\n')
+                self.script('agy', {'text': 'view'}, {'text': verdict()})
+                code, _, err = run_in(checkout, 'ask', str(run), stdin='q')
+                self.assertEqual(code, 0, err)
+                before_calls = len(self.calls('agy'))
+                before_files = (run / 'context/files.txt').read_text()
+
+                # Move checkout (or ancestor) to a path containing parentheses and leave a compatibility symlink.
+                if move_ancestor:
+                    moved_root = self.home / f'moved-{label}(paren)'
+                    base.rename(moved_root)
+                    base.symlink_to(moved_root, target_is_directory=True)
+                    moved_repo = moved_root / 'nested/repo'
+                else:
+                    moved_repo = self.home / f'moved-{label}(paren)'
+                    checkout.rename(moved_repo)
+                    checkout.symlink_to(moved_repo, target_is_directory=True)
+
+                # First check with identical contents: still refused before launch.
+                code, _, err = run_in(moved_repo, 'review', str(run))
+                self.assertEqual(code, 1)
+                self.assertIn('symlink', err)
+                self.assertIn('start a new run', err)
+                self.assertEqual(len(self.calls('agy')), before_calls)
+                self.assertEqual((run / 'context/files.txt').read_text(), before_files)
+
+                # Adding a replacement file in the redirected target must never enter context/files.txt.
+                (moved_repo / 'replacement.txt').write_text('unapproved\n')
+                code, _, err = run_in(moved_repo, 'review', str(run))
+                self.assertEqual(code, 1)
+                self.assertEqual(len(self.calls('agy')), before_calls)
+                self.assertNotIn('replacement.txt', (run / 'context/files.txt').read_text())
 
 
 class AntigravityReview(ConsultFixture, unittest.TestCase):

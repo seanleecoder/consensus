@@ -193,7 +193,10 @@ rule syntax (`* ? [ ] { } ( ) \ ,`), which agy would read as a pattern; rename
 such a path or set `XDG_STATE_HOME` for the state directory. Grants cannot
 cover the home directory, its ancestors, or the resolved Antigravity login.
 Never grant credentials, `~/.ssh` or shell history; the driver chooses the
-grants.
+grants. On every turn, the adapter also revalidates the stored repository path
+component by component before granting access, building the inventory or
+launching `agy`, refusing any symlink redirect, missing or invalid component
+between turns with restart guidance.
 
 The adapter refuses the answer and retires the run if captured turn output reports
 a read outside the grants, even if agy denied the read at the time. A later
@@ -281,8 +284,12 @@ including the CLI default when unset. Workflow records also bind the runner
 and archive checks. Runner-only changes can reuse the shared result.
 Standalone Grok adapter and unrelated offline fixture edits no longer
 invalidate local records. Shared engine, configuration and grant checks still
-do. The new contract requires fresh local records once. A malformed matching
-record stops the job before any billed gate.
+do — including the per-turn repository-grant check, which changes the shared
+qualification `contract_digest()` in `consensus_core/agy_qualifications.py`.
+Older local qualification receipts will no longer match the updated contract
+and require fresh qualification before claiming new live coverage; existing
+built-in policy stays unchanged. A malformed matching record stops the job
+before any billed gate.
 
 A required read-only failure or skip prevents the Termux gates from starting.
 The qualifier then runs each missing Termux workflow independently within one

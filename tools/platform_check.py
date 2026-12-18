@@ -122,20 +122,49 @@ def _run_readonly(argv, *, timeout=10, env=None):
     return completed.returncode, completed.stdout, completed.stderr
 
 
-def _file_sha256(path):
+def _regular_file_error(path):
+    """Return None if path strictly resolves to a regular file, else a clear error message."""
     try:
-        with Path(path).open('rb') as handle:
-            return hashlib.file_digest(handle, 'sha256').hexdigest()
+        info = os.stat(path)
+    except OSError as error:
+        return str(error)
+    if not stat.S_ISREG(info.st_mode):
+        return f'launcher is not a regular file: {path}'
+    return None
+
+
+def _read_regular_file(path, reader):
+    """Open a verified regular file nonblocking, fstat before reading, and always close."""
+    if _regular_file_error(path) is not None:
+        return None
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(path, flags)
     except OSError:
         return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with os.fdopen(fd, 'rb', closefd=True) as handle:
+            fd = None
+            return reader(handle)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _file_sha256(path):
+    return _read_regular_file(path, lambda handle: hashlib.file_digest(handle, 'sha256').hexdigest())
 
 
 def _is_elf(path):
-    try:
-        with Path(path).open('rb') as handle:
-            return handle.read(4) == b'\x7fELF'
-    except OSError:
-        return None
+    return _read_regular_file(path, lambda handle: handle.read(4) == b'\x7fELF')
 
 
 def _process_observation_status(plat):
@@ -236,6 +265,50 @@ def inspect_host(env=None, *, plat=None):
     }
 
 
+def _probe_env(provider, env):
+    """Copy caller env and suppress background self-updates only for agy and grok probes."""
+    copied = dict(env)
+    if provider == 'antigravity':
+        copied.update(antigravity.AGY_AUTO_UPDATE_ENV)
+    elif provider == 'grok':
+        copied['GROK_DISABLE_AUTOUPDATER'] = config.GROK_ISOLATION['GROK_DISABLE_AUTOUPDATER']
+    return copied
+
+
+def _verify_agy_identity(path_env, initial_resolved, initial_sha, stage):
+    """Re-select agy from PATH and verify it is the same regular file with unchanged SHA-256."""
+    selected = shutil.which(CLI_BINARIES['antigravity'], path=path_env)
+    if not selected:
+        return f'agy disappeared from PATH during {stage} probe'
+    try:
+        current = platform_policy.canonical_path(selected, strict=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        return f'agy could not be resolved after {stage} probe: {error}'
+    if reg_err := _regular_file_error(current):
+        return f'agy is no longer a regular file after {stage} probe ({reg_err})'
+    try:
+        same = platform_policy.same_location(current, initial_resolved)
+    except (OSError, RuntimeError, ValueError) as error:
+        return f'cannot verify agy location after {stage} probe: {error}'
+    if not same:
+        return f'agy PATH selection changed during {stage} probe ({initial_resolved} -> {current})'
+    digest = _file_sha256(current)
+    if not digest:
+        return f'agy executable became unreadable during {stage} probe: {current}'
+    if digest != initial_sha:
+        return f'agy executable digest changed during {stage} probe'
+    return None
+
+
+def _invalidate_agy_probe(record, reason):
+    record['probe_error'] = reason
+    record['resolved'] = None
+    record['version'] = None
+    record['sha256'] = None
+    record['advertised_flags'] = []
+    return record
+
+
 def inspect_cli(provider, *, env=None, plat=None, probe_cli=True):
     env = os.environ if env is None else env
     plat = platform_policy.platform_kind() if plat is None else plat
@@ -263,6 +336,18 @@ def inspect_cli(provider, *, env=None, plat=None, probe_cli=True):
             record['launcher_blocked_reason'] = (
                 f'Android grok launcher could not be resolved ({error}); guarded wrapper required'
             )
+        else:
+            record['launcher_blocked_reason'] = f'launcher could not be resolved: {error}'
+        return record
+    if reg_err := _regular_file_error(resolved):
+        record['probe_error'] = reg_err
+        if provider == 'grok' and plat == 'android':
+            record['elf_binary'] = None
+            record['launcher_blocked_reason'] = (
+                f'Android grok {reg_err}; guarded wrapper required'
+            )
+        else:
+            record['launcher_blocked_reason'] = reg_err
         return record
     # On Android, classify the resolved Grok launcher BEFORE any --version/--help subprocess.
     if provider == 'grok' and plat == 'android':
@@ -281,8 +366,12 @@ def inspect_cli(provider, *, env=None, plat=None, probe_cli=True):
     record['sha256'] = _file_sha256(resolved)
     if not probe_cli:
         return record
+    if provider == 'antigravity' and not record['sha256']:
+        return _invalidate_agy_probe(record, f'cannot read agy executable digest before probing: {resolved}')
+    initial_sha = record['sha256']
+    probe_env = _probe_env(provider, env)
     # Model-free --version and --help inspection only; never modifies settings.
-    code, out, err = _run_readonly([str(resolved), '--version'], env=env)
+    code, out, err = _run_readonly([str(resolved), '--version'], env=probe_env)
     if code == 0 and out.strip():
         if provider == 'antigravity':
             parsed = antigravity.parse_agy_version(out)
@@ -294,10 +383,16 @@ def inspect_cli(provider, *, env=None, plat=None, probe_cli=True):
             record['version'] = out.strip().splitlines()[0]
     else:
         record['probe_error'] = (err.strip() or out.strip() or f'exit {code}')[:200]
-    help_code, help_out, help_err = _run_readonly([str(resolved), '--help'], env=env)
+    if provider == 'antigravity':
+        if identity_err := _verify_agy_identity(env.get('PATH'), resolved, initial_sha, '--version'):
+            return _invalidate_agy_probe(record, identity_err)
+    help_code, help_out, help_err = _run_readonly([str(resolved), '--help'], env=probe_env)
     help_text = (help_out or '') + '\n' + (help_err or '')
     if help_code == 0 or help_text.strip():
         record['advertised_flags'] = [tok for tok in ADVERTISED_FLAG_TOKENS[provider] if tok in help_text]
+    if provider == 'antigravity':
+        if identity_err := _verify_agy_identity(env.get('PATH'), resolved, initial_sha, '--help'):
+            return _invalidate_agy_probe(record, identity_err)
     return record
 
 
@@ -508,9 +603,10 @@ def inspect_scratch(home, env=None, repo=None):
     if repo is not None:
         repo_raw = Path(repo)
         try:
-            repo_resolved = platform_policy.canonical_path(repo_raw)
-            repo_anchor, _, _ = platform_policy.existing_anchor(repo_resolved)
-            case_insensitive = platform_policy.volume_case_insensitive(repo_anchor)
+            repo_resolved = platform_policy.canonical_path(repo_raw, strict=True)
+            if not repo_resolved.is_dir():
+                raise NotADirectoryError(f'checkout path is not a directory: {repo_raw}')
+            case_insensitive = platform_policy.volume_case_insensitive(repo_resolved)
         except (OSError, RuntimeError, ValueError) as error:
             checkout_info = {
                 'available': False,
@@ -552,7 +648,7 @@ def inspect_scratch(home, env=None, repo=None):
 
 def _agy_qualification_status(cli, plat):
     result = {'read_only': None, 'verified': {}}
-    if not cli['found'] or not cli['version'] or not cli['sha256']:
+    if not cli['found'] or cli.get('probe_error') or not cli['version'] or not cli['sha256']:
         return result
     agy = {'path': cli['resolved'] or cli['path'], 'version': cli['version'], 'sha256': cli['sha256']}
     result['read_only'] = agy_qualifications.read_only_provenance(agy)
@@ -600,7 +696,7 @@ def inspect_workflows(clis, skills, *, plat=None):
                 observed.append('skill-linked-to-checkout')
             if not policy['supported']:
                 blocked.append(policy['blocked_reason'])
-            elif provider == 'grok' and plat == 'android' and cli.get('launcher_blocked_reason'):
+            elif provider != 'antigravity' and cli.get('launcher_blocked_reason'):
                 blocked.append(cli['launcher_blocked_reason'])
             elif provider == 'grok' and plat == 'android' and cli.get('elf_binary') is True:
                 blocked.append('Android direct ELF grok binary is refused; guarded wrapper required')
@@ -684,7 +780,7 @@ def inspect_workflows(clis, skills, *, plat=None):
                 observed.append(f'cli:{cli["binary"]}={cli["version"] or "unknown"}')
             else:
                 blocked.append(f'{cli["binary"]} not found on PATH')
-            if provider == 'grok' and plat == 'android' and cli.get('launcher_blocked_reason'):
+            if cli.get('launcher_blocked_reason'):
                 blocked.append(cli['launcher_blocked_reason'])
             elif provider == 'grok' and plat == 'android' and cli.get('elf_binary') is True:
                 blocked.append('Android direct ELF grok binary is refused; guarded wrapper required')
@@ -708,6 +804,7 @@ def inspect_workflows(clis, skills, *, plat=None):
                         qualification = agy_qual['read_only']
                     elif cli['found']:
                         observed.append('read-only-isolation-unverified')
+            blocked = list(dict.fromkeys(reason for reason in blocked if reason))
             if blocked:
                 status = 'blocked'
             elif qualified:
