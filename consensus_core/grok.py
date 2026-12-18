@@ -392,9 +392,10 @@ def stage_run_files(staging, run, state, blind, schema, verified, sources):
 
 def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side='counterpart', sources=(),
               facts=None):
-    run = Path(run).resolve()
+    caller_run = Path(run).resolve()
+    run = platform_policy.canonical_path(caller_run)
     repo = Path(state['repo'])
-    state_root = run.parent
+    state_root = caller_run.parent
     check_checkout(repo.resolve(), state_root)
     verified = capture is not None
     blind = prompt is None
@@ -418,6 +419,13 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
     staging = Staging(repo, state_root)
     try:
         stage_run_files(staging, run, state, blind, schema, verified, sources)
+        if caller_run != run:
+            for source, target in list(staging.mapping.items()):
+                try:
+                    rel = Path(source).relative_to(run)
+                except ValueError:
+                    continue
+                staging.mapping.setdefault(str(caller_run / rel), target)
         text = (GROK_NO_RECURSION + f'The repository to investigate is {repo}. Run files outside it are read-only '
                 f'copies under {staging.root}.\n' + preamble + prompt)
         if schema:

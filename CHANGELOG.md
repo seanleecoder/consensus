@@ -11,6 +11,13 @@
 - Hardened macOS path handling, single-path Antigravity read grants, exact
   worktree location checks and Darwin process observation (`tests/procfs.py`)
   for case-insensitive volumes, `/private` aliases and symlinked roots.
+- Canonicalized Grok staging run paths while preserving caller-spelling deny
+  rules and prompt path-rewrite aliases so case-variant run paths stage cleanly
+  on case-insensitive volumes.
+- Updated `tools/platform_check.py` to report the native-review allowlist policy
+  for plain Claude counterpart reviews (and Claude `respond-discover`), verify
+  that state roots and `TMPDIR` are writable directories, and survive UTF-8 or
+  invalid CLI probe output under ASCII locales.
 - Added an opt-in, counts-only archive baseline for selected runs and a separate
   personal Grok prompt-history counter. Both run locally without provider calls.
 - The docs no longer tell drivers to pin a Grok model: unset follows the model

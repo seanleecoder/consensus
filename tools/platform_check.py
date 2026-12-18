@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -113,6 +114,7 @@ def _run_readonly(argv, *, timeout=10, env=None):
     try:
         completed = subprocess.run(
             argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding='utf-8', errors='replace',
             timeout=timeout, env=env, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -429,7 +431,12 @@ def inspect_scratch(home, env=None, repo=None):
     state_root = state_home / 'agent-config/consensus'
     try:
         state_resolved = platform_policy.canonical_path(state_root)
-        state_anchor, _, _ = platform_policy.existing_anchor(state_resolved)
+        state_anchor, state_tail, state_stat = platform_policy.existing_anchor(state_resolved)
+        label = 'state root' if not state_tail else 'state root parent'
+        if not stat.S_ISDIR(state_stat.st_mode):
+            raise NotADirectoryError(f'{label} is not a directory: {state_anchor}')
+        if not os.access(state_anchor, os.W_OK | os.X_OK):
+            raise PermissionError(f'cannot create runs under {state_anchor}: not writable or searchable')
         state_info = {
             'available': True,
             'raw': str(state_root),
@@ -471,6 +478,11 @@ def inspect_scratch(home, env=None, repo=None):
             tmpdir_resolved = platform_policy.canonical_path(tmpdir_raw, strict=True)
             if not tmpdir_resolved.is_dir():
                 raise NotADirectoryError(f'TMPDIR is not a directory: {tmpdir_raw}')
+            if not os.access(tmpdir_resolved, os.W_OK | os.X_OK):
+                raise PermissionError(
+                    f'TMPDIR is not writable or searchable: {tmpdir_raw} '
+                    '(runtime may fall back to another temporary directory)'
+                )
             tmpdir_info = {
                 'available': True,
                 'raw': str(tmpdir_raw),
@@ -622,21 +634,42 @@ def inspect_workflows(clis, skills, *, plat=None):
         cli = clis[provider]
         workflows['counterpart'][provider] = {}
         for name, verify, static_only in specs:
-            # For Claude and Grok verified respond workflows, report the captured assessment phase
-            # (most permissive phase with shell access) while keeping discovery turns read-only.
+            # Report the most permissive phase for multi-phase Claude/Grok workflows:
+            # plain Claude review runs /code-review (native-review allowlist), and verified
+            # Claude/Grok respond runs shell-capable assess/ask/review turns.
+            claude_native_review = provider == 'claude' and name == 'review' and not verify
             most_permissive = provider in ('claude', 'grok') and verify and name in ('respond', 'respond-discover')
-            if most_permissive:
+            if claude_native_review:
+                phase = 'native-review'
+            elif most_permissive:
                 phase = 'assess'
             else:
                 phase = 'respond' if name.startswith('respond') else 'review' if name.startswith('review') else name
             policy = platform_policy.provider_policy(
                 provider, phase, role='counterpart', platform_name=plat, verify=verify, static_only=static_only)
-            if most_permissive:
-                scope_note = (
-                    'Policy reflects the most permissive phase (assess/ask/review); discovery turns remain read-only.'
-                    if name == 'respond-discover'
-                    else 'Policy reflects the most permissive phase (assess/ask/review).'
-                )
+            if claude_native_review:
+                policy = {
+                    **policy,
+                    'policy_scope': 'most-permissive-phase',
+                    'notes': [
+                        *policy['notes'],
+                        'Policy reflects the blind /code-review turn (Agent plus git and ls Bash allowlist); '
+                        'discussion turns use read-only tools.',
+                    ],
+                }
+            elif most_permissive:
+                if name == 'respond-discover' and provider == 'claude':
+                    scope_note = (
+                        'Policy reflects the most permissive phase (assess/ask/review); '
+                        'blind discovery review uses the native-review allowlist (Agent, git and ls Bash).'
+                    )
+                elif name == 'respond-discover':
+                    scope_note = (
+                        'Policy reflects the most permissive phase (assess/ask/review); '
+                        'discovery turns remain read-only.'
+                    )
+                else:
+                    scope_note = 'Policy reflects the most permissive phase (assess/ask/review).'
                 policy = {
                     **policy,
                     'policy_scope': 'most-permissive-phase',
@@ -781,7 +814,12 @@ def main(argv=None):
                         help='skip running --version/--help on discovered CLIs')
     args = parser.parse_args(argv)
     report = collect_report(repo=args.repo, probe_cli=not args.no_cli_probe)
-    print(json.dumps(report, indent=2) if args.as_json else format_summary(report))
+    output = json.dumps(report, indent=2) if args.as_json else format_summary(report)
+    try:
+        print(output)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, 'encoding', None) or 'ascii'
+        print(output.encode(encoding, errors='replace').decode(encoding))
     return 1 if report.get('prerequisites_missing') else 0
 
 

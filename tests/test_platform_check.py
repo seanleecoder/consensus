@@ -600,6 +600,123 @@ class PlatformCheckToolTests(unittest.TestCase):
         self.assertEqual(data['format'], 1)
         self.assertEqual(data['model_calls'], 0)
 
+    def test_plain_claude_counterpart_review_reports_native_review_policy(self):
+        env = {'HOME': str(self.home), 'PATH': str(self.bin), 'XDG_STATE_HOME': str(self.root / 'state'),
+               'TMPDIR': str(self.root)}
+        for plat in ('darwin', 'linux', 'android'):
+            with self.subTest(plat=plat):
+                report = platform_check.collect_report(
+                    env=env, home=self.home, repo=self.repo, plat=plat, probe_cli=False)
+                cp = report['workflows']['counterpart']
+                policy = cp['claude']['review']['policy']
+                self.assertEqual(policy['phase'], 'native-review')
+                self.assertEqual(policy['isolation_mechanism'], 'claude-code-review-git-read-allowlist')
+                self.assertEqual(policy['isolation_enforcement'], 'unverified-cli-sandbox')
+                self.assertEqual(policy.get('policy_scope'), 'most-permissive-phase')
+                notes = ' '.join(policy['notes'])
+                self.assertIn('Agent', notes)
+                self.assertIn('Bash', notes)
+                # respond-discover scope notes distinguish Claude native-review from Grok read-only discovery.
+                claude_disc_notes = ' '.join(cp['claude']['respond-discover']['policy']['notes'])
+                self.assertIn('Agent', claude_disc_notes)
+                self.assertIn('Bash', claude_disc_notes)
+                self.assertNotIn('discovery turns remain read-only', claude_disc_notes)
+                grok_disc_notes = ' '.join(cp['grok']['respond-discover']['policy']['notes'])
+                self.assertIn('discovery turns remain read-only', grok_disc_notes)
+                # Controls remain unchanged.
+                for wf in ('plan', 'debug'):
+                    self.assertEqual(cp['claude'][wf]['policy']['isolation_enforcement'], 'read-only-tools-only', wf)
+                self.assertEqual(cp['claude']['review-verify']['policy']['isolation_enforcement'],
+                                 'detection-tripwire-only')
+                self.assertEqual(cp['grok']['review']['policy']['isolation_enforcement'], 'read-only-tools-only')
+
+    def test_scratch_rejects_regular_file_state_home_and_unwritable_tmpdir(self):
+        base_env = {'HOME': str(self.home), 'PATH': str(self.bin)}
+
+        # Regular file as XDG_STATE_HOME: state_root unavailable, overlap None with error, tmpdir healthy.
+        state_file = self.root / 'state-is-file'
+        state_file.write_text('not a directory\n')
+        report = platform_check.collect_report(
+            env={**base_env, 'XDG_STATE_HOME': str(state_file), 'TMPDIR': str(self.root)},
+            home=self.home, repo=self.repo, plat='darwin', probe_cli=False)
+        self.assertFalse(report['scratch']['state_root']['available'])
+        self.assertTrue(report['scratch']['state_root']['error'])
+        self.assertIsNone(report['scratch']['checkout']['state_overlaps_checkout'])
+        self.assertTrue(report['scratch']['checkout']['overlap_error'])
+        self.assertTrue(report['scratch']['tmpdir']['available'])
+
+        # Unwritable TMPDIR (0o500): tmpdir unavailable with error, state_root available, nothing created.
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            ro_tmp = self.root / 'ro-tmpdir'
+            ro_tmp.mkdir()
+            ro_tmp.chmod(0o500)
+            try:
+                ro_report = platform_check.collect_report(
+                    env={**base_env, 'XDG_STATE_HOME': str(self.root / 'state'), 'TMPDIR': str(ro_tmp)},
+                    home=self.home, repo=self.repo, plat='darwin', probe_cli=False)
+                self.assertFalse(ro_report['scratch']['tmpdir']['available'])
+                self.assertTrue(ro_report['scratch']['tmpdir']['error'])
+                self.assertTrue(ro_report['scratch']['state_root']['available'])
+                self.assertEqual(list(ro_tmp.iterdir()), [])
+            finally:
+                ro_tmp.chmod(0o700)
+
+        # Healthy control: missing XDG_STATE_HOME under writable parent and writable TMPDIR, nothing created.
+        missing_state = self.root / 'healthy-missing-state'
+        ok = platform_check.collect_report(
+            env={**base_env, 'XDG_STATE_HOME': str(missing_state), 'TMPDIR': str(self.root)},
+            home=self.home, repo=self.repo, plat='darwin', probe_cli=False)
+        self.assertTrue(ok['scratch']['state_root']['available'])
+        self.assertTrue(ok['scratch']['tmpdir']['available'])
+        self.assertFalse(missing_state.exists())
+
+    def test_cli_probes_survive_utf8_and_invalid_bytes_under_ascii_locale(self):
+        def make_raw_cli(name, version_bytes, help_bytes):
+            path = self.bin / name
+            path.write_text(
+                f'#!{sys.executable}\n'
+                'import sys\n'
+                'if "--version" in sys.argv:\n'
+                f'    sys.stdout.buffer.write({version_bytes!r})\n'
+                'elif "--help" in sys.argv:\n'
+                f'    sys.stdout.buffer.write({help_bytes!r})\n'
+                'else:\n'
+                '    raise SystemExit(99)\n'
+            )
+            path.chmod(0o700)
+
+        make_raw_cli('claude', b'2.1.352 (Claude Code)\n',
+                     b'--permission-mode \xe2\x80\x94 --settings --tools --json-schema\n')
+        make_raw_cli('grok', b'grok 2.0.21 \xff\n', b'--sandbox --tools --deny \xff\n')
+
+        script = platform_check.REPO / 'tools/platform_check.py'
+        env = {
+            'HOME': str(self.home),
+            'PATH': str(self.bin),
+            'XDG_STATE_HOME': str(self.root / 'state'),
+            'TMPDIR': str(self.root),
+            'LC_ALL': 'C',
+            'LANG': 'C',
+            'PYTHONCOERCECLOCALE': '0',
+        }
+        cmd = [sys.executable, '-B', '-X', 'utf8=0', str(script), '--repo', str(self.repo)]
+        json_res = subprocess.run([*cmd, '--json'], env=env, capture_output=True, text=True,
+                                  encoding='utf-8', errors='replace', timeout=30)
+        self.assertEqual(json_res.returncode, 0, json_res.stderr)
+        self.assertEqual(json_res.stderr, '')
+        data = json.loads(json_res.stdout)
+        self.assertFalse(data['host']['locale']['utf8_ready'])
+        self.assertEqual(data['clis']['claude']['advertised_flags'],
+                         ['--permission-mode', '--settings', '--tools', '--json-schema'])
+        self.assertIn('grok 2.0.21', data['clis']['grok']['version'] or '')
+
+        summary_res = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                                     encoding='utf-8', errors='replace', timeout=30)
+        self.assertEqual(summary_res.returncode, 0, summary_res.stderr)
+        self.assertEqual(summary_res.stderr, '')
+        self.assertIn('UTF-8 locale ready: False', summary_res.stdout)
+        self.assertIn('grok 2.0.21', summary_res.stdout)
+
 
 class ProcessObservationTests(unittest.TestCase):
     @unittest.skipUnless(procfs.supported(), 'needs process observation')

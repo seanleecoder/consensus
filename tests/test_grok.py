@@ -1189,6 +1189,37 @@ class GrokRespond(GrokFixture, unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.state(run)['status'], 'agreed')
 
+    def test_case_variant_run_path_stages_sources_and_rewrites_prompts(self):
+        run = self.create()
+        if grok.platform_policy.volume_case_insensitive(run) is not True:
+            self.skipTest('requires a case-insensitive volume')
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        swapped = run.parent / run.name.swapcase()
+        self.assertNotEqual(str(swapped), str(run))
+        self.assertTrue(os.path.samefile(swapped, run))
+        canonical_run = grok.platform_policy.canonical_path(run)
+        caller_run = swapped.resolve()
+        self.assertNotEqual(str(caller_run), str(canonical_run))
+
+        code, out, err = self.assess(swapped, events=shell_call('1', 'git status', SUCCESS))
+        self.assertEqual(code, 0, out + err)
+        assess_call = self.calls('grok')[-1]
+        self.assertIn('sources/history.json', assess_call['staged'])
+        self.assertIn(assess_call['staging'] + '/sources/history.json', assess_call['prompt'])
+        for root in (canonical_run, caller_run):
+            self.assertNotIn(str(root / 'sources'), assess_call['prompt'])
+            self.assertNotIn(str(root / 'executions'), assess_call['prompt'])
+
+        code, out, err = self.review(swapped)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.state(run)['status'], 'agreed')
+        review_call = self.calls('grok')[-1]
+        self.assertIn('executions/001/commands.json', review_call['staged'])
+        self.assertIn(review_call['staging'] + '/executions/001/commands.json', review_call['prompt'])
+        for root in (canonical_run, caller_run):
+            self.assertNotIn(str(root / 'sources'), review_call['prompt'])
+            self.assertNotIn(str(root / 'executions'), review_call['prompt'])
+
     def test_antigravity_driver_with_grok_works_without_agy_on_path(self):
         import shutil
         no_agy = self.home / 'bin-no-agy'
