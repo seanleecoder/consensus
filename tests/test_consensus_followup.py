@@ -1739,6 +1739,47 @@ registry.append = append
         self.assertEqual(consult.discovery.numstat(self.repo, f'{base}..HEAD'),
                          {'files': 3, 'insertions': 2, 'deletions': 0})
 
+    def test_earlier_runs_skips_malformed_repo_paths_and_parent_snapshot_fails_cleanly(self):
+        parent = self.branch_parent()
+        state_root = parent.parent
+        # A damaged archive with an embedded NUL repo path must not abort scanning valid neighbors.
+        damaged = state_root / '20260101-0000-damaged'
+        damaged.mkdir()
+        (damaged / 'state.json').write_text(json.dumps({
+            'format': consult.REVIEW_FORMAT, 'mode': 'review', 'status': 'agreed',
+            'repo': 'bad\x00repo', 'head': self.state(parent)['head'], 'base_sha': self.state(parent)['base_sha'],
+        }))
+        alias = self.home / 'repo-alias'
+        alias.symlink_to(self.repo)
+        with mock.patch.object(consult, 'STATE_ROOT', state_root):
+            found, suggested = consult.earlier_runs(str(alias), self.state(parent)['base_sha'])
+        self.assertIn(str(parent.resolve()), found)
+        self.assertEqual(suggested, str(parent.resolve()))
+
+        # Normal parent import control succeeds through alias.
+        snap = consult.registry.parent_snapshot(parent, str(alias))
+        self.assertEqual(snap['path'], str(parent.resolve()))
+
+        # Malformed or inaccessible recorded repo in an explicitly selected parent raises Failed, not ValueError/OSError.
+        bad_parent = state_root / '20260101-0000-bad-parent'
+        shutil.copytree(parent, bad_parent)
+        bad_state = self.state(bad_parent)
+        bad_state['repo'] = 'bad\x00repo'
+        (bad_parent / 'state.json').write_text(json.dumps(bad_state))
+        with self.assertRaisesRegex(consult.Failed, 'cannot verify previous run repository'):
+            consult.registry.parent_snapshot(bad_parent, str(self.repo))
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            locked = self.home / 'locked-repo'
+            locked.mkdir()
+            locked.chmod(0)
+            try:
+                bad_state['repo'] = str(locked / 'repo')
+                (bad_parent / 'state.json').write_text(json.dumps(bad_state))
+                with self.assertRaisesRegex(consult.Failed, 'cannot verify previous run repository'):
+                    consult.registry.parent_snapshot(bad_parent, str(self.repo))
+            finally:
+                locked.chmod(0o700)
+
     # Narrowed follow-up discovery. The parent is an agreed review against a pinned base.
     def commit(self, name, text='change\n'):
         (self.repo / name).write_text(text)
@@ -2530,6 +2571,47 @@ os.execv({real_git!r}, [{real_git!r}, *args])
             self.assertIn(f'read_file({context})', grants)
             self.assertNotIn(f'{relative}/sources/', prompt)
             self.assertNotIn(f'{alias}/sources/', prompt)
+
+    def test_case_variant_run_path_uses_one_evidence_spelling_and_refuses_source_symlinks(self):
+        from consensus_core import platform_policy
+        bundle = self.envelope(claims=('supplied claim',))
+        run = self.static_run()
+        self.assert_ok(self.consult('supply', str(run), stdin=json.dumps(bundle)))
+        choices = {'1': 'retain'}
+        self.propose(run, choices)
+        canonical_run = platform_policy.canonical_path(run)
+        # Positive control: exact canonical spelling succeeds.
+        self.assert_ok(self.assess(str(canonical_run), choices))
+        # On case-insensitive volumes, reviewing/assessing via a differently cased run path uses one canonical spelling.
+        if platform_policy.volume_case_insensitive(canonical_run) is True:
+            run2 = self.static_run()
+            self.assert_ok(self.consult('supply', str(run2), stdin=json.dumps(bundle)))
+            self.propose(run2, choices)
+            canon2 = platform_policy.canonical_path(run2)
+            variant = canon2.with_name(canon2.name.swapcase())
+            self.assertNotEqual(str(variant), str(canon2))
+            self.assertTrue(os.path.samefile(variant, canon2))
+            self.assert_ok(self.assess(str(variant), choices))
+            call = self.calls('agy')[-1]
+            prompt = fixtures.Antigravity.prompt(call)
+            grants = self.grants(call)
+            expected_source = str(canon2 / 'sources/raw-001.txt')
+            self.assertIn(f'read_file({expected_source})', grants)
+            self.assertIn(expected_source, prompt)
+            self.assertNotIn(str(variant / 'sources/'), prompt)
+            self.assertNotIn(f'read_file({variant / "sources/raw-001.txt"})', grants)
+        # Control: a symlinked source file inside sources/ is still refused by exact_evidence.
+        run3 = self.static_run()
+        self.assert_ok(self.consult('supply', str(run3), stdin=json.dumps(bundle)))
+        self.propose(run3, choices)
+        raw_source = run3 / 'sources/raw-001.txt'
+        outside = self.home / 'copied-raw.txt'
+        outside.write_bytes(raw_source.read_bytes())
+        raw_source.unlink()
+        raw_source.symlink_to(outside)
+        code, _, err = self.assess(str(run3), choices)
+        self.assertEqual(code, 1)
+        self.assertIn('not an exact regular file', err)
 
     def test_discovery_blindness_full_fallback_and_blocked_report(self):
         base = consult.head(self.repo)

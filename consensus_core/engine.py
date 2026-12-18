@@ -15,14 +15,14 @@ import check_env
 
 # Tests and copied-package fixtures also access the imported modules here.
 from . import (
-    agy_probes, agy_qualifications, antigravity, capture, config, discovery, grok, integrity, metrics, process, projections,
-    protocol, providers, readiness, registry, sources,
+    agy_probes, agy_qualifications, antigravity, capture, config, discovery, grok, integrity, metrics,
+    platform_policy, process, projections, protocol, providers, readiness, registry, sources,
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
-    AGREED, ASSESS, ASSESSMENT, BOTH_PROMPTED_GUIDANCE, BRANCH_RESPOND_GUIDANCE, CANDIDATES, CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH,
-    DRIVERS, DRIVER_PROMPTED_GUIDANCE, GROK_REVIEWED, GROK_REVIEW_GUIDANCE, PROMPTED_DRIVER_REVIEW,
-    PROMPTED_DRIVER_REVIEWED, PROMPTED_PROVIDERS,
+    AGREED, AGY_DRIVER_MODES, ASSESS, ASSESSMENT, BOTH_PROMPTED_GUIDANCE, BRANCH_RESPOND_GUIDANCE, CANDIDATES,
+    CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH, DRIVERS, DRIVER_PROMPTED_GUIDANCE, GROK_REVIEWED,
+    GROK_REVIEW_GUIDANCE, PROMPTED_DRIVER_REVIEW, PROMPTED_DRIVER_REVIEWED, PROMPTED_PROVIDERS, PROVIDERS,
     DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, NO_RECURRENCE, NO_RECURRENCE_ITEMS, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
     SOME_RECURRENCE, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
     MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, MERGE_BAR, NO_CONSENSUS, NO_GOAL,
@@ -228,7 +228,15 @@ def earlier_runs(repo, base_sha):
             state = json.loads((path / 'state.json').read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(state, dict) or state.get('repo') != repo or not completed_archive(state):
+        if not isinstance(state, dict) or not completed_archive(state):
+            continue
+        recorded_repo = state.get('repo')
+        try:
+            same_repo = (isinstance(recorded_repo, str) and bool(recorded_repo)
+                         and platform_policy.same_location(recorded_repo, repo))
+        except (OSError, RuntimeError, ValueError):
+            same_repo = False
+        if not same_repo:
             continue
         if branch and state.get('branch') and state['branch'] != branch:
             continue
@@ -295,7 +303,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         capture = {'raw': root / 'raw.ndjson', 'scratch': scratch.name}
         ledger_note = projections.execution_manifest(run, state, history)
         if harness == 'antigravity':
-            capture['reads'] = [root.parent / f'{turn["turn"]:03}' / 'commands.json' for turn in history]
+            canonical_run = platform_policy.canonical_path(run)
+            capture['reads'] = [canonical_run / 'executions' / f'{turn["turn"]:03}' / 'commands.json' for turn in history]
             prompt += agy_probes.VERIFY_GUIDANCE + ledger_note
         else:
             prompt += VERIFY[state['mode']].format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
@@ -361,7 +370,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                 commits.extend(source['source'].get('head') for source in bundle['sources'])
                 commits.extend(item.get('orig_commit') for item in candidates(run, state))
             else:
-                capture['reads'].extend(Path(run).resolve() / PINNED[side_] for side_ in SIDES)
+                capture['reads'].extend(platform_policy.canonical_path(run) / PINNED[side_] for side_ in SIDES)
             capture['commits'] = agy_probes.allowed_commits(commits)
         thread, text, notes = TURN[harness](run, state, session, prompt, schema, scope, capture=capture, **options)
         if not thread or (session and thread != session):
@@ -606,19 +615,21 @@ def check_run_location(run, repo, verify, counterpart, driver=None, *, new):
     """Never put run artifacts in paths traversed by the repository snapshots. Antigravity's
     grants and Grok's read denials of the state root must not overlap the checkout either."""
     try:
-        path, repo = Path(run).resolve(), Path(repo).resolve()
-        in_checkout = path.is_relative_to(repo)
+        path = platform_policy.canonical_path(run)
+        repo_path = platform_policy.canonical_path(repo)
+        in_checkout = platform_policy.path_within(path, repo_path, conservative=True)
         may_ignore = not verify and counterpart not in PROMPTED_PROVIDERS and driver != 'grok'
         allowed = (not in_checkout or may_ignore) and not any(
-            path.is_relative_to(directory) for directory in integrity.git_directories(repo))
+            platform_policy.path_within(path, directory, conservative=True)
+            for directory in integrity.git_directories(repo_path))
         if allowed and in_checkout:
-            allowed = integrity.ignored_directory(repo, path.relative_to(repo))
-    except (OSError, RuntimeError, Failed) as error:
+            allowed = integrity.ignored_directory(repo_path, platform_policy.relative_within(path, repo_path))
+    except (OSError, RuntimeError, ValueError, Failed) as error:
         raise Failed(f'{INSIDE_REPO} ({error})') from None
     if not allowed:
         raise Failed(INSIDE_REPO)
     if 'grok' in (counterpart, driver):
-        grok.check_checkout(repo, path if new else path.parent)
+        grok.check_checkout(repo_path, path if new else path.parent)
 
 
 @contextmanager
@@ -1333,8 +1344,9 @@ def protected_destination(args):
         return None
     target = STATE_ROOT if args.verb == 'new' else Path(args.run)
     try:
-        root = target.resolve() if args.verb == 'new' else target.resolve().parent
-        return root if Path(marker).resolve() == root else None
+        root = (platform_policy.canonical_path(target) if args.verb == 'new'
+                else platform_policy.canonical_path(target).parent)
+        return root if platform_policy.same_location(Path(marker), root, conservative=True) else None
     except (OSError, RuntimeError):
         return target
 
@@ -1391,12 +1403,16 @@ def main(argv=None):
                 parser.error('--verify is supported only in review or respond mode')
             args.driver = args.driver or driver()
             if not args.driver:
-                parser.error('pass --driver claude|codex|grok: cannot identify a unique driving harness')
+                parser.error(f'pass --driver {"|".join(DRIVERS)}: cannot identify a unique driving harness')
             if args.driver not in DEFAULT_WITH and not args.counterpart:
-                parser.error(f'a {args.driver} driver needs an explicit --with claude|codex|antigravity')
+                others = '|'.join(p for p in PROVIDERS if p != args.driver)
+                parser.error(f'a {args.driver} driver needs an explicit --with {others}')
             args.counterpart = args.counterpart or DEFAULT_WITH[args.driver]
             if args.counterpart == args.driver:
                 parser.error('driver and counterpart must be different harnesses')
+            if args.driver == 'antigravity' and (args.mode not in AGY_DRIVER_MODES or args.discover):
+                parser.error('antigravity driver currently supports plan, debug and candidate-only respond '
+                             '(without --discover)')
             if args.static_only and (args.mode != 'respond' or args.counterpart != 'antigravity' or args.verify):
                 parser.error('--static-only requires --mode respond --with antigravity without --verify')
             if (args.counterpart == 'antigravity' and args.mode == 'respond'

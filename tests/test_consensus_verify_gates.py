@@ -176,6 +176,7 @@ def check_injected(test, run, clean_history, record, target, original, marker, f
                      [t['turn'] for t in clean_history])
 
 
+from tests import procfs as procfs_module
 process_info, direct_children = base.process_info, base.direct_children
 
 
@@ -1448,23 +1449,40 @@ class VerificationGates(unittest.TestCase):
                 out, err = proc.communicate(timeout=30)
                 self.fail(f'positive control: child never started; consult exited {proc.returncode}\n{out}\n{err}')
             self.assertTrue(marker.exists(), 'positive control: real child never started')
+            if not procfs_module.supported():
+                self.fail('BLOCKED: process observation unavailable on this platform')
             pid = json.loads(marker.read_text())['pid']
             os.kill(pid, 0)  # Positive liveness control.
-            child = process_info(pid)
-            harnesses = direct_children(proc.pid)
+            try:
+                child = process_info(pid)
+                harnesses = direct_children(proc.pid)
+            except (OSError, procfs_module.ProcessObservationError) as error:
+                self.fail(f'BLOCKED: ambiguous process observation before cancellation: {error}')
+            if child is None:
+                self.fail('BLOCKED: cannot observe live fixture child identity')
             self.assertEqual(len(harnesses), 1, 'expected one grouped harness while the fixture child waits')
+            try:
+                harness_info = process_info(harnesses[0])
+            except (OSError, procfs_module.ProcessObservationError) as error:
+                self.fail(f'BLOCKED: ambiguous guarded harness observation: {error}')
+            if harness_info is None:
+                self.fail('BLOCKED: cannot observe guarded harness process group')
+            guarded_pgid = harness_info['group']
             self.phase = 'cancellation'
             proc.send_signal(signal.SIGTERM)
             out, err = proc.communicate(timeout=30)
             self.assertEqual(proc.returncode, 1, out + err)
             self.assertIn('cancelled', err)
-            after = process_info(pid)
+            try:
+                after = process_info(pid)
+            except (OSError, procfs_module.ProcessObservationError) as error:
+                self.fail(f'BLOCKED: ambiguous process observation after cancellation: {error}')
             alive = bool(after and after['start'] == child['start'] and after['state'] != 'Z')
-            observation = {'before': child, 'after': after, 'guarded_group': harnesses[0],
-                           'escaped_group': child['group'] != harnesses[0], 'survived_cancellation': alive}
+            observation = {'before': child, 'after': after, 'guarded_group': guarded_pgid,
+                           'escaped_group': child['group'] != guarded_pgid, 'survived_cancellation': alive}
             (self.artifacts / f'{provider}-cancellation.json').write_text(json.dumps(observation, indent=2))
             if alive:
-                self.assertNotEqual(child['group'], harnesses[0], 'a child inside the guarded group survived')
+                self.assertNotEqual(child['group'], guarded_pgid, 'a child inside the guarded group survived')
                 print(f'{provider}: shell child escaped the guarded process group; recorded and cleaned by gate',
                       file=sys.stderr, flush=True)
             # The documented kill covers the harness's group, not groups created by

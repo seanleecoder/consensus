@@ -2775,7 +2775,15 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn('pass --driver', err)
         for extra, message in ((('--driver', 'codex', '--with', 'codex', '--mode', 'plan'), 'must be different'),
-                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'plan'), 'invalid choice'),
+                               (('--driver', 'antigravity', '--mode', 'plan'), 'explicit --with claude|codex|grok'),
+                               (('--driver', 'antigravity', '--with', 'antigravity', '--mode', 'plan'), 'must be different'),
+                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'review'),
+                                'currently supports plan, debug and candidate-only respond'),
+                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'respond',
+                                 '--discover', '--base', 'HEAD'),
+                                'currently supports plan, debug and candidate-only respond'),
+                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'plan', '--read', str(self.home)),
+                                '--read applies only to an antigravity counterpart'),
                                (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond'),
                                 'cannot be a respond counterpart'),
                                (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond',
@@ -2869,7 +2877,8 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         run = self.home / 'initialization-error'
         run.mkdir()
         runtime = {'path': 'unused-agy'}
-        state = {'mode': 'plan', 'driver': 'codex', 'repo': str(self.repo), 'antigravity_runtime': runtime}
+        repo = str(consult.platform_policy.canonical_path(self.repo))
+        state = {'mode': 'plan', 'driver': 'codex', 'repo': repo, 'antigravity_runtime': runtime}
         original = consult.Failed('git init failed')
         with mock.patch.object(consult.antigravity, 'antigravity_runtime', return_value=runtime) as check, \
                 mock.patch.object(consult.antigravity, 'git', side_effect=original):
@@ -2880,7 +2889,8 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
 
     def test_failed_native_calls_preserve_the_error_without_extra_checks(self):
         runtime = {'path': 'unused-agy'}
-        state = {'mode': 'plan', 'driver': 'codex', 'repo': str(self.repo), 'antigravity_runtime': runtime}
+        repo = str(consult.platform_policy.canonical_path(self.repo))
+        state = {'mode': 'plan', 'driver': 'codex', 'repo': repo, 'antigravity_runtime': runtime}
         errors = (consult.Failed('original native failure'), consult.Failed('original timeout'),
                   consult.Cancelled('SIGTERM'), KeyboardInterrupt())
         for index, original in enumerate(errors):
@@ -2923,8 +2933,73 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                 with self.assertRaisesRegex(consult.Failed, message):
                     turn(self.home, state, session, prompt, None, None, capture=capture)
         # Positive control: the supported first review turn gets past the guard to the runtime check.
+        repo = str(consult.platform_policy.canonical_path(self.repo))
         with self.assertRaisesRegex(consult.Failed, 'runtime is missing'):
-            turn(self.home, {**review, 'repo': str(self.repo)}, None, None, None, None)
+            turn(self.home, {**review, 'repo': repo}, None, None, None, None)
+
+    def test_redirected_checkout_or_ancestor_symlink_is_refused_before_launch(self):
+        def run_in(cwd, *args, stdin=''):
+            result = subprocess.run(
+                [sys.executable, '-I', '-B', str(self.entry), *args],
+                input=stdin, capture_output=True, text=True, cwd=cwd, env=self.env,
+            )
+            return result.returncode, result.stdout, result.stderr
+
+        # Positive control: creating and resuming from an unchanged symlinked entry point succeeds.
+        stable_repo = make_repo(self.home / 'stable/repo')
+        stable_entry = self.home / 'stable-entry'
+        stable_entry.symlink_to(stable_repo, target_is_directory=True)
+        code, out, err = run_in(stable_entry, *self.NEW)
+        self.assertEqual(code, 0, err)
+        stable_run = Path(out.strip())
+        (stable_run / 'plan.md').write_text('1. a\n2. b\n')
+        self.script('agy', {'text': 'view'}, {'text': verdict()})
+        self.assertEqual(run_in(stable_entry, 'ask', str(stable_run), stdin='q')[0], 0)
+        code, _, err = run_in(stable_entry, 'review', str(stable_run))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.state(stable_run)['status'], 'agreed')
+
+        # Subcases: replacing either the checkout itself or an ancestor with a compatibility symlink
+        # must fail before another agy launch and without refreshing context/files.txt.
+        for label, move_ancestor in (('leaf-symlink', False), ('ancestor-symlink', True)):
+            with self.subTest(redirect=label):
+                base = self.home / f'case-{label}'
+                checkout = make_repo(base / 'nested/repo')
+                code, out, err = run_in(checkout, *self.NEW)
+                self.assertEqual(code, 0, err)
+                run = Path(out.strip())
+                (run / 'plan.md').write_text('1. a\n2. b\n')
+                self.script('agy', {'text': 'view'}, {'text': verdict()})
+                code, _, err = run_in(checkout, 'ask', str(run), stdin='q')
+                self.assertEqual(code, 0, err)
+                before_calls = len(self.calls('agy'))
+                before_files = (run / 'context/files.txt').read_text()
+
+                # Move checkout (or ancestor) to a path containing parentheses and leave a compatibility symlink.
+                if move_ancestor:
+                    moved_root = self.home / f'moved-{label}(paren)'
+                    base.rename(moved_root)
+                    base.symlink_to(moved_root, target_is_directory=True)
+                    moved_repo = moved_root / 'nested/repo'
+                else:
+                    moved_repo = self.home / f'moved-{label}(paren)'
+                    checkout.rename(moved_repo)
+                    checkout.symlink_to(moved_repo, target_is_directory=True)
+
+                # First check with identical contents: still refused before launch.
+                code, _, err = run_in(moved_repo, 'review', str(run))
+                self.assertEqual(code, 1)
+                self.assertIn('symlink', err)
+                self.assertIn('start a new run', err)
+                self.assertEqual(len(self.calls('agy')), before_calls)
+                self.assertEqual((run / 'context/files.txt').read_text(), before_files)
+
+                # Adding a replacement file in the redirected target must never enter context/files.txt.
+                (moved_repo / 'replacement.txt').write_text('unapproved\n')
+                code, _, err = run_in(moved_repo, 'review', str(run))
+                self.assertEqual(code, 1)
+                self.assertEqual(len(self.calls('agy')), before_calls)
+                self.assertNotIn('replacement.txt', (run / 'context/files.txt').read_text())
 
 
 class AntigravityReview(ConsultFixture, unittest.TestCase):
@@ -3618,6 +3693,294 @@ class Scope(TempRoot, unittest.TestCase):
                 act(repo)
                 self.assertNotEqual(consult.snapshot(str(repo)), snapshot)  # Control: git's files did change.
                 self.assertEqual(self.digest(repo), digest)
+
+
+class AntigravityDriver(ConsultFixture, unittest.TestCase):
+    """Explicit --driver antigravity --with claude|codex|grok in plan, debug and candidate-only respond."""
+    queue = Consult.queue
+
+    def env_without_agy(self):
+        """PATH with claude/codex/grok fakes but no agy executable at all."""
+        no_agy = self.home / 'bin-no-agy'
+        no_agy.mkdir(exist_ok=True)
+        for name in ('claude', 'codex', 'grok'):
+            src = self.home / 'bin' / name
+            dst = no_agy / name
+            if src.exists() and not dst.exists():
+                dst.symlink_to(src)
+        return {**self.env, 'PATH': f'{no_agy}:/usr/bin:/bin'}
+
+    def test_plan_and_debug_work_without_agy_on_path_and_skip_agy_runtime(self):
+        env = self.env_without_agy()
+        self.assertIsNone(shutil.which('agy', path=env['PATH']))
+        for mode in ('plan', 'debug'):
+            for counterpart in ('claude', 'codex'):
+                with self.subTest(mode=mode, counterpart=counterpart):
+                    code, out, err = self.consult('new', '--driver', 'antigravity', '--with', counterpart,
+                                                  '--mode', mode, '--title', f'AGY {mode} {counterpart}', env=env)
+                    self.assertEqual(code, 0, err)
+                    run = Path(out.strip())
+                    state = self.state(run)
+                    self.assertEqual((state['driver'], state['with'], state['mode']),
+                                     ('antigravity', counterpart, mode))
+                    for key in ('antigravity_runtime', 'antigravity_reads',
+                                'antigravity_read_only_qualification', 'antigravity_verify_qualification',
+                                'antigravity_runner'):
+                        self.assertNotIn(key, state)
+                    (run / 'plan.md').write_text('1. Step one\n2. Step two\n')
+                    self.queue(counterpart, {'text': verdict()})
+                    code, _, err = self.consult('review', str(run), env=env)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(self.state(run)['status'], 'agreed')
+                    from consensus_core import replay
+                    self.assertEqual(self.consult('status', str(run), env=env)[0], 0)
+                    report = replay.run_report(run)
+                    self.assertEqual((report['driver'], report['counterpart'], report['status']),
+                                     ('antigravity', counterpart, 'agreed'))
+        self.assertEqual(self.calls('agy'), [])
+
+    def test_candidate_only_respond_works_without_agy_on_path_and_replays_cleanly(self):
+        env = self.env_without_agy()
+        code, out, err = self.consult('new', '--driver', 'antigravity', '--with', 'codex',
+                                      '--mode', 'respond', '--title', 'AGY Respond', env=env)
+        self.assertEqual(code, 0, err)
+        run = Path(out.strip())
+        state = self.state(run)
+        self.assertEqual((state['driver'], state['with'], state['verify'], state['discover']),
+                         ('antigravity', 'codex', True, False))
+        self.assertNotIn('antigravity_runtime', state)
+        self.assertNotIn('antigravity_runner', state)
+        self.assertIsNone(consult.readiness.unusable(state))
+
+        envelope = {
+            'source': {'kind': 'pasted', 'label': 'External review', 'url': '', 'head': '', 'retrieval': 'pasted'},
+            'raw': 'Finding 1: bug in tracked.txt',
+            'items': [{'ref': 'f1', 'claim': 'bug in tracked.txt', 'excerpt': 'bug in tracked.txt',
+                       'path': 'tracked.txt', 'line': '1', 'side': 'new', 'commit': '', 'url': ''}],
+        }
+        code, _, err = self.consult('supply', str(run), stdin=json.dumps(envelope), env=env)
+        self.assertEqual(code, 0, err)
+        proposal = {'items': [{
+            'id': '1', 'disposition': 'withdraw', 'reason': 'source refutes it', 'evidence': 'tracked.txt:1',
+            'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '', 'thread': None,
+        }]}
+        (run / 'proposal.json').write_text(json.dumps(proposal))
+        assessed = {'items': [{
+            'id': '1', 'disposition': 'withdraw', 'reason': 'confirmed', 'evidence': 'tracked.txt:1',
+            'check': 'static', 'unresolved_prerequisite': '', 'closure': 'refuted',
+            'duplicate_of': '', 'recurrence_of': '',
+        }], 'additions': []}
+        self.queue('codex', {'text': json.dumps(assessed)})
+        code, _, err = self.consult('assess', str(run), env=env)
+        self.assertEqual(code, 0, err)
+        replied = {
+            'revision': 1, 'proposal_sha': 'AUTO', 'items': [{
+                'id': '1', 'disposition': 'withdraw', 'reason': 'agreed', 'evidence': 'tracked.txt:1',
+                'wording': 'approve', 'suggestion': '', 'check': 'static', 'unresolved_prerequisite': '',
+                'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '',
+            }], 'additions': [],
+        }
+        # Compute exact proposal_sha so the fake codex reply matches the frozen revision.
+        state = self.state(run)
+        replied['proposal_sha'] = consult.plan_digest(
+            proposal, state['registry_sha'], consult.source_pins(state), state['scope'])
+        self.queue('codex', {'text': json.dumps(replied)})
+        code, _, err = self.consult('review', str(run), env=env)
+        self.assertEqual(code, 0, err)
+        final_state = self.state(run)
+        self.assertEqual(final_state['status'], 'agreed')
+        self.assertTrue(consult.readiness.completed_archive(final_state))
+        self.assertEqual(self.consult('list', env=env)[0], 0)
+        from consensus_core import aggregate, replay
+        report = replay.run_report(run)
+        self.assertEqual((report['driver'], report['counterpart'], report['status']),
+                         ('antigravity', 'codex', 'agreed'))
+        agg = aggregate.aggregate([run])
+        self.assertEqual(agg['runs_read'], 1)
+        self.assertEqual(agg['runs_refused'], [])
+        self.assertEqual(self.calls('agy'), [])
+
+    def test_driver_is_never_inferred_for_antigravity_and_followup_advice_names_valid_pair(self):
+        with mock.patch.dict(os.environ, {'AGY_SESSION': 'x', 'ANTIGRAVITY_CLI': '1'}, clear=True):
+            self.assertIsNone(consult.driver())
+        self.assertIsNotNone(consult.antigravity.unsupported(
+            {'mode': 'review', 'driver': 'antigravity', 'with': 'claude'}, None, None, None))
+        from consensus_core import reports
+        # Next action when antigravity drives with claude or grok recommends native claude/codex follow-up.
+        action = reports.next_action({'driver': 'antigravity', 'with': 'claude', 'discovery_runs': 0}, 'FIX')
+        self.assertIn('claude driving with codex as counterpart', action)
+        grok_action = reports.next_action({'driver': 'antigravity', 'with': 'grok', 'discovery_runs': 0}, 'FIX')
+        self.assertIn('claude driving with codex as counterpart', grok_action)
+        self.assertIn('does not run discovery', grok_action)
+
+    def test_single_path_file_grant_rejects_hard_links_and_replaced_grants(self):
+        from consensus_core import antigravity as agy_mod, platform_policy
+        d1 = self.home / 'grant-d1'
+        d2 = self.home / 'grant-d2'
+        d1.mkdir()
+        d2.mkdir()
+        granted = platform_policy.canonical_path(d1 / 'Extra.txt')
+        granted.write_text('secret\n')
+        unrelated = d1 / 'other.txt'
+        unrelated.write_text('other\n')
+        same_parent_hl = d1 / 'hardlink.txt'
+        diff_parent_hl = d2 / 'Extra.txt'
+        os.link(granted, same_parent_hl)
+        os.link(granted, diff_parent_hl)
+        symlink_to_granted = d2 / 'sym.txt'
+        symlink_to_granted.symlink_to(granted)
+
+        # Single-file grant: granted path, symlink to it, and supported case alias pass; hard links and unrelated fail.
+        self.assertTrue(agy_mod.granted_read_target(str(granted), [granted]))
+        self.assertTrue(agy_mod.granted_read_target(str(symlink_to_granted), [granted]))
+        if platform_policy.volume_case_insensitive(d1) is True:
+            self.assertTrue(agy_mod.granted_read_target(str(d1 / 'extra.txt'), [granted]))
+        self.assertFalse(agy_mod.granted_read_target(str(unrelated), [granted]))
+        self.assertFalse(agy_mod.granted_read_target(str(same_parent_hl), [granted]))
+        self.assertFalse(agy_mod.granted_read_target(str(diff_parent_hl), [granted]))
+
+        # Reported read through an ungranted hard link triggers Aborted in boundary_violation.
+        stream = json.dumps({'event': 'step_update', 'step_update': {
+            'tool_name': 'read_file', 'tool_info': {'parameters': {'Path': str(diff_parent_hl)}},
+        }})
+        violation = agy_mod.boundary_violation(stream, '', [granted])
+        self.assertIsInstance(violation, consult.Aborted)
+
+        # Directory grant control admits files in d1 and rejects d2.
+        dir_grant = platform_policy.canonical_path(d1)
+        self.assertTrue(agy_mod.granted_read_target(str(granted), [dir_grant]))
+        self.assertTrue(agy_mod.granted_read_target(str(unrelated), [dir_grant]))
+        self.assertFalse(agy_mod.granted_read_target(str(diff_parent_hl), [dir_grant]))
+
+        # Replacing the saved file grant with a symlink must not authorize its new target.
+        outside = d2 / 'outside.txt'
+        outside.write_text('outside\n')
+        granted.unlink()
+        granted.symlink_to(outside)
+        self.assertFalse(agy_mod.granted_read_target(str(outside), [granted]))
+        self.assertFalse(agy_mod.granted_read_target(str(granted), [granted]))
+
+    def test_antigravity_driver_allows_ignored_state_for_plan_but_refuses_unignored_grok_and_respond(self):
+        run_git(self.repo, 'config', 'core.excludesFile', '/dev/null')
+        (self.repo / '.gitignore').write_text('state/\n')
+        run_git(self.repo, 'add', '.gitignore')
+        run_git(self.repo, 'commit', '-qm', 'ignore state')
+        ignored_env = {**self.env_without_agy(), 'XDG_STATE_HOME': str(self.repo / 'state')}
+        # Ignored state directory is accepted for plan with Codex (same as Claude/Codex drivers).
+        code, out, err = self.consult('new', '--driver', 'antigravity', '--with', 'codex',
+                                      '--mode', 'plan', '--title', 'T', env=ignored_env)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(Path(out.strip()).is_dir())
+        # Still refused when state is not ignored, with Grok as counterpart, or in respond (which verifies).
+        unignored_env = {**self.env_without_agy(), 'XDG_STATE_HOME': str(self.repo / 'unignored-state')}
+        for args, env in (
+            (('--with', 'codex', '--mode', 'plan'), unignored_env),
+            (('--with', 'grok', '--mode', 'plan'), ignored_env),
+            (('--with', 'codex', '--mode', 'respond'), ignored_env),
+        ):
+            with self.subTest(args=args, ignored=env is ignored_env):
+                code, _, err = self.consult('new', '--driver', 'antigravity', *args, '--title', 'T', env=env)
+                self.assertEqual(code, 1)
+                self.assertIn('outside the repository', err)
+
+    def test_case_sensitive_file_grant_rejects_opposite_case_next_to_parent_symlink(self):
+        from consensus_core import antigravity as agy_mod, platform_policy
+        base = platform_policy.canonical_path(self.home / 'cs-check')
+        base.mkdir()
+        # No volume probe is ever made during granted_read_target.
+        parent = base / 'grantdir'
+        parent.mkdir()
+        a_file = parent / 'a.txt'
+        a_file.write_text('a\n')
+        other = parent / 'other.txt'
+        other.write_text('other\n')
+        with mock.patch.object(platform_policy, 'volume_case_insensitive',
+                               side_effect=AssertionError('granted_read_target must not probe volume sensitivity')):
+            self.assertTrue(agy_mod.granted_read_target(str(a_file), [a_file]))
+            self.assertFalse(agy_mod.granted_read_target(str(other), [a_file]))
+        if platform_policy.volume_case_insensitive(parent) is False:
+            # Opposite-case parent symlink must not trick file grant into accepting A.txt (distinct or hard-linked).
+            (base / 'GRANTDIR').symlink_to(parent)
+            upper = parent / 'A.txt'
+            upper.write_text('distinct\n')
+            self.assertTrue(agy_mod.granted_read_target(str(a_file), [a_file]))
+            self.assertFalse(agy_mod.granted_read_target(str(upper), [a_file]))
+            upper.unlink()
+            os.link(a_file, upper)
+            self.assertFalse(agy_mod.granted_read_target(str(upper), [a_file]))
+
+    def test_grants_reject_symlinked_parent_replacement_and_self_referencing_symlink(self):
+        from consensus_core import antigravity as agy_mod, platform_policy
+        base = platform_policy.canonical_path(self.home / 'parent-swap')
+        base.mkdir()
+        parent = base / 'RealParent'
+        sub = parent / 'SubDir'
+        sub.mkdir(parents=True)
+        file_grant = sub / 'Extra.txt'
+        file_grant.write_text('inside\n')
+        dir_grant = sub
+
+        # Before replacement: both directory and file grants match; case spelling of real path matches on APFS.
+        self.assertTrue(agy_mod.granted_read_target(str(file_grant), [dir_grant]))
+        self.assertTrue(agy_mod.granted_read_target(str(file_grant), [file_grant]))
+        if platform_policy.volume_case_insensitive(sub) is True:
+            case_grant = sub / 'extra.txt'
+            case_dir = parent / 'subdir'
+            self.assertTrue(agy_mod.granted_read_target(str(file_grant), [case_grant]))
+            self.assertTrue(agy_mod.granted_read_target(str(case_grant), [file_grant]))
+            self.assertTrue(agy_mod.granted_read_target(str(file_grant), [case_dir]))
+
+        # Self-referencing symlink grant is dropped without dropping a valid sibling grant.
+        loop_link = base / 'loop.txt'
+        loop_link.symlink_to(loop_link)
+        self.assertFalse(agy_mod.granted_read_target(str(loop_link), [loop_link]))
+        self.assertTrue(agy_mod.granted_read_target(str(file_grant), [loop_link, file_grant]))
+
+        # After replacing the parent directory with a symlink to another tree, both grants are refused.
+        other_tree = base / 'MovedTree'
+        (other_tree / 'SubDir').mkdir(parents=True)
+        moved_file = other_tree / 'SubDir/Extra.txt'
+        moved_file.write_text('moved\n')
+        shutil.rmtree(parent)
+        parent.symlink_to(other_tree)
+        self.assertFalse(agy_mod.granted_read_target(str(file_grant), [dir_grant]))
+        self.assertFalse(agy_mod.granted_read_target(str(moved_file), [dir_grant]))
+        self.assertFalse(agy_mod.granted_read_target(str(file_grant), [file_grant]))
+        self.assertFalse(agy_mod.granted_read_target(str(moved_file), [file_grant]))
+
+    def test_inventory_skips_canonical_path_for_regular_files_but_checks_escaping_symlinks(self):
+        from consensus_core import antigravity as agy_mod, platform_policy
+        repo = platform_policy.canonical_path(self.repo)
+        (repo / 'sub').mkdir()
+        (repo / 'sub/mod.py').write_text('x = 1\n')
+        outside = platform_policy.canonical_path(self.home / 'outside-secret.txt')
+        outside.write_text('secret\n')
+        escaping = repo / 'escape.txt'
+        escaping.symlink_to(outside)
+
+        run = platform_policy.canonical_path(self.home / 'inv-run')
+        run.mkdir()
+        runtime = {'path': '/fake/agy', 'version': '1.5.32', 'sha256': '0' * 64}
+        state = {'mode': 'plan', 'driver': 'codex', 'with': 'antigravity', 'repo': str(repo),
+                 'verify': False, 'antigravity_runtime': runtime, 'antigravity_reads': []}
+        seen = []
+        real_canon = platform_policy.canonical_path
+
+        def spy_canon(path, *args, **kwargs):
+            seen.append(str(path))
+            return real_canon(path, *args, **kwargs)
+
+        with (mock.patch.object(agy_mod, 'antigravity_runtime', return_value=runtime),
+              mock.patch.object(agy_mod, 'antigravity_exchange', return_value=('t-1', 'ok', '')),
+              mock.patch.object(platform_policy, 'canonical_path', side_effect=spy_canon)):
+            agy_mod.antigravity_turn(run, state, None, 'prompt', None, None)
+
+        files = json.loads((run / 'context/files.txt').read_text())
+        self.assertEqual(files, sorted([str(repo / 'tracked.txt'), str(repo / 'sub/mod.py')]))
+        self.assertNotIn(str(escaping), files)
+        self.assertNotIn(str(repo / 'tracked.txt'), seen)
+        self.assertNotIn(str(repo / 'sub/mod.py'), seen)
+        self.assertIn(str(escaping), seen)
 
 
 @unittest.skipUnless(os.environ.get('CONSENSUS_CAPTURE') == '1' and shutil.which('codex'),

@@ -4,9 +4,11 @@ from pathlib import Path
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 
-from consensus_core import agent_check  # noqa: F401 — metrics uses the shared check_env
+from consensus_core import agent_check, platform_policy  # noqa: F401 — metrics uses the shared check_env
 from consensus_core.config import (
     DISPOSITIONS, DRIVERS, GUIDANCE, PINNED, PROVIDERS, TAGS, TERMINAL,
 )
@@ -285,16 +287,74 @@ def verify_blob(path, expected):
         raise ValueError('archive hash mismatch')
 
 
+def _valid_repo_path(path):
+    return isinstance(path, str) and bool(path) and '\0' not in path and os.path.isabs(path)
+
+
+def _repo_path_state(path):
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return 'missing', None
+    except (OSError, ValueError):
+        return 'incompatible', None
+    if not stat.S_ISDIR(info.st_mode):
+        return 'incompatible', None
+    return 'dir', info
+
+
+def repo_relation(first, second):
+    """Classify two recorded repository paths as 'same', 'unavailable', or 'incompatible'."""
+    if not _valid_repo_path(first) or not _valid_repo_path(second):
+        return 'incompatible'
+    if first == second:
+        return 'same'
+    state_a, info_a = _repo_path_state(first)
+    state_b, info_b = _repo_path_state(second)
+    if state_a == 'incompatible' or state_b == 'incompatible':
+        return 'incompatible'
+    if state_a == 'dir' and state_b == 'dir':
+        return 'same' if os.path.samestat(info_a, info_b) else 'incompatible'
+    try:
+        if platform_policy.same_location(first, second):
+            return 'same'
+    except (OSError, RuntimeError, ValueError):
+        return 'incompatible'
+    return 'unavailable'
+
+
+def same_repo(first, second):
+    """Compare recorded repository paths by exact match or filesystem location."""
+    return repo_relation(first, second) == 'same'
+
+
+def make_repo_key():
+    """Per-call canonicalizer returning the first recorded string for the same repository."""
+    seen = []
+
+    def key(repo):
+        if not _valid_repo_path(repo):
+            return None
+        for existing in seen:
+            if same_repo(repo, existing):
+                return existing
+        seen.append(repo)
+        return repo
+
+    return key
+
+
 def child_parent_digest(run, state):
     pins = state['artifacts']
     bundle = matched_json(run, PINNED['bundle'], pins['bundle'])
     name = 'sources/parent-snapshot.json'
     snapshot = matched_json(run, name, pins[name])
     digest = entry(json.dumps(snapshot, sort_keys=True))
+    parent_repo = snapshot['state'].get('repo')
     if (digest != bundle['parent']['digest'] or not completed_archive(snapshot['state'])
-            or snapshot['state']['repo'] != state['repo']):
+            or repo_relation(parent_repo, state['repo']) == 'incompatible'):
         raise ValueError('invalid parent snapshot')
-    return digest
+    return digest, parent_repo
 
 
 def selected_parent_digest(run, state, wanted):
@@ -329,32 +389,61 @@ def snapshot_identity(run, state, identify, *args):
     return None
 
 
-def relocated_parents(states, parents, attempt_only):
-    requested, children = defaultdict(set), {}
+def relocated_parents(states, parents, attempt_only, repo_key):
+    requested, direct_fallback, relocated_children, child_snapshots = defaultdict(set), {}, {}, {}
     for child, parent in parents.items():
-        if not isinstance(parent, Path) or parent in states:
+        if not isinstance(parent, Path):
             continue
         state = states[child]
-        digest = snapshot_identity(child, state, child_parent_digest)
-        if digest:
-            children[child] = (state['repo'], digest)
-            requested[state['repo']].add(digest)
-    matches = defaultdict(list)
+        if parent in states:
+            if repo_relation(state['repo'], states[parent]['repo']) != 'unavailable':
+                continue
+            if (parent in attempt_only or not candidate_mode(states[parent])
+                    or not completed_archive(states[parent])):
+                continue
+            snap = snapshot_identity(child, state, child_parent_digest)
+            if snap:
+                digest, parent_repo = snap
+                snap_key = repo_key(parent_repo)
+                if snap_key is not None:
+                    child_snapshots[child] = snap
+                    direct_fallback[child] = (parent, snap_key, digest)
+                    requested[snap_key].add(digest)
+            continue
+        snap = snapshot_identity(child, state, child_parent_digest)
+        if snap:
+            digest, parent_repo = snap
+            snap_key = repo_key(parent_repo)
+            if snap_key is not None:
+                child_snapshots[child] = snap
+                relocated_children[child] = (snap_key, digest)
+                requested[snap_key].add(digest)
+    verified_parents, matches = {}, defaultdict(list)
     for run, state in states.items():
-        wanted = requested.get(state['repo'])
-        if wanted and run not in attempt_only and completed_archive(state):
+        if run in attempt_only or not candidate_mode(state) or not completed_archive(state):
+            continue
+        key = repo_key(state['repo'])
+        wanted = requested.get(key) if key is not None else None
+        if wanted:
             digest = snapshot_identity(run, state, selected_parent_digest, wanted)
             if digest:
-                matches[state['repo'], digest].append(run)
+                verified_parents[run] = (key, digest)
+                matches[key, digest].append(run)
     links = {}
-    for child, key in children.items():
-        candidates = [p for p in matches[key] if p != child]
+    for child, (parent, snap_key, digest) in direct_fallback.items():
+        if parent != child and verified_parents.get(parent) == (snap_key, digest):
+            links[child] = parent
+    for child, (snap_key, digest) in relocated_children.items():
+        candidates = [
+            p for p in matches[snap_key, digest]
+            if p != child and repo_relation(states[child]['repo'], states[p]['repo']) != 'incompatible'
+        ]
         if len(candidates) == 1:
             links[child] = candidates[0]
-    return links
+    return links, child_snapshots
 
 
-def chain_key(path, states, attempt_only, parents, relocated):
+def chain_key(path, states, attempt_only, parents, relocated, repo_key, child_snapshots=None):
     """Follow recorded parents inside the cohort. Missing ancestors leave fragments."""
     seen = set()
     cursor = path
@@ -366,14 +455,29 @@ def chain_key(path, states, attempt_only, parents, relocated):
             break
         if parent is None:
             return ('rooted', cursor)
-        if parent not in states:
-            if cursor not in relocated:
-                return ('fragment', parent, state['repo'])
+        key = repo_key(state['repo'])
+        if key is None:
+            break
+        if cursor in relocated:
             parent = relocated[cursor]
-        if states[parent]['repo'] != state['repo'] or not candidate_mode(states[parent]):
+            if not candidate_mode(states[parent]):
+                break
+            if parent in attempt_only:
+                return ('fragment', parent, repo_key(states[parent]['repo']) or key)
+            cursor = parent
+            continue
+        if parent not in states:
+            snap = (child_snapshots or {}).get(cursor)
+            if snap is not None:
+                digest, snap_repo = snap
+                snap_key = repo_key(snap_repo)
+                if snap_key is not None:
+                    return ('fragment', parent, snap_key, digest)
+            return ('fragment', parent, key)
+        if repo_key(states[parent]['repo']) != key or not candidate_mode(states[parent]):
             break
         if parent in attempt_only:
-            return ('fragment', parent, state['repo'])
+            return ('fragment', parent, key)
         cursor = parent
     return ('unknown', path)
 
@@ -491,10 +595,11 @@ def archive_baseline(runs):
             coverage['unreadable_inputs'] += 1
     parents = {run: previous(state) for run, state in states.items()
                if run not in attempt_only and candidate_mode(state)}
-    relocated = relocated_parents(states, parents, attempt_only)
+    repo_key = make_repo_key()
+    relocated, child_snapshots = relocated_parents(states, parents, attempt_only, repo_key)
     grouped = defaultdict(list)
     for run in sorted(parents):
-        grouped[chain_key(run, states, attempt_only, parents, relocated)].append(details[run])
+        grouped[chain_key(run, states, attempt_only, parents, relocated, repo_key, child_snapshots)].append(details[run])
     roots, chains = {}, []
     for n, (key, rows) in enumerate(grouped.items(), 1):
         by_root, unknown = defaultdict(list), []

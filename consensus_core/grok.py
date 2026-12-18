@@ -20,7 +20,7 @@ import uuid
 
 import check_env
 
-from . import discovery, harness_config
+from . import discovery, harness_config, platform_policy
 from .capture import command_events, lenient_events, stream_events
 from .config import (
     GROK_ANSWER, GROK_ANSWER_VERSION, GROK_AUTO_ROUTER, GROK_DENIED_HOME, GROK_DENY, GROK_DISALLOWED_TOOLS,
@@ -48,7 +48,7 @@ FENCE = re.compile(r'```(?:json)?[ \t]*\n(.*?)\n?```', re.DOTALL)
 
 
 def android():
-    return sys.platform == 'android' or hasattr(sys, 'getandroidapilevel')
+    return platform_policy.is_android()
 
 
 def executable(env):
@@ -103,10 +103,17 @@ def grok_env(state_root, verified=False):
 
 def check_checkout(repo, state_root):
     """The resolved checkout must remain readable under the Grok state-root denial."""
-    if repo.is_relative_to(state_root):
+    try:
+        repo_path = platform_policy.canonical_path(repo)
+        state_path = platform_policy.canonical_path(state_root)
+        repo_in_state = platform_policy.path_within(repo_path, state_path, conservative=True)
+        state_in_repo = platform_policy.path_within(state_path, repo_path, conservative=True)
+    except (OSError, RuntimeError) as error:
+        raise Failed(f'cannot verify Grok checkout placement: {error}') from None
+    if repo_in_state:
         raise Failed('Grok read denials cover the checkout inside the consensus state root; '
                      'set XDG_STATE_HOME so the state root and checkout are disjoint')
-    if state_root.is_relative_to(repo):
+    if state_in_repo:
         raise Failed('run artifacts must live outside the repository; set XDG_STATE_HOME accordingly')
 
 
@@ -114,14 +121,17 @@ def deny_rules(state_root):
     """--deny flags for every turn: deny beats allow and has no exceptions. Grok does not
     resolve symlinks in rule text, so a rule must name the resolved path: one written through a
     symlink never denies reads through the resolved path."""
-    home = Path.home().resolve()
-    roots = list(dict.fromkeys(str(path) for path in (state_root, Path(state_root).resolve())))
-    for text in (*roots, str(home)):
+    home_paths = list(dict.fromkeys(str(path) for path in (
+        Path.home().resolve(), platform_policy.canonical_path(Path.home()))))
+    roots = list(dict.fromkeys(str(path) for path in (
+        state_root, Path(state_root).resolve(), platform_policy.canonical_path(state_root))))
+    for text in (*roots, *home_paths):
         if set(text) & GROK_RULE_SYNTAX:
             raise Failed(f'{text} contains Grok permission-rule syntax ({"".join(sorted(GROK_RULE_SYNTAX))}); '
                          'move it (set XDG_STATE_HOME for the state root) so that its read denial is exact')
     rules = [f'{tool}({root}/**)' for root in roots for tool in GROK_READ_TOOLS]
-    rules += [f'{tool}({home}/{relative})' for relative in GROK_DENIED_HOME for tool in GROK_READ_TOOLS]
+    rules += [f'{tool}({home}/{relative})' for home in home_paths
+              for relative in GROK_DENIED_HOME for tool in GROK_READ_TOOLS]
     return [arg for rule in (*rules, *GROK_DENY) for arg in ('--deny', rule)]
 
 
@@ -242,16 +252,16 @@ def accepted(out, err, expected):
 def scratch_outside(repo, state_root):
     """Allocate staging or verification scratch outside both the checkout and denied tree."""
     try:
-        excluded = (Path(repo).resolve(), Path(state_root).resolve())
+        excluded = (platform_policy.canonical_path(repo), platform_policy.canonical_path(state_root))
         # On retry exclude the state root from every candidate, including tempfile's cache.
         for outside in excluded:
             scratch = check_env.scratch(outside=outside)
             try:
-                root = Path(scratch.name).resolve(strict=True)
+                root = platform_policy.canonical_path(scratch.name, strict=True)
             except (OSError, RuntimeError):
                 scratch.cleanup()
                 raise
-            if not any(root.is_relative_to(path) or path.is_relative_to(root) for path in excluded):
+            if not any(platform_policy.paths_overlap(root, path) for path in excluded):
                 return scratch
             scratch.cleanup()
     except (OSError, RuntimeError) as error:  # Includes check_env.Unavailable.
@@ -382,9 +392,10 @@ def stage_run_files(staging, run, state, blind, schema, verified, sources):
 
 def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side='counterpart', sources=(),
               facts=None):
-    run = Path(run).resolve()
+    caller_run = Path(run).resolve()
+    run = platform_policy.canonical_path(caller_run)
     repo = Path(state['repo'])
-    state_root = run.parent
+    state_root = caller_run.parent
     check_checkout(repo.resolve(), state_root)
     verified = capture is not None
     blind = prompt is None
@@ -408,6 +419,13 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
     staging = Staging(repo, state_root)
     try:
         stage_run_files(staging, run, state, blind, schema, verified, sources)
+        if caller_run != run:
+            for source, target in list(staging.mapping.items()):
+                try:
+                    rel = Path(source).relative_to(run)
+                except ValueError:
+                    continue
+                staging.mapping.setdefault(str(caller_run / rel), target)
         text = (GROK_NO_RECURSION + f'The repository to investigate is {repo}. Run files outside it are read-only '
                 f'copies under {staging.root}.\n' + preamble + prompt)
         if schema:

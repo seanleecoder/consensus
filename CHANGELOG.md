@@ -2,6 +2,36 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Added explicit `--driver antigravity --with claude|codex|grok` support for
+  `plan`, `debug` and candidate-only `respond` (without `--discover`), skipping
+  headless `agy` startup when Antigravity drives.
+- Added model-free `tools/platform_check.py` and `consensus_core/platform_policy.py`
+  to report host/CLI/skill/scratch readiness and per-provider isolation policies
+  without making model calls or changing settings.
+- Hardened macOS path handling, single-path Antigravity read grants, exact
+  worktree location checks and Darwin process observation (`tests/procfs.py`)
+  for case-insensitive volumes, `/private` aliases and symlinked roots.
+- Canonicalized Grok staging run paths while preserving caller-spelling deny
+  rules and prompt path-rewrite aliases so case-variant run paths stage cleanly
+  on case-insensitive volumes.
+- Updated `tools/platform_check.py` to report the native-review allowlist policy
+  for plain Claude counterpart reviews (and Claude `respond-discover`), verify
+  that state roots and `TMPDIR` are writable directories, and survive UTF-8 or
+  invalid CLI probe output under ASCII locales.
+- Revalidated the stored Antigravity repository path component-by-component on
+  every turn before granting access or launching `agy`, rejecting symlink
+  redirects or invalid components between turns. This changes the shared
+  qualification `contract_digest()` (`consensus_core/agy_qualifications.py`), so
+  older local qualification receipts require re-qualification.
+- Added verified-snapshot fallback in `tools/baseline.py` to recover direct and
+  relocated archive chains (and keep sibling fragments grouped) after repository
+  aliases or checkouts are retired, while continuing to reject distinct live
+  checkouts, ambiguous matches and damaged archives.
+- Hardened `tools/platform_check.py` to reject non-regular provider launchers
+  (such as FIFOs) without blocking, suppress background auto-updates during `agy`
+  and `grok` probes, verify `agy` identity stability across `--version` and
+  `--help` before qualification lookup, and require an existing directory for
+  explicit `--repo` scratch checks.
 - Added an opt-in, counts-only archive baseline for selected runs and a separate
   personal Grok prompt-history counter. Both run locally without provider calls.
 - The docs no longer tell drivers to pin a Grok model: unset follows the model

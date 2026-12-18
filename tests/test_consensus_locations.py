@@ -201,6 +201,119 @@ class Presence(unittest.TestCase):
         self.assertTrue(sources.present(str(repo), 'new.py', []))
         self.assertFalse(sources.present(str(repo), 'old.py', []))
 
+    def test_worktree_names_require_exact_case_and_unicode_and_located_handles_aliases(self):
+        import unicodedata
+        (self.repo / 'README.md').write_text('readme\n')
+        commit_all(self.repo, 'readme')
+        self.assertTrue(sources.in_worktree(str(self.repo), 'README.md'))
+        self.assertFalse(sources.in_worktree(str(self.repo), 'readme.md'))
+        self.assertFalse(self.present('readme.md', [consult.head(self.repo)]))
+        nfc = 'caf\u00e9.py'
+        nfd = unicodedata.normalize('NFD', nfc)
+        (self.repo / nfc).write_text('u = 1\n')
+        actual = next(name for name in os.listdir(self.repo) if name in (nfc, nfd))
+        other = nfd if actual == nfc else nfc
+        self.assertTrue(sources.in_worktree(str(self.repo), actual))
+        self.assertFalse(sources.in_worktree(str(self.repo), other))
+        # Symlinked repo alias (models /tmp vs /private/tmp): located() normalizes exact tail.
+        alias = self.home / 'repo-alias'
+        alias.symlink_to(self.repo)
+        self.assertEqual(sources.located(str(self.repo.resolve()), str(alias / 'README.md'), '1', 'c'), 'README.md')
+        self.assertEqual(sources.located(str(alias), str(self.repo.resolve() / 'README.md'), '1', 'c'), 'README.md')
+        # A symlink inside the repo pointing back to the repo must not strip its own prefix.
+        (self.repo / 'selflink').symlink_to(self.repo)
+        self.assertEqual(sources.located(str(alias), str(self.repo.resolve() / 'selflink/README.md'), '1', 'c'),
+                         'selflink/README.md')
+
+    def test_search_only_directory_recovers_tracked_anchors_and_preserves_lookup_failure_for_untracked(self):
+        lim = self.repo / 'lim'
+        lim.mkdir()
+        (lim / 'Tracked.txt').write_text('tracked\n')
+        commit_all(self.repo, 'tracked in lim')
+        (lim / 'untracked.txt').write_text('untracked\n')
+
+        # Readable control: both tracked and untracked present, wrong-case absent.
+        self.assertTrue(self.present('lim/Tracked.txt'))
+        self.assertTrue(self.present('lim/untracked.txt'))
+        self.assertFalse(self.present('lim/tracked.txt'))
+
+        def assert_search_only_behavior():
+            # Tracked file recovers via exact literal Git index match.
+            self.assertTrue(self.present('lim/Tracked.txt'))
+            # Untracked file preserves lookup failure rather than asserting absence.
+            with self.assertRaises(sources.LookupFailed):
+                sources.fresh_location(str(self.repo), 'lim/untracked.txt', [], 'candidate')
+            # Wrong-case name is never silently accepted.
+            try:
+                found = self.present('lim/tracked.txt')
+            except consult.Failed:
+                found = False
+            self.assertFalse(found)
+
+        # Mocked enumeration denial works even when running as root.
+        real_exact = sources.platform_policy.exact_directory_entry
+
+        def deny_lim(parent_dir, name):
+            if Path(parent_dir).name == 'lim':
+                raise PermissionError(13, 'Permission denied', str(parent_dir))
+            return real_exact(parent_dir, name)
+
+        with mock.patch.object(sources.platform_policy, 'exact_directory_entry', side_effect=deny_lim):
+            assert_search_only_behavior()
+
+        # Real 0o100 search-only directory + 0o000 inaccessible parent control.
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            lim.chmod(0o100)
+            try:
+                assert_search_only_behavior()
+                lim.chmod(0o000)
+                with self.assertRaises(sources.LookupFailed):
+                    sources.fresh_location(str(self.repo), 'lim/Tracked.txt', [], 'candidate')
+            finally:
+                lim.chmod(0o700)
+
+        # Initialized submodule containing a search-only directory: tracked recovers, untracked fails lookup.
+        sub_src = fixtures.make_repo(self.home / 'sub-search-only', {'keep.py': 'k\n'})
+        sub_name, sub_dir = add_submodule(self.repo, sub_src)
+        sub_lim = sub_dir / 'sublim'
+        sub_lim.mkdir()
+        (sub_lim / 'SubTracked.txt').write_text('st\n')
+        commit_all(sub_dir, 'sub tracked')
+        sub_base = commit_all(self.repo, 'add sub')
+        (sub_lim / 'subuntracked.txt').write_text('su\n')
+        sub_tracked = f'{sub_name}/sublim/SubTracked.txt'
+        sub_untracked = f'{sub_name}/sublim/subuntracked.txt'
+        sub_wrong_case = f'{sub_name}/sublim/subtracked.txt'
+
+        # Readable control inside submodule.
+        self.assertTrue(self.present(sub_tracked, [sub_base]))
+        self.assertTrue(self.present(sub_untracked, [sub_base]))
+        self.assertFalse(self.present(sub_wrong_case, [sub_base]))
+
+        def assert_submodule_search_only():
+            self.assertTrue(self.present(sub_tracked, [sub_base]))
+            with self.assertRaises(sources.LookupFailed):
+                sources.fresh_location(str(self.repo), sub_untracked, [sub_base], 'candidate')
+            try:
+                found = self.present(sub_wrong_case, [sub_base])
+            except consult.Failed:
+                found = False
+            self.assertFalse(found)
+
+        def deny_sublim(parent_dir, name):
+            if Path(parent_dir).name == 'sublim':
+                raise PermissionError(13, 'Permission denied', str(parent_dir))
+            return real_exact(parent_dir, name)
+
+        with mock.patch.object(sources.platform_policy, 'exact_directory_entry', side_effect=deny_sublim):
+            assert_submodule_search_only()
+        if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
+            sub_lim.chmod(0o100)
+            try:
+                assert_submodule_search_only()
+            finally:
+                sub_lim.chmod(0o700)
+
 
 class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
     """The saved live failure: a listing naming bot/labels.py, which does not exist."""
