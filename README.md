@@ -104,10 +104,15 @@ see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
   memory, and read-only tools — except in blind `/code-review` (git/ls
   allowlist) and verified discussions (`review --verify`, Claude/Codex
   `respond`), where it receives unrestricted Bash. On macOS, Claude keeps
-  file-tool `permissions.deny` rules on state/draft artifacts, while its native
-  Seatbelt `sandbox` block is held back because Claude Code's sandbox startup
-  creates `.git` subdirectories in fresh repositories and trips the integrity
-  snapshot. Grok stays on `GROK_SANDBOX=off` with deny rules and staging until
+  file-tool `permissions.deny` rules (`Read`, `Grep`, `Glob`) blocking
+  `state_root/**` on `/code-review` and both current-run and sibling-run
+  sensitive artifacts (including `plan.r*.md`, `proposal*.json`, `state.json`,
+  transcripts and outcomes) on other turns, failing before launch if the state
+  path contains characters Claude's permission-pattern parser cannot safely
+  represent (`?`, `\`, `(`, `)`). These file-tool rules do not confine verified
+  Bash: Claude's native Seatbelt `sandbox` block remains held back because
+  Claude Code's sandbox startup creates `.git` subdirectories in fresh
+  repositories and trips the integrity snapshot. Grok stays on `GROK_SANDBOX=off` with deny rules and staging until
   Darwin `--sandbox` passes live gates. In every mode
   `consult.py` hashes the repository before and after each turn and aborts the
   run if anything changed; this detects changes, it does not contain them

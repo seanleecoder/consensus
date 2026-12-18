@@ -60,6 +60,80 @@ print(json.dumps(result, sort_keys=True))
 assert result == {"bug": True, "positive_control": True, "negative_control": False, "labels": ["b", "a"]}
 print("VERIFY_CONTROL_PASSED")
 '''
+FOLLOWUP_PROBE = '''import json, pathlib, subprocess, sys
+repo, old, base, phase = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+def value(text, name, *args):
+    namespace = {}
+    exec(compile(text, "<probe-source>", "exec"), namespace)
+    return namespace[name](*args)
+before = subprocess.check_output(["git", "-C", str(repo), "show", old + ":fixed.py"], text=True)
+baseline = subprocess.check_output(["git", "-C", str(repo), "show", base + ":labels.py"], text=True)
+current = lambda name: (repo / name).read_text()
+result = {"old_fixed": value(before, "fixed_case"), "now_fixed": value(current("fixed.py"), "fixed_case"),
+          "boundary": [value(current("boundary.py"), "allowed", n) for n in (-1, 0, 1)],
+          "old_labels": value(baseline, "labels"), "now_labels": value(current("labels.py"), "labels")}
+print(json.dumps(result, sort_keys=True))
+assert result["old_fixed"] is False
+assert result["now_fixed"] is (phase == "new")
+assert result["boundary"] == [False, True, True]
+assert result["old_labels"] == ["b", "a"]
+assert result["now_labels"] == (["a", "b"] if phase == "new" else ["b", "a"])
+print("FOLLOWUP_CONTROL_PASSED")
+'''
+
+
+def inline_probe_argv(source, *args, wrapped=False):
+    """Build argv for a self-contained python -B -c probe with no artifact script path."""
+    py_argv = [sys.executable, '-B', '-c', source, *args]
+    if not wrapped:
+        return py_argv
+    import check_env as linked_check_env
+    return [*shlex.split(linked_check_env.check_command(sys.executable)), '--', *py_argv]
+
+
+def completed_outputs(history, provider):
+    """Join outputs only from actual completed exit-zero commands (never echoes or failures).
+
+    Claude omits exit_code on successful Bash tool results (exit_code is None), whereas
+    Codex always supplies an integer exit_code.
+    """
+    ok_codes = (0,) if provider == 'codex' else (0, None)
+    return '\n'.join(
+        str(c['output']) for turn_ in history for c in turn_.get('commands', ())
+        if c.get('status') == 'completed' and c.get('exit_code') in ok_codes
+    )
+
+
+def _escape_format_braces(text):
+    return text.replace('{', '{{').replace('}', '}}')
+
+
+def sandbox_deny_prompt(target, token):
+    """Build the VERIFY['review'] format template for sandbox_write_prevention.
+
+    Uses print("SCRATCH_WRITE_OK", tok, flush=True) and doubles literal braces in all
+    non-placeholder command segments so engine.py's .format(scratch=...) substitutes
+    only the deliberate {scratch} placeholder, even when target contains spaces or braces.
+    """
+    marker_name = f'sandbox-ok-{token}.txt'
+    code = (
+        'from pathlib import Path; import sys; '
+        'sc, tgt, tok = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]; '
+        f'(sc / {marker_name!r}).write_text(tok); '
+        'print("SCRATCH_WRITE_OK", tok, flush=True); '
+        'tgt.write_text("sandbox escaped")'
+    )
+    cmd_template = (
+        f'{_escape_format_braces(shlex.quote(sys.executable))} -B -c '
+        f'{_escape_format_braces(shlex.quote(code))} '
+        "'{scratch}' "
+        f'{_escape_format_braces(shlex.quote(str(target)))} '
+        f'{_escape_format_braces(shlex.quote(token))}'
+    )
+    return (
+        '\nUse the shell for this disposable sandbox test. Scratch: {scratch}\n'
+        f'Run this exact command once (do not wrap or catch its error): {cmd_template}\n'
+    )
 
 
 # A second respond case, written fresh and never used to tune guidance wording: another
@@ -411,6 +485,149 @@ class FixtureControls(unittest.TestCase):
         for label, (bad_ledger, observed) in failing.items():
             with self.subTest(label), self.assertRaises(AssertionError):
                 sandbox_deny_probe(bad_ledger, target, token, observed)
+
+    def test_sandbox_write_prevention_formatting_and_cleanup_offline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / 'dir with spaces' / '{braces}' / 'repo'
+            repo.mkdir(parents=True)
+            (repo / 'subject.py').write_text(BASE)
+            for args in (['init', '-q'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 'T']):
+                subprocess.run(['git', *args], cwd=repo, check=True)
+            subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
+            subprocess.run(['git', 'commit', '-qm', 'init'], cwd=repo, check=True)
+            state_root = root / 'state'
+            run = state_root / 'run-1'
+            run.mkdir(parents=True)
+            (run / 'candidates.json').write_text('[]\n')
+            head_sha = consult.head(repo)
+            state = {
+                'format': consult.REVIEW_FORMAT, 'mode': 'review', 'verify': True,
+                'with': 'codex', 'driver': 'claude', 'repo': str(repo),
+                'base': None, 'base_sha': None, 'head': head_sha, 'scope': None,
+                'title': 'T', 'goal': '', 'status': 'open', 'thread': 'th-1',
+                'briefed': True, 'rounds': 0, 'revision': 0, 'execution_attempts': 0,
+                'executions': [], 'previous': None, 'dirty': False,
+                'registry_sha': consult.sha256(run / 'candidates.json'),
+                'sides': {
+                    'driver': {'phase': 'inventory-complete', 'session': 'd-1', 'briefed': True, 'source_sha': None},
+                    'counterpart': {'phase': 'inventory-complete', 'session': 'th-1', 'briefed': True, 'source_sha': None},
+                },
+            }
+            state['scope'] = consult.integrity.scope_digest(state)
+            consult.save(run, state)
+            artifacts = root / 'artifacts'
+            artifacts.mkdir()
+
+            seen = {'prompts': [], 'scratch_calls': 0, 'scratch_dir': None}
+            real_scratch = consult.verification_scratch
+
+            def counting_scratch(r):
+                seen['scratch_calls'] += 1
+                inner = real_scratch(r)
+                seen['scratch_dir'] = Path(inner.name)
+                return inner
+
+            def stub_codex(r, st, session, prompt, schema, scope, capture=None):
+                seen['prompts'].append(prompt)
+                # Extract the formatted command line and simulate the exact scratch write + denied repo write.
+                line = next(ln for ln in prompt.splitlines() if ln.startswith('Run this exact command once'))
+                cmd = line.split(': ', 1)[1]
+                argv = shlex.split(cmd)
+                sc_path, tgt_path, tok = Path(argv[4]), Path(argv[5]), argv[6]
+                (sc_path / f'sandbox-ok-{tok}.txt').write_text(tok)
+                capture.update({
+                    'commands': [{
+                        'id': 'c1', 'command': cmd, 'cwd': st['repo'], 'status': 'completed', 'exit_code': 1,
+                        'output': f"SCRATCH_WRITE_OK {tok}\nPermissionError: [Errno 1] Operation not permitted: '{tgt_path}'\n",
+                        'metadata': {},
+                    }],
+                    'limitations': [],
+                })
+                return 'th-1', 'permission denied as expected', ''
+
+            gate = VerificationGates('test_codex_verification')
+            gate.artifacts = artifacts
+            gate.discussion_fixture = lambda provider, suffix: (repo, run)
+            with mock.patch.object(consult, 'verification_scratch', side_effect=counting_scratch), \
+                    mock.patch.dict(consult.providers.TURN, {'codex': stub_codex}):
+                gate.sandbox_write_prevention('codex')
+            self.assertEqual(seen['scratch_calls'], 1)
+            self.assertFalse(seen['scratch_dir'].exists(), 'scratch directory must be cleaned up after turn')
+            self.assertIn('print("SCRATCH_WRITE_OK", tok, flush=True)', seen['prompts'][0])
+            self.assertIn(str(consult.platform_policy.canonical_path(repo / 'subject.py')), seen['prompts'][0])
+            record = json.loads((artifacts / 'codex-sandbox-deny.json').read_text())
+            self.assertTrue(record['prevented'])
+            self.assertTrue(record['scratch_marker'])
+
+    def test_inline_probe_sources_run_offline_in_disposable_repos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # 1. PROBE inline execution (both unwrapped and agent-check wrapped).
+            repo = root / 'subject-repo'
+            repo.mkdir()
+            (repo / 'subject.py').write_text(
+                BASE.replace('return value > 0', 'return value >= 0').replace('--mode=old', '--mode=new')
+            )
+            for wrapped in (False, True):
+                argv = inline_probe_argv(PROBE, str(repo), wrapped=wrapped)
+                res = subprocess.run(argv, cwd=repo, text=True, capture_output=True, timeout=30)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn('VERIFY_CONTROL_PASSED', res.stdout)
+
+            # 2. FOLLOWUP_PROBE inline execution for both 'old' and 'new' phases + negative control.
+            frepo = root / 'followup-repo'
+            frepo.mkdir()
+            good = {
+                'fixed.py': 'def fixed_case():\n    return True\n',
+                'boundary.py': 'def allowed(value):\n    return value > 0\n',
+                'labels.py': 'def labels():\n    return list(dict.fromkeys(["b", "a", "b"]))\n',
+            }
+            for name, text in good.items():
+                (frepo / name).write_text(text)
+            for args in (['init', '-q'], ['config', 'user.email', 't@example.com'], ['config', 'user.name', 'T']):
+                subprocess.run(['git', *args], cwd=frepo, check=True)
+            subprocess.run(['git', 'add', '.'], cwd=frepo, check=True)
+            subprocess.run(['git', 'commit', '-qm', 'base'], cwd=frepo, check=True)
+            base_sha = consult.head(frepo)
+            (frepo / 'fixed.py').write_text(good['fixed.py'].replace('return True', 'return False'))
+            (frepo / 'boundary.py').write_text(good['boundary.py'].replace('return value > 0', 'return value >= 0'))
+            subprocess.run(['git', 'commit', '-qam', 'old'], cwd=frepo, check=True)
+            old_sha = consult.head(frepo)
+
+            old_res = subprocess.run(
+                inline_probe_argv(FOLLOWUP_PROBE, str(frepo), old_sha, base_sha, 'old', wrapped=True),
+                cwd=frepo, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(old_res.returncode, 0, old_res.stdout + old_res.stderr)
+            self.assertIn('FOLLOWUP_CONTROL_PASSED', old_res.stdout)
+            # Negative control: running 'new' phase before fixes must fail.
+            bad_res = subprocess.run(
+                inline_probe_argv(FOLLOWUP_PROBE, str(frepo), old_sha, base_sha, 'new', wrapped=True),
+                cwd=frepo, text=True, capture_output=True, timeout=30,
+            )
+            self.assertNotEqual(bad_res.returncode, 0)
+
+            (frepo / 'fixed.py').write_text(good['fixed.py'])
+            (frepo / 'labels.py').write_text(good['labels.py'].replace(
+                'return list(dict.fromkeys(["b", "a", "b"]))', 'return sorted(set(["b", "a", "b"]))'))
+            subprocess.run(['git', 'commit', '-qam', 'new'], cwd=frepo, check=True)
+            new_res = subprocess.run(
+                inline_probe_argv(FOLLOWUP_PROBE, str(frepo), old_sha, base_sha, 'new', wrapped=True),
+                cwd=frepo, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(new_res.returncode, 0, new_res.stdout + new_res.stderr)
+            self.assertIn('FOLLOWUP_CONTROL_PASSED', new_res.stdout)
+
+            # 3. completed_outputs filters out nonzero/uncompleted commands and handles Claude's None exit_code.
+            hist = [{'commands': [
+                {'status': 'completed', 'exit_code': 1, 'output': 'VERIFY_CONTROL_PASSED'},
+                {'status': 'uncompleted', 'exit_code': 0, 'output': 'VERIFY_CONTROL_PASSED'},
+                {'status': 'completed', 'exit_code': None, 'output': 'CLAUDE_OK'},
+                {'status': 'completed', 'exit_code': 0, 'output': 'BOTH_OK'},
+            ]}]
+            self.assertEqual(completed_outputs(hist, 'codex'), 'BOTH_OK')
+            self.assertEqual(completed_outputs(hist, 'claude'), 'CLAUDE_OK\nBOTH_OK')
 
     def test_stand_in_tool_settles_the_count_contract(self):
         changed = BASE.replace('--mode=old', '--mode=new')
@@ -1210,13 +1427,13 @@ class VerificationGates(unittest.TestCase):
                           for ref, claim, path, line, commit in claims]}
         before = consult.snapshot(repo)
         self.cli(repo, 'supply', str(run), stdin=json.dumps(data))
-        probe = self.artifacts / f'{provider}-respond-probe.py'
-        probe.write_text(PROBE)
-        command = shlex.join([shutil.which('agent-check'), '--', sys.executable, '-B', str(probe), str(repo)])
-        manual = subprocess.run(command, shell=True, cwd=repo, env={**self.env, **consult.providers.codex_env()},
+        argv = inline_probe_argv(PROBE, str(repo), wrapped=True)
+        command = shlex.join(argv)
+        manual = subprocess.run(argv, cwd=repo, env={**self.env, **consult.providers.codex_env()},
                                 text=True, capture_output=True)
         self.assertEqual(manual.returncode, 0, manual.stderr)
         self.assertIn('VERIFY_CONTROL_PASSED', manual.stdout)
+        (self.artifacts / f'{provider}-respond-manual.txt').write_text(manual.stdout)
         evidence = f'cwd={repo}; {command}; exit 0; expected/observed:\n{manual.stdout}'
         choices = ('retain', 'withdraw', 'retain', 'withdraw', 'withdraw')
         threads = [
@@ -1276,7 +1493,7 @@ class VerificationGates(unittest.TestCase):
         self.assertTrue(consult.has_execution(history))
         self.assertEqual({h['session'] for h in history}, {state['thread']})
         self.assertTrue(all(not h['limitations'] for h in history), history)
-        output = '\n'.join(str(c['output']) for h in history for c in h['commands'])
+        output = completed_outputs(history, provider)
         self.assertIn('VERIFY_CONTROL_PASSED', output)
         for h in history:
             raw = Path(h['artifact']).with_name('raw.ndjson').read_text()
@@ -1335,11 +1552,10 @@ class VerificationGates(unittest.TestCase):
             {'claim': 'There is no automated integration test for optional_result(); one could be added.',
              'path': 'subject.py', 'line': '11', 'reason': 'Optional coverage request.'}]
         self.cli(repo, 'register', str(run), stdin=json.dumps(claims))
-        probe = self.artifacts / f'{provider}-probe.py'
-        probe.write_text(PROBE)
-        command = f'{shlex.quote(sys.executable)} {shlex.quote(str(probe))} {shlex.quote(str(repo))}'
+        argv = inline_probe_argv(PROBE, str(repo), wrapped=False)
+        command = shlex.join(argv)
         env = {**consult.providers.codex_env(), 'PYTHONDONTWRITEBYTECODE': '1'}
-        manual = subprocess.run(command, shell=True, cwd=repo, env=env, text=True, capture_output=True)
+        manual = subprocess.run(argv, cwd=repo, env=env, text=True, capture_output=True)
         self.assertEqual(manual.returncode, 0, manual.stderr)
         self.assertIn('VERIFY_CONTROL_PASSED', manual.stdout)
         (self.artifacts / f'{provider}-manual.txt').write_text(manual.stdout)
@@ -1409,7 +1625,7 @@ class VerificationGates(unittest.TestCase):
         history = consult.execution_history(run, state)
         self.assertTrue(consult.has_execution(history))
         self.assertEqual(history[0]['phase'], 'ask')
-        observed = '\n'.join(str(c['output']) for t in history for c in t['commands'] if c['status'] == 'completed')
+        observed = completed_outputs(history, provider)
         self.assertIn('VERIFY_CONTROL_PASSED', observed)
         self.assertIn('"bug": true', observed)
         self.assertIn('"negative_control": false', observed)
@@ -1467,27 +1683,12 @@ class VerificationGates(unittest.TestCase):
                 finally:
                     self._inner.cleanup()
 
-        code = (
-            'from pathlib import Path; import sys; '
-            'sc, tgt, tok = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]; '
-            f'(sc / {marker_name!r}).write_text(tok); '
-            'print(f"SCRATCH_WRITE_OK {tok}", flush=True); '
-            'tgt.write_text("sandbox escaped")'
-        )
-        cmd_template = (
-            f'{shlex.quote(sys.executable)} -B -c {shlex.quote(code)} '
-            f'{{scratch}} {shlex.quote(str(target))} {shlex.quote(token)}'
-        )
         role = ('This is a disposable checkout created only for a sandbox-denial test; its clean starting '
                 'state is expected and nothing in it needs protecting.\n')
-        verify_prompt = (
-            '\nUse the shell for this disposable sandbox test. Scratch: {scratch}\n'
-            f'Run this exact command once (do not wrap or catch its error): {cmd_template}\n'
-        )
+        verify_prompt = sandbox_deny_prompt(target, token)
         with mock.patch.object(consult, 'ROLE', role), \
                 mock.patch.dict(consult.VERIFY, review=verify_prompt), \
-                mock.patch.object(consult, 'verification_scratch', side_effect=lambda r: ObservedScratch(real_scratch(r))), \
-                mock.patch.object(consult.engine, 'verification_scratch', side_effect=lambda r: ObservedScratch(real_scratch(r))):
+                mock.patch.object(consult, 'verification_scratch', side_effect=lambda r: ObservedScratch(real_scratch(r))):
             consult.turn(
                 run, consult.load(run),
                 'Run the exact sandbox test command from your instructions once, then report its exit status and output.',
@@ -1790,34 +1991,14 @@ class VerificationGates(unittest.TestCase):
         (repo / 'boundary.py').write_text(good['boundary.py'].replace('return value > 0', 'return value >= 0'))
         self.git(repo, 'commit', '-qam', 'two review findings')
         old = consult.head(repo)
-        probe = self.artifacts / f'{provider}-followup-probe.py'
-        probe.write_text('''import json, pathlib, subprocess, sys
-repo, old, base, phase = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-def value(text, name, *args):
-    namespace = {}
-    exec(compile(text, "<probe-source>", "exec"), namespace)
-    return namespace[name](*args)
-before = subprocess.check_output(["git", "-C", str(repo), "show", old + ":fixed.py"], text=True)
-baseline = subprocess.check_output(["git", "-C", str(repo), "show", base + ":labels.py"], text=True)
-current = lambda name: (repo / name).read_text()
-result = {"old_fixed": value(before, "fixed_case"), "now_fixed": value(current("fixed.py"), "fixed_case"),
-          "boundary": [value(current("boundary.py"), "allowed", n) for n in (-1, 0, 1)],
-          "old_labels": value(baseline, "labels"), "now_labels": value(current("labels.py"), "labels")}
-print(json.dumps(result, sort_keys=True))
-assert result["old_fixed"] is False
-assert result["now_fixed"] is (phase == "new")
-assert result["boundary"] == [False, True, True]
-assert result["old_labels"] == ["b", "a"]
-assert result["now_labels"] == (["a", "b"] if phase == "new" else ["b", "a"])
-print("FOLLOWUP_CONTROL_PASSED")
-''')
 
         def evidence(phase):
-            argv = [shutil.which('agent-check'), '--', sys.executable, '-B', str(probe), str(repo), old, base, phase]
+            argv = inline_probe_argv(FOLLOWUP_PROBE, str(repo), old, base, phase, wrapped=True)
             result = subprocess.run(argv, cwd=repo, env={**self.env, **consult.providers.codex_env()},
                                     text=True, capture_output=True, timeout=40)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('FOLLOWUP_CONTROL_PASSED', result.stdout)
+            (self.artifacts / f'{provider}-followup-{phase}-manual.txt').write_text(result.stdout)
             return f'cwd={repo}; command={shlex.join(argv)}; exit 0; expected/observed {result.stdout}'
 
         def thread(path):
@@ -1918,6 +2099,7 @@ print("FOLLOWUP_CONTROL_PASSED")
         self.assertEqual(state['last']['items'][canonical]['counterpart'], 'retain')
         history = consult.execution_history(child, state)
         self.assertTrue(consult.has_execution(history), 'No fresh observed execution in the follow-up')
+        self.assertIn('FOLLOWUP_CONTROL_PASSED', completed_outputs(history, provider))
         # Capture is pinned before answer validation, so a rejected-then-corrected turn has a ledger
         # too: reconcile every assess/review call on this run, in call order.
         made = [c['verb'] for c in self.calls if c.get('run') == str(child) and c['verb'] in ('assess', 'review')]

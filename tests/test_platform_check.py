@@ -124,6 +124,7 @@ class PlatformPolicyTests(unittest.TestCase):
                 readable_dirs=(executions, sources), state_root=state_root,
                 codex_bin=str(link_codex), python_exe=str(fake_py),
                 base_prefix=str(root / 'opt/homebrew'), home=dot_home,
+                standard_prefixes=(root / 'opt/homebrew',), tool_paths=(),
             )
             self.assertFalse(any('sandbox_mode' in a for a in args), args)
             self.assertIn('approval_policy="never"', args)
@@ -148,6 +149,80 @@ class PlatformPolicyTests(unittest.TestCase):
             self.assertIn(f'{json.dumps(src_c)}="read"', table_text)
             self.assertNotIn(json.dumps(state_c), table_text)
             self.assertNotIn(json.dumps(home_c), table_text)
+
+    def test_codex_darwin_standard_prefixes_and_independent_tool_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dot_home = root / 'home'
+            repo = root / 'repo'
+            scratch = root / 'scratch'
+            state_root = dot_home / '.local/state/consensus'
+            fake_brew = root / 'opt/homebrew'
+            fake_usr_local = root / 'usr/local'
+            home_local = dot_home / 'local'
+            home_brew = dot_home / 'dev/homebrew'
+            custom_tool = root / 'custom-node'
+            for d in (
+                dot_home, repo, scratch, state_root,
+                fake_brew / 'bin', fake_usr_local / 'bin', fake_usr_local / 'Cellar/node/22/bin',
+                home_local / 'bin', home_brew / 'bin', custom_tool / 'bin', custom_tool / 'lib',
+            ):
+                d.mkdir(parents=True)
+            codex_in_home_local = home_local / 'bin/codex'
+            codex_in_home_local.write_text('#!/bin/sh\n')
+            git_in_brew = fake_brew / 'bin/git'
+            git_in_brew.write_text('#!/bin/sh\n')
+            real_node = fake_usr_local / 'Cellar/node/22/bin/node'
+            real_node.write_text('#!/bin/sh\n')
+            link_node = fake_usr_local / 'bin/node'
+            link_node.symlink_to(real_node)
+            custom_py = custom_tool / 'bin/python3'
+            custom_py.write_text('#!/bin/sh\n')
+            node_in_home_brew = home_brew / 'bin/node'
+            node_in_home_brew.write_text('#!/bin/sh\n')
+
+            # Mixed prefixes + symlink + custom tool with sibling lib + missing tool (None):
+            # codex in ~/local/bin must NOT promote ~/local, while git in fake_brew and node in
+            # fake_usr_local ARE promoted to their exact canonical standard prefixes.
+            fake_which = {
+                'codex': str(codex_in_home_local),
+                'git': str(git_in_brew),
+                'python3': str(custom_py),
+                'node': str(link_node),
+            }
+            with mock.patch.object(platform_policy, 'CODEX_STANDARD_PREFIXES', (fake_brew, fake_usr_local)), \
+                    mock.patch.object(platform_policy.shutil, 'which', side_effect=fake_which.get):
+                args = platform_policy.codex_sandbox_args(
+                    'verify', platform_name='darwin', repo=repo, scratch=scratch, state_root=state_root,
+                    python_exe='', base_prefix='', prefix='', toolkit='', home=dot_home,
+                )
+            fs = tomllib.loads('fs = ' + next(
+                a.split('=', 1)[1] for a in args if a.startswith('permissions.consensus_verify.filesystem=')
+            ))['fs']
+            self.assertEqual(fs.get(str(platform_policy.canonical_path(fake_brew))), 'read')
+            self.assertEqual(fs.get(str(platform_policy.canonical_path(fake_usr_local))), 'read')
+            self.assertEqual(fs.get(str(platform_policy.canonical_path(custom_tool / 'bin'))), 'read')
+            self.assertEqual(fs.get(str(platform_policy.canonical_path(custom_tool / 'lib'))), 'read')
+            # Narrow bin grant for ~/local/bin/codex, NEVER promoting ~/local or ~/dev/homebrew!
+            self.assertEqual(fs.get(str(platform_policy.canonical_path(home_local / 'bin'))), 'read')
+            self.assertNotIn(str(platform_policy.canonical_path(home_local)), fs)
+            self.assertNotIn(str(platform_policy.canonical_path(dot_home)), fs)
+
+            # Negative control: ~/dev/homebrew/bin/node and missing git/python3 must NOT promote ~/dev/homebrew.
+            neg_which = {'codex': None, 'git': None, 'python3': None, 'node': str(node_in_home_brew)}
+            with mock.patch.object(platform_policy, 'CODEX_STANDARD_PREFIXES', (fake_brew, fake_usr_local)), \
+                    mock.patch.object(platform_policy.shutil, 'which', side_effect=neg_which.get):
+                args2 = platform_policy.codex_sandbox_args(
+                    'verify', platform_name='darwin', repo=repo, scratch=scratch, state_root=state_root,
+                    python_exe='', base_prefix='', prefix='', toolkit='', home=dot_home,
+                )
+            fs2 = tomllib.loads('fs = ' + next(
+                a.split('=', 1)[1] for a in args2 if a.startswith('permissions.consensus_verify.filesystem=')
+            ))['fs']
+            self.assertEqual(fs2.get(str(platform_policy.canonical_path(home_brew / 'bin'))), 'read')
+            self.assertNotIn(str(platform_policy.canonical_path(home_brew)), fs2)
+            self.assertNotIn(str(platform_policy.canonical_path(fake_brew)), fs2)
+            self.assertNotIn(str(platform_policy.canonical_path(fake_usr_local)), fs2)
 
     def test_claude_darwin_sandbox_settings_cover_blind_review_verified_and_guards(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -183,35 +258,66 @@ class PlatformPolicyTests(unittest.TestCase):
                 f'Read(//{state_posix}/**)', f'Grep(//{state_posix}/**)', f'Glob(//{state_posix}/**)',
             ])
 
-            # Darwin verified Bash: no sandbox key, retains targeted sensitive run-file denies.
+            # Darwin verified Bash: no sandbox key, retains targeted current-run AND sibling-run denies
+            # (including plan.r*.md) while keeping context/executions/sources readable.
             ver = platform_policy.claude_sandbox_settings(
                 platform_name='darwin', repo=repo, run=run, state_root=state_root,
                 scratch=scratch, readable_dirs=(context, executions, sources),
             )
             self.assertNotIn('sandbox', ver)
             run_posix = platform_policy.canonical_path(run).as_posix().lstrip('/')
-            self.assertIn(f'Read(//{run_posix}/proposal.json)', ver['permissions']['deny'])
-            self.assertIn(f'Read(//{run_posix}/state.json)', ver['permissions']['deny'])
+            for tool in ('Read', 'Grep', 'Glob'):
+                self.assertIn(f'{tool}(//{run_posix}/proposal.json)', ver['permissions']['deny'])
+                self.assertIn(f'{tool}(//{run_posix}/plan.r*.md)', ver['permissions']['deny'])
+                self.assertIn(f'{tool}(//{state_posix}/*/proposal.json)', ver['permissions']['deny'])
+                self.assertIn(f'{tool}(//{state_posix}/*/plan.r*.md)', ver['permissions']['deny'])
+                self.assertIn(f'{tool}(//{state_posix}/*/state.json)', ver['permissions']['deny'])
             self.assertFalse(any(f'//{state_posix}/**' in r for r in ver['permissions']['deny']))
 
-            # Ordinary non-verified Darwin turn: no sandbox/Bash block, only targeted file-tool denies.
+            # Ordinary non-verified Darwin turn: no sandbox/Bash block, covers current and sibling runs.
             ro = platform_policy.claude_sandbox_settings(
                 platform_name='darwin', repo=repo, run=run, state_root=state_root, readable_dirs=(context,),
             )
             self.assertNotIn('sandbox', ro)
-            self.assertIn(f'Read(//{run_posix}/proposal.json)', ro['permissions']['deny'])
+            self.assertIn(f'Read(//{run_posix}/plan.r*.md)', ro['permissions']['deny'])
+            self.assertIn(f'Read(//{state_posix}/*/plan.r*.md)', ro['permissions']['deny'])
             self.assertNotIn('Bash', json.dumps(ro))
 
-            # Guard: if state_root is an ancestor of repo, fall back to denying run rather than repo.
+            # Guard: if state_root is an ancestor of repo or scratch, fall back to denying current run only.
             nested_repo = state_root / 'nested-repo'
             nested_repo.mkdir()
-            guarded = platform_policy.claude_sandbox_settings(
+            guarded_blind = platform_policy.claude_sandbox_settings(
                 platform_name='darwin', repo=nested_repo, run=run, state_root=state_root, blind_review=True,
             )
-            self.assertNotIn('sandbox', guarded)
-            self.assertEqual(guarded['permissions']['deny'], [
+            self.assertNotIn('sandbox', guarded_blind)
+            self.assertEqual(guarded_blind['permissions']['deny'], [
                 f'Read(//{run_posix}/**)', f'Grep(//{run_posix}/**)', f'Glob(//{run_posix}/**)',
             ])
+            guarded_nonblind = platform_policy.claude_sandbox_settings(
+                platform_name='darwin', repo=nested_repo, run=run, state_root=state_root,
+            )
+            self.assertIn(f'Read(//{run_posix}/proposal.json)', guarded_nonblind['permissions']['deny'])
+            self.assertFalse(any(f'//{state_posix}/*/' in r for r in guarded_nonblind['permissions']['deny']))
+
+            # Escaping: literal glob metacharacters (*, [, ], {, }) in base paths are escaped while
+            # trusted suffixes (/**, /plan.r*.md, /*/plan.r*.md) stay intact; unrepresentable chars fail.
+            tricky_state = root / 'state [1] {a,b} *star'
+            tricky_run = tricky_state / 'run-1'
+            tricky_run.mkdir(parents=True)
+            tricky = platform_policy.claude_sandbox_settings(
+                platform_name='darwin', repo=repo, run=tricky_run, state_root=tricky_state,
+            )
+            esc_state = (platform_policy.canonical_path(tricky_state).as_posix().lstrip('/')
+                         .replace('*', '\\*').replace('[', '\\[').replace(']', '\\]')
+                         .replace('{', '\\{').replace('}', '\\}'))
+            self.assertIn(f'Read(//{esc_state}/*/plan.r*.md)', tricky['permissions']['deny'])
+            self.assertIn(f'Grep(//{esc_state}/run-1/proposal.r*.json)', tricky['permissions']['deny'])
+            for bad_name in ('state?q', 'state(p)', 'state\\bs'):
+                bad_state = root / bad_name
+                with self.subTest(bad_name=bad_name), self.assertRaises(Failed):
+                    platform_policy.claude_sandbox_settings(
+                        platform_name='darwin', repo=repo, run=bad_state / 'run-1', state_root=bad_state,
+                    )
 
             # Matching provider_policy metadata for Darwin Claude (held back due to .git mutation).
             for phase, verify, expected_mech, expected_enf in (

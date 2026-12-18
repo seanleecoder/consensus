@@ -108,9 +108,11 @@ On macOS, verified Codex turns use an inline Seatbelt `consensus_verify` profile
 (read-only repository/worktree/runtime roots, writable scratch only, global/system
 Git config disabled, network disabled); Claude's Darwin Seatbelt `sandbox` block is
 held back because Claude Code's sandbox startup creates `.git` subdirectories in
-fresh repositories and trips the integrity snapshot (Darwin file-tool
-`permissions.deny` rules on sensitive run files remain active), and Grok stays on
-`GROK_SANDBOX=off` until live Darwin `--sandbox` gates pass. The post-turn snapshot
+fresh repositories and trips the integrity snapshot, so verified Claude Bash
+remains unrestricted on macOS (Darwin file-tool `permissions.deny` rules on
+`Read`/`Grep`/`Glob` cover current-run and sibling-run sensitive files including
+`plan.r*.md`, and fail before launch on unrepresentable state-path characters),
+and Grok stays on `GROK_SANDBOX=off` until live Darwin `--sandbox` gates pass. The post-turn snapshot
 tripwire always runs as an independent check; gitignored/external files and escaped
 process groups remain outside it. Codex's read-only setting is not enforced on Termux.
 

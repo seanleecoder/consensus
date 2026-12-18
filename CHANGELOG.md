@@ -9,18 +9,22 @@
   - **Codex on Darwin**: native review and non-verified turns stay strictly
     `sandbox_mode="read-only"`; verified turns (`capture` active) use an inline
     `[permissions.consensus_verify]` TOML table (`:minimal` + narrow read-only
-    runtime roots including the linked `agent-check` toolkit and active
-    interpreter/virtualenv + read-only repo, linked worktree/submodule git dirs
-    and allowed run subdirs + writable scratch, network disabled,
-    `approval_policy="never"`, TOML-safe path quoting, without mixing legacy
-    `sandbox_mode`) with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
+    runtime roots promoting only exact canonical `/opt/homebrew` and
+    `/usr/local` prefixes for `codex`, `git`, `python3` and `node`, plus the
+    linked `agent-check` toolkit and active interpreter/virtualenv + read-only
+    repo, linked worktree/submodule git dirs and allowed run subdirs + writable
+    scratch, network disabled, `approval_policy="never"`, TOML-safe path
+    quoting, without mixing legacy `sandbox_mode`) with
+    `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
     `core.excludesFile=/dev/null` and `TMPDIR=<scratch>`.
-  - **Claude on Darwin**: file-tool `permissions.deny` rules block
-    `state_root/**` on blind `/code-review` and sensitive run decision/state
-    files on other turns. Claude's Darwin Seatbelt `sandbox` block is held back
-    because Claude Code's sandbox startup creates `.git/{branches,glab-cli,
-    remotes,worktrees,objects/info/commit-graphs}` in fresh repositories,
-    tripping the integrity snapshot.
+  - **Claude on Darwin**: file-tool `permissions.deny` rules (`Read`, `Grep`,
+    `Glob`) block `state_root/**` on blind `/code-review` and both current-run
+    and sibling-run sensitive decision/state files (including `plan.r*.md`) on
+    other turns, with literal glob metacharacter escaping and explicit pre-launch
+    failure on unrepresentable state paths. Claude's Darwin Seatbelt `sandbox`
+    block remains held back because Claude Code's sandbox startup creates
+    `.git/{branches,glab-cli,remotes,worktrees,objects/info/commit-graphs}` in
+    fresh repositories, tripping the integrity snapshot.
   - **Grok on Darwin**: kept on `GROK_SANDBOX=off` (not promoted because live
     `grok --sandbox` testing was quota-blocked); Android guarded wrapper and ELF
     refusal remain intact.

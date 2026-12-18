@@ -21,6 +21,7 @@ import unicodedata
 import check_env
 
 from .config import AGY_DRIVER_MODES, AGY_MODES, DRIVERS, PROVIDERS
+from .errors import Failed
 
 WORKFLOW_STATES = ('advertised', 'observed', 'qualified', 'blocked')
 _DARWIN_F_GETPATH_SIZE = 1024  # macOS MAXPATHLEN and CPython 3.11-3.13 fcntl bytes buffer cap.
@@ -333,11 +334,16 @@ CLAUDE_SENSITIVE_RUN_FILES = (
     'proposal.r*.json',
     'initial-proposal.json',
     'plan.md',
+    'plan.r*.md',
     'outcome.md',
     'transcript.md',
     'threads.md',
     'candidates.json',
 )
+CODEX_STANDARD_PREFIXES = (Path('/opt/homebrew'), Path('/usr/local'))
+CODEX_PATH_TOOLS = ('git', 'python3', 'node')
+_CLAUDE_UNREPRESENTABLE_PATH_CHARS = frozenset('?\\()\n\r\x00')
+_CLAUDE_ESCAPED_GLOB_CHARS = frozenset('*[]{}')
 
 
 def _toml_basic_string(value):
@@ -347,27 +353,68 @@ def _toml_basic_string(value):
     return json.dumps(value, ensure_ascii=False).replace('\x7f', '\\u007f')
 
 
+def _promote_standard_prefix(path, standard_prefixes):
+    """Return the matching canonical standard installation prefix (/opt/homebrew or /usr/local),
+    or None if path does not lie inside one."""
+    for prefix in standard_prefixes:
+        if path_within(path, prefix):
+            return prefix
+    return None
+
+
 def _codex_runtime_read_roots(*, repo=None, scratch=None, state_root=None,
                               codex_bin=None, python_exe=None, base_prefix=None,
-                              prefix=None, toolkit=None, home=None):
+                              prefix=None, toolkit=None, home=None,
+                              standard_prefixes=None, tool_paths=None):
     """Narrow read-only toolchain roots needed by Codex's Darwin Seatbelt helper,
-    the linked agent-check wrapper, and the active Python interpreter/virtualenv.
+    standard PATH tools (git, python3, node), the linked agent-check wrapper, and
+    the active Python interpreter/virtualenv.
 
+    Only promotes executables to exact canonical standard prefixes (/opt/homebrew,
+    /usr/local) after path containment checks — never by directory basename.
     Never exposes '/', $HOME (or an ancestor of $HOME), or anything overlapping
     the reviewed repo, writable scratch directory or state root.
     """
     home_canon = canonical_path(Path.home() if home is None else home)
     blocked = [canonical_path(p) for p in (repo, scratch, state_root) if p is not None]
+    std_prefixes = [canonical_path(p) for p in (CODEX_STANDARD_PREFIXES if standard_prefixes is None else standard_prefixes)]
     candidates = []
+
+    discovered = []
     which_codex = shutil.which('codex') if codex_bin is None else codex_bin
     if which_codex:
-        raw = Path(which_codex)
-        resolved = canonical_path(raw)
-        candidates.extend((raw.parent, resolved.parent))
-        for path in (raw, resolved):
-            for anc in path.parents:
-                if anc.name in ('homebrew', 'local') and anc != Path('/'):
-                    candidates.append(anc)
+        discovered.append(which_codex)
+    if tool_paths is None:
+        for name in CODEX_PATH_TOOLS:
+            found = shutil.which(name)
+            if found:
+                discovered.append(found)
+    else:
+        for found in tool_paths:
+            if found:
+                discovered.append(found)
+
+    for binary in discovered:
+        raw = Path(binary)
+        try:
+            raw_canon = canonical_path(raw.parent) / raw.name
+            resolved = canonical_path(raw)
+        except OSError:
+            continue
+        promoted = (_promote_standard_prefix(raw_canon, std_prefixes)
+                    or _promote_standard_prefix(resolved, std_prefixes))
+        if promoted is not None:
+            candidates.append(promoted)
+        else:
+            candidates.extend((raw.parent, resolved.parent))
+            # For custom non-standard prefixes (<prefix>/bin/<tool>), expose sibling lib/
+            # if present so dynamically linked tools can load their shared libraries without
+            # granting arbitrary parent PATH directories.
+            if resolved.parent.name == 'bin':
+                sibling_lib = resolved.parent.parent / 'lib'
+                if sibling_lib.is_dir():
+                    candidates.append(sibling_lib)
+
     py_exe = sys.executable if python_exe is None else python_exe
     py_base_prefix = sys.base_prefix if base_prefix is None else base_prefix
     py_prefix = sys.prefix if prefix is None else prefix
@@ -407,7 +454,8 @@ def _codex_runtime_read_roots(*, repo=None, scratch=None, state_root=None,
 def codex_sandbox_args(phase, *, platform_name=None, repo=None, scratch=None,
                        readable_dirs=(), git_dirs=None, state_root=None,
                        codex_bin=None, python_exe=None, base_prefix=None,
-                       prefix=None, toolkit=None, home=None):
+                       prefix=None, toolkit=None, home=None,
+                       standard_prefixes=None, tool_paths=None):
     """Explicit Codex CLI sandbox/approval arguments for phase.
 
     Uses the verified Darwin inline [permissions.consensus_verify] Seatbelt profile
@@ -434,6 +482,7 @@ def codex_sandbox_args(phase, *, platform_name=None, repo=None, scratch=None,
         repo=repo_canon, scratch=scratch_canon, state_root=state_canon,
         codex_bin=codex_bin, python_exe=python_exe, base_prefix=base_prefix,
         prefix=prefix, toolkit=toolkit, home=home_canon,
+        standard_prefixes=standard_prefixes, tool_paths=tool_paths,
     ):
         entries[str(root)] = 'read'
     entries[str(repo_canon)] = 'read'
@@ -474,8 +523,37 @@ def codex_sandbox_args(phase, *, platform_name=None, repo=None, scratch=None,
     ]
 
 
-def _claude_path_rule(tool, path, suffix=''):
-    return f'{tool}(//{Path(path).as_posix().lstrip("/")}{suffix})'
+def _claude_literal_path(path):
+    """Escape literal glob metacharacters verified against Claude Code's permission parser,
+    and fail explicitly on characters that cannot be represented safely in a deny rule."""
+    posix = Path(path).as_posix().lstrip('/')
+    for ch in posix:
+        if ch in _CLAUDE_UNREPRESENTABLE_PATH_CHARS:
+            raise Failed(
+                f'cannot build Claude permission deny rule for path {str(path)!r}: '
+                f'unsupported character {ch!r} in state or run path'
+            )
+    escaped = ''.join(f'\\{ch}' if ch in _CLAUDE_ESCAPED_GLOB_CHARS else ch for ch in posix)
+    return f'//{escaped}'
+
+
+def _claude_path_rule(tool, base_path, suffix=''):
+    """Build a Claude file-tool permission rule keeping literal base_path separate from
+    trusted glob suffixes (such as '/**', '/proposal.r*.json', or '/*/plan.r*.md')."""
+    return f'{tool}({_claude_literal_path(base_path)}{suffix})'
+
+
+def _claude_safe_deny_target(candidates, repo_canon, scratch_canon):
+    """Return the first candidate that does not contain repo_canon or scratch_canon."""
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        if repo_canon is not None and path_within(repo_canon, candidate):
+            continue
+        if scratch_canon is not None and path_within(scratch_canon, candidate):
+            continue
+        return candidate
+    return None
 
 
 def claude_sandbox_settings(*, platform_name=None, repo=None, run=None, state_root=None,
@@ -487,7 +565,8 @@ def claude_sandbox_settings(*, platform_name=None, repo=None, run=None, state_ro
     sandbox startup creates .git directories (branches, glab-cli, remotes, worktrees,
     objects/info/commit-graphs) in fresh repositories, tripping the integrity snapshot.
     Non-mutating file-tool permissions.deny rules remain active: state_root/** on
-    blind /code-review and sensitive run decision/state files on other turns.
+    blind /code-review, and both current-run and sibling-run sensitive files
+    (state/*/<sensitive>) on other turns when state_root does not contain repo or scratch.
     """
     _ = readable_dirs
     if platform_kind(platform_name) != 'darwin':
@@ -499,29 +578,29 @@ def claude_sandbox_settings(*, platform_name=None, repo=None, run=None, state_ro
     scratch_canon = canonical_path(scratch) if scratch is not None else None
 
     if blind_review:
-        deny_target = None
-        for candidate in (state_canon, run_canon):
-            if candidate is None:
-                continue
-            if repo_canon is not None and path_within(repo_canon, candidate):
-                continue
-            if scratch_canon is not None and path_within(scratch_canon, candidate):
-                continue
-            deny_target = candidate
-            break
+        deny_target = _claude_safe_deny_target((state_canon, run_canon), repo_canon, scratch_canon)
         if deny_target is None:
             return {}
         return {'permissions': {'deny': [
             _claude_path_rule(tool, deny_target, '/**') for tool in ('Read', 'Grep', 'Glob')
         ]}}
 
-    if run_canon is not None and (repo_canon is None or not path_within(repo_canon, run_canon)):
-        return {'permissions': {'deny': [
-            _claude_path_rule(tool, run_canon / name)
+    rules = []
+    run_target = _claude_safe_deny_target((run_canon,), repo_canon, scratch_canon)
+    if run_target is not None:
+        rules.extend(
+            _claude_path_rule(tool, run_target, f'/{name}')
             for tool in ('Read', 'Grep', 'Glob')
             for name in CLAUDE_SENSITIVE_RUN_FILES
-        ]}}
-    return {}
+        )
+    state_target = _claude_safe_deny_target((state_canon,), repo_canon, scratch_canon)
+    if state_target is not None:
+        rules.extend(
+            _claude_path_rule(tool, state_target, f'/*/{name}')
+            for tool in ('Read', 'Grep', 'Glob')
+            for name in CLAUDE_SENSITIVE_RUN_FILES
+        )
+    return {'permissions': {'deny': rules}} if rules else {}
 
 
 def provider_policy(provider, phase, *, role='counterpart', platform_name=None, verify=False, static_only=False):
