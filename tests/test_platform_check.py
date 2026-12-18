@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unicodedata
 import unittest
 from unittest import mock
@@ -171,44 +172,23 @@ class PlatformPolicyTests(unittest.TestCase):
                     {},
                 )
 
-            # Darwin /code-review: Seatbelt sandbox + Read/Grep/Glob deny on state_root/**.
+            # Darwin /code-review: no sandbox key (held back due to upstream .git startup mkdir),
+            # retains Read/Grep/Glob deny on state_root/**.
             rev = platform_policy.claude_sandbox_settings(
                 platform_name='darwin', repo=repo, run=run, state_root=state_root, blind_review=True,
             )
-            sb = rev['sandbox']
-            self.assertTrue(sb['enabled'])
-            self.assertTrue(sb['failIfUnavailable'])
-            self.assertFalse(sb['allowUnsandboxedCommands'])
-            self.assertEqual(sb['network'], {'allowedDomains': []})
-            self.assertNotIn('allowWrite', sb['filesystem'])
-            self.assertIn(str(platform_policy.canonical_path(repo)), sb['filesystem']['denyWrite'])
-            self.assertIn(str(platform_policy.canonical_path(state_root)), sb['filesystem']['denyWrite'])
-            self.assertEqual(sb['filesystem']['denyRead'], [str(platform_policy.canonical_path(state_root))])
+            self.assertNotIn('sandbox', rev)
             state_posix = platform_policy.canonical_path(state_root).as_posix().lstrip('/')
             self.assertEqual(rev['permissions']['deny'], [
                 f'Read(//{state_posix}/**)', f'Grep(//{state_posix}/**)', f'Glob(//{state_posix}/**)',
             ])
 
-            # Darwin verified Bash: writable scratch only, denied repo/state writes, allowRead subdirs,
-            # targeted sensitive run-file denies so Read still works on context/executions/sources.
+            # Darwin verified Bash: no sandbox key, retains targeted sensitive run-file denies.
             ver = platform_policy.claude_sandbox_settings(
                 platform_name='darwin', repo=repo, run=run, state_root=state_root,
                 scratch=scratch, readable_dirs=(context, executions, sources),
             )
-            vsb = ver['sandbox']
-            self.assertTrue(vsb['enabled'])
-            self.assertTrue(vsb['failIfUnavailable'])
-            self.assertFalse(vsb['allowUnsandboxedCommands'])
-            self.assertEqual(vsb['filesystem']['allowWrite'], [str(platform_policy.canonical_path(scratch))])
-            self.assertIn(str(platform_policy.canonical_path(repo)), vsb['filesystem']['denyWrite'])
-            self.assertIn(str(platform_policy.canonical_path(state_root)), vsb['filesystem']['denyWrite'])
-            self.assertEqual(vsb['filesystem']['denyRead'], [str(platform_policy.canonical_path(state_root))])
-            self.assertEqual(vsb['filesystem']['allowRead'], [
-                str(platform_policy.canonical_path(context)),
-                str(platform_policy.canonical_path(executions)),
-                str(platform_policy.canonical_path(sources)),
-            ])
-            self.assertEqual(vsb['network'], {'allowedDomains': []})
+            self.assertNotIn('sandbox', ver)
             run_posix = platform_policy.canonical_path(run).as_posix().lstrip('/')
             self.assertIn(f'Read(//{run_posix}/proposal.json)', ver['permissions']['deny'])
             self.assertIn(f'Read(//{run_posix}/state.json)', ver['permissions']['deny'])
@@ -228,8 +208,143 @@ class PlatformPolicyTests(unittest.TestCase):
             guarded = platform_policy.claude_sandbox_settings(
                 platform_name='darwin', repo=nested_repo, run=run, state_root=state_root, blind_review=True,
             )
-            self.assertEqual(guarded['sandbox']['filesystem']['denyRead'], [str(platform_policy.canonical_path(run))])
-            self.assertNotIn(str(platform_policy.canonical_path(state_root)), guarded['sandbox']['filesystem']['denyWrite'])
+            self.assertNotIn('sandbox', guarded)
+            self.assertEqual(guarded['permissions']['deny'], [
+                f'Read(//{run_posix}/**)', f'Grep(//{run_posix}/**)', f'Glob(//{run_posix}/**)',
+            ])
+
+            # Matching provider_policy metadata for Darwin Claude (held back due to .git mutation).
+            for phase, verify, expected_mech, expected_enf in (
+                ('ask', True, 'claude-dontAsk-bash-allowlisted-env', 'detection-tripwire-only'),
+                ('native-review', False, 'claude-code-review-git-read-allowlist', 'unverified-cli-sandbox'),
+            ):
+                pol = platform_policy.provider_policy('claude', phase, platform_name='darwin', verify=verify)
+                self.assertEqual(pol['isolation_mechanism'], expected_mech)
+                self.assertEqual(pol['isolation_enforcement'], expected_enf)
+                self.assertTrue(any('.git' in note for note in pol['notes']), pol)
+
+    def test_codex_darwin_worktree_git_dirs_and_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            main_repo = root / 'main-repo'
+            worktree = root / 'linked-wt'
+            state_root = root / 'state'
+            run = state_root / 'run-1'
+            (run / 'executions').mkdir(parents=True)
+            scratch = root / 'scratch'
+            scratch.mkdir()
+            main_repo.mkdir()
+            for args in (
+                ['init', '-q'],
+                ['config', 'user.email', 't@example.com'],
+                ['config', 'user.name', 'T'],
+            ):
+                subprocess.run(['git', *args], cwd=main_repo, check=True)
+            (main_repo / 'a.txt').write_text('hi\n')
+            subprocess.run(['git', 'add', '.'], cwd=main_repo, check=True)
+            subprocess.run(['git', 'commit', '-qm', 'init'], cwd=main_repo, check=True)
+            subprocess.run(['git', 'worktree', 'add', '-q', '-b', 'wt-branch', str(worktree)],
+                           cwd=main_repo, check=True)
+
+            # Ordinary checkout adds no extra external git dir entry.
+            plain_args = platform_policy.codex_sandbox_args(
+                'verify', platform_name='darwin', repo=main_repo, scratch=scratch, state_root=state_root,
+            )
+            plain_fs = tomllib.loads('fs = ' + next(
+                a.split('=', 1)[1] for a in plain_args if a.startswith('permissions.consensus_verify.filesystem=')
+            ))['fs']
+            main_git_c = str(platform_policy.canonical_path(main_repo / '.git'))
+            self.assertNotIn(main_git_c, plain_fs)
+
+            # Linked worktree outside main repo grants both git_dir and git_common_dir as read.
+            wt_args = platform_policy.codex_sandbox_args(
+                'verify', platform_name='darwin', repo=worktree, scratch=scratch, state_root=state_root,
+            )
+            wt_fs = tomllib.loads('fs = ' + next(
+                a.split('=', 1)[1] for a in wt_args if a.startswith('permissions.consensus_verify.filesystem=')
+            ))['fs']
+            self.assertEqual(wt_fs.get(main_git_c), 'read')
+            wt_git_dir = str(platform_policy.canonical_path(main_repo / '.git/worktrees/linked-wt'))
+            self.assertEqual(wt_fs.get(wt_git_dir), 'read')
+
+            # Verified Darwin codex_turn sets GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1, and TMPDIR.
+            seen_envs = []
+
+            def fake_codex(argv, prompt, cwd, env, raw=None):
+                seen_envs.append(dict(env))
+                Path(argv[argv.index('-o') + 1]).write_text('ok')
+                return '{"type":"thread.started","thread_id":"th-1"}\n{"type":"turn.completed"}\n', ''
+
+            sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=worktree, text=True).strip()
+            state = {'repo': str(worktree), 'base_sha': sha, 'mode': 'review', 'previous': None}
+            with mock.patch.object(providers, 'bounded_result', side_effect=fake_codex), \
+                    mock.patch.object(platform_policy, 'platform_kind', return_value='darwin'):
+                providers.codex_turn(run, state, None, 'check', None, None,
+                                     capture={'raw': run / 'executions/raw.ndjson', 'scratch': str(scratch)})
+            self.assertEqual(seen_envs[0].get('GIT_CONFIG_GLOBAL'), '/dev/null')
+            self.assertEqual(seen_envs[0].get('GIT_CONFIG_NOSYSTEM'), '1')
+            self.assertEqual(seen_envs[0].get('TMPDIR'), str(platform_policy.canonical_path(scratch)))
+
+    def test_codex_darwin_grants_agent_check_and_external_venv_and_sets_tmpdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dot_home = root / 'home'
+            repo = root / 'repo'
+            scratch = root / 'scratch'
+            state_root = dot_home / '.local/state/consensus'
+            toolkit = dot_home / 'repos/agent-check'
+            venv = root / 'ext-venv'
+            venv_bin = venv / 'bin'
+            base_py_dir = root / 'base-python/bin'
+            for d in (dot_home, repo, scratch, state_root, toolkit, venv_bin, base_py_dir):
+                d.mkdir(parents=True)
+            base_py = base_py_dir / 'python3'
+            base_py.write_text('#!/bin/sh\n')
+            venv_py = venv_bin / 'python3'
+            venv_py.symlink_to(base_py)
+            (venv / 'pyvenv.cfg').write_text('home = ' + str(base_py_dir) + '\n')
+
+            args = platform_policy.codex_sandbox_args(
+                'verify', platform_name='darwin', repo=repo, scratch=scratch, state_root=state_root,
+                codex_bin='', python_exe=str(venv_py), base_prefix=str(root / 'base-python'),
+                prefix=str(venv), toolkit=str(toolkit), home=dot_home,
+            )
+            fs = tomllib.loads('fs = ' + next(
+                a.split('=', 1)[1] for a in args if a.startswith('permissions.consensus_verify.filesystem=')
+            ))['fs']
+            self.assertEqual(fs.get(str(platform_policy.canonical_path(toolkit))), 'read')
+            self.assertEqual(fs.get(str(platform_policy.canonical_path(venv))), 'read')
+            # <venv>/bin is collapsed into <venv>; $HOME and state_root are not granted.
+            self.assertNotIn(str(platform_policy.canonical_path(venv_bin)), fs)
+            self.assertNotIn(str(platform_policy.canonical_path(dot_home)), fs)
+            self.assertNotIn(str(platform_policy.canonical_path(state_root)), fs)
+
+    def test_codex_darwin_toml_serialization_handles_emoji_quotes_backslashes_and_surrogates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / '.cache' / 'repo-\U0001f9ea-"q"\\bs'
+            scratch = root / '.scratch-\U0001f9ea'
+            repo.mkdir(parents=True)
+            scratch.mkdir(parents=True)
+            args = platform_policy.codex_sandbox_args(
+                'verify', platform_name='darwin', repo=repo, scratch=scratch,
+                codex_bin='', python_exe='', base_prefix='', prefix='', toolkit='',
+            )
+            fs_arg = next(a for a in args if a.startswith('permissions.consensus_verify.filesystem='))
+            table_text = fs_arg.split('=', 1)[1]
+            self.assertNotIn('\\ud8', table_text.lower())
+            self.assertNotIn('\\udc', table_text.lower())
+            parsed = tomllib.loads('fs = ' + table_text)['fs']
+            self.assertEqual(parsed[str(platform_policy.canonical_path(repo))], 'read')
+            self.assertEqual(parsed[str(platform_policy.canonical_path(scratch))], 'write')
+            # Lone surrogate falls back cleanly to strict read-only args.
+            with self.assertRaises(ValueError):
+                platform_policy._toml_basic_string('bad\ud800path')
+            with mock.patch.object(platform_policy, '_toml_basic_string', side_effect=ValueError('surrogate')):
+                fallback = platform_policy.codex_sandbox_args(
+                    'verify', platform_name='darwin', repo=repo, scratch=scratch,
+                )
+            self.assertEqual(fallback, ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"'])
 
     def test_providers_wire_darwin_sandboxes_without_breaking_non_darwin(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -274,7 +389,8 @@ class PlatformPolicyTests(unittest.TestCase):
             self.assertFalse(any('sandbox_mode' in a for a in seen_codex[0]))
             self.assertIn('sandbox_mode="read-only"', seen_codex[1])
 
-            # Claude verified turn on Darwin enables Seatbelt sandbox in --settings; on Linux stays minimal.
+            # Claude verified turn on Darwin omits sandbox (held back) and keeps permissions.deny;
+            # on Linux stays minimal.
             seen_claude = []
 
             def fake_claude(argv, prompt, cwd, env, raw=None):
@@ -290,8 +406,8 @@ class PlatformPolicyTests(unittest.TestCase):
                     providers.claude_turn(run, state, None, 'check', None, None, capture=cap)
             darwin_settings = json.loads(seen_claude[0][seen_claude[0].index('--settings') + 1])
             linux_settings = json.loads(seen_claude[1][seen_claude[1].index('--settings') + 1])
-            self.assertTrue(darwin_settings['sandbox']['enabled'])
-            self.assertFalse(darwin_settings['sandbox']['allowUnsandboxedCommands'])
+            self.assertNotIn('sandbox', darwin_settings)
+            self.assertTrue(darwin_settings['permissions']['deny'])
             self.assertTrue(darwin_settings['disableAllHooks'])
             self.assertEqual(linux_settings, {'disableAllHooks': True, 'autoMemoryEnabled': False})
 
@@ -645,7 +761,7 @@ class PlatformCheckToolTests(unittest.TestCase):
         report = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=False)
         cp = report['workflows']['counterpart']
         expected_darwin = {
-            'claude': ('claude-darwin-seatbelt-bash-allowlisted-env', 'unverified-cli-sandbox',
+            'claude': ('claude-dontAsk-bash-allowlisted-env', 'detection-tripwire-only',
                        'claude-dontAsk-read-only-tools-allowlisted-env'),
             'grok': ('grok-shell-always-approve-deny-rules-staging', 'detection-tripwire-only',
                      'grok-read-only-no-shell-deny-rules-staging'),
@@ -845,9 +961,7 @@ class PlatformCheckToolTests(unittest.TestCase):
                 cp = report['workflows']['counterpart']
                 policy = cp['claude']['review']['policy']
                 self.assertEqual(policy['phase'], 'native-review')
-                expected_rev_mech = ('claude-darwin-seatbelt-code-review' if plat == 'darwin'
-                                     else 'claude-code-review-git-read-allowlist')
-                self.assertEqual(policy['isolation_mechanism'], expected_rev_mech)
+                self.assertEqual(policy['isolation_mechanism'], 'claude-code-review-git-read-allowlist')
                 self.assertEqual(policy['isolation_enforcement'], 'unverified-cli-sandbox')
                 self.assertEqual(policy.get('policy_scope'), 'most-permissive-phase')
                 notes = ' '.join(policy['notes'])
@@ -863,8 +977,8 @@ class PlatformCheckToolTests(unittest.TestCase):
                 # Controls remain unchanged.
                 for wf in ('plan', 'debug'):
                     self.assertEqual(cp['claude'][wf]['policy']['isolation_enforcement'], 'read-only-tools-only', wf)
-                expected_verify_enf = 'unverified-cli-sandbox' if plat == 'darwin' else 'detection-tripwire-only'
-                self.assertEqual(cp['claude']['review-verify']['policy']['isolation_enforcement'], expected_verify_enf)
+                self.assertEqual(cp['claude']['review-verify']['policy']['isolation_enforcement'],
+                                 'detection-tripwire-only')
                 self.assertEqual(cp['grok']['review']['policy']['isolation_enforcement'], 'read-only-tools-only')
 
     def test_scratch_rejects_regular_file_state_home_and_unwritable_tmpdir(self):

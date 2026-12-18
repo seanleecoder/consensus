@@ -105,13 +105,14 @@ it static to bypass capture validation.
 
 Shell access permits indirect writes on platforms without enforced CLI sandboxing.
 On macOS, verified Codex turns use an inline Seatbelt `consensus_verify` profile
-(read-only repository/runtime roots, writable scratch only, network disabled) and
-verified Claude turns enable native Seatbelt Bash sandboxing (`failIfUnavailable`,
-no unsandboxed fallback, writable scratch only, denied repo/state writes, no network)
-plus file-tool deny rules on sensitive run files; Grok stays on `GROK_SANDBOX=off`
-until live Darwin `--sandbox` gates pass. The post-turn snapshot tripwire always runs
-as an independent check; gitignored/external files and escaped process groups remain
-outside it. Codex's read-only setting is not enforced on Termux.
+(read-only repository/worktree/runtime roots, writable scratch only, global/system
+Git config disabled, network disabled); Claude's Darwin Seatbelt `sandbox` block is
+held back because Claude Code's sandbox startup creates `.git` subdirectories in
+fresh repositories and trips the integrity snapshot (Darwin file-tool
+`permissions.deny` rules on sensitive run files remain active), and Grok stays on
+`GROK_SANDBOX=off` until live Darwin `--sandbox` gates pass. The post-turn snapshot
+tripwire always runs as an independent check; gitignored/external files and escaped
+process groups remain outside it. Codex's read-only setting is not enforced on Termux.
 
 
 ## Runtime recovery and bounded checks

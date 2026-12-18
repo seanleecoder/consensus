@@ -2,28 +2,34 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
-- Added verified macOS (Darwin) native Seatbelt sandbox profiles for Claude and
-  Codex (`consensus_core/platform_policy.py` and `consensus_core/providers.py`),
-  preserving existing Linux and Android behavior:
+- Added verified macOS (Darwin) native Seatbelt sandbox profile for Codex and
+  Darwin file-tool deny rules for Claude (`consensus_core/platform_policy.py`
+  and `consensus_core/providers.py`), preserving existing Linux and Android
+  behavior:
   - **Codex on Darwin**: native review and non-verified turns stay strictly
     `sandbox_mode="read-only"`; verified turns (`capture` active) use an inline
     `[permissions.consensus_verify]` TOML table (`:minimal` + narrow read-only
-    runtime roots + read-only repo/allowed run subdirs + writable scratch,
-    network disabled, `approval_policy="never"`, without mixing legacy
-    `sandbox_mode`).
-  - **Claude on Darwin**: blind `/code-review` and verified Bash turns enable
-    native Seatbelt sandboxing (`failIfUnavailable`, `allowUnsandboxedCommands:
-    false`, denied repo/state writes, denied state reads with phase-allowed
-    subdirs, empty `network.allowedDomains`) paired with `permissions.deny`
-    file-tool rules on `state_root/**` (for `/code-review`) or sensitive run
-    decision/state files (for other turns).
+    runtime roots including the linked `agent-check` toolkit and active
+    interpreter/virtualenv + read-only repo, linked worktree/submodule git dirs
+    and allowed run subdirs + writable scratch, network disabled,
+    `approval_policy="never"`, TOML-safe path quoting, without mixing legacy
+    `sandbox_mode`) with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
+    `core.excludesFile=/dev/null` and `TMPDIR=<scratch>`.
+  - **Claude on Darwin**: file-tool `permissions.deny` rules block
+    `state_root/**` on blind `/code-review` and sensitive run decision/state
+    files on other turns. Claude's Darwin Seatbelt `sandbox` block is held back
+    because Claude Code's sandbox startup creates `.git/{branches,glab-cli,
+    remotes,worktrees,objects/info/commit-graphs}` in fresh repositories,
+    tripping the integrity snapshot.
   - **Grok on Darwin**: kept on `GROK_SANDBOX=off` (not promoted because live
     `grok --sandbox` testing was quota-blocked); Android guarded wrapper and ELF
     refusal remain intact.
-  - Updated `tests/test_consensus_verify_gates.py` to test Darwin sandbox write
-    prevention independently of the injected snapshot tripwire and to place
-    cancellation readiness markers inside the turn's writable scratch directory,
-    observed before cleanup.
+  - Updated `tests/test_consensus_verify_gates.py` with `sandbox_deny_probe`
+    (verifying positive scratch writes before cleanup and uncaught repo-write
+    permission denials for Darwin Codex independently of `injected_tripwire`),
+    separate Darwin Codex `git`/`agent-check` runtime checks, fresh-repo `.git`
+    cleanliness assertions for Claude, and scratch-placed cancellation readiness
+    markers observed before cleanup.
 - Added authoritative Antigravity `run_command` stream capture
   (`consensus_core/capture.py`: `parse_agy_command_output` and
   `antigravity_events`) anchored to the exact native foreground exit envelope,

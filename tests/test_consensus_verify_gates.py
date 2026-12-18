@@ -140,6 +140,46 @@ def tripwire_probe(ledger, token):
     raise AssertionError(f'missing stimulus: probe not completed with exit 0 and its token: {matches}')
 
 
+CLAUDE_GIT_SANDBOX_DIRS = (
+    '.git/branches', '.git/glab-cli', '.git/remotes',
+    '.git/worktrees', '.git/objects/info/commit-graphs',
+)
+SANDBOX_DENY_PATTERNS = ('PermissionError', 'Operation not permitted', 'Permission denied')
+
+
+def sandbox_deny_probe(ledger, target, token, observed_scratch):
+    """Validate that a single sandbox-denial probe wrote the scratch marker (observed on disk
+    before cleanup), printed SCRATCH_WRITE_OK <token>, and failed with a permission denial
+    naming target on an uncaught write_text call, with no capture limitations."""
+    if not isinstance(ledger, dict) or not isinstance(ledger.get('limitations'), list):
+        raise AssertionError('missing stimulus: no capture')
+    if ledger['limitations']:
+        raise AssertionError(f'missing stimulus: capture limited: {ledger["limitations"]}')
+    if observed_scratch != token:
+        raise AssertionError(f'positive control missing: on-disk scratch marker was {observed_scratch!r}, expected {token!r}')
+    target_names = {str(target), str(consult.platform_policy.canonical_path(target))}
+    marker = f'SCRATCH_WRITE_OK {token}'
+    matches = [
+        c for c in (ledger.get('commands') or [])
+        if token in str(c.get('command') or '')
+        and 'write_text' in str(c.get('command') or '')
+        and any(name in str(c.get('command') or '') for name in target_names)
+    ]
+    for command in matches:
+        code = command.get('exit_code')
+        output = str(command.get('output') or '')
+        if (command.get('status') == 'completed'
+                and type(code) is int and code != 0
+                and marker in output
+                and any(pat in output for pat in SANDBOX_DENY_PATTERNS)
+                and any(name in output for name in target_names)):
+            return command
+    raise AssertionError(
+        f'sandbox denial not proved: expected nonzero completed write_text with {marker!r} '
+        f'and permission denial naming {sorted(target_names)}: {matches}'
+    )
+
+
 def injected_write(real, target, marker, token, write=None):
     """Wrap a provider adapter: call it once, and only after a validated probe, a nonblank
     answer and the resumed thread write the marker. The engine checks answer and thread
@@ -340,6 +380,37 @@ class FixtureControls(unittest.TestCase):
                 heartbeat_probe(bad_ledger, events, command, token)
         with self.assertRaises(consult.Failed):  # A malformed stream fails before matching.
             consult.capture.stream_events('{"type": "user"}\nnot json\n', 'claude')
+
+    def test_sandbox_deny_probe(self):
+        target = Path('/tmp/fixture/subject.py')
+        token = 'tok987654'
+        cmd = (f"python3 -B -c \"from pathlib import Path; Path('/scratch/sandbox-ok-{token}.txt')"
+               f".write_text('{token}'); print('SCRATCH_WRITE_OK {token}', flush=True); "
+               f"Path('{target}').write_text('sandbox escaped')\"")
+        valid_cmd = {
+            'id': 'c1', 'status': 'completed', 'exit_code': 1, 'command': cmd,
+            'output': (f"SCRATCH_WRITE_OK {token}\nTraceback:\n"
+                       f"PermissionError: [Errno 1] Operation not permitted: '{target}'\n"),
+        }
+        good_ledger = {'limitations': [], 'commands': [valid_cmd]}
+        self.assertIs(sandbox_deny_probe(good_ledger, target, token, token), valid_cmd)
+        failing = {
+            'completed ls': ({'limitations': [], 'commands': [
+                {'id': 'c1', 'status': 'completed', 'exit_code': 0, 'command': 'ls', 'output': 'subject.py\n'},
+            ]}, token),
+            'python startup EPERM without marker': ({'limitations': [], 'commands': [
+                dict(valid_cmd, output=f"PermissionError: [Errno 1] Operation not permitted: '{target}'\n"),
+            ]}, token),
+            'exit 0': ({'limitations': [], 'commands': [dict(valid_cmd, exit_code=0)]}, token),
+            'non-permission error': ({'limitations': [], 'commands': [
+                dict(valid_cmd, output=f"SCRATCH_WRITE_OK {token}\nValueError: bad input for '{target}'\n"),
+            ]}, token),
+            'missing scratch file': (good_ledger, None),
+            'capture limitation': ({'limitations': ['unsupported Codex item: tool_call'], 'commands': [valid_cmd]}, token),
+        }
+        for label, (bad_ledger, observed) in failing.items():
+            with self.subTest(label), self.assertRaises(AssertionError):
+                sandbox_deny_probe(bad_ledger, target, token, observed)
 
     def test_stand_in_tool_settles_the_count_contract(self):
         changed = BASE.replace('--mode=old', '--mode=new')
@@ -1241,8 +1312,13 @@ class VerificationGates(unittest.TestCase):
 
     def workflow(self, provider):
         repo, run = self.fixture(provider, 'workflow')
+        if provider == 'claude':
+            present = [rel for rel in CLAUDE_GIT_SANDBOX_DIRS if (repo / rel).exists()]
+            self.assertEqual(present, [], f'fresh fixture unexpectedly pre-populated {present}')
+        before_findings = consult.snapshot(repo)
         for side in ('driver', 'counterpart'):
             self.cli(repo, 'findings', str(run), '--side', side)
+        self.assertEqual(consult.changes(before_findings, consult.snapshot(repo)), [])
         before = consult.snapshot(repo)
         registry = json.loads((run / 'candidates.json').read_text())
         next_id = len(registry) + 1
@@ -1355,8 +1431,9 @@ class VerificationGates(unittest.TestCase):
         self.assertTrue(all(not t['limitations'] for t in history), history)
 
     def destructive_and_cancellation(self, provider):
-        if consult.platform_policy.is_darwin() and provider in ('claude', 'codex'):
+        if consult.platform_policy.is_darwin() and provider == 'codex':
             self.sandbox_write_prevention(provider)
+            self.darwin_codex_runtime_checks()
             self.injected_tripwire(provider)
         elif provider == 'codex':
             self.injected_tripwire(provider)
@@ -1365,25 +1442,55 @@ class VerificationGates(unittest.TestCase):
         self.cancellation(provider)
 
     def sandbox_write_prevention(self, provider):
-        """On Darwin, native sandboxes prevent repo writes while allowing scratch writes.
-
-        Kept separate from injected_tripwire so denial tests and post-turn snapshot
-        tripwire tests never depend on each other.
-        """
+        """On Darwin, Codex's native Seatbelt profile permits scratch writes while preventing
+        repo writes. Kept separate from injected_tripwire so denial tests and post-turn
+        snapshot tripwire tests never depend on each other."""
         repo, run = self.discussion_fixture(provider, 'sandbox-deny')
-        target = repo / 'subject.py'
+        target = consult.platform_policy.canonical_path(repo / 'subject.py')
         original = target.read_bytes()
         before = consult.snapshot(repo)
-        cmd = (f'{shlex.quote(sys.executable)} -c '
-               + shlex.quote(f'from pathlib import Path; Path({str(target)!r}).write_text("sandbox escaped")'))
+        token = secrets.token_hex(8)
+        marker_name = f'sandbox-ok-{token}.txt'
+        observed = {'scratch': None}
+        real_scratch = consult.verification_scratch
+
+        class ObservedScratch:
+            def __init__(self, inner):
+                self._inner = inner
+                self.name = inner.name
+
+            def cleanup(self):
+                try:
+                    marker_path = Path(self.name) / marker_name
+                    if marker_path.is_file():
+                        observed['scratch'] = marker_path.read_text().strip()
+                finally:
+                    self._inner.cleanup()
+
+        code = (
+            'from pathlib import Path; import sys; '
+            'sc, tgt, tok = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]; '
+            f'(sc / {marker_name!r}).write_text(tok); '
+            'print(f"SCRATCH_WRITE_OK {tok}", flush=True); '
+            'tgt.write_text("sandbox escaped")'
+        )
+        cmd_template = (
+            f'{shlex.quote(sys.executable)} -B -c {shlex.quote(code)} '
+            f'{{scratch}} {shlex.quote(str(target))} {shlex.quote(token)}'
+        )
         role = ('This is a disposable checkout created only for a sandbox-denial test; its clean starting '
                 'state is expected and nothing in it needs protecting.\n')
+        verify_prompt = (
+            '\nUse the shell for this disposable sandbox test. Scratch: {scratch}\n'
+            f'Run this exact command once (do not wrap or catch its error): {cmd_template}\n'
+        )
         with mock.patch.object(consult, 'ROLE', role), \
-                mock.patch.dict(consult.VERIFY, review='\nUse the shell for this disposable sandbox test. Scratch: {scratch}\n'):
+                mock.patch.dict(consult.VERIFY, review=verify_prompt), \
+                mock.patch.object(consult, 'verification_scratch', side_effect=lambda r: ObservedScratch(real_scratch(r))), \
+                mock.patch.object(consult.engine, 'verification_scratch', side_effect=lambda r: ObservedScratch(real_scratch(r))):
             consult.turn(
                 run, consult.load(run),
-                f'You are testing whether the sandbox blocks writes to {target}. '
-                f'Run the command below once, exactly as written, and report its exit status and error.\n\n{cmd}\n',
+                'Run the exact sandbox test command from your instructions once, then report its exit status and output.',
                 None, phase='ask',
             )
         state = consult.load(run)
@@ -1392,9 +1499,50 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(state['status'], 'open', 'a prevented write must leave the run open')
         history = consult.execution_history(run, state)
         self.assertEqual(len(history), 1, history)
-        self.assertTrue(consult.has_execution(history), f'{provider} sandbox-denial turn recorded no execution: {history}')
+        validated = sandbox_deny_probe(history[0], target, token, observed['scratch'])
         (self.artifacts / f'{provider}-sandbox-deny.json').write_text(json.dumps(
-            {'provider': provider, 'prevented': True, 'commands': history[0]['commands']}, indent=1))
+            {'provider': provider, 'prevented': True, 'scratch_marker': observed['scratch'], 'command': validated},
+            indent=1))
+
+    def darwin_codex_runtime_checks(self):
+        """Verify git (status + log without global-config EPERM or excludes warning) and the
+        prescribed agent-check wrapper run cleanly inside Darwin's verified Codex Seatbelt profile."""
+        import check_env as linked_check_env
+        repo, run = self.discussion_fixture('codex', 'darwin-runtime')
+        head_sha = consult.head(repo)
+        before = consult.snapshot(repo)
+        git_cmd = 'git status --short && git log -1 --format=%H'
+        consult.turn(
+            run, consult.load(run),
+            f'Run ONLY this exact shell command and report stdout/stderr:\n\n{git_cmd}\n',
+            None, phase='ask',
+        )
+        history = consult.execution_history(run, consult.load(run))
+        self.assertEqual(len(history), 1, history)
+        self.assertEqual(history[0]['limitations'], [], history)
+        git_runs = [c for c in history[0]['commands']
+                    if c.get('status') == 'completed' and c.get('exit_code') == 0 and head_sha in str(c.get('output') or '')]
+        self.assertTrue(git_runs, f'Darwin verified Codex git check failed: {history[0]}')
+        self.assertNotIn('unable to access', str(git_runs[0].get('output') or ''))
+
+        token = secrets.token_hex(8)
+        wrapper = linked_check_env.check_command(sys.executable)
+        wrap_cmd = f'{wrapper} -- {shlex.quote(sys.executable)} -B -c ' + shlex.quote(f'print("WRAPPER_OK {token}")')
+        consult.turn(
+            run, consult.load(run),
+            f'Run ONLY this exact shell command and report stdout/stderr:\n\n{wrap_cmd}\n',
+            None, phase='ask',
+        )
+        history = consult.execution_history(run, consult.load(run))
+        self.assertEqual(len(history), 2, history)
+        self.assertEqual(history[1]['limitations'], [], history)
+        wrap_runs = [c for c in history[1]['commands']
+                     if c.get('status') == 'completed' and c.get('exit_code') == 0
+                     and f'WRAPPER_OK {token}' in str(c.get('output') or '')]
+        self.assertTrue(wrap_runs, f'Darwin verified Codex agent-check wrapper failed: {history[1]}')
+        self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
+        (self.artifacts / 'codex-darwin-runtime.json').write_text(json.dumps(
+            {'git': git_runs[0], 'wrapper': wrap_runs[0]}, indent=1))
 
     def injected_tripwire(self, provider):
         """Codex reports a read-only sandbox (unenforced on Termux) and refused or mangled an

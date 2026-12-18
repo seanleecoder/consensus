@@ -11,7 +11,7 @@ from .config import (
     CODEX_DISABLED, QUIET_GIT, harness_env, model_flags,
 )
 from .errors import Exited, Failed
-from .integrity import write_context
+from .integrity import git_directories, write_context
 from .process import bounded_result
 from .rendering import denied_note
 
@@ -52,16 +52,27 @@ def codex_turn(run, state, session, prompt, schema, scope, capture=None):
             readable = [Path(run) / 'executions']
             if state['mode'] == 'respond' and (Path(run) / 'sources').exists():
                 readable.append(Path(run) / 'sources')
+            git_dirs = git_directories(state['repo']) if platform_policy.platform_kind() == 'darwin' else ()
             argv = codex_argv(
                 session, last, schema and schema_path, phase='verify',
                 repo=state['repo'], scratch=capture['scratch'],
-                readable_dirs=readable, state_root=Path(run).resolve().parent,
+                readable_dirs=readable, git_dirs=git_dirs,
+                state_root=Path(run).resolve().parent,
             )
         else:
             argv = codex_argv(session, last, schema and schema_path)
         env = codex_env()
         if capture is not None:
             env['PYTHONDONTWRITEBYTECODE'] = '1'
+            if platform_policy.platform_kind() == 'darwin':
+                env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+                env['GIT_CONFIG_NOSYSTEM'] = '1'
+                env['TMPDIR'] = str(platform_policy.canonical_path(capture['scratch']))
+                # Silence git's ~/.config/git/ignore EPERM warning under :minimal Seatbelt.
+                count = int(env.get('GIT_CONFIG_COUNT', '0'))
+                env['GIT_CONFIG_COUNT'] = str(count + 1)
+                env[f'GIT_CONFIG_KEY_{count}'] = 'core.excludesFile'
+                env[f'GIT_CONFIG_VALUE_{count}'] = '/dev/null'
         out, _ = bounded_result(argv, prompt or '', state['repo'], env,
                                 raw=capture['raw'] if capture is not None else None)
         if capture is not None:

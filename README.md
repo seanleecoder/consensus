@@ -95,20 +95,20 @@ see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
   that content goes to its provider.
 - **What it may run.** Codex runs with `sandbox_mode="read-only"` and
   `approval_policy="never"` (on macOS, verified turns switch to an inline
-  Seatbelt `consensus_verify` profile with read-only repository/runtime roots,
-  a writable scratch directory outside the checkout, and network disabled) and
-  inherits your environment; Codex's own shell-environment policy decides which
-  variables its commands see. On Termux that sandbox is **not enforced**.
-  Claude runs with `--permission-mode dontAsk`, an allowlisted environment, no
-  hooks, MCP or memory, and read-only tools — except in blind `/code-review`
-  (git/ls allowlist) and verified discussions (`review --verify`, Claude/Codex
-  `respond`), where it receives Bash. On macOS, both `/code-review` and verified
-  Claude Bash turns enable Claude's native Seatbelt sandbox (`failIfUnavailable`,
-  no unsandboxed retry, writable scratch only, denied repository/state writes,
-  no network) plus file-tool deny rules on state/draft artifacts; on Linux and
-  Termux, verified Claude Bash remains unrestricted. Grok stays on
-  `GROK_SANDBOX=off` with deny rules and staging until Darwin `--sandbox` passes
-  live gates. In every mode
+  Seatbelt `consensus_verify` profile with read-only repository/worktree/runtime
+  roots, a writable scratch directory outside the checkout, global/system Git
+  config disabled, and network disabled) and inherits your environment; Codex's
+  own shell-environment policy decides which variables its commands see. On
+  Termux that sandbox is **not enforced**. Claude runs with
+  `--permission-mode dontAsk`, an allowlisted environment, no hooks, MCP or
+  memory, and read-only tools — except in blind `/code-review` (git/ls
+  allowlist) and verified discussions (`review --verify`, Claude/Codex
+  `respond`), where it receives unrestricted Bash. On macOS, Claude keeps
+  file-tool `permissions.deny` rules on state/draft artifacts, while its native
+  Seatbelt `sandbox` block is held back because Claude Code's sandbox startup
+  creates `.git` subdirectories in fresh repositories and trips the integrity
+  snapshot. Grok stays on `GROK_SANDBOX=off` with deny rules and staging until
+  Darwin `--sandbox` passes live gates. In every mode
   `consult.py` hashes the repository before and after each turn and aborts the
   run if anything changed; this detects changes, it does not contain them
   ([troubleshooting](references/troubleshooting.md)). Do not run it on a
