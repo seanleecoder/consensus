@@ -10,8 +10,10 @@ volumes.
 import ctypes
 import errno
 import fcntl
+import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import unicodedata
@@ -323,14 +325,193 @@ def exact_directory_entry(parent_dir, name):
         return any(entry.name == name for entry in entries)
 
 
-def codex_sandbox_args(phase, *, platform_name=None):
+CLAUDE_SENSITIVE_RUN_FILES = (
+    'state.json',
+    'proposal.json',
+    'proposal.r*.json',
+    'initial-proposal.json',
+    'plan.md',
+    'outcome.md',
+    'transcript.md',
+    'threads.md',
+    'candidates.json',
+)
+
+
+def _codex_runtime_read_roots(*, repo=None, scratch=None, state_root=None,
+                              codex_bin=None, python_exe=None, base_prefix=None, home=None):
+    """Narrow read-only toolchain roots needed by Codex's Darwin Seatbelt helper.
+
+    Never exposes '/', $HOME (or an ancestor of $HOME), or anything overlapping
+    the reviewed repo, writable scratch directory or state root.
+    """
+    home_canon = canonical_path(Path.home() if home is None else home)
+    blocked = [canonical_path(p) for p in (repo, scratch, state_root) if p is not None]
+    candidates = []
+    which_codex = shutil.which('codex') if codex_bin is None else codex_bin
+    if which_codex:
+        raw = Path(which_codex)
+        resolved = canonical_path(raw)
+        candidates.extend((raw.parent, resolved.parent))
+        for path in (raw, resolved):
+            for anc in path.parents:
+                if anc.name in ('homebrew', 'local') and anc != Path('/'):
+                    candidates.append(anc)
+    py_exe = sys.executable if python_exe is None else python_exe
+    py_prefix = sys.base_prefix if base_prefix is None else base_prefix
+    for path in (py_exe, py_prefix):
+        if path:
+            candidates.append(Path(path))
+
+    roots = []
+    for candidate in candidates:
+        try:
+            canon = canonical_path(candidate)
+        except OSError:
+            continue
+        if canon == Path('/'):
+            continue
+        target = canon if (canon.is_dir() or not canon.exists()) else canon.parent
+        if target == Path('/'):
+            continue
+        # Never grant $HOME or any ancestor of $HOME (subdirectories like ~/.local/bin are allowed).
+        if path_within(home_canon, target):
+            continue
+        if any(paths_overlap(target, b) for b in blocked):
+            continue
+        if any(path_within(target, existing) for existing in roots):
+            continue
+        roots = [existing for existing in roots if not path_within(existing, target)]
+        roots.append(target)
+    return sorted(roots, key=str)
+
+
+def codex_sandbox_args(phase, *, platform_name=None, repo=None, scratch=None,
+                       readable_dirs=(), state_root=None,
+                       codex_bin=None, python_exe=None, base_prefix=None, home=None):
     """Explicit Codex CLI sandbox/approval arguments for phase.
 
-    Preserves current behavior on every platform until a Darwin named profile is
-    separately qualified against live gates.
+    Uses the verified Darwin inline [permissions.consensus_verify] Seatbelt profile
+    only for verified Darwin turns with an explicit repo and scratch outside repo.
+    Native-review, non-verified turns, Linux and Android stay strictly read-only.
     """
-    _ = phase, platform_name
-    return ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
+    if (platform_kind(platform_name) != 'darwin'
+            or phase == 'native-review'
+            or repo is None
+            or scratch is None):
+        return ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
+    repo_canon = canonical_path(repo)
+    scratch_canon = canonical_path(scratch)
+    if paths_overlap(repo_canon, scratch_canon):
+        return ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"']
+    entries = {':minimal': 'read'}
+    for root in _codex_runtime_read_roots(
+        repo=repo_canon, scratch=scratch_canon, state_root=state_root,
+        codex_bin=codex_bin, python_exe=python_exe, base_prefix=base_prefix, home=home,
+    ):
+        entries[str(root)] = 'read'
+    entries[str(repo_canon)] = 'read'
+    entries[str(scratch_canon)] = 'write'
+    for directory in readable_dirs:
+        if not directory:
+            continue
+        dir_canon = canonical_path(directory)
+        if paths_overlap(dir_canon, scratch_canon) or path_within(dir_canon, repo_canon):
+            continue
+        entries[str(dir_canon)] = 'read'
+    # Inline TOML table avoids dotted-key splitting for paths containing '.' (e.g. .cache, .local).
+    fs_table = '{' + ', '.join(f'{json.dumps(k)}={json.dumps(v)}' for k, v in entries.items()) + '}'
+    return [
+        '-c', 'approval_policy="never"',
+        '-c', 'default_permissions="consensus_verify"',
+        '-c', 'permissions.consensus_verify.network.enabled=false',
+        '-c', f'permissions.consensus_verify.filesystem={fs_table}',
+    ]
+
+
+def _claude_path_rule(tool, path, suffix=''):
+    return f'{tool}(//{Path(path).as_posix().lstrip("/")}{suffix})'
+
+
+def claude_sandbox_settings(*, platform_name=None, repo=None, run=None, state_root=None,
+                            scratch=None, readable_dirs=(), blind_review=False):
+    """Darwin native Claude sandbox and file-tool deny overlay for --settings.
+
+    Returns an empty dict outside Darwin so Linux and Android keep existing behavior.
+    On Darwin:
+    - Blind /code-review and verified Bash turns enable native Seatbelt sandboxing
+      with failIfUnavailable=True, allowUnsandboxedCommands=False, denied repo and
+      state writes, denied state reads (except phase-allowed subdirs) and no network.
+    - File-tool permissions.deny blocks state_root/** on /code-review and sensitive
+      run decision/state files on other turns without blocking repo or allowed subdirs.
+    """
+    if platform_kind(platform_name) != 'darwin':
+        return {}
+    repo_canon = canonical_path(repo) if repo is not None else None
+    run_canon = canonical_path(run) if run is not None else None
+    state_canon = (canonical_path(state_root) if state_root is not None
+                   else (run_canon.parent if run_canon is not None else None))
+    scratch_canon = canonical_path(scratch) if scratch is not None else None
+
+    if not blind_review and scratch_canon is None:
+        if run_canon is not None and (repo_canon is None or not path_within(repo_canon, run_canon)):
+            return {'permissions': {'deny': [
+                _claude_path_rule(tool, run_canon / name)
+                for tool in ('Read', 'Grep', 'Glob')
+                for name in CLAUDE_SENSITIVE_RUN_FILES
+            ]}}
+        return {}
+
+    deny_read_target = None
+    for candidate in (state_canon, run_canon):
+        if candidate is None:
+            continue
+        if repo_canon is not None and path_within(repo_canon, candidate):
+            continue
+        if scratch_canon is not None and path_within(scratch_canon, candidate):
+            continue
+        deny_read_target = candidate
+        break
+
+    filesystem = {}
+    if scratch_canon is not None and (repo_canon is None or not paths_overlap(repo_canon, scratch_canon)):
+        filesystem['allowWrite'] = [str(scratch_canon)]
+    deny_write = []
+    if repo_canon is not None and (scratch_canon is None or not path_within(scratch_canon, repo_canon)):
+        deny_write.append(str(repo_canon))
+    if deny_read_target is not None and str(deny_read_target) not in deny_write:
+        deny_write.append(str(deny_read_target))
+    if deny_write:
+        filesystem['denyWrite'] = deny_write
+    if deny_read_target is not None:
+        filesystem['denyRead'] = [str(deny_read_target)]
+    if not blind_review and readable_dirs:
+        allow_read = list(dict.fromkeys(str(canonical_path(d)) for d in readable_dirs if d))
+        if allow_read:
+            filesystem['allowRead'] = allow_read
+
+    deny_rules = []
+    if blind_review and deny_read_target is not None:
+        deny_rules = [_claude_path_rule(tool, deny_read_target, '/**') for tool in ('Read', 'Grep', 'Glob')]
+    elif run_canon is not None and (repo_canon is None or not path_within(repo_canon, run_canon)):
+        deny_rules = [
+            _claude_path_rule(tool, run_canon / name)
+            for tool in ('Read', 'Grep', 'Glob')
+            for name in CLAUDE_SENSITIVE_RUN_FILES
+        ]
+
+    settings = {
+        'sandbox': {
+            'enabled': True,
+            'failIfUnavailable': True,
+            'allowUnsandboxedCommands': False,
+            'filesystem': filesystem,
+            'network': {'allowedDomains': []},
+        },
+    }
+    if deny_rules:
+        settings['permissions'] = {'deny': deny_rules}
+    return settings
 
 
 def provider_policy(provider, phase, *, role='counterpart', platform_name=None, verify=False, static_only=False):
@@ -406,11 +587,22 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
 
     # Counterpart role policies.
     if provider == 'codex':
+        if plat == 'darwin' and verify and phase in ('assess', 'ask', 'review', 'respond'):
+            notes.append('Darwin verified Codex turns use the inline consensus_verify Seatbelt profile '
+                         '(:minimal + read-only repo/runtime + writable scratch, network disabled, never-approve); '
+                         'native-review and non-verified turns stay read-only.')
+            return {
+                'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
+                'supported': True, 'workflow_status': 'advertised',
+                'isolation_mechanism': 'codex-darwin-seatbelt-consensus-verify',
+                'isolation_enforcement': 'unverified-cli-sandbox',
+                'blocked_reason': None, 'notes': notes,
+            }
         enforced = 'not-enforced-on-platform' if plat == 'android' else 'unverified-cli-sandbox'
         if plat == 'android':
             notes.append('Codex sandbox_mode="read-only" is not enforced on Termux; tripwire detects changes only.')
         elif plat == 'darwin':
-            notes.append('Darwin native Codex sandbox enforcement is not yet gate-qualified for consensus exec/resume.')
+            notes.append('Darwin Codex read-only turns use sandbox_mode="read-only" and approval_policy="never".')
         return {
             'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
             'supported': True, 'workflow_status': 'advertised',
@@ -420,12 +612,20 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
         }
     if provider == 'claude':
         if verify and phase in ('assess', 'ask', 'review'):
-            mech, enf = 'claude-dontAsk-bash-allowlisted-env', 'detection-tripwire-only'
             if plat == 'darwin':
-                notes.append('Verified Claude turns currently grant unrestricted Bash; Mac native Bash sandboxing '
-                             'remains unverified until separately gated.')
+                mech, enf = 'claude-darwin-seatbelt-bash-allowlisted-env', 'unverified-cli-sandbox'
+                notes.append('Darwin verified Claude turns enable native Seatbelt Bash sandboxing '
+                             '(failIfUnavailable, allowUnsandboxedCommands=false, writable scratch only, '
+                             'denied repo/state writes, no network) plus targeted file-tool denies on run state.')
+            else:
+                mech, enf = 'claude-dontAsk-bash-allowlisted-env', 'detection-tripwire-only'
         elif phase == 'native-review':
-            mech, enf = 'claude-code-review-git-read-allowlist', 'unverified-cli-sandbox'
+            if plat == 'darwin':
+                mech, enf = 'claude-darwin-seatbelt-code-review', 'unverified-cli-sandbox'
+                notes.append('Darwin /code-review enables native Seatbelt sandboxing (denied repo/state writes, '
+                             'denied state reads, no network) plus Read/Grep/Glob denies on state_root.')
+            else:
+                mech, enf = 'claude-code-review-git-read-allowlist', 'unverified-cli-sandbox'
         else:
             mech, enf = 'claude-dontAsk-read-only-tools-allowlisted-env', 'read-only-tools-only'
         return {
@@ -438,7 +638,8 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
         if plat == 'android':
             notes.append('Android requires the guarded Grok text wrapper (GROK_SANDBOX=off); ELF is refused.')
         elif plat == 'darwin':
-            notes.append('Grok currently runs with GROK_SANDBOX=off; Darwin --sandbox profile is not yet gated.')
+            notes.append('Grok stays on GROK_SANDBOX=off on Darwin; live --sandbox trial was quota-blocked '
+                         'and is not promoted without gate proof.')
         if verify and phase in ('assess', 'ask', 'review'):
             mech, enf = 'grok-shell-always-approve-deny-rules-staging', 'detection-tripwire-only'
         else:

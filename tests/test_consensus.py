@@ -4168,6 +4168,7 @@ class CodexCapture(unittest.TestCase):
 
         server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         provider = (f'model_providers.capture={{name="capture",base_url="http://127.0.0.1:{server.server_port}/v1",'
                     'wire_api="responses",request_max_retries=0,stream_max_retries=0}')
@@ -4176,6 +4177,13 @@ class CodexCapture(unittest.TestCase):
             subprocess.run([*argv[:-1], '-c', 'model_provider="capture"', '-c', provider, '-'], input='hi',
                            capture_output=True, text=True, cwd=Path(tmp) / 'r', timeout=180)
         self.assertTrue(bodies, 'codex sent no request to the capture server')
+        for body in bodies:
+            try:
+                meta = json.loads(json.loads(body).get('client_metadata', {}).get('x-codex-turn-metadata', '{}'))
+            except ValueError:
+                continue
+            if meta.get('request_kind') == 'turn':
+                return body
         return bodies[0]
 
     def test_flags_remove_plugin_tools(self):
@@ -4185,6 +4193,24 @@ class CodexCapture(unittest.TestCase):
         flagged = self.capture(consult.providers.codex_argv(None, os.devnull, None))
         for marker in self.MARKERS:
             self.assertNotIn(marker, flagged)
+
+    def test_verify_profile_flags_remove_plugin_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / 'r'
+            scratch = root / 'scratch'
+            scratch.mkdir()
+            make_repo(repo)
+            argv = consult.providers.codex_argv(
+                None, os.devnull, None, phase='verify',
+                repo=repo, scratch=scratch, state_root=root / 'state',
+            )
+            flagged = self.capture(argv)
+            for marker in self.MARKERS:
+                self.assertNotIn(marker, flagged)
+            if consult.platform_policy.is_darwin():
+                meta = json.loads(json.loads(flagged).get('client_metadata', {}).get('x-codex-turn-metadata', '{}'))
+                self.assertEqual(meta.get('sandbox'), 'seatbelt')
 
 
 if __name__ == '__main__':

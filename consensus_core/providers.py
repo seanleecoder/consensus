@@ -16,14 +16,15 @@ from .process import bounded_result
 from .rendering import denied_note
 
 
-def codex_flags(last, phase='ask'):
+def codex_flags(last, phase='ask', **sandbox_kwargs):
     return ['--ignore-user-config', '--ignore-rules', *model_flags('codex'),
             *[arg for feature in CODEX_DISABLED for arg in ('--disable', feature)],
-            *platform_policy.codex_sandbox_args(phase), '--json', '-o', str(last)]
+            *platform_policy.codex_sandbox_args(phase, **sandbox_kwargs), '--json', '-o', str(last)]
 
 
-def codex_argv(thread, last, schema_path, phase='ask'):
-    argv = ['codex', 'exec', *(['resume', thread] if thread else []), *codex_flags(last, phase)]
+def codex_argv(thread, last, schema_path, phase='ask', **sandbox_kwargs):
+    argv = ['codex', 'exec', *(['resume', thread] if thread else []),
+            *codex_flags(last, phase, **sandbox_kwargs)]
     return argv + (['--output-schema', str(schema_path)] if schema_path else []) + ['-']
 
 
@@ -47,6 +48,15 @@ def codex_turn(run, state, session, prompt, schema, scope, capture=None):
         if prompt is None:
             # The native range's start: a follow-up's narrowed start, else the pinned base.
             argv = codex_review_argv(scope.split('...')[0] if scope else state['base_sha'], last)
+        elif capture is not None:
+            readable = [Path(run) / 'executions']
+            if state['mode'] == 'respond' and (Path(run) / 'sources').exists():
+                readable.append(Path(run) / 'sources')
+            argv = codex_argv(
+                session, last, schema and schema_path, phase='verify',
+                repo=state['repo'], scratch=capture['scratch'],
+                readable_dirs=readable, state_root=Path(run).resolve().parent,
+            )
         else:
             argv = codex_argv(session, last, schema and schema_path)
         env = codex_env()
@@ -104,27 +114,44 @@ def claude_exit(failure):
 
 
 def claude_turn(run, state, session, prompt, schema, scope, capture=None):
-    if prompt is None:  # Its /review (code-review) on the run's scope; without a base, the current diff.
+    blind_review = prompt is None
+    readable_dirs = []
+    if blind_review:  # Its /review (code-review) on the run's scope; without a base, the current diff.
         tools, allowed, extra = CLAUDE_REVIEW_TOOLS, CLAUDE_REVIEW_ALLOWED, []
         prompt = ' '.join(['/code-review', *([scope] if scope else [])])
     else:
         context = Path(run) / 'context'
         tools = allowed = CLAUDE_VERIFY_TOOLS if capture is not None else CLAUDE_TOOLS
         extra = ['--add-dir', str(context)]
+        readable_dirs.append(context)
         delta = discovery.delta_range(run, state)  # None outside respond --discover.
         if capture is not None:
             prompt = write_context(state['repo'], context, scope,
                                    'You have Bash for this verification discussion.', delta=delta) + prompt
-            extra += ['--add-dir', str(capture['scratch']), '--add-dir', str(Path(run) / 'executions')]
+            executions = Path(run) / 'executions'
+            extra += ['--add-dir', str(capture['scratch']), '--add-dir', str(executions)]
+            readable_dirs.append(executions)
             if state['mode'] == 'respond':
-                extra += ['--add-dir', str(Path(run) / 'sources')]
+                sources = Path(run) / 'sources'
+                extra += ['--add-dir', str(sources)]
+                readable_dirs.append(sources)
         else:
             prompt = write_context(state['repo'], context, scope, delta=delta) + prompt
+    settings = harness_config.claude_settings(
+        **platform_policy.claude_sandbox_settings(
+            repo=state['repo'],
+            run=run,
+            state_root=Path(run).resolve().parent,
+            scratch=capture['scratch'] if capture is not None else None,
+            readable_dirs=readable_dirs,
+            blind_review=blind_review,
+        )
+    )
     argv = ['claude', '-p', '--output-format', 'stream-json' if capture is not None else 'json',
             *(['--verbose'] if capture is not None else []), *harness_config.CLAUDE_FLAGS, *model_flags('claude'),
             '--tools', tools, '--allowedTools', allowed, '--disallowedTools', 'mcp__*',
             '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', *extra,
-            '--settings', json.dumps(harness_config.claude_settings())]
+            '--settings', json.dumps(settings)]
     argv += ['--resume', session] if session else []
     argv += ['--json-schema', json.dumps(schema)] if schema else []
     env = harness_env(harness_config.claude_env, ENABLE_CLAUDEAI_MCP_SERVERS='false',

@@ -103,9 +103,15 @@ turn on the same frozen source/session; failed or retired runs, or changed sourc
 require a new run. Keep executed evidence classified honestly rather than relabeling
 it static to bypass capture validation.
 
-Shell access permits indirect writes. The tripwire has the scope described below;
-gitignored/external files and escaped process groups remain outside it. Codex's
-read-only setting is not enforced on Termux. Verification does not add containment.
+Shell access permits indirect writes on platforms without enforced CLI sandboxing.
+On macOS, verified Codex turns use an inline Seatbelt `consensus_verify` profile
+(read-only repository/runtime roots, writable scratch only, network disabled) and
+verified Claude turns enable native Seatbelt Bash sandboxing (`failIfUnavailable`,
+no unsandboxed fallback, writable scratch only, denied repo/state writes, no network)
+plus file-tool deny rules on sensitive run files; Grok stays on `GROK_SANDBOX=off`
+until live Darwin `--sandbox` gates pass. The post-turn snapshot tripwire always runs
+as an independent check; gitignored/external files and escaped process groups remain
+outside it. Codex's read-only setting is not enforced on Termux.
 
 
 ## Runtime recovery and bounded checks

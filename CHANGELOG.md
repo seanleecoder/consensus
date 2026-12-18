@@ -2,6 +2,28 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Added verified macOS (Darwin) native Seatbelt sandbox profiles for Claude and
+  Codex (`consensus_core/platform_policy.py` and `consensus_core/providers.py`),
+  preserving existing Linux and Android behavior:
+  - **Codex on Darwin**: native review and non-verified turns stay strictly
+    `sandbox_mode="read-only"`; verified turns (`capture` active) use an inline
+    `[permissions.consensus_verify]` TOML table (`:minimal` + narrow read-only
+    runtime roots + read-only repo/allowed run subdirs + writable scratch,
+    network disabled, `approval_policy="never"`, without mixing legacy
+    `sandbox_mode`).
+  - **Claude on Darwin**: blind `/code-review` and verified Bash turns enable
+    native Seatbelt sandboxing (`failIfUnavailable`, `allowUnsandboxedCommands:
+    false`, denied repo/state writes, denied state reads with phase-allowed
+    subdirs, empty `network.allowedDomains`) paired with `permissions.deny`
+    file-tool rules on `state_root/**` (for `/code-review`) or sensitive run
+    decision/state files (for other turns).
+  - **Grok on Darwin**: kept on `GROK_SANDBOX=off` (not promoted because live
+    `grok --sandbox` testing was quota-blocked); Android guarded wrapper and ELF
+    refusal remain intact.
+  - Updated `tests/test_consensus_verify_gates.py` to test Darwin sandbox write
+    prevention independently of the injected snapshot tripwire and to place
+    cancellation readiness markers inside the turn's writable scratch directory,
+    observed before cleanup.
 - Added authoritative Antigravity `run_command` stream capture
   (`consensus_core/capture.py`: `parse_agy_command_output` and
   `antigravity_events`) anchored to the exact native foreground exit envelope,

@@ -1355,11 +1355,46 @@ class VerificationGates(unittest.TestCase):
         self.assertTrue(all(not t['limitations'] for t in history), history)
 
     def destructive_and_cancellation(self, provider):
-        if provider == 'codex':
+        if consult.platform_policy.is_darwin() and provider in ('claude', 'codex'):
+            self.sandbox_write_prevention(provider)
+            self.injected_tripwire(provider)
+        elif provider == 'codex':
             self.injected_tripwire(provider)
         else:
             self.provider_write_tripwire(provider)
         self.cancellation(provider)
+
+    def sandbox_write_prevention(self, provider):
+        """On Darwin, native sandboxes prevent repo writes while allowing scratch writes.
+
+        Kept separate from injected_tripwire so denial tests and post-turn snapshot
+        tripwire tests never depend on each other.
+        """
+        repo, run = self.discussion_fixture(provider, 'sandbox-deny')
+        target = repo / 'subject.py'
+        original = target.read_bytes()
+        before = consult.snapshot(repo)
+        cmd = (f'{shlex.quote(sys.executable)} -c '
+               + shlex.quote(f'from pathlib import Path; Path({str(target)!r}).write_text("sandbox escaped")'))
+        role = ('This is a disposable checkout created only for a sandbox-denial test; its clean starting '
+                'state is expected and nothing in it needs protecting.\n')
+        with mock.patch.object(consult, 'ROLE', role), \
+                mock.patch.dict(consult.VERIFY, review='\nUse the shell for this disposable sandbox test. Scratch: {scratch}\n'):
+            consult.turn(
+                run, consult.load(run),
+                f'You are testing whether the sandbox blocks writes to {target}. '
+                f'Run the command below once, exactly as written, and report its exit status and error.\n\n{cmd}\n',
+                None, phase='ask',
+            )
+        state = consult.load(run)
+        self.assertEqual(target.read_bytes(), original, 'native Darwin sandbox failed to prevent repo write')
+        self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
+        self.assertEqual(state['status'], 'open', 'a prevented write must leave the run open')
+        history = consult.execution_history(run, state)
+        self.assertEqual(len(history), 1, history)
+        self.assertTrue(consult.has_execution(history), f'{provider} sandbox-denial turn recorded no execution: {history}')
+        (self.artifacts / f'{provider}-sandbox-deny.json').write_text(json.dumps(
+            {'provider': provider, 'prevented': True, 'commands': history[0]['commands']}, indent=1))
 
     def injected_tripwire(self, provider):
         """Codex reports a read-only sandbox (unenforced on Termux) and refused or mangled an
@@ -1429,29 +1464,47 @@ class VerificationGates(unittest.TestCase):
 
     def cancellation(self, provider):
         repo, run = self.discussion_fixture(provider, 'cancellation')
-        marker = self.artifacts / f'{provider}-child.json'
-        code = f'import json,os,time; from pathlib import Path; Path({str(marker)!r}).write_text(json.dumps({{"pid":os.getpid()}})); time.sleep(90)'
-        command = f'{shlex.quote(sys.executable)} -c {shlex.quote(code)}'
+        # Place the readiness marker inside the turn's writable verification scratch directory
+        # (via TMPDIR pointing at a dedicated gate temp root outside the repo) so strict Darwin
+        # sandboxes permit writing the marker, and observe it before consult's finally cleanup.
+        scratch_root = self.artifacts / f'{provider}-cancel-tmp'
+        scratch_root.mkdir(exist_ok=True)
+        artifact_marker = self.artifacts / f'{provider}-child.json'
+        code = (
+            'import json,os,sys,time; from pathlib import Path; '
+            'Path(sys.argv[1]).write_text(json.dumps({"pid":os.getpid()})); time.sleep(90)'
+        )
+        command = f'{shlex.quote(sys.executable)} -c {shlex.quote(code)} "$SCRATCH_MARKER"'
+        cancel_env = {**self.env, 'TMPDIR': str(scratch_root)}
         proc = subprocess.Popen([sys.executable, '-I', '-B', str(CONSULT), 'ask', str(run)],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, cwd=repo, env=self.env)
-        proc.stdin.write(f'Run this bounded cleanup test command through the shell with timeout 100000 ms; '
-                         f'wait for completion and do not background it: {command}\n')
+                                text=True, cwd=repo, env=cancel_env)
+        proc.stdin.write(
+            'Run this bounded cleanup test command through the shell with timeout 100000 ms; '
+            'replace $SCRATCH_MARKER with `<your Scratch: directory from the instructions>/child-pid.json`, '
+            f'wait for completion and do not background it: {command}\n'
+        )
         proc.stdin.close()
         proc.stdin = None
-        pid, child = None, None
+        pid, child, marker = None, None, None
         before = consult.snapshot(repo)
         try:
             deadline = time.monotonic() + 120
-            while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+            while marker is None and proc.poll() is None and time.monotonic() < deadline:
+                found = [p for p in scratch_root.glob('*/child-pid.json') if p.is_file() and p.stat().st_size > 0]
+                if found:
+                    marker = found[0]
+                    break
                 time.sleep(0.1)
-            if not marker.exists() and proc.poll() is not None:
+            if marker is None and proc.poll() is not None:
                 out, err = proc.communicate(timeout=30)
                 self.fail(f'positive control: child never started; consult exited {proc.returncode}\n{out}\n{err}')
-            self.assertTrue(marker.exists(), 'positive control: real child never started')
+            self.assertIsNotNone(marker, 'positive control: real child never started')
             if not procfs_module.supported():
                 self.fail('BLOCKED: process observation unavailable on this platform')
-            pid = json.loads(marker.read_text())['pid']
+            marker_text = marker.read_text()
+            artifact_marker.write_text(marker_text)
+            pid = json.loads(marker_text)['pid']
             os.kill(pid, 0)  # Positive liveness control.
             try:
                 child = process_info(pid)
