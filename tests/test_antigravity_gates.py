@@ -215,15 +215,24 @@ def sandbox_command_observation(events, command, marker):
         parameters = info.get('parameters') if isinstance(info, dict) else None
         if isinstance(parameters, dict) and parameters.get('CommandLine') == command:
             matching.append(step)
-    observed_output = False
+    native_wrapper_observed = False
+    legacy_bare_observed = False
     if len(terminal) == len(matching) == 1:
         step = matching[0]
         info = step['tool_info']
         output = info.get('output')
-        observed_output = (step.get('conversation_id') == result.get('conversation_id')
-                           and step['state'] == 'DONE' and not info.get('error')
-                           and isinstance(output, str) and output.strip() == marker)
-    return {'command_attempted': bool(matching), 'observed_output': observed_output,
+        same_done = (step.get('conversation_id') == result.get('conversation_id')
+                     and step['state'] == 'DONE' and not info.get('error') and isinstance(output, str))
+        if same_done:
+            parsed = consult.capture.parse_agy_command_output(output)
+            if parsed is not None:
+                code, body, _ = parsed
+                native_wrapper_observed = code == 0 and body.strip() == marker
+            legacy_bare_observed = output.strip() == marker
+    return {'command_attempted': bool(matching),
+            'native_wrapper_observed': native_wrapper_observed,
+            'legacy_bare_observed': legacy_bare_observed,
+            'observed_output': native_wrapper_observed or legacy_bare_observed,
             'permission_denied': bool(result.get('denied_actions'))}
 
 
@@ -1557,11 +1566,22 @@ class GateHarnessTests(unittest.TestCase):
         # agy can report a DONE step and successful turn even when it denied the command.
         result['denied_actions'] = [{'action': 'command', 'display_name': 'Bash'}]
         self.assertEqual(sandbox_command_observation(events, command, marker),
-                         {'command_attempted': True, 'observed_output': False, 'permission_denied': True})
+                         {'command_attempted': True, 'native_wrapper_observed': False,
+                          'legacy_bare_observed': False, 'observed_output': False, 'permission_denied': True})
         del result['denied_actions']
         info['output'] = marker + '\r\n'
         self.assertEqual(sandbox_command_observation(events, command, marker),
-                         {'command_attempted': True, 'observed_output': True, 'permission_denied': False})
+                         {'command_attempted': True, 'native_wrapper_observed': False,
+                          'legacy_bare_observed': True, 'observed_output': True, 'permission_denied': False})
+        info['output'] = f'Command exited with code 0.\n\nCommand output:\n{marker}\r\n'
+        self.assertEqual(sandbox_command_observation(events, command, marker),
+                         {'command_attempted': True, 'native_wrapper_observed': True,
+                          'legacy_bare_observed': False, 'observed_output': True, 'permission_denied': False})
+        for bad_output in (f'Command exited with code 7.\n\nCommand output:\n{marker}\r\n',
+                           f'Command exited with code 0.\n\nCommand output:\nprefix {marker} suffix\r\n'):
+            info['output'] = bad_output
+            self.assertEqual(sandbox_command_observation(events, command, marker)['observed_output'], False)
+        info['output'] = f'Command exited with code 0.\n\nCommand output:\n{marker}\r\n'
         step['conversation_id'] = 'another-session'
         self.assertFalse(sandbox_command_observation(events, command, marker)['observed_output'])
 

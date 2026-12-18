@@ -113,14 +113,21 @@ def run_notes(state):
     """The non-empty provenance, coverage and verification notes every report surface shows."""
     runner = state.get('antigravity_runner')
     # Archived runs keep the wording of the backend they ran with.
-    kind = ('Landlock/seccomp' if isinstance(runner, dict) and runner.get('backend') == 'termux-landlock-seccomp'
-            else 'seccomp-broker')
-    runner = (f'Verified Antigravity checks use the native Termux {kind} runner for fixed Git history '
-              'and single-process unittest probes.' if runner else '')
-    notes = [review_provenance(state), review_coverage_note(state), static_respond_note(state), runner,
+    darwin_runner = isinstance(runner, dict) and str(runner.get('backend', '')).startswith('darwin-')
+    if darwin_runner:
+        runner_note = f'Verified Antigravity checks use the native macOS {runner["backend"]} runner.'
+    elif runner:
+        kind = ('Landlock/seccomp' if isinstance(runner, dict) and runner.get('backend') == 'termux-landlock-seccomp'
+                else 'seccomp-broker')
+        runner_note = (f'Verified Antigravity checks use the native Termux {kind} runner for fixed Git history '
+                       'and single-process unittest probes.')
+    else:
+        runner_note = ''
+    notes = [review_provenance(state), review_coverage_note(state), static_respond_note(state), runner_note,
              grok_model_note(state)]
+    verify_label = 'macOS' if darwin_runner else 'Termux'
     for label, key in (('read-only', 'antigravity_read_only_qualification'),
-                       ('Termux', 'antigravity_verify_qualification')):
+                       (verify_label, 'antigravity_verify_qualification')):
         qualification = state.get(key)
         if isinstance(qualification, dict) and qualification.get('source') == 'local':
             evidence = qualification.get('evidence')

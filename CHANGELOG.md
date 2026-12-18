@@ -2,6 +2,20 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Added authoritative Antigravity `run_command` stream capture
+  (`consensus_core/capture.py`: `parse_agy_command_output` and
+  `antigravity_events`) anchored to the exact native foreground exit envelope,
+  distinguishing exit codes, stderr/sandbox notices, spoofed status output,
+  denials (in `ERROR` or `DONE`), background tasks, uncompleted steps and
+  unattributed result denials; separated native wrapper vs legacy bare-marker
+  preflight checks in `tests/test_antigravity_gates.py`.
+- Decoupled read-only Antigravity qualification (`tools/qualify_agy.py --read-only`
+  and `agy_qualifications.read_only_status`) from `agy_probes.identity()` so
+  macOS/Linux hosts can check and qualify read-only `agy` builds with host
+  OS/arch binding, added separate versioned Darwin receipt keys/labels while
+  preserving historical Termux archives, and kept native macOS `agy --verify`
+  fail-closed after live `agy 1.6.0` probes showed `--conversation` does not
+  switch from read-only to `run_command` and `--sandbox` allows external reads.
 - Extended `--driver antigravity --with claude|codex|grok` across `review`,
   `review --verify` and `respond --discover`, completing all 12 directed driver
   × counterpart pairings: headless `agy` runtime/grant initialization runs for

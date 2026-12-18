@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from consensus_core import agent_check, agy_probes, agy_qualifications, antigravity  # noqa: E402
+from consensus_core import agent_check, agy_probes, agy_qualifications, antigravity, platform_policy  # noqa: E402
 from consensus_core.errors import Failed  # noqa: E402
 import procgroup  # noqa: E402
 
@@ -33,6 +33,25 @@ def unqualified_workflows(agy, runner, scopes):
         except Failed as error:
             missing[scope] = error
     return missing
+
+
+def check_read_only_status(agy):
+    """Model-free read-only qualification check, decoupled from agy_probes.identity()."""
+    host = agy_qualifications.host_identity()
+    version = f'agy {agy["version"]} ({agy["sha256"][:12]})'
+    try:
+        status = agy_qualifications.read_only_status(agy)
+    except agy_qualifications.LocalQualificationError as error:
+        print(f'{version} needs read-only qualification on {host["platform"]}/{host["machine"]}.', file=sys.stderr)
+        print(f'Run {agy_qualifications.qualify_command(read_only=True)}', file=sys.stderr)
+        print(str(error), file=sys.stderr)
+        return 1
+    if status['qualified']:
+        print(f'{version} is qualified for read-only workflows on {host["platform"]}/{host["machine"]}.')
+        return 0
+    print(f'{version} needs read-only qualification on {host["platform"]}/{host["machine"]}.', file=sys.stderr)
+    print(f'Run {agy_qualifications.qualify_command(read_only=True)}', file=sys.stderr)
+    return 1
 
 
 def check_status(agy, runner, scopes, missing=None):
@@ -156,16 +175,74 @@ class GateIdentity(NamedTuple):
     model: str | None
 
 
+class ReadOnlyIdentity(NamedTuple):
+    agy: dict
+    host: dict
+    shared_contract: str
+    model: str | None
+
+
 def current_identity():
     contract = agy_qualifications.contract_digest()
     return GateIdentity(antigravity.antigravity_runtime(), agy_probes.identity(), contract,
                         agy_qualifications.workflow_contract(contract), agy_qualifications.selected_model())
 
 
+def current_read_only_identity():
+    return ReadOnlyIdentity(
+        antigravity.antigravity_runtime(),
+        agy_qualifications.host_identity(),
+        agy_qualifications.contract_digest(),
+        agy_qualifications.selected_model(),
+    )
+
+
 def require_unchanged(expected):
     if current_identity() != expected:
         raise Failed('Antigravity, the Termux runner, the gate sources or the model selection changed during qualification. '
                      'Rerun the qualifier.')
+
+
+def require_read_only_unchanged(expected):
+    if current_read_only_identity() != expected:
+        raise Failed('Antigravity, the host, the gate sources or the model selection changed during qualification. '
+                     'Rerun the qualifier.')
+
+
+def qualify_read_only(root, pilot):
+    from tests.test_antigravity_gates import qualification_cases
+
+    snapshot = current_read_only_identity()
+    agy, host, contract, model = snapshot
+    if not pilot and agy_qualifications.built_in_read_only(agy):
+        return check_read_only_status(agy)
+    if not pilot and agy_qualifications.load_local(root, contract, agy, model):
+        return check_read_only_status(agy)
+    cases = qualification_cases()
+    stage = 'compact-read-only' if pilot == 'compact' else READ_ONLY
+    attempt = agy_qualifications.new_attempt(root)
+    if pilot:
+        print(f'Running {pilot} read-only pilot without publishing qualifications. Evidence: {attempt}', flush=True)
+        (attempt / 'pilot.json').write_text(json.dumps({
+            'profile': pilot, 'workflows': [READ_ONLY], **snapshot._asdict(),
+        }) + '\n')
+    try:
+        evidence = attempt / stage
+        log = evidence / 'gate.log'
+        try:
+            code = run_stage(stage, evidence, timeout=GATE_TIMEOUT)
+            if not stage_passed(evidence, cases[stage], agy, model, code):
+                print(f'Antigravity {stage} gates did not all pass. See {log}', file=sys.stderr)
+                return 1
+            require_read_only_unchanged(snapshot)
+            if not pilot:
+                agy_qualifications.protect_attempt(attempt)
+                agy_qualifications.save_local(root, contract, agy, evidence / 'summary.json', model)
+        except (Failed, OSError, subprocess.TimeoutExpired, procgroup.CleanupError) as error:
+            raise Failed(f'Antigravity {stage} qualification failed: {error}. See {log}') from None
+        return 0 if pilot else check_read_only_status(agy)
+    finally:
+        agy_qualifications.prune_attempts(root)
 
 
 def run_gates(root, snapshot, shared, missing, pilot):
@@ -227,10 +304,30 @@ def main(argv=None):
     mode.add_argument('--check', action='store_true', help='check the installed build without running live gates')
     parser.add_argument('--workflow', action='append', choices=agy_qualifications.WORKFLOWS,
                         help='check or qualify only this workflow (repeatable, default: all)')
+    parser.add_argument('--read-only', action='store_true',
+                        help='check or qualify only the shared read-only gates (decoupled from Termux runner)')
     args = parser.parse_args(argv)
+    if args.read_only and args.workflow:
+        parser.error('--read-only cannot be combined with --workflow')
     scopes = tuple(dict.fromkeys(args.workflow or agy_qualifications.WORKFLOWS))
     try:
-        agy, runner = antigravity.antigravity_runtime(), agy_probes.identity()
+        agy = antigravity.antigravity_runtime()
+        if args.read_only:
+            if args.check:
+                return check_read_only_status(agy)
+            if not args.pilot and agy_qualifications.read_only_status(agy)['qualified']:
+                return check_read_only_status(agy)
+            with agy_qualifications.job_lock() as root:
+                return qualify_read_only(root, args.pilot)
+        try:
+            runner = agy_probes.identity()
+        except Failed as error:
+            if args.check and not platform_policy.is_android():
+                check_read_only_status(agy)
+                policy = platform_policy.provider_policy('antigravity', 'review', role='counterpart', verify=True)
+                print(policy['blocked_reason'] or str(error), file=sys.stderr)
+                return 1
+            raise
         missing = unqualified_workflows(agy, runner, scopes)
         if args.check or (not missing and not args.pilot):
             return check_status(agy, runner, scopes, missing)

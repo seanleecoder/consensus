@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -22,6 +23,8 @@ FORMAT = 2
 WORKFLOWS = ('respond', 'review', 'respond-discover')
 RUNNER_FIELDS = ('backend', 'machine', 'android_api', 'kernel', 'policy_sha256', 'catalog_sha256',
                  'python_sha256', 'git_sha256')
+DARWIN_RUNNER_FIELDS = ('backend', 'platform', 'machine', 'os_release', 'policy_sha256',
+                        'python_sha256', 'git_sha256')
 TOOL = agent_check.ROOT / 'tools/qualify_agy.py'
 ATTEMPT_NAME = re.compile(r'attempt-v2-([0-9]{1,20})')
 UNPUBLISHED_ATTEMPTS = 5
@@ -32,9 +35,25 @@ class LocalQualificationError(Failed):
     """A local qualification record exists but cannot be used (unsafe or malformed)."""
 
 
-def qualify_command(scopes=()):
+def qualify_command(scopes=(), *, read_only=False):
+    if read_only:
+        return shlex.join([sys.executable, '-I', '-B', str(TOOL), '--read-only'])
     flags = [part for scope in scopes for part in ('--workflow', scope)]
     return shlex.join([sys.executable, '-I', '-B', str(TOOL), *flags])
+
+
+def host_identity(plat=None, machine=None):
+    """Bind OS and architecture independently of the Termux probe runner."""
+    return {
+        'platform': platform_policy.platform_kind(plat),
+        'machine': platform.machine() if machine is None else machine,
+    }
+
+
+def is_darwin_runner(runner):
+    return isinstance(runner, dict) and (
+        runner.get('platform') == 'darwin' or str(runner.get('backend', '')).startswith('darwin-')
+    )
 
 
 def directory():
@@ -192,15 +211,19 @@ def selected_model():
 def identity(agy, runner=None):
     result = {'version': agy['version'], 'sha256': agy['sha256']}
     if runner is not None:
-        result['runner'] = {field: runner[field] for field in RUNNER_FIELDS}
+        fields = DARWIN_RUNNER_FIELDS if is_darwin_runner(runner) else RUNNER_FIELDS
+        result['runner'] = {field: runner[field] for field in fields}
     return result
 
 
-def cache_entry(contract, agy, model, *, runner=None, scope=None):
+def cache_entry(contract, agy, model, *, runner=None, scope=None, host=None):
     key = {'format': FORMAT, 'contract_sha256': contract, 'identity': identity(agy, runner), 'model': model}
     if runner is not None:
         key['workflow'] = scope
-    track = 'termux' if runner is not None else 'read-only'
+        track = 'darwin' if is_darwin_runner(runner) else 'termux'
+    else:
+        key['host'] = host_identity() if host is None else {'platform': host['platform'], 'machine': host['machine']}
+        track = 'read-only'
     return f'{track}-{sha256_text(dumps(key))}.json', key
 
 
@@ -270,17 +293,36 @@ def built_in_read_only(agy):
     return (agy['version'], agy['sha256']) == (config.AGY_VERIFIED_VERSION, config.AGY_VERIFIED_SHA256)
 
 
-def read_only_provenance(agy):
+def read_only_status(agy, *, root=None, contract=None, model=None):
+    """Check read-only qualification independently of agy_probes.identity().
+
+    Raises LocalQualificationError on a malformed local receipt; returns
+    {'qualified': bool, 'provenance': dict | None} otherwise.
+    """
     if built_in_read_only(agy):
-        return {'source': 'built-in'}
+        return {'qualified': True, 'provenance': {'source': 'built-in'}}
+    model = selected_model() if model is None else model
     try:
-        entry = load_local(directory(), contract_digest(), agy, selected_model())
+        store = directory() if root is None else root
+        digest = contract_digest() if contract is None else contract
+    except FileNotFoundError:
+        return {'qualified': False, 'provenance': None}
+    except (OSError, RuntimeError, Failed) as error:
+        raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
+    entry = load_local(store, digest, agy, model)
+    return {'qualified': bool(entry), 'provenance': provenance(entry) if entry else None}
+
+
+def read_only_provenance(agy):
+    try:
+        return read_only_status(agy)['provenance']
     except (OSError, RuntimeError, Failed):
-        entry = None
-    return provenance(entry) if entry else None
+        return None
 
 
 def built_in_scope(agy, runner, scope):
+    if is_darwin_runner(runner):
+        return False
     try:
         agy_probes.require_qualification(agy, runner, scope)
     except Failed:
@@ -304,5 +346,6 @@ def require_qualification(agy, runner, scope):
         scoped = load_local(root, verified, agy, model, runner=runner, scope=scope)
         if shared and scoped:
             return provenance(scoped)
-    raise Failed(f'Antigravity verified workflow {scope} is unqualified on this Termux runtime. '
+    runtime_label = 'macOS' if is_darwin_runner(runner) else 'Termux'
+    raise Failed(f'Antigravity verified workflow {scope} is unqualified on this {runtime_label} runtime. '
                  f'Run {qualify_command((scope,))}')

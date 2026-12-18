@@ -10,6 +10,161 @@ from .config import CLAUDE_VERIFY_TOOLS, GROK_PLAIN_EVENTS
 from .errors import Failed
 from .storage import sha256
 
+# Exact native agy run_command foreground completion wrapper observed on agy 1.5.32 / 1.6.0.
+# Anchored at position 0 so command output mimicking "Command exited with code 0." is never
+# misparsed as exit metadata.
+AGY_COMMAND_OUTPUT = re.compile(
+    r'Command exited with code (?P<code>\d+)\.'
+    r'(?:\n\n(?P<notice>There were sandbox errors[^\n]+))?'
+    r'\n\n(?:Command output:\n(?P<output>.*)|No output from the command\.)\Z',
+    re.DOTALL,
+)
+AGY_BACKGROUND_OUTPUT = re.compile(r'Tool is running as a background task with task id: (?P<task_id>[^\s]+)')
+
+
+def parse_agy_command_output(output):
+    """Parse agy's native foreground run_command output envelope, or return None.
+
+    Returns (exit_code, command_output, sandbox_notice) only on an exact full match.
+    Never matches bare substrings, background notices, error strings or model prose.
+    """
+    if not isinstance(output, str):
+        return None
+    match = AGY_COMMAND_OUTPUT.fullmatch(output)
+    if not match:
+        return None
+    return int(match['code']), (match['output'] if match['output'] is not None else ''), match['notice']
+
+
+def _agy_error_text(error):
+    if isinstance(error, str):
+        return error
+    if isinstance(error, dict):
+        message = error.get('message')
+        if isinstance(message, str) and message:
+            return message
+        return json.dumps(error, sort_keys=True)
+    return ''
+
+
+def _agy_denial_error(text):
+    return bool(re.search(r'permission|denied', text, re.I))
+
+
+def antigravity_events(events, *, cwd=None, session=None):
+    """Antigravity's run_command step_update events, correlated by step_index and session.
+
+    Only a DONE run_command step with no error and an exact native foreground exit envelope
+    counts as completed execution. Background tasks, denials (in ERROR or DONE), uncompleted
+    steps, duplicate terminal step_indexes, mismatched conversations or unattributed result
+    denials never earn execution credit.
+    """
+    if not events or not all(isinstance(event, dict) for event in events):
+        raise Failed('antigravity returned malformed stream events')
+    results = [event.get('result') for event in events if event.get('event') == 'result']
+    if len(results) != 1 or events[-1].get('event') != 'result' or not isinstance(results[0], dict):
+        raise Failed('antigravity verification stream needs exactly one terminal result')
+    result = results[0]
+    conv_id = result.get('conversation_id')
+    if not isinstance(conv_id, str) or not conv_id.strip() or (session and conv_id != session):
+        raise Failed('antigravity verification stream has missing or mismatched conversation_id')
+    init_ids = [event.get('conversation_id') for event in events if event.get('event') == 'init']
+    if init_ids and any(identifier != conv_id for identifier in init_ids):
+        raise Failed('antigravity verification stream has mismatched init conversation_id')
+    denials = result.get('denied_actions')
+    if denials is not None and (not isinstance(denials, list) or not all(isinstance(d, dict) for d in denials)):
+        raise Failed('antigravity returned malformed denied_actions')
+    command_denial_reported = any(
+        d.get('action') == 'command' or d.get('display_name') in ('Bash', 'run_command')
+        for d in (denials or ())
+    )
+
+    commands, terminal_seen, limitations = {}, set(), []
+    for event in events:
+        if event.get('event') != 'step_update':
+            continue
+        step = event.get('step_update')
+        if not isinstance(step, dict):
+            raise Failed('antigravity returned a malformed step_update')
+        step_conv = step.get('conversation_id')
+        if step_conv is not None and step_conv != conv_id:
+            raise Failed('antigravity verification stream has mismatched step conversation_id')
+        if step.get('tool_name') != 'run_command':
+            continue
+        step_index = step.get('step_index')
+        info = step.get('tool_info')
+        params = info.get('parameters') if isinstance(info, dict) else None
+        command = params.get('CommandLine') if isinstance(params, dict) else None
+        if type(step_index) is not int or step_index < 0 or not isinstance(command, str):
+            raise Failed('antigravity returned a malformed run_command step')
+        step_id = f'step-{step_index}'
+        state = step.get('state')
+        record = commands.setdefault(step_id, {
+            'id': step_id, 'command': command, 'cwd': cwd, 'output': None,
+            'exit_code': None, 'status': 'uncompleted',
+            'metadata': {'step_index': step_index, 'state': state},
+        })
+        if state == 'ACTIVE':
+            continue
+        if step_index in terminal_seen:
+            record['status'] = 'uncompleted'
+            record['exit_code'] = None
+            limitations.append(f'duplicate terminal Antigravity run_command step {step_index}')
+            continue
+        if state == 'ERROR':
+            terminal_seen.add(step_index)
+            err_text = _agy_error_text(info.get('error'))
+            record['output'] = err_text or info.get('output')
+            record['metadata'] = {'step_index': step_index, 'state': state, 'error': info.get('error')}
+            if _agy_denial_error(err_text):
+                record['status'] = 'denied'
+            else:
+                record['status'] = 'uncompleted'
+                limitations.append(f'Antigravity run_command step {step_index} ended in ERROR')
+        elif state == 'DONE':
+            terminal_seen.add(step_index)
+            raw_error = info.get('error')
+            raw_output = info.get('output')
+            if raw_error:
+                err_text = _agy_error_text(raw_error)
+                record['output'] = err_text or raw_output
+                record['metadata'] = {'step_index': step_index, 'state': state, 'error': raw_error}
+                if _agy_denial_error(err_text):
+                    record['status'] = 'denied'
+                else:
+                    record['status'] = 'uncompleted'
+                    limitations.append(f'Antigravity run_command step {step_index} reported an error inside DONE')
+            elif isinstance(raw_output, str) and AGY_BACKGROUND_OUTPUT.match(raw_output):
+                record['status'] = 'background'
+                record['output'] = raw_output
+                record['metadata'] = {'step_index': step_index, 'state': state, 'background': True}
+            elif (parsed := parse_agy_command_output(raw_output)) is not None:
+                code, body, sandbox_notice = parsed
+                record['status'] = 'completed'
+                record['exit_code'] = code
+                record['output'] = body
+                record['metadata'] = {'step_index': step_index, 'state': state, 'sandbox_notice': sandbox_notice}
+            else:
+                record['status'] = 'uncompleted'
+                record['output'] = raw_output
+                record['metadata'] = {'step_index': step_index, 'state': state}
+                if isinstance(raw_output, str) and _agy_denial_error(raw_output):
+                    record['status'] = 'denied'
+                else:
+                    limitations.append(
+                        f'Antigravity run_command step {step_index} has no recognized foreground exit envelope'
+                    )
+        else:
+            limitations.append(f'Antigravity run_command step {step_index} has unrecognized state {state!r}')
+
+    if result.get('status') != 'SUCCESS':
+        limitations.append(f'Antigravity terminal result did not succeed: {result.get("status")!r}')
+    if command_denial_reported and not any(c['status'] == 'denied' for c in commands.values()):
+        limitations.append('unattributed Antigravity command denial; execution cannot be correlated')
+    if any(c['status'] == 'uncompleted' for c in commands.values()):
+        limitations.append('uncompleted command requests are not execution evidence')
+    return {'commands': list(commands.values()), 'limitations': list(dict.fromkeys(limitations))}
+
 
 def ndjson_lines(out):
     """Split NDJSON on newline only. str.splitlines() also breaks on U+2028,
@@ -163,11 +318,13 @@ def grok_events(events, validator=None):
     return {'commands': list(commands.values()), 'limitations': list(dict.fromkeys(limitations))}
 
 
-def command_events(provider, events, validator=None):
+def command_events(provider, events, validator=None, *, cwd=None, session=None):
     """Observed activity only. Missing metadata stays null; requests/denials are not
     executions. Unknown formats are visible and cannot certify an executed claim."""
     if provider == 'grok':
         return grok_events(events, validator)
+    if provider == 'antigravity':
+        return antigravity_events(events, cwd=cwd, session=session)
     if provider not in ('codex', 'claude'):
         raise Failed(f'no execution capture for {provider}')
     commands, limitations = {}, []

@@ -68,6 +68,84 @@ class Qualification(unittest.TestCase):
         self.stage.assert_not_called()
         self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'review')['source'], 'local')
 
+    def test_read_only_qualification_is_decoupled_from_termux_runner_and_binds_host(self):
+        self.runner.side_effect = Failed('runner unavailable: requires AArch64 Android')
+        with mock.patch.object(qualify_agy.platform_policy, 'is_android', return_value=False), \
+                mock.patch.object(qualify_agy.platform_policy, 'platform_kind', return_value='darwin'):
+            self.assertEqual(qualify_agy.main(['--check', '--read-only']), 1)
+            self.assertFalse(qualifications.directory().exists())
+            self.stage.assert_not_called()
+            self.assertIn('--read-only', self.errors.getvalue())
+
+            # Non-Android --check without --read-only reports read-only status and Darwin block cleanly.
+            self.assertEqual(qualify_agy.main(['--check']), 1)
+            self.assertIn('no qualified backend on darwin', self.errors.getvalue())
+
+            # Pilot never publishes a read-only receipt.
+            self.assertEqual(qualify_agy.main(['--pilot', 'compact', '--read-only']), 0)
+            self.assertEqual(self.stages(), ['compact-read-only'])
+            self.assertIsNone(qualifications.read_only_provenance(AGY))
+
+            # Full --read-only publishes a host-bound receipt without calling agy_probes.identity().
+            self.stage.reset_mock()
+            self.assertEqual(qualify_agy.main(['--read-only']), 0)
+            self.assertEqual(self.stages(), ['read-only'])
+            self.assertEqual(qualifications.read_only_provenance(AGY)['source'], 'local')
+            self.stage.reset_mock()
+            self.assertEqual(qualify_agy.main(['--check', '--read-only']), 0)
+            self.assertEqual(qualify_agy.main(['--read-only']), 0)
+            self.stage.assert_not_called()
+
+            # Changing host OS/arch misses the saved read-only receipt.
+            with mock.patch.object(qualifications, 'host_identity',
+                                   return_value={'platform': 'linux', 'machine': 'x86_64'}):
+                self.assertIsNone(qualifications.read_only_provenance(AGY))
+
+    def test_darwin_backend_receipts_stay_separate_from_termux_and_render_mac_labels(self):
+        darwin_runner = {
+            'backend': 'darwin-native-v1', 'platform': 'darwin', 'machine': 'arm64',
+            'os_release': '27.2.0', 'policy_sha256': '1' * 64,
+            'python_sha256': '2' * 64, 'git_sha256': '3' * 64,
+        }
+        darwin_name, darwin_key = qualifications.cache_entry('verified', AGY, None, runner=darwin_runner, scope='review')
+        termux_name, _ = qualifications.cache_entry('verified', AGY, None, runner=RUNNER, scope='review')
+        ro_name, _ = qualifications.cache_entry('contract', AGY, None)
+        self.assertTrue(darwin_name.startswith('darwin-'))
+        self.assertTrue(termux_name.startswith('termux-'))
+        self.assertTrue(ro_name.startswith('read-only-'))
+        self.assertNotEqual(darwin_name, termux_name)
+        self.assertEqual(set(darwin_key['identity']['runner']), set(qualifications.DARWIN_RUNNER_FIELDS))
+        self.assertFalse(qualifications.built_in_scope(AGY, darwin_runner, 'review'))
+
+        with self.assertRaisesRegex(Failed, 'unqualified on this macOS runtime'):
+            qualifications.require_qualification(AGY, darwin_runner, 'review')
+
+        with qualifications.job_lock() as root:
+            ev_ro = root / 'attempt-v2-1/read-only/summary.json'
+            ev_mac = root / 'attempt-v2-1/review/darwin-review.json'
+            ev_ro.parent.mkdir(parents=True)
+            ev_mac.parent.mkdir(parents=True)
+            qualifications.save_local(root, 'contract', AGY, ev_ro, None)
+            # Shared read-only alone cannot admit a Darwin verified workflow.
+            with self.assertRaisesRegex(Failed, 'unqualified on this macOS runtime'):
+                qualifications.require_qualification(AGY, darwin_runner, 'review')
+            verified = qualifications.workflow_contract('contract')
+            qualifications.save_local(root, verified, AGY, ev_mac, None, runner=darwin_runner, scope='review')
+            prov = qualifications.require_qualification(AGY, darwin_runner, 'review')
+            self.assertEqual(prov['source'], 'local')
+            self.assertEqual(prov['evidence'], str(ev_mac))
+            # Separate Termux runner stays unqualified.
+            with self.assertRaisesRegex(Failed, 'unqualified on this Termux runtime'):
+                qualifications.require_qualification(AGY, RUNNER, 'review')
+
+        mac_notes = rendering.run_notes({
+            'antigravity_runner': darwin_runner,
+            'antigravity_verify_qualification': {'source': 'local', 'evidence': '/fixture/mac'},
+        })
+        self.assertIn('Verified Antigravity checks use the native macOS darwin-native-v1 runner.', mac_notes)
+        self.assertIn('Antigravity local macOS qualification evidence: /fixture/mac', mac_notes)
+        self.assertFalse(any('Termux' in note for note in mac_notes))
+
     def test_scope_selection_controls_admission_status_and_remediation(self):
         review = ['--workflow', 'review']
         self.assertEqual(qualify_agy.main(['--check', *review]), 1)

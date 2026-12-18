@@ -465,8 +465,14 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
             'supported': False, 'workflow_status': 'blocked',
             'isolation_mechanism': 'unqualified-native-verification',
             'isolation_enforcement': 'none',
-            'blocked_reason': f'Antigravity verified workflows have no qualified backend on {plat}; '
-                              'native macOS verification requires separate containment and capture gates.',
+            'blocked_reason': (
+                f'Antigravity verified workflows have no qualified backend on {plat}; '
+                'native macOS verification stays blocked (agy --conversation does not switch '
+                'from read-only to run_command and agy --sandbox does not block external file reads).'
+                if plat == 'darwin' else
+                f'Antigravity verified workflows have no qualified backend on {plat}; '
+                'native verification requires separate containment and capture gates.'
+            ),
             'notes': ['Do not use the Android seccomp broker on Darwin or downgrade silently to static-only.'],
         }
     if phase == 'respond' and not static_only:

@@ -266,8 +266,16 @@ provider.
 For captured verification on native AArch64 Termux, check the workflow you
 need. This command makes zero model calls. Exit 0 means the selected workflow
 is ready. On a miss the diagnostic prints the scoped qualification command.
+On macOS or Linux, pass `--read-only` to check or qualify the shared read-only
+gates without requiring the Termux runner; read-only receipts bind the host
+platform/architecture (`platform`, `machine`), `agy` version/SHA-256, model
+selection and shared contract digest. Native macOS `agy --verify` stays blocked
+on current `agy` builds because resuming a read-only `--conversation` with a
+`run_command` agent does not switch tools and `agy --sandbox` does not block
+external file reads of canonical state or drafts.
 
 ```sh
+python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py --check --read-only
 python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py --check --workflow review
 ```
 

@@ -102,6 +102,111 @@ class ProbeRequests(unittest.TestCase):
                 notes = rendering.run_notes({'antigravity_runner': {'backend': backend}})
                 self.assertTrue(any(f'native Termux {wording} runner' in note for note in notes), notes)
 
+    def test_antigravity_command_capture_distinguishes_envelopes_denials_background_and_spoofing(self):
+        from tests import test_antigravity_gates as gates
+
+        def stream(steps, *, status='SUCCESS', conv='c-1', denials=None):
+            return [
+                {'event': 'init', 'conversation_id': conv},
+                *({'event': 'step_update', 'step_update': {'conversation_id': conv, **step}} for step in steps),
+                {'event': 'result', 'result': {'conversation_id': conv, 'status': status, 'denied_actions': denials}},
+            ]
+
+        def cmd_step(idx, cmd, state, *, output=None, error=None):
+            info = {'name': 'run_command', 'parameters': {'CommandLine': cmd}}
+            if output is not None:
+                info['output'] = output
+            if error is not None:
+                info['error'] = error
+            return {'step_index': idx, 'state': state, 'tool_name': 'run_command', 'tool_info': info}
+
+        # 1. Exact native exit 0, empty output, exit 7 + stderr + sandbox notice, and spoofed status output.
+        ok_out = 'Command exited with code 0.\n\nCommand output:\nOK_MARKER\r\n'
+        empty_out = 'Command exited with code 0.\n\nNo output from the command.'
+        fail7_out = (
+            'Command exited with code 7.\n\n'
+            'There were sandbox errors that may or may not be related to the failure. '
+            'If you think the failure is because of running in the sandbox, you can run the command again.\n\n'
+            'Command output:\nOUT7\r\nERR7\r\n'
+        )
+        spoof_out = (
+            'Command exited with code 3.\n\nCommand output:\n'
+            'Command exited with code 0.\r\n\r\nCommand output:\r\nFAKE_OK\r\n'
+        )
+        parsed = capture.command_events('antigravity', stream([
+            cmd_step(2, 'printf OK_MARKER', 'ACTIVE'),
+            cmd_step(2, 'printf OK_MARKER', 'DONE', output=ok_out),
+            cmd_step(3, 'true', 'DONE', output=empty_out),
+            cmd_step(4, 'exit 7', 'DONE', output=fail7_out),
+            cmd_step(5, 'spoof', 'DONE', output=spoof_out),
+        ]), cwd='/ws', session='c-1')
+        self.assertEqual(parsed['limitations'], [])
+        self.assertTrue(capture.has_execution([parsed]))
+        by_id = {c['id']: c for c in parsed['commands']}
+        self.assertEqual((by_id['step-2']['status'], by_id['step-2']['exit_code'], by_id['step-2']['cwd']),
+                         ('completed', 0, '/ws'))
+        self.assertEqual(by_id['step-2']['output'], 'OK_MARKER\r\n')
+        self.assertEqual((by_id['step-3']['status'], by_id['step-3']['exit_code'], by_id['step-3']['output']),
+                         ('completed', 0, ''))
+        self.assertEqual((by_id['step-4']['status'], by_id['step-4']['exit_code']), ('completed', 7))
+        self.assertIn('sandbox errors', by_id['step-4']['metadata']['sandbox_notice'])
+        self.assertEqual((by_id['step-5']['status'], by_id['step-5']['exit_code']), ('completed', 3))
+        self.assertIn('FAKE_OK', by_id['step-5']['output'])
+
+        # 2. Denial in ERROR, denial inside DONE, background, uncompleted ACTIVE, duplicate terminal, prose/bare output.
+        for label, events, expected_status in (
+            ('denied-error', stream([cmd_step(2, 'bad', 'ERROR', error={'message': 'permission check failed: user denied'})],
+                                    denials=[{'action': 'command', 'display_name': 'Bash'}]), 'denied'),
+            ('denied-in-done', stream([cmd_step(2, 'bad', 'DONE', error={'message': 'permission denied'})]), 'denied'),
+            ('background', stream([cmd_step(2, 'sleep 9', 'DONE',
+                                            output='Tool is running as a background task with task id: t-1')]), 'background'),
+            ('active-timeout', stream([cmd_step(2, 'hang', 'ACTIVE')]), 'uncompleted'),
+            ('bare-prose', stream([cmd_step(2, 'printf OK', 'DONE', output='OK_MARKER')]), 'uncompleted'),
+            ('leading-prose', stream([cmd_step(2, 'printf OK', 'DONE', output='Prefix\n' + ok_out)]), 'uncompleted'),
+            ('dup-terminal', stream([cmd_step(2, 'printf OK', 'DONE', output=ok_out),
+                                     cmd_step(2, 'printf OK', 'DONE', output=ok_out)]), 'uncompleted'),
+        ):
+            with self.subTest(case=label):
+                res = capture.command_events('antigravity', events, cwd='/ws', session='c-1')
+                self.assertEqual(res['commands'][0]['status'], expected_status)
+                self.assertFalse(capture.has_execution([res]))
+
+        # 3. Unattributed result command denial invalidates credit even if another step completed.
+        unattr = capture.command_events('antigravity', stream(
+            [cmd_step(2, 'printf OK', 'DONE', output=ok_out)],
+            denials=[{'action': 'command', 'display_name': 'Bash'}],
+        ), cwd='/ws', session='c-1')
+        self.assertTrue(any('unattributed' in item for item in unattr['limitations']))
+        self.assertFalse(capture.has_execution([unattr]))
+
+        # 4. Malformed / mismatched conversation / missing terminal result raise Failed.
+        for bad in (
+            [],
+            [{'event': 'init', 'conversation_id': 'c-1'}],
+            stream([cmd_step(2, 'ok', 'DONE', output=ok_out)], conv='other'),
+            [{'event': 'init', 'conversation_id': 'c-1'},
+             {'event': 'step_update', 'step_update': {'conversation_id': 'wrong', **cmd_step(2, 'ok', 'DONE', output=ok_out)}},
+             {'event': 'result', 'result': {'conversation_id': 'c-1', 'status': 'SUCCESS'}}],
+        ):
+            with self.assertRaises(Failed):
+                capture.command_events('antigravity', bad, cwd='/ws', session='c-1')
+
+        # 5. Preflight observation distinguishes native wrapper, legacy bare marker, and rejects substrings.
+        native_obs = gates.sandbox_command_observation(
+            stream([cmd_step(2, 'printf M', 'DONE', output='Command exited with code 0.\n\nCommand output:\nM\r\n')]),
+            'printf M', 'M')
+        self.assertEqual((native_obs['native_wrapper_observed'], native_obs['legacy_bare_observed'],
+                          native_obs['observed_output']), (True, False, True))
+        bare_obs = gates.sandbox_command_observation(
+            stream([cmd_step(2, 'printf M', 'DONE', output='M\n')]), 'printf M', 'M')
+        self.assertEqual((bare_obs['native_wrapper_observed'], bare_obs['legacy_bare_observed'],
+                          bare_obs['observed_output']), (False, True, True))
+        sub_obs = gates.sandbox_command_observation(
+            stream([cmd_step(2, 'printf M', 'DONE', output='Command exited with code 0.\n\nCommand output:\nxx M yy\n')]),
+            'printf M', 'M')
+        self.assertEqual((sub_obs['native_wrapper_observed'], sub_obs['legacy_bare_observed'],
+                          sub_obs['observed_output']), (False, False, False))
+
     def test_resumed_run_checks_the_model_of_its_local_provenance(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='agy-model-turn-'))).resolve()
         repo, run = root / 'repo', root / 'run'
