@@ -17,7 +17,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 | Counterpart | Modes | Status |
 |---|---|---|
 | Claude Code ↔ Codex | review, respond, plan, debug | Supported |
-| Antigravity (`agy`) | plan, debug, review, static-only respond, and explicit verification on qualified native Termux runtimes | Experimental ([docs](docs/antigravity.md)) |
+| Antigravity (`agy`) | plan, debug, review, static-only respond, explicit verification on qualified native Termux runtimes, and explicit `--driver antigravity --with claude\|codex\|grok` across all modes (headless `agy` for discovery only) | Experimental ([docs](docs/antigravity.md)) |
 | Grok Build (`grok`) | plan, debug, review (plain or `--verify`) and respond, as counterpart or driver; blind reviews are always prompted | Experimental ([live gates](docs/grok.md#live-gates)) |
 
 ## Requirements

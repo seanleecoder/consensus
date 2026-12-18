@@ -1,6 +1,6 @@
 ---
 name: consensus
-description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart (with verification on qualified native Termux runtimes) and an explicit outer driver for plan, debug and candidate-only respond; Grok Build is an optional counterpart or driver.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart (with verification on qualified native Termux runtimes) and an explicit outer driver in every mode; Grok Build is an optional counterpart or driver.
 ---
 
 # Consensus
@@ -8,9 +8,9 @@ description: Reach agreement with a second harness on a fresh review, follow-up 
 You are the driver: Claude Code, Codex, Grok Build or Antigravity. The counterpart
 defaults to the other of Claude Code and Codex; Antigravity is an optional
 plan/debug/review/respond counterpart and an explicit outer driver (`--driver
-antigravity --with claude|codex|grok`) for `plan`, `debug` and candidate-only
-`respond` (without `--discover`); Grok is an optional counterpart or driver in
-every mode. Exchange through `consult.py`; the user is not a relay.
+antigravity --with claude|codex|grok`) in every mode; Grok is an optional
+counterpart or driver in every mode. Exchange through `consult.py`; the user is
+not a relay.
 
 **Stop at a report.** Agreement never authorizes implementation, posting,
 resolving threads or publishing. The user chooses the next action. When the user
@@ -71,17 +71,20 @@ Driver detection uses CLAUDECODE/CODEX_THREAD_ID/GROK_SESSION_ID. Pass
 `--driver claude|codex|grok|antigravity` when several or none are set (Antigravity
 is never inferred automatically). A Grok driver always passes
 `--with claude|codex|antigravity`; an Antigravity driver always passes
-`--with claude|codex|grok` and supports `plan`, `debug` and candidate-only
-`respond` without `--discover` (no headless `agy` is started when Antigravity
-drives). `--with` overrides the other-harness default; driver and counterpart
+`--with claude|codex|grok`. In `plan`, `debug` and candidate-only `respond`
+(without `--discover`), driving with Antigravity starts no headless `agy`; in
+`review` (plain or `--verify`) and `respond --discover`, the driver side runs a
+headless `agy` prompted blind review and listing while the counterpart collects
+any verification credit. `--with` overrides the other-harness default; driver and counterpart
 must differ. As counterpart, Antigravity supports plan/debug, review and
 `respond --with antigravity --static-only`. For captured probes, pass explicit
 `--verify` on a qualified native Termux runtime. Antigravity has no native
-review command, so `findings` uses the consensus-owned blind prompt.
-Static-only follow-up accepts source-settled or blocked decisions and can reach
-`CHECKED SCOPE CLEAR`. Its full-branch discovery uses a chain discovery slot. Use
-narrow `new --read PATH` grants for required external files or directories and
-keep credentials and history out of the grants. See the
+review command, so `findings` uses the consensus-owned blind prompt on either
+side. Static-only follow-up accepts source-settled or blocked decisions and can
+reach `CHECKED SCOPE CLEAR`. Its full-branch discovery uses a chain discovery
+slot. `--read` and `--static-only` apply only when Antigravity is the
+counterpart; use narrow `new --read PATH` grants for required external files or
+directories and keep credentials and history out of the grants. See the
 [Antigravity adapter](docs/antigravity.md#consensus-provider).
 
 Grok supports plan/debug, review (plain or `--verify`) and respond, as

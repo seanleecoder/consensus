@@ -46,8 +46,12 @@ class PlatformPolicyTests(unittest.TestCase):
                 self.assertEqual(p['isolation_mechanism'], 'outer-driver-no-headless-agy')
             for phase in ('review', 'respond-discover'):
                 p = platform_policy.provider_policy('antigravity', phase, role='driver', platform_name=plat)
-                self.assertFalse(p['supported'], (plat, phase))
-                self.assertEqual(p['workflow_status'], 'blocked')
+                self.assertTrue(p['supported'], (plat, phase))
+                self.assertEqual(p['isolation_mechanism'], 'agy-read-only-agent-explicit-read-grants-backstop')
+                self.assertEqual(p['isolation_enforcement'], 'unverified-cli-sandbox')
+            bad = platform_policy.provider_policy('antigravity', 'unknown-phase', role='driver', platform_name=plat)
+            self.assertFalse(bad['supported'], plat)
+            self.assertEqual(bad['workflow_status'], 'blocked')
 
     def test_android_guidance_is_conditional(self):
         self.assertTrue(platform_policy.android_guidance_applicable('android'))
@@ -76,7 +80,8 @@ class PlatformPolicyTests(unittest.TestCase):
 
     def test_single_source_agy_driver_modes(self):
         self.assertIs(platform_policy.AGY_DRIVER_MODES, config.AGY_DRIVER_MODES)
-        self.assertEqual(platform_policy.agy_driver_phases(), ('plan', 'debug', 'respond-candidate-only'))
+        self.assertEqual(platform_policy.agy_driver_phases(),
+                         ('plan', 'debug', 'review', 'respond-candidate-only', 'respond-discover'))
 
     def test_darwin_f_getpath_buffer_fallback_special_files_and_hard_links(self):
         self.assertEqual(platform_policy._DARWIN_F_GETPATH_SIZE, 1024)
@@ -360,8 +365,10 @@ class PlatformCheckToolTests(unittest.TestCase):
         self.assertEqual(agy_driver['plan']['status'], 'observed')
         self.assertEqual(agy_driver['debug']['status'], 'observed')
         self.assertEqual(agy_driver['respond-candidate-only']['status'], 'observed')
-        self.assertEqual(agy_driver['review']['status'], 'blocked')
-        self.assertEqual(agy_driver['respond-discover']['status'], 'blocked')
+        self.assertEqual(agy_driver['review']['status'], 'observed')
+        self.assertIn('read-only-isolation-unverified', agy_driver['review']['observed'])
+        self.assertEqual(agy_driver['respond-discover']['status'], 'observed')
+        self.assertIn('read-only-isolation-unverified', agy_driver['respond-discover']['observed'])
 
         agy_cp = report['workflows']['counterpart']['antigravity']
         self.assertEqual(agy_cp['plan']['status'], 'observed')
@@ -381,7 +388,10 @@ class PlatformCheckToolTests(unittest.TestCase):
         env = {'HOME': str(self.home), 'PATH': str(self.bin), 'XDG_STATE_HOME': str(self.root / 'state')}
         report = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='linux', probe_cli=True)
         self.assertFalse(report['clis']['antigravity']['found'])
-        self.assertEqual(report['workflows']['driver']['antigravity']['plan']['status'], 'advertised')
+        for wf in ('plan', 'debug', 'respond-candidate-only'):
+            self.assertEqual(report['workflows']['driver']['antigravity'][wf]['status'], 'advertised', wf)
+        for wf in ('review', 'respond-discover'):
+            self.assertEqual(report['workflows']['driver']['antigravity'][wf]['status'], 'blocked', wf)
         self.assertEqual(report['workflows']['counterpart']['antigravity']['plan']['status'], 'blocked')
 
     def test_android_grok_probes_skip_elf_and_unreadable_but_probe_text_wrapper(self):

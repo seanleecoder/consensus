@@ -352,9 +352,24 @@ def quota_exhausted(stderr):
     return None
 
 
-def unsupported(state, session, prompt, capture):
+def unsupported(state, session, prompt, capture, side='counterpart'):
     """Why this turn is outside what Antigravity supports, or None."""
-    if state.get('mode') not in AGY_MODES or state.get('driver') not in DRIVERS or state.get('driver') == 'antigravity':
+    if side not in SIDES or state.get('mode') not in AGY_MODES or state.get('driver') not in DRIVERS:
+        return ('antigravity requires a Claude, Codex or Grok driver in plan, debug, review, '
+                'static-only respond or respond with --verify on a qualified Termux runtime')
+    if side == 'driver':
+        if state.get('driver') != 'antigravity' or state.get('with') == 'antigravity':
+            return 'antigravity driver turns require an Antigravity driver with another counterpart'
+        if not ran_discovery(state):
+            return 'antigravity driver turns run only during discovery (review or respond --discover)'
+        if capture is not None:
+            return 'antigravity driver discovery cannot run verification probes'
+        if prompt is None:
+            return 'antigravity runs its prompted review only as the first turn of a review thread' if session else None
+        if not session:
+            return 'antigravity driver listing requires an active blind review session'
+        return None
+    if state.get('driver') == 'antigravity':
         return ('antigravity requires a Claude, Codex or Grok driver in plan, debug, review, '
                 'static-only respond or respond with --verify on a qualified Termux runtime')
     verified = state.get('verify') and isinstance(state.get('antigravity_runner'), dict)
@@ -430,7 +445,8 @@ def antigravity_exchange(run, workspace, runtime, session, prompt, schema, grant
                 *antigravity_permissions(*grants, default_mode=capture is not None)]
         if session:
             argv += ['--conversation', session]
-        env = antigravity_env(TMPDIR=str(private_tmp))
+        env = antigravity_env(TMPDIR=str(private_tmp),
+                              CONSENSUS_COUNTERPART=str(Path(run).resolve().parent))
         # Each exchange classifies its own stderr; publish_diagnostics keeps the run's copy.
         raw, diagnostics = gemini / 'stdout.ndjson', gemini / 'stderr.txt'
         options = {}
@@ -539,15 +555,18 @@ def archive_evidence(run, state, phase, historical):
     return index_path
 
 
-def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *, evidence=None, evidence_phase=None):
-    if reason := unsupported(state, session, prompt, capture):
+def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *,
+                     side='counterpart', evidence=None, evidence_phase=None):
+    if reason := unsupported(state, session, prompt, capture, side=side):
         raise Failed(reason)
+    if side == 'driver' and prompt is not None and schema != INVENTORY:
+        raise Failed('antigravity driver turns only run blind discovery review and candidate listing')
     repo = saved_repository(state)
     run = platform_policy.canonical_path(run)
     context = context_grant(run)
     if state.get('verify') and ((capture is None) != (prompt is None or schema == INVENTORY)):
         raise Failed('Antigravity verification must run after both inventories')
-    reads = explicit_reads(state)
+    reads = [] if side == 'driver' else explicit_reads(state)
     for grant in reads:
         try:
             resolved = platform_policy.canonical_path(grant)
@@ -559,9 +578,10 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
                          'move the run outside the grant or start a new run with narrower grants')
     grants = [repo, context, *reads]
     if evidence is not None:
-        if (not static_respond(state) or not state.get('supplied') or prompt is None or schema == INVENTORY
-                or (state.get('discover') and any(side_record(state, side).get('phase') != 'inventory-complete'
-                                                  for side in SIDES))):
+        if (side != 'counterpart' or not static_respond(state) or not state.get('supplied')
+                or prompt is None or schema == INVENTORY
+                or (state.get('discover') and any(side_record(state, side_).get('phase') != 'inventory-complete'
+                                                  for side_ in SIDES))):
             raise Failed('static assessment evidence is only available after the blind inventories')
         paths, historical = evidence
         grants.extend(exact_evidence(paths))
@@ -573,7 +593,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
         if (isinstance(qualification, dict) and qualification.get('source') == 'local'
                 and qualification.get('model') != agy_qualifications.selected_model()):
             raise Failed('Antigravity model selection changed since local qualification; start a new run')
-    if state.get('verify'):
+    if state.get('verify') and side == 'counterpart':
         runner = agy_probes.identity()
         if runner != state['antigravity_runner']:
             raise Failed('Antigravity Termux runner changed; start a new run')
@@ -583,7 +603,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
         grants.extend(exact_evidence(capture['reads']))
     agy_qualifications.check_grants(grants)
     workspace = antigravity_workspace(run)
-    if static_respond(state):
+    if static_respond(state) and side == 'counterpart':
         isolate_legacy_evidence(run, context)
     # read_file cannot list or search: give the counterpart the paths to choose from.
     roots = grant_roots(grants)
@@ -608,7 +628,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     if reviewing:
         if (context / 'submodules.diff').is_file():
             preamble += f'Read {context / "submodules.diff"} for the local submodule patches.\n'
-        if limitation := review_coverage_note(state, limits, 'counterpart'):
+        if limitation := review_coverage_note(state, limits, side) if limits is not None else review_coverage_note(state):
             preamble += limitation + '\n'
     prompt = (f'The repository to investigate is {repo}. Read files by absolute path. '
               f'You cannot list directories or search. {context / "files.txt"} is a JSON array of '
@@ -659,5 +679,5 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
         answer = (thread, text, ''.join(dict.fromkeys(note for note in (request_notes, notes) if note)))
         capture.update(commands=commands, limitations=[])
     if limits is not None:
-        state['sides']['counterpart']['coverage_limits'] = limits
+        state['sides'][side]['coverage_limits'] = limits
     return answer

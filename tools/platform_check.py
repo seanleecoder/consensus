@@ -672,8 +672,8 @@ def inspect_workflows(clis, skills, *, plat=None):
     agy_qual = _agy_qualification_status(clis['antigravity'], plat)
     workflows = {}
 
-    # Driver role workflows; Antigravity modes derive from config.AGY_DRIVER_MODES plus blocked discovery.
-    agy_driver_phases = tuple(dict.fromkeys((*platform_policy.agy_driver_phases(), 'review', 'respond-discover')))
+    # Driver role workflows; Antigravity modes derive from config.AGY_DRIVER_MODES.
+    agy_driver_phases = platform_policy.agy_driver_phases()
     driver_specs = (
         ('claude', ('plan', 'debug', 'review', 'respond', 'respond-discover')),
         ('codex', ('plan', 'debug', 'review', 'respond', 'respond-discover')),
@@ -694,15 +694,23 @@ def inspect_workflows(clis, skills, *, plat=None):
                 observed.append(f'cli:{cli["binary"]}={cli["version"] or "unknown"}')
             if skill.get('resolves_to_checkout'):
                 observed.append('skill-linked-to-checkout')
+            needs_agy_cli = provider == 'antigravity' and phase in platform_policy.AGY_DRIVER_DISCOVERY_PHASES
             if not policy['supported']:
                 blocked.append(policy['blocked_reason'])
             elif provider != 'antigravity' and cli.get('launcher_blocked_reason'):
                 blocked.append(cli['launcher_blocked_reason'])
+            elif needs_agy_cli and cli.get('launcher_blocked_reason'):
+                blocked.append(cli['launcher_blocked_reason'])
+            elif needs_agy_cli and cli['found'] and cli.get('probe_error'):
+                blocked.append(cli['probe_error'])
             elif provider == 'grok' and plat == 'android' and cli.get('elf_binary') is True:
                 blocked.append('Android direct ELF grok binary is refused; guarded wrapper required')
-            elif provider != 'antigravity' and not cli['found']:
+            elif (provider != 'antigravity' or needs_agy_cli) and not cli['found']:
                 blocked.append(f'{cli["binary"]} not found on PATH')
-            # Antigravity outer driver does not need headless agy on PATH for AGY_DRIVER_MODES.
+            # Antigravity outer driver needs headless agy only for discovery phases (review, respond-discover).
+            if needs_agy_cli and cli['found'] and not agy_qual['read_only'] and not blocked:
+                observed.append('read-only-isolation-unverified')
+            blocked = list(dict.fromkeys(reason for reason in blocked if reason))
             status = 'blocked' if blocked else ('observed' if observed else 'advertised')
             workflows['driver'][provider][phase] = {
                 'status': status,

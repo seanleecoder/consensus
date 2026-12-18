@@ -1239,6 +1239,114 @@ class GrokRespond(GrokFixture, unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.state(run)['status'], 'agreed')
 
+    def test_grok_and_antigravity_both_prompted_pairings_cover_discovery_isolation_retry_and_verdicts(self):
+        from consensus_core import discovery
+        (self.repo / 'mod.py').write_text('x = 1\n')
+        fixtures.run_git(self.repo, 'add', 'mod.py')
+        fixtures.run_git(self.repo, 'commit', '-qm', 'add mod')
+
+        # 1. Antigravity driving Grok in verified review: both prompted, distinct prompt hashes,
+        # blind draft isolation, driver listing retry on same session, Grok verified discussion.
+        code, out, err = self.consult(
+            'new', '--driver', 'antigravity', '--with', 'grok',
+            '--mode', 'review', '--verify', '--base', 'HEAD~1', '--title', 'AGY Grok Review')
+        self.assertEqual(code, 0, err)
+        run = Path(out.strip())
+        self.assertNotIn('antigravity_runner', self.state(run))
+
+        self.script('agy',
+                    {'text': 'agy-driver-blind-secret'},
+                    {'text': 'bad json'},
+                    {'text': fixtures.listing(['bug in mod.py'])})
+        self.assertEqual(self.consult('findings', str(run), '--side', 'driver')[0], 1)
+        driver_sid = self.state(run)['sides']['driver']['session']
+        code, _, err = self.consult('findings', str(run), '--side', 'driver')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.state(run)['sides']['driver']['session'], driver_sid)
+        self.assertEqual(self.state(run)['sides']['driver']['review_kind'], 'prompted')
+        self.assertEqual(self.state(run)['sides']['driver']['review_prompt_sha'],
+                         consult.antigravity.REVIEW_PROMPT_SHA)
+        self.assertEqual(self.state(run)['sides']['driver']['coverage_limits'], [])
+
+        self.queue('grok', {'text': 'grok-counterpart-blind-secret'}, {'text': fixtures.listing([])})
+        code, _, err = self.consult('findings', str(run), '--side', 'counterpart')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.state(run)['sides']['counterpart']['review_kind'], 'prompted')
+        self.assertEqual(self.state(run)['sides']['counterpart']['review_prompt_sha'], grok.REVIEW_PROMPT_SHA)
+        self.assertEqual(self.state(run)['sides']['counterpart']['coverage_limits'], [])
+        # Blind draft isolation: Grok blind review and listing never saw Antigravity's raw review.
+        for call in self.calls('grok')[-2:]:
+            self.assertNotIn('agy-driver-blind-secret', call['prompt'])
+            self.assertFalse(any(name.startswith('sources/') for name in call['staged']))
+
+        fixtures.Consult.propose(self, run, {'1': 'withdraw'},
+                                 **{'1': {'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': ''}})
+        ans = fixtures.answer({'1': 'withdraw'}, checks={'1': 'static'})
+        ans['text']['items'][0].update(closure='refuted', duplicate_of='', recurrence_of='')
+        self.queue('grok', {**ans, 'events': shell_call('1', 'git status', SUCCESS)})
+        code, out, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('MERGE VERDICT: READY TO MERGE', out)
+        self.assertTrue(discovery.based_discovery(self.state(run)))
+        self.assertFalse(discovery.native_discovery(self.state(run)))
+        self.assertIn(config.BOTH_PROMPTED_GUIDANCE, self.calls('grok')[-1]['prompt'])
+        self.assertIn(config.PROMPTED_DRIVER_REVIEWED, self.calls('grok')[-1]['prompt'])
+        self.assertEqual(len(self.state(run)['executions']), 1)
+
+        # 2. Antigravity driving Grok in respond --discover --discovery-scope auto: full branch selected.
+        code, out, err = self.consult(
+            'new', '--driver', 'antigravity', '--with', 'grok', '--mode', 'respond',
+            '--discover', '--discovery-scope', 'auto', '--base', 'HEAD~1', '--title', 'AGY Grok Discover')
+        self.assertEqual(code, 0, err)
+        drun = Path(out.strip())
+        code, _, err = self.consult('supply', str(drun), stdin=json.dumps(self.envelope(claims=('c1',))))
+        self.assertEqual(code, 0, err)
+        manifest = json.loads((drun / 'sources/discovery.json').read_text())
+        self.assertEqual(manifest['effective'], 'full')
+        self.assertEqual(manifest['reason'], 'prompted Antigravity and Grok discovery uses the full branch')
+
+        # 3. Grok driving Antigravity in static-only respond --discover: both prompted, clean stays scoped.
+        code, out, err = self.consult(
+            'new', '--driver', 'grok', '--with', 'antigravity', '--mode', 'respond',
+            '--static-only', '--discover', '--base', 'HEAD~1', '--title', 'Grok AGY Static Discover')
+        self.assertEqual(code, 0, err)
+        srun = Path(out.strip())
+        code, _, err = self.consult('supply', str(srun), stdin=json.dumps(self.envelope(claims=('c1',))))
+        self.assertEqual(code, 0, err)
+        self.queue('grok', {'text': 'grok-driver-blind-secret'}, {'text': fixtures.listing([])})
+        self.assertEqual(self.consult('findings', str(srun), '--side', 'driver')[0], 0)
+        self.script('agy', {'text': 'agy-counterpart-blind-secret'}, {'text': fixtures.listing([])})
+        self.assertEqual(self.consult('findings', str(srun), '--side', 'counterpart')[0], 0)
+        for call in self.calls('agy')[-2:]:
+            self.assertNotIn('grok-driver-blind-secret', call['stdin'])
+        self.propose(srun, {'1': 'withdraw'})
+        self.script('agy', {'text': {
+            'items': [{
+                'id': '1', 'disposition': 'withdraw', 'reason': 'refuted', 'evidence': 'tracked.txt:1',
+                'check': 'static', 'unresolved_prerequisite': '', 'closure': 'refuted',
+                'duplicate_of': '', 'recurrence_of': '',
+            }], 'additions': [],
+        }})
+        code, _, err = self.consult('assess', str(srun))
+        self.assertEqual(code, 0, err)
+        sstate = self.state(srun)
+        sprop = json.loads((srun / 'proposal.json').read_text())
+        self.script('agy', {'text': {
+            'revision': 1,
+            'proposal_sha': consult.plan_digest(
+                sprop, sstate['registry_sha'], consult.source_pins(sstate), sstate['scope']),
+            'items': [{
+                'id': '1', 'disposition': 'withdraw', 'reason': 'agreed', 'evidence': 'tracked.txt:1',
+                'wording': 'approve', 'suggestion': '', 'check': 'static', 'unresolved_prerequisite': '',
+                'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '',
+            }], 'additions': [],
+        }})
+        code, out, err = self.consult('review', str(srun))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', out)
+        self.assertIn('Full-branch prompted discovery completed.', (srun / 'outcome.md').read_text())
+        self.assertFalse(discovery.native_discovery(self.state(srun)))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -2,6 +2,14 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Extended `--driver antigravity --with claude|codex|grok` across `review`,
+  `review --verify` and `respond --discover`, completing all 12 directed driver
+  × counterpart pairings: headless `agy` runtime/grant initialization runs for
+  discovery only, verified runs with Antigravity driving never demand the
+  Antigravity verification backend, `antigravity_turn`/`unsupported`/`coverage_limits`
+  generalize across both sides, headless `agy` receives `CONSENSUS_COUNTERPART`
+  same-root recursion refusal, and `tools/platform_check.py` distinguishes
+  no-headless outer-driver modes from discovery phases.
 - Added explicit `--driver antigravity --with claude|codex|grok` support for
   `plan`, `debug` and candidate-only `respond` (without `--discover`), skipping
   headless `agy` startup when Antigravity drives.

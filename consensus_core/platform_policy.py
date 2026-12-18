@@ -24,9 +24,18 @@ _DARWIN_PC_CASE_SENSITIVE = 11  # _PC_CASE_SENSITIVE in Darwin <sys/unistd.h>
 _LIBC = None
 
 
+AGY_DRIVER_DISCOVERY_PHASES = ('review', 'respond-discover')
+
+
 def agy_driver_phases():
     """Map config.AGY_DRIVER_MODES to workflow phase names so CLI and policy share one source."""
-    return tuple('respond-candidate-only' if mode == 'respond' else mode for mode in AGY_DRIVER_MODES)
+    phases = []
+    for mode in AGY_DRIVER_MODES:
+        if mode == 'respond':
+            phases.extend(('respond-candidate-only', 'respond-discover'))
+        else:
+            phases.append(mode)
+    return tuple(phases)
 
 
 def is_android(platform_name=None, *, has_android_api=None):
@@ -344,6 +353,19 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
                 'blocked_reason': f'{provider} is not registered as a driver', 'notes': notes,
             }
         if provider == 'antigravity':
+            if phase in AGY_DRIVER_DISCOVERY_PHASES:
+                return {
+                    'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
+                    'supported': True, 'workflow_status': 'advertised',
+                    'isolation_mechanism': 'agy-read-only-agent-explicit-read-grants-backstop',
+                    'isolation_enforcement': 'unverified-cli-sandbox',
+                    'blocked_reason': None,
+                    'notes': [
+                        'Driver-side discovery runs headless agy blind review and listing with explicit '
+                        'read grants and CONSENSUS_COUNTERPART recursion refusal; read-only isolation is '
+                        'only qualified on builds that passed the read-only live gates.',
+                    ],
+                }
             if phase in agy_driver_phases():
                 return {
                     'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
@@ -357,10 +379,9 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
             return {
                 'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
                 'supported': False, 'workflow_status': 'blocked',
-                'isolation_mechanism': 'headless-agy-driver-discovery',
+                'isolation_mechanism': 'none',
                 'isolation_enforcement': 'none',
-                'blocked_reason': 'Antigravity driver discovery (review and respond --discover) is blocked '
-                                  'until headless driver-side blind review and listing are qualified.',
+                'blocked_reason': f'unsupported Antigravity driver phase: {phase}',
                 'notes': notes,
             }
         if provider == 'grok':

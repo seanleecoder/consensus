@@ -362,6 +362,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                 prompt += STATIC_EVIDENCE
         if harness == 'grok':
             options.update(side=side, **grok_inputs(run, state, prompt, schema, capture))
+        elif harness == 'antigravity':
+            options['side'] = side
         if capture is not None and harness == 'antigravity':
             commits = reviewed_commits(Path(run), state)
             if state['mode'] == 'respond':
@@ -524,21 +526,25 @@ def cmd_new(args):
     base_sha = args.base and head(repo, args.base)  # Pinned: a fetch mid-run must not move the scope.
     if args.base and not base_sha:  # Now, not on the first turn: a typo must not cost a run.
         raise Failed(f'--base {args.base} is not a commit in {repo}')
+    agy_counterpart = args.counterpart == 'antigravity'
+    agy_driver_discovery = args.driver == 'antigravity' and (args.mode == 'review' or args.discover)
+    agy_headless = agy_counterpart or agy_driver_discovery
     counterpart_state = {}
-    if args.counterpart == 'antigravity':
-        repo, counterpart_state = antigravity.antigravity_new(repo, STATE_ROOT, args.read)
+    if agy_headless:
+        repo, counterpart_state = antigravity.antigravity_new(repo, STATE_ROOT, args.read if agy_counterpart else ())
         agy = counterpart_state['antigravity_runtime']
         counterpart_state['antigravity_read_only_qualification'] = agy_qualifications.read_only_provenance(agy)
-        if args.verify:
+        if args.verify and agy_counterpart:
             runner = agy_probes.identity()
             scope = agy_probes.workflow(args.mode, args.discover)
             counterpart_state['antigravity_verify_qualification'] = agy_qualifications.require_qualification(
                 agy, runner, scope)
             counterpart_state['antigravity_runner'] = runner
     # After Antigravity's own, more specific repository refusals; before anything is created.
-    check_run_location(STATE_ROOT, repo, args.verify, args.counterpart, args.driver, new=True)
-    if args.counterpart == 'antigravity':
-        agy_qualifications.check_grants((repo, *args.read))
+    check_run_location(STATE_ROOT, repo, args.verify, args.counterpart, args.driver,
+                       new=True, mode=args.mode, discover=args.discover)
+    if agy_headless:
+        agy_qualifications.check_grants((repo, *(args.read if agy_counterpart else ())))
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
                                else ([], None))
     slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:40] or 'run'
@@ -611,14 +617,16 @@ def require_usable(state):
 INSIDE_REPO = 'run artifacts must live outside the repository; set XDG_STATE_HOME accordingly'
 
 
-def check_run_location(run, repo, verify, counterpart, driver=None, *, new):
+def check_run_location(run, repo, verify, counterpart, driver=None, *, new, mode=None, discover=False):
     """Never put run artifacts in paths traversed by the repository snapshots. Antigravity's
     grants and Grok's read denials of the state root must not overlap the checkout either."""
     try:
         path = platform_policy.canonical_path(run)
         repo_path = platform_policy.canonical_path(repo)
         in_checkout = platform_policy.path_within(path, repo_path, conservative=True)
-        may_ignore = not verify and counterpart not in PROMPTED_PROVIDERS and driver != 'grok'
+        agy_driver_discovery = driver == 'antigravity' and (mode == 'review' or bool(discover))
+        may_ignore = (not verify and counterpart not in PROMPTED_PROVIDERS and driver != 'grok'
+                      and not agy_driver_discovery)
         allowed = (not in_checkout or may_ignore) and not any(
             platform_policy.path_within(path, directory, conservative=True)
             for directory in integrity.git_directories(repo_path))
@@ -641,11 +649,13 @@ def active_run(run):
         # read-only first, so a live turn is not diagnosed as an interruption.
         state = load(run)
         require_usable(state)
-        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'], new=False)
+        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'],
+                           new=False, mode=state['mode'], discover=state.get('discover', False))
     with locked(run, create=create_lock):
         state = load(run)
         require_usable(state)
-        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'], new=False)
+        check_run_location(run, state['repo'], state['verify'], state['with'], state['driver'],
+                           new=False, mode=state['mode'], discover=state.get('discover', False))
         registry = candidates(run, state) if candidate_mode(state) else None
         try:
             yield state, registry
@@ -1410,9 +1420,8 @@ def main(argv=None):
             args.counterpart = args.counterpart or DEFAULT_WITH[args.driver]
             if args.counterpart == args.driver:
                 parser.error('driver and counterpart must be different harnesses')
-            if args.driver == 'antigravity' and (args.mode not in AGY_DRIVER_MODES or args.discover):
-                parser.error('antigravity driver currently supports plan, debug and candidate-only respond '
-                             '(without --discover)')
+            if args.driver == 'antigravity' and args.mode not in AGY_DRIVER_MODES:
+                parser.error(f'antigravity driver supports {", ".join(AGY_DRIVER_MODES)}')
             if args.static_only and (args.mode != 'respond' or args.counterpart != 'antigravity' or args.verify):
                 parser.error('--static-only requires --mode respond --with antigravity without --verify')
             if (args.counterpart == 'antigravity' and args.mode == 'respond'

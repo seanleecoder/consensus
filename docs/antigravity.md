@@ -1,8 +1,13 @@
 # Antigravity (Gemini) as a consensus counterpart
 
-**Experimental.** Claude Code and Codex can call Antigravity with `--with antigravity`
-for plan, debug, review, and respond. Respond requires `--static-only` or explicit
-`--verify` on a qualified native Termux runtime.
+**Experimental.** Claude Code, Codex and Grok Build can call Antigravity with
+`--with antigravity` for plan, debug, review, and respond (respond requires
+`--static-only` or explicit `--verify` on a qualified native Termux runtime).
+Antigravity can also drive with explicit `--driver antigravity --with claude|codex|grok`
+in every mode: `plan`, `debug` and candidate-only `respond` skip headless `agy`,
+while `review` (plain or `--verify`) and `respond --discover` initialize headless
+`agy` only for driver-side blind discovery and listing (the counterpart runs any
+verified discussion, without requiring the Antigravity verification backend).
 Letting `agy` itself discover the skill is an
 optional route that needs agent-config's Antigravity plugin
 ([upgrading from agent-config](upgrading-from-agent-config.md)); the public
@@ -221,6 +226,9 @@ resolved path, version and digest. The adapter checks that identity before
 launch and before accepting a successful result, with the updater disabled
 for its processes.
 
+The adapter also sets `CONSENSUS_COUNTERPART` to the run's state root for
+headless `agy` turns so nested `consult.py` mutations on the same state root are
+refused.
 The controlled agent allows `read_file` and `finish`. Its workspace disables
 inherited customizations, MCP and default components. Each turn uses a fresh
 `--gemini_dir` because global MCP can start before agent settings apply. The

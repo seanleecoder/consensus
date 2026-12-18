@@ -123,8 +123,9 @@ PROMPTED_PROVIDERS = ('antigravity', 'grok')  # No native review command: blind 
 
 AGY_MODES = ('plan', 'debug', 'review', 'respond')
 
-# Outer-driver modes that do not invoke a driver-side headless agy (candidate-only respond excludes --discover).
-AGY_DRIVER_MODES = ('plan', 'debug', 'respond')
+# Modes supported when Antigravity drives (plan/debug/candidate-only respond skip headless agy;
+# review and respond --discover run headless agy blind review and candidate listing).
+AGY_DRIVER_MODES = AGY_MODES
 
 QUIET_GIT = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_CONFIG_COUNT': '2',
              'GIT_CONFIG_KEY_0': 'core.fsmonitor', 'GIT_CONFIG_VALUE_0': 'false',
