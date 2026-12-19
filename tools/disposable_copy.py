@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -61,7 +60,12 @@ def main(argv=None) -> int:
                     print(json.dumps(report, indent=2))
                     return 0
                 print(json.dumps(report), file=sys.stderr, flush=True)
-                result = subprocess.run(cmd, cwd=copy.path, env=dict(os.environ))
+                try:
+                    # Without repository-routing Git variables, so Git in the copy acts on the copy.
+                    result = subprocess.run(cmd, cwd=copy.path, env=disposable.git_env())
+                except OSError as error:
+                    print(f'disposable_copy: cannot run {cmd[0]}: {error.strerror or error}', file=sys.stderr)
+                    return 127
                 return result.returncode
     except Failed as error:
         print(f'disposable_copy: {error}', file=sys.stderr)

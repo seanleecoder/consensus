@@ -3,6 +3,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -177,6 +178,220 @@ class DisposableCopyTests(unittest.TestCase):
             self.assertEqual(report['cwd'], res.stdout.strip())
             self.assertFalse(Path(report['cwd']).exists(), 'CLI helper must clean up copy on exit')
             self.assertEqual(integrity.changes(before, integrity.snapshot(repo)), [])
+
+    # Regressions for the 1cbd4f4 review findings (consensus plan, revision 2).
+
+    def test_inherited_git_routing_env_neither_selects_snapshot_nor_redirects_writes(self):
+        # Finding 7: an absolute inherited GIT_INDEX_FILE (as git exports to commit -a hooks).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = _make_repo(root / 'repo')
+            alt = root / 'alt.index'
+            (repo / 'extra.txt').write_text('extra\n')
+            _git(repo, 'read-tree', f'--index-output={alt}', 'HEAD')
+            subprocess.run(['git', 'update-index', '--add', 'extra.txt'], cwd=repo, check=True,
+                           env={**os.environ, 'GIT_INDEX_FILE': str(alt)})
+            live_index, alt_index = (repo / '.git/index').read_bytes(), alt.read_bytes()
+            expected = integrity.scope_digest({'repo': str(repo), 'base_sha': None},
+                                              base_env=disposable.git_env())
+            tool = Path(__file__).resolve().parents[1] / 'tools/disposable_copy.py'
+            res = subprocess.run(
+                [sys.executable, '-B', str(tool), '--repo', str(repo), '--',
+                 'sh', '-c', 'echo x > new && git add new'],
+                capture_output=True, text=True, timeout=60,
+                env={**os.environ, 'GIT_INDEX_FILE': str(alt)},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            report = json.loads(res.stderr.strip().splitlines()[0])
+            self.assertEqual(report['scope_digest'], expected)
+            self.assertEqual((repo / '.git/index').read_bytes(), live_index)
+            self.assertEqual(alt.read_bytes(), alt_index)
+
+    def test_explicit_destination_race_never_deletes_competing_directory(self):
+        # Finding 8: another caller creates the destination just before the exclusive mkdir.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = _make_repo(root / 'repo')
+            dest = root / 'dest'
+            real_mkdir = Path.mkdir
+
+            def racing_mkdir(self, *args, **kwargs):
+                if self == dest and not self.exists():
+                    real_mkdir(self)
+                    (self / 'sentinel.txt').write_text('competing caller\n')
+                return real_mkdir(self, *args, **kwargs)
+
+            with mock.patch.object(Path, 'mkdir', autospec=True, side_effect=racing_mkdir):
+                with self.assertRaises(Failed):
+                    disposable.create_disposable_copy(repo, destination=dest)
+            self.assertEqual((dest / 'sentinel.txt').read_text(), 'competing caller\n')
+
+    def test_explicit_destination_is_created_private_under_umask_022(self):
+        # Finding 10.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = _make_repo(root / 'repo')
+            old = os.umask(0o022)
+            try:
+                with disposable.create_disposable_copy(repo, destination=root / 'dest') as copy:
+                    self.assertEqual(stat.S_IMODE(copy.path.stat().st_mode), 0o700)
+            finally:
+                os.umask(old)
+
+    def test_unstaged_deletion_is_copied_as_a_deletion(self):
+        # Findings 1/9.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = _make_repo(root / 'repo')
+            (repo / 'b.txt').write_text('b\n')
+            _git(repo, 'add', 'b.txt')
+            _git(repo, 'commit', '-qm', 'b')
+            (repo / 'b.txt').unlink()
+            expected = integrity.scope_digest({'repo': str(repo), 'base_sha': None})
+            with disposable.create_disposable_copy(repo) as copy:
+                self.assertEqual(copy.scope_digest, expected)
+                self.assertFalse(os.path.lexists(copy.path / 'b.txt'))
+                self.assertIn('b.txt', _git(copy.path, 'ls-files').splitlines())
+                status = lambda path: subprocess.run(  # noqa: E731 - unstripped porcelain
+                    ['git', 'status', '--porcelain'], cwd=path, check=True, capture_output=True, text=True).stdout
+                self.assertEqual(status(copy.path), status(repo))
+                self.assertEqual(status(repo), ' D b.txt\n')
+
+    def test_symlinks_that_leave_the_copy_or_are_traversed_are_refused(self):
+        # Findings 6/2: lexical escapes, a physical escape, a cycle and a symlinked parent.
+        def excess(repo, root):  # Lexically clamps at / back into the live checkout.
+            (repo / 'esc').symlink_to('../' * 40 + str(repo / 'app.py').lstrip('/'))
+
+        def sibling(repo, root):
+            (repo / 'sib').symlink_to('../repo/app.py')
+
+        def physical(repo, root):
+            (repo / 'dirlink').symlink_to('.')
+            (repo / 'x').symlink_to('dirlink/../outside.txt')
+
+        def cycle(repo, root):
+            (repo / 'a').symlink_to('b')
+            (repo / 'b').symlink_to('a')
+
+        def symlinked_parent(repo, root):  # Cached d/f, but the working tree's d is now a link.
+            (repo / 'd').mkdir()
+            (repo / 'd/f').write_text('tracked\n')
+            _git(repo, 'add', 'd/f')
+            _git(repo, 'commit', '-qm', 'd')
+            (repo / 'd/f').unlink()
+            (repo / 'd').rmdir()
+            (repo / 'sub').mkdir()
+            (repo / 'sub/f').write_text('inside\n')
+            (repo / 'd').symlink_to('sub')
+
+        cases = ((excess, 'escapes the repository root'), (sibling, 'escapes the repository root'),
+                 (physical, 'resolves outside the copy'), (cycle, 'cycle'),
+                 (symlinked_parent, 'lies under symlink'))
+        for setup, message in cases:
+            with self.subTest(setup.__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                repo = _make_repo(root / 'repo')
+                (root / 'outside.txt').write_text('OUTSIDE\n')
+                setup(repo, root)
+                dest = root / 'copy'
+                with self.assertRaisesRegex(Failed, message):
+                    disposable.create_disposable_copy(repo, destination=dest)
+                self.assertFalse(dest.exists())
+                self.assertEqual((root / 'outside.txt').read_text(), 'OUTSIDE\n')
+
+    def test_file_budget_counts_symlinks(self):
+        # Finding 11: the working tree holds only links, so a link crosses the limit.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / 'repo'
+            repo.mkdir()
+            _git(repo, 'init', '-q')
+            (repo / 'l1').symlink_to('l2')
+            (repo / 'l2').symlink_to('nowhere')
+            _git(repo, 'add', '.')
+            _git(repo, '-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-qm', 'links')
+            with disposable.create_disposable_copy(repo, allow_clone=False) as copy:
+                total = copy.total_files
+            dest = root / 'dest'
+            with self.assertRaisesRegex(Failed, 'file count limit'):
+                disposable.create_disposable_copy(repo, destination=dest, allow_clone=False,
+                                                  max_files=total - 1)
+            self.assertFalse(dest.exists())
+
+    def test_shallow_clone_and_worktree_private_refs_are_copied(self):
+        # Finding 3.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = _make_repo(root / 'src')
+            (src / 'app.py').write_text('VALUE = 2\n')
+            _git(src, 'commit', '-qam', 'second')
+            main = root / 'shallow'
+            _git(root, 'clone', '-q', '--depth', '1', f'file://{src}', str(main))
+            _git(main, 'config', 'user.email', 'test@example.com')
+            _git(main, 'config', 'user.name', 'Test')
+            _git(main, 'update-ref', 'refs/bisect/bad', 'HEAD')
+            _git(main, 'branch', 'topic/bisect')
+            worktree = root / 'wt'
+            _git(main, 'worktree', 'add', '-q', '-b', 'wt-branch', str(worktree))
+            (worktree / 'app.py').write_text('VALUE = 3\n')
+            _git(worktree, 'commit', '-qam', 'worktree')
+            _git(worktree, 'update-ref', 'refs/bisect/bad', 'HEAD')
+            worktree_bad = _git(worktree, 'rev-parse', 'refs/bisect/bad')
+            self.assertNotEqual(worktree_bad, _git(main, 'rev-parse', 'refs/bisect/bad'))
+            with disposable.create_disposable_copy(worktree) as copy:
+                self.assertEqual(_git(copy.path, 'rev-parse', '--is-shallow-repository'), 'true')
+                self.assertEqual(len(_git(copy.path, 'log', '--oneline').splitlines()), 2)
+                self.assertEqual(_git(copy.path, 'rev-parse', 'refs/bisect/bad'), worktree_bad)
+                _git(copy.path, 'rev-parse', '--verify', 'refs/heads/topic/bisect')
+
+    def test_repository_format_filemode_and_split_index(self):
+        # Finding 4: filemode is preserved; extensions and a split index are refused.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with self.subTest('filemode false'):
+                repo = _make_repo(root / 'filemode')
+                _git(repo, 'config', 'core.filemode', 'false')
+                os.chmod(repo / 'app.py', 0o755)
+                status = lambda path: subprocess.run(  # noqa: E731 - unstripped porcelain
+                    ['git', 'status', '--porcelain'], cwd=path, check=True, capture_output=True, text=True).stdout
+                with disposable.create_disposable_copy(repo) as copy:
+                    self.assertEqual(status(copy.path), status(repo))
+            with self.subTest('sha256'):
+                repo = root / 'sha256'
+                repo.mkdir()
+                _git(repo, 'init', '-q', '--object-format=sha256')
+                with self.assertRaisesRegex(Failed, 'extensions.objectformat'):
+                    disposable.create_disposable_copy(repo, destination=root / 'dest-sha256')
+                self.assertFalse((root / 'dest-sha256').exists())
+            with self.subTest('split index'):
+                repo = _make_repo(root / 'split')
+                _git(repo, 'update-index', '--split-index')
+                with self.assertRaisesRegex(Failed, r'core\.splitIndex'):
+                    disposable.create_disposable_copy(repo, destination=root / 'dest-split')
+                self.assertFalse((root / 'dest-split').exists())
+
+    def test_operational_errors_are_failed_without_traceback(self):
+        # Finding 5: a copy-time OSError and a command that does not exist.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = _make_repo(root / 'repo')
+            dest = root / 'dest'
+            denied = OSError(errno.EACCES, os.strerror(errno.EACCES), str(repo / 'app.py'))
+            with mock.patch.object(disposable, '_copy_regular_bounded', side_effect=denied):
+                with self.assertRaisesRegex(Failed, 'app.py.*' + os.strerror(errno.EACCES)):
+                    disposable.create_disposable_copy(repo, destination=dest, allow_clone=False)
+            self.assertFalse(dest.exists())
+
+            tool = Path(__file__).resolve().parents[1] / 'tools/disposable_copy.py'
+            res = subprocess.run(
+                [sys.executable, '-B', str(tool), '--repo', str(repo), '--', 'no-such-command-xyz'],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(res.returncode, 127, res.stderr)
+            self.assertIn('disposable_copy: cannot run no-such-command-xyz', res.stderr)
+            self.assertNotIn('Traceback', res.stderr)
+            report = json.loads(res.stderr.strip().splitlines()[0])
+            self.assertFalse(Path(report['cwd']).exists())
 
 
 class IdleSleepGuardTests(unittest.TestCase):

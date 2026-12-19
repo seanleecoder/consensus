@@ -5,6 +5,8 @@ bounded ordinary file copying otherwise. Every copy is bound to the frozen
 dirty/staged snapshot (integrity.scope_digest), excludes gitignored/unrelated
 data, avoids symlinks or Git pointers back to the live tree, reports actual cwd
 and copy limitations, and blocks (raises Failed) if fidelity cannot be verified.
+Git runs with repository-routing variables removed (git_env), so an inherited
+GIT_INDEX_FILE or GIT_DIR can neither select the snapshot nor redirect writes.
 """
 from __future__ import annotations
 
@@ -14,7 +16,6 @@ import os
 from pathlib import Path
 import shutil
 import stat
-import tempfile
 
 import check_env
 
@@ -33,6 +34,24 @@ _CLONE_FALLBACK_ERRNOS = frozenset({
     errno.EINVAL,
 })
 _CLONEFILE_LIBC = None
+_MAX_LINK_HOPS = 40
+# Ref namespaces private to each worktree; only direct children of refs/.
+_WORKTREE_PRIVATE_REFS = frozenset({'bisect', 'worktree', 'rewritten'})
+# Variables that route Git to another repository, index or object store, or inject
+# configuration (such as core.worktree) on the command line.
+GIT_ROUTING_ENV = frozenset({
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE',
+    'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT',
+})
+_GIT_CONFIG_PREFIXES = ('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')
+
+
+def git_env(env=None) -> dict:
+    """A copy of env (default os.environ) without repository-routing Git variables."""
+    source = os.environ if env is None else env
+    return {key: value for key, value in source.items()
+            if key not in GIT_ROUTING_ENV and not key.startswith(_GIT_CONFIG_PREFIXES)}
 
 
 def _darwin_clonefile(src: Path, dst: Path) -> bool:
@@ -62,6 +81,13 @@ def _darwin_clonefile(src: Path, dst: Path) -> bool:
     raise OSError(err, os.strerror(err), str(src))
 
 
+def _reserve_entry(stats: dict, max_files: int) -> None:
+    """Count one more created entry (file or link) against the file budget."""
+    if stats['total_files'] >= max_files:
+        raise Failed(f'disposable copy exceeded bounded file count limit ({max_files})')
+    stats['total_files'] += 1
+
+
 def _copy_regular_bounded(src: Path, dst: Path, st: os.stat_result, *, remaining_bytes: int) -> int:
     """Copy a regular file in bounded chunks, preserving mode bits; return bytes copied."""
     if st.st_size > remaining_bytes:
@@ -85,15 +111,13 @@ def _copy_regular_bounded(src: Path, dst: Path, st: os.stat_result, *, remaining
 
 
 def _copy_file_cow_or_bounded(src: Path, dst: Path, stats: dict, *, allow_clone: bool, max_bytes: int, max_files: int) -> None:
-    if stats['total_files'] >= max_files:
-        raise Failed(f'disposable copy exceeded bounded file count limit ({max_files})')
     st = os.lstat(src)
     if not stat.S_ISREG(st.st_mode):
         raise Failed(f'disposable copy cannot safely copy non-regular file {src}')
+    _reserve_entry(stats, max_files)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if allow_clone and _darwin_clonefile(src, dst):
         stats['cloned_files'] += 1
-        stats['total_files'] += 1
         return
     if allow_clone and platform_policy.is_darwin() and not stats['clone_fallback_noted']:
         stats['clone_fallback_noted'] = True
@@ -102,17 +126,25 @@ def _copy_file_cow_or_bounded(src: Path, dst: Path, stats: dict, *, allow_clone:
     copied = _copy_regular_bounded(src, dst, st, remaining_bytes=remaining)
     stats['copied_files'] += 1
     stats['copied_bytes'] += copied
-    stats['total_files'] += 1
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error  # os.walk skips unreadable directories unless told otherwise.
 
 
 def _copy_tree_regular(src_root: Path, dst_root: Path, stats: dict, *, allow_clone: bool,
-                       max_bytes: int, max_files: int, skip_names: frozenset[str] = frozenset()) -> None:
-    """Copy a directory tree of regular files (no symlinks) with CoW or bounded fallback."""
+                       max_bytes: int, max_files: int, skip_names: frozenset[str] = frozenset(),
+                       skip_root_dirs: frozenset[str] = frozenset()) -> None:
+    """Copy a directory tree of regular files (no symlinks) with CoW or bounded fallback.
+
+    skip_names are skipped at every level; skip_root_dirs only directly under src_root.
+    """
     if not src_root.exists():
         return
-    for directory, dirs, files in os.walk(src_root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in skip_names)
+    for directory, dirs, files in os.walk(src_root, followlinks=False, onerror=_raise_walk_error):
         rel_dir = Path(directory).relative_to(src_root)
+        dirs[:] = sorted(d for d in dirs if d not in skip_names
+                         and not (rel_dir == Path('.') and d in skip_root_dirs))
         target_dir = dst_root / rel_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         for name in sorted(files):
@@ -130,27 +162,122 @@ def _copy_tree_regular(src_root: Path, dst_root: Path, stats: dict, *, allow_clo
             )
 
 
-def _check_relative_symlink_within_repo(repo_canon: Path, rel_path: Path, link_target: str) -> None:
-    """Ensure a symlink stays strictly inside repo_canon and never points back to live trees."""
+def _check_link_target(rel_path: Path, link_target: str) -> None:
+    """Refuse a link target that is absolute or climbs above the repository root at any step.
+
+    Checked component by component, so a target that leaves the root and re-enters it
+    (`../<repo name>/f`, or excess `..` that a lexical normpath would clamp at `/`) is refused.
+    """
     if os.path.isabs(link_target):
         raise Failed(
             f'disposable copy blocked: symlink {rel_path.as_posix()!r} uses absolute target '
             f'{link_target!r} (would link outside disposable copy)'
         )
-    # Check lexical resolution relative to the symlink's parent inside repo_canon.
-    resolved = Path(os.path.normpath(str((repo_canon / rel_path).parent / link_target)))
-    if not platform_policy.path_within(resolved, repo_canon):
+    depth = len(rel_path.parent.parts)
+    for component in link_target.split('/'):
+        if component in ('', '.'):
+            continue
+        depth += -1 if component == '..' else 1
+        if depth < 0:
+            raise Failed(
+                f'disposable copy blocked: symlink {rel_path.as_posix()!r} -> {link_target!r} '
+                'escapes the repository root'
+            )
+
+
+def _source_parent_state(repo_canon: Path, rel_path: Path) -> str:
+    """'ok', or 'missing' when an ancestor is absent; Failed when an ancestor is a symlink.
+
+    A cached entry under a directory that the working tree replaced with a symlink would
+    otherwise be read, and written in the copy, through that link.
+    """
+    current = repo_canon
+    for component in rel_path.parent.parts:
+        current = current / component
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            return 'missing'
+        if stat.S_ISLNK(st.st_mode):
+            raise Failed(
+                f'disposable copy blocked: {rel_path.as_posix()!r} lies under symlink '
+                f'{current.relative_to(repo_canon).as_posix()!r}'
+            )
+    return 'ok'
+
+
+def _resolve_in_copy(root: Path, rel: str) -> None:
+    """Resolve the copied link at rel physically, refusing any step outside root.
+
+    Follows each symlink met with at most _MAX_LINK_HOPS hops (more is a cycle). Every
+    intermediate directory stays inside root; a dangling final component is allowed when
+    its resolved parent is inside the copy. Anything else unresolvable is refused.
+    """
+    root_s = str(root)
+    pending = list(Path(rel).parts)
+    current = root_s
+    hops = 0
+    while pending:
+        component = pending.pop(0)
+        if component in ('', '.'):
+            continue
+        if component == '..':
+            if current == root_s:
+                raise Failed(f'disposable copy blocked: symlink {rel!r} resolves outside the copy')
+            current = os.path.dirname(current)
+            continue
+        candidate = os.path.join(current, component)
+        try:
+            st = os.lstat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            if pending:
+                raise Failed(f'disposable copy blocked: symlink {rel!r} cannot be resolved inside the copy') from None
+            return  # Dangling final component under a parent inside the copy.
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > _MAX_LINK_HOPS:
+                raise Failed(f'disposable copy blocked: symlink {rel!r} has a cycle')
+            target = os.readlink(candidate)
+            if os.path.isabs(target):
+                raise Failed(f'disposable copy blocked: symlink {rel!r} resolves through an absolute link')
+            pending = target.split('/') + pending
+            continue
+        if pending and not stat.S_ISDIR(st.st_mode):
+            raise Failed(f'disposable copy blocked: symlink {rel!r} cannot be resolved inside the copy')
+        current = candidate
+
+
+def _check_repository_format(repo_canon: Path, env: dict) -> bool:
+    """Refuse formats the copy cannot carry self-contained; return the effective core.filemode."""
+    raw = integrity.git(repo_canon, 'config', '--local', '-z', '--get-regexp', r'^extensions\.',
+                        quiet=True, base_env=env)
+    extensions = sorted(item.split(b'\n', 1)[0].decode(errors='replace')
+                        for item in raw.split(b'\0') if item)
+    if extensions:
         raise Failed(
-            f'disposable copy blocked: symlink {rel_path.as_posix()!r} -> {link_target!r} '
-            'escapes the repository root'
+            'disposable copy blocked: repository extensions are not supported '
+            f'({", ".join(extensions)}); a self-contained faithful copy cannot be established'
         )
+    version = integrity.git(repo_canon, 'config', '--local', '--get', 'core.repositoryformatversion',
+                            quiet=True, base_env=env).decode().strip()
+    if version not in ('', '0'):
+        raise Failed(f'disposable copy blocked: repository format version {version} is not supported')
+    shared_index = integrity.git(repo_canon, 'rev-parse', '--shared-index-path', base_env=env).decode().strip()
+    if shared_index:
+        raise Failed('disposable copy blocked: the index is split (core.splitIndex); '
+                     'a self-contained faithful copy cannot be established')
+    filemode = integrity.git(repo_canon, 'config', '--type=bool', '--get', 'core.filemode',
+                             quiet=True, base_env=env).decode().strip()
+    return filemode != 'false'  # Git's effective default is true.
 
 
 def _materialize_self_contained_git(repo_canon: Path, dest_canon: Path, stats: dict, *,
-                                    allow_clone: bool, max_bytes: int, max_files: int) -> None:
+                                    allow_clone: bool, max_bytes: int, max_files: int, env: dict) -> None:
     """Create a self-contained dest/.git directory with no pointers back to the live repository."""
-    git_dir_raw = integrity.git(repo_canon, 'rev-parse', '--path-format=absolute', '--git-dir').decode().strip()
-    common_raw = integrity.git(repo_canon, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip()
+    git_dir_raw = integrity.git(repo_canon, 'rev-parse', '--path-format=absolute', '--git-dir',
+                                base_env=env).decode().strip()
+    common_raw = integrity.git(repo_canon, 'rev-parse', '--path-format=absolute', '--git-common-dir',
+                               base_env=env).decode().strip()
     git_dir = platform_policy.canonical_path(git_dir_raw)
     common_dir = platform_policy.canonical_path(common_raw)
 
@@ -160,46 +287,39 @@ def _materialize_self_contained_git(repo_canon: Path, dest_canon: Path, stats: d
             'disposable copy blocked: repository uses objects/info/alternates; '
             'cannot guarantee self-contained fidelity without pointers back to live object stores'
         )
+    filemode = _check_repository_format(repo_canon, env)
 
     dest_git = dest_canon / '.git'
     dest_git.mkdir(parents=True, exist_ok=False)
+    copy_args = dict(allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files)
 
     # Copy shared object store and refs from common_dir (never worktrees/, hooks/, or live config).
-    for subdir in ('objects', 'refs'):
-        src_sub = common_dir / subdir
-        if src_sub.is_dir():
-            _copy_tree_regular(
-                src_sub, dest_git / subdir, stats,
-                allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files,
-                skip_names=frozenset({'alternates'}),
-            )
-    for meta_file in ('packed-refs', 'HEAD'):
-        src_file = (git_dir / meta_file) if meta_file == 'HEAD' else (common_dir / meta_file)
+    linked_worktree = git_dir != common_dir
+    if (common_dir / 'objects').is_dir():
+        _copy_tree_regular(common_dir / 'objects', dest_git / 'objects', stats,
+                           skip_names=frozenset({'alternates'}), **copy_args)
+    if (common_dir / 'refs').is_dir():
+        # A linked worktree's private refs live in its own git_dir; common_dir's are the main worktree's.
+        _copy_tree_regular(common_dir / 'refs', dest_git / 'refs', stats,
+                           skip_root_dirs=_WORKTREE_PRIVATE_REFS if linked_worktree else frozenset(),
+                           **copy_args)
+    if linked_worktree:
+        for namespace in sorted(_WORKTREE_PRIVATE_REFS):
+            private = git_dir / 'refs' / namespace
+            if private.is_dir() and not private.is_symlink():
+                _copy_tree_regular(private, dest_git / 'refs' / namespace, stats, **copy_args)
+    for src_file, name in ((common_dir / 'packed-refs', 'packed-refs'), (git_dir / 'HEAD', 'HEAD'),
+                           (common_dir / 'shallow', 'shallow'), (git_dir / 'index', 'index'),
+                           (common_dir / 'info/exclude', 'info/exclude')):
         if src_file.is_file() and not src_file.is_symlink():
-            _copy_file_cow_or_bounded(
-                src_file, dest_git / meta_file, stats,
-                allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files,
-            )
-    # Copy per-worktree staged index and optional exclude rules from git_dir/common_dir.
-    index_file = git_dir / 'index'
-    if index_file.is_file() and not index_file.is_symlink():
-        _copy_file_cow_or_bounded(
-            index_file, dest_git / 'index', stats,
-            allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files,
-        )
-    exclude_file = common_dir / 'info/exclude'
-    if exclude_file.is_file() and not exclude_file.is_symlink():
-        _copy_file_cow_or_bounded(
-            exclude_file, dest_git / 'info/exclude', stats,
-            allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files,
-        )
+            _copy_file_cow_or_bounded(src_file, dest_git / name, stats, **copy_args)
 
     # Minimal clean config: zero live remotes, zero core.worktree, zero hooksPath.
     ci = platform_policy.volume_case_insensitive(dest_canon) is True
     (dest_git / 'config').write_text(
         '[core]\n'
         '\trepositoryformatversion = 0\n'
-        '\tfilemode = true\n'
+        f'\tfilemode = {"true" if filemode else "false"}\n'
         '\tbare = false\n'
         f'\tignorecase = {"true" if ci else "false"}\n'
     )
@@ -266,13 +386,17 @@ def create_disposable_copy(
     Uses APFS copy-on-write (clonefile) on Darwin where available, falling back to
     bounded ordinary copy otherwise. Excludes ignored/unrelated files, avoids links
     or Git pointers back to the live repository, and raises Failed if fidelity
-    (exact integrity.scope_digest equality) cannot be established.
+    (exact integrity.scope_digest equality) cannot be established. An explicit
+    destination must not exist; it is created private (0700) and removed on failure
+    only when this call created it.
     """
+    env = git_env()
     repo_canon = platform_policy.canonical_path(repo)
     if not repo_canon.is_dir():
         raise Failed(f'disposable copy source is not a directory: {repo}')
 
-    source_scope = integrity.scope_digest({'repo': str(repo_canon), 'base_sha': base_sha})
+    scope_state = {'repo': str(repo_canon), 'base_sha': base_sha}
+    source_scope = integrity.scope_digest(scope_state, base_env=env)
     if expected_scope is not None and source_scope != expected_scope:
         raise Failed(
             f'disposable copy blocked: repository snapshot {source_scope[:12]} does not match '
@@ -280,7 +404,7 @@ def create_disposable_copy(
         )
 
     # Refuse repositories with initialized submodules (gitdir pointers cannot be safely cloned flat).
-    staged_raw = integrity.git(repo_canon, 'ls-files', '--stage', '-z')
+    staged_raw = integrity.git(repo_canon, 'ls-files', '--stage', '-z', base_env=env)
     submodules = list(integrity.initialized_gitlinks(repo_canon, staged_raw))
     if submodules:
         raise Failed(
@@ -302,8 +426,6 @@ def create_disposable_copy(
         dest_canon = platform_policy.canonical_path(destination)
         if platform_policy.paths_overlap(dest_canon, repo_canon):
             raise Failed(f'disposable copy destination {destination} must not overlap live repository {repo}')
-        if dest_canon.exists():
-            raise Failed(f'disposable copy destination already exists: {destination}')
 
     stats = {
         'cloned_files': 0,
@@ -313,80 +435,109 @@ def create_disposable_copy(
         'clone_fallback_noted': False,
         'limitations': [],
     }
+    created = False
     try:
-        dest_canon.mkdir(parents=True, exist_ok=False)
-        _materialize_self_contained_git(
-            repo_canon, dest_canon, stats,
-            allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files,
-        )
-
-        # Copy ONLY tracked + non-ignored untracked entries (excludes gitignored/unrelated data).
-        for rel_str in dict.fromkeys(integrity.repository_entries(repo_canon)):
-            rel_clean = rel_str.rstrip('/')
-            src_path = repo_canon / rel_clean
-            dst_path = dest_canon / rel_clean
-            st = os.lstat(src_path)
-            if stat.S_ISLNK(st.st_mode):
-                target = os.readlink(src_path)
-                _check_relative_symlink_within_repo(repo_canon, Path(rel_clean), target)
-                dst_path.parent.mkdir(parents=True, exist_ok=True)
-                os.symlink(target, dst_path)
-                stats['total_files'] += 1
-            elif stat.S_ISDIR(st.st_mode):
-                if os.path.lexists(src_path / '.git'):
-                    raise Failed(
-                        f'disposable copy blocked: nested Git repository {rel_clean!r} '
-                        'cannot be copied without risking live pointers'
-                    )
-                dst_path.mkdir(parents=True, exist_ok=True)
-            elif stat.S_ISREG(st.st_mode):
-                _copy_file_cow_or_bounded(
-                    src_path, dst_path, stats,
-                    allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files,
-                )
-            else:
-                raise Failed(f'disposable copy blocked: unsupported special file {rel_clean!r}')
-
-        # Verify self-containment: no .git pointer file, no commondir/gitdir/alternates.
-        dest_git = dest_canon / '.git'
-        if not dest_git.is_dir() or dest_git.is_symlink():
-            raise Failed('disposable copy blocked: .git is not a self-contained directory')
-        for forbidden in ('commondir', 'gitdir', 'objects/info/alternates'):
-            if os.path.lexists(dest_git / forbidden):
-                raise Failed(f'disposable copy blocked: unexpected Git pointer {forbidden} in copy')
-
-        # Verify exact frozen dirty/staged snapshot fidelity against live source.
-        source_after = integrity.scope_digest({'repo': str(repo_canon), 'base_sha': base_sha})
-        if source_after != source_scope:
-            raise Failed('disposable copy blocked: live repository changed during copy')
-        dest_scope = integrity.scope_digest({'repo': str(dest_canon), 'base_sha': base_sha})
-        if dest_scope != source_scope:
+        try:
+            if owns_parent is None:
+                dest_canon.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                # Exclusive and private at creation: the umask can only narrow 0700.
+                dest_canon.mkdir(mode=0o700)
+            except FileExistsError:
+                raise Failed(f'disposable copy destination already exists: {destination or dest_canon}') from None
+            created = True
+            copy = _materialize(repo_canon, dest_canon, stats, env=env, base_sha=base_sha,
+                                source_scope=source_scope, allow_clone=allow_clone,
+                                max_bytes=max_bytes, max_files=max_files)
+        except OSError as error:
             raise Failed(
-                f'disposable copy blocked: copy snapshot {dest_scope[:12]} does not match '
-                f'live snapshot {source_scope[:12]}'
-            )
-
-        if stats['cloned_files'] and stats['copied_files']:
-            copy_mode = 'mixed'
-        elif stats['cloned_files']:
-            copy_mode = 'apfs-clonefile'
-        else:
-            copy_mode = 'bounded-copy'
-
-        return DisposableCopy(
-            path=dest_canon,
-            source_repo=repo_canon,
-            scope_digest=dest_scope,
-            copy_mode=copy_mode,
-            cloned_files=stats['cloned_files'],
-            copied_files=stats['copied_files'],
-            copied_bytes=stats['copied_bytes'],
-            total_files=stats['total_files'],
-            limitations=stats['limitations'],
-            owns_parent=owns_parent,
-        )
+                f'disposable copy failed: {error.filename or dest_canon}: {error.strerror or error}'
+            ) from None
+        copy._owns_parent = owns_parent
+        return copy
     except BaseException:
-        cleanup_target = owns_parent if owns_parent is not None else dest_canon
-        if cleanup_target.exists():
+        cleanup_target = owns_parent if owns_parent is not None else (dest_canon if created else None)
+        if cleanup_target is not None and cleanup_target.exists():
             shutil.rmtree(cleanup_target, ignore_errors=True)
         raise
+
+
+def _materialize(repo_canon: Path, dest_canon: Path, stats: dict, *, env: dict, base_sha,
+                 source_scope: str, allow_clone: bool, max_bytes: int, max_files: int) -> DisposableCopy:
+    copy_args = dict(allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files)
+    _materialize_self_contained_git(repo_canon, dest_canon, stats, env=env, **copy_args)
+
+    # Copy ONLY tracked + non-ignored untracked entries (excludes gitignored/unrelated data).
+    # Directories and regular files first; links last, so no copy write traverses a copied link.
+    links: list[tuple[str, str]] = []
+    for rel_str in dict.fromkeys(integrity.repository_entries(repo_canon, env)):
+        rel_clean = rel_str.rstrip('/')
+        rel_path = Path(rel_clean)
+        if _source_parent_state(repo_canon, rel_path) == 'missing':
+            continue  # Deleted with its directory; fingerprint records it as missing.
+        src_path = repo_canon / rel_clean
+        dst_path = dest_canon / rel_clean
+        try:
+            st = os.lstat(src_path)
+        except FileNotFoundError:
+            continue  # Unstaged deletion: absent in the copy, as in the live tree.
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(src_path)
+            _check_link_target(rel_path, target)
+            links.append((rel_clean, target))
+        elif stat.S_ISDIR(st.st_mode):
+            if os.path.lexists(src_path / '.git'):
+                raise Failed(
+                    f'disposable copy blocked: nested Git repository {rel_clean!r} '
+                    'cannot be copied without risking live pointers'
+                )
+            dst_path.mkdir(parents=True, exist_ok=True)
+        elif stat.S_ISREG(st.st_mode):
+            _copy_file_cow_or_bounded(src_path, dst_path, stats, **copy_args)
+        else:
+            raise Failed(f'disposable copy blocked: unsupported special file {rel_clean!r}')
+    for rel_clean, target in links:
+        _reserve_entry(stats, max_files)
+        dst_path = dest_canon / rel_clean
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, dst_path)
+    for rel_clean, _target in links:
+        _resolve_in_copy(dest_canon, rel_clean)
+
+    # Verify self-containment: no .git pointer file, no commondir/gitdir/alternates.
+    dest_git = dest_canon / '.git'
+    if not dest_git.is_dir() or dest_git.is_symlink():
+        raise Failed('disposable copy blocked: .git is not a self-contained directory')
+    for forbidden in ('commondir', 'gitdir', 'objects/info/alternates'):
+        if os.path.lexists(dest_git / forbidden):
+            raise Failed(f'disposable copy blocked: unexpected Git pointer {forbidden} in copy')
+
+    # Verify exact frozen dirty/staged snapshot fidelity against live source.
+    source_after = integrity.scope_digest({'repo': str(repo_canon), 'base_sha': base_sha}, base_env=env)
+    if source_after != source_scope:
+        raise Failed('disposable copy blocked: live repository changed during copy')
+    dest_scope = integrity.scope_digest({'repo': str(dest_canon), 'base_sha': base_sha}, base_env=env)
+    if dest_scope != source_scope:
+        raise Failed(
+            f'disposable copy blocked: copy snapshot {dest_scope[:12]} does not match '
+            f'live snapshot {source_scope[:12]}'
+        )
+
+    if stats['cloned_files'] and stats['copied_files']:
+        copy_mode = 'mixed'
+    elif stats['cloned_files']:
+        copy_mode = 'apfs-clonefile'
+    else:
+        copy_mode = 'bounded-copy'
+
+    return DisposableCopy(
+        path=dest_canon,
+        source_repo=repo_canon,
+        scope_digest=dest_scope,
+        copy_mode=copy_mode,
+        cloned_files=stats['cloned_files'],
+        copied_files=stats['copied_files'],
+        copied_bytes=stats['copied_bytes'],
+        total_files=stats['total_files'],
+        limitations=stats['limitations'],
+    )

@@ -11,6 +11,17 @@
     dirty/staged snapshot), excluding ignored/unrelated files, avoiding live
     symlinks or Git pointers (including linked worktrees), reporting actual
     `cwd` and `limitations`, and blocking when fidelity cannot be established.
+    Git runs without repository-routing variables (`GIT_INDEX_FILE`,
+    `GIT_DIR`, `GIT_CONFIG_PARAMETERS`, …) for the snapshot and the command
+    (`integrity` gains an opt-in `base_env`). Symlinks are created last and
+    checked component by component and physically inside the copy (cycles
+    refused). Explicit destinations are created exclusively with mode 0700 and
+    removed on failure only when the call created them. The file budget counts
+    symlinks. Unstaged deletions are copied as deletions. Shallow clones and a
+    linked worktree's private refs are copied. `core.filemode` is carried over,
+    and repository extensions (such as sha256 or reftable), a non-zero format
+    version and a split index are refused. Copy-time `OSError` becomes `Failed`,
+    and a command that cannot start exits 127 without a traceback.
   - **Opt-in process-lifetime idle-sleep prevention** (`CONSENSUS_PREVENT_IDLE_SLEEP=1`,
     Darwin `caffeinate -i -w <pid>`) with explicit cleanup on exit, wired into
     `tests/test_consensus_verify_gates.py` and `tools/disposable_copy.py`.
