@@ -80,7 +80,10 @@ These are limits of the Cursor login, found by probes, not choices:
 Every Grok turn runs with an allowlisted environment and the following settings:
 
 - `GROK_SANDBOX=off`, memory, workflows, telemetry and the auto-updater off, and all
-  ten `GROK_{CLAUDE,CURSOR}_{SKILLS,HOOKS,RULES,MCPS,AGENTS}_ENABLED=false`.
+  ten `GROK_{CLAUDE,CURSOR}_{SKILLS,HOOKS,RULES,MCPS,AGENTS}_ENABLED=false`. On
+  macOS (Darwin), `GROK_SANDBOX=off` remains in force until Grok's `--sandbox`
+  profile passes live gates; on Android (Termux), the guarded text wrapper is
+  required and the direct ELF binary is refused.
 - Before each launch, including a resume, the guarded executable runs
   `grok inspect --json` in the same directory and environment. The turn proceeds
   only if the hook list is empty or every entry is explicitly disabled. Waiting
