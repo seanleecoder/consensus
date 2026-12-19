@@ -146,10 +146,15 @@ After matched measurements establish remaining cost, separately design and test:
   Materialize every final ID decision; reject omitted IDs. Changed/additional/
   disputed candidates require fresh explicit decisions. Missing baseline, session
   changes, ambiguous registry continuity or context loss require full context.
-- Parallel blind discovery: separate source snapshots and per-side state, then a
-  coordinator that validates each turn, atomically merges every candidate and owns
-  cancellation. Do not remove the existing same-run lock. Benchmark resource
-  contention and latency as well as omissions and integrity controls.
+- Parallel blind discovery: keep this a later experiment after sequential
+  baselines are measured. It requires separate source snapshots and per-side
+  state, one lock and coordinator that validates each turn, atomic candidate
+  merge into the registry, and coordinated cancellation across both sides. Do
+  not remove the existing same-run lock. Benchmark wall time, cost, omissions
+  and resource contention against sequential discovery before enabling.
+- Antigravity search tooling: trial improved search for `agy` only with
+  measured tool support under the exact same explicit read grants, or by
+  supplying bounded search indexes built solely from phase-allowed sources.
 - Interrupted-run recovery: a pre-turn manifest and process-group liveness alone
   do not establish trustworthy provider history or checkpoint identity. Account
   for escaped children, concurrent edits and source artifacts before designing a

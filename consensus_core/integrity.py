@@ -14,13 +14,14 @@ from .process import file_size_limited, grouped
 from .storage import record
 
 
-def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, stdout_limit=None):
+def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, stdout_limit=None, base_env=None):
     """git's stdout; any failure raises. With quiet, exit 1 and no stderr is an empty
     answer, as for an unborn or detached HEAD, not a failure. Grouped like a counterpart
     turn: `git status` and `git diff` run configured clean filters, which can fork.
-    extra_env overrides inherited variables for this one call. stdout_limit
+    extra_env overrides inherited variables for this one call; base_env, when given,
+    replaces os.environ as what is inherited. stdout_limit
     caps writes to the regular stdout file via the child process's file-size limit."""
-    env = {**os.environ, **QUIET_GIT, **(extra_env or {})}
+    env = {**(os.environ if base_env is None else base_env), **QUIET_GIT, **(extra_env or {})}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     argv = ['git', '-C', str(repo), *args]
@@ -35,9 +36,10 @@ def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, 
     return out
 
 
-def head(repo, rev='HEAD', *, extra_env=None):
+def head(repo, rev='HEAD', *, extra_env=None, base_env=None):
     """rev's commit, or None if it names none (for HEAD: a repository with no commits)."""
-    resolved = git(repo, 'rev-parse', '-q', '--verify', f'{rev}^{{commit}}', quiet=True, extra_env=extra_env)
+    resolved = git(repo, 'rev-parse', '-q', '--verify', f'{rev}^{{commit}}', quiet=True, extra_env=extra_env,
+                   base_env=base_env)
     return resolved.strip().decode() or None
 
 
@@ -73,28 +75,28 @@ def snapshot(repo):
     return walk(repo, False)
 
 
-def scope_digest(state):
+def scope_digest(state, base_env=None):
     """What a review run reviewed: the pinned base, then the snapshot's walk with each
     repository's HEAD and staged entries (`ls-files --stage`) in place of its git
     directory. So every commit, staging change and file content change moves it, binary
     files and dirty submodules included, which a textual diff misses ("Binary files
     differ", "-dirty"), while a fetch or a gc, which rewrite only git's own files, do not."""
-    manifest = walk(state['repo'], True)
+    manifest = walk(state['repo'], True, base_env)
     return entry(state['base_sha'] or '', *(field for key in sorted(manifest, key=repr)
                                             for field in (repr(key), manifest[key])))
 
 
-def walk(repo, scope):
+def walk(repo, scope, base_env=None):
     manifest = {}
     try:
-        add_repo(manifest, repo, '', scope)
+        add_repo(manifest, repo, '', scope, base_env)
     except OSError as error:  # Unreadable is unverified: fail, never a traceback or a skip.
         raise Failed(f'cannot read {error.filename or repo}: {error.strerror or error}') from None
     return manifest
 
 
-def repository_entries(repo):
-    paths = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard')
+def repository_entries(repo, base_env=None):
+    paths = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', base_env=base_env)
     return (os.fsdecode(path) for path in paths.split(b'\0') if path)
 
 
@@ -122,19 +124,20 @@ def repository_files(repo):
                 yield f'{name}/{child}'
 
 
-def add_repo(manifest, repo, prefix, scope):
+def add_repo(manifest, repo, prefix, scope, base_env=None):
     if scope:
-        manifest[prefix, 'HEAD'] = head(repo) or 'unborn'
-        manifest[prefix, 'stage'] = entry(git(repo, 'ls-files', '-z', '--stage'))
+        manifest[prefix, 'HEAD'] = head(repo, base_env=base_env) or 'unborn'
+        manifest[prefix, 'stage'] = entry(git(repo, 'ls-files', '-z', '--stage', base_env=base_env))
     else:
         # Git's own state as files, not as answers to queries: each query family missed
         # something (symrefs, intent-to-add, a middle stash entry's reflog).
         manifest[prefix, '.git'] = fingerprint(os.path.join(repo, '.git'))
-        dirs = git(repo, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir').decode().splitlines()
+        dirs = git(repo, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir',
+                   base_env=base_env).decode().splitlines()
         for gitdir in dict.fromkeys(dirs):
             add_tree(manifest, gitdir, prefix)
-    for name in repository_entries(repo):
-        add_path(manifest, os.path.join(repo, name), prefix + name, scope)
+    for name in repository_entries(repo, base_env):
+        add_path(manifest, os.path.join(repo, name), prefix + name, scope, base_env)
 
 
 def add_tree(manifest, root, prefix):
@@ -160,14 +163,14 @@ def fingerprint(path):
     return entry('dir' if stat.S_ISDIR(st.st_mode) else 'other', st.st_mode)
 
 
-def add_path(manifest, path, name, scope):
+def add_path(manifest, path, name, scope, base_env=None):
     if os.path.isdir(path) and not os.path.islink(path):
         if os.path.lexists(os.path.join(path, '.git')):
             # A submodule, or an untracked repository (listed as `name/`): a repository of its own.
-            add_repo(manifest, path, name.rstrip('/') + '/', scope)
+            add_repo(manifest, path, name.rstrip('/') + '/', scope, base_env)
             return
         for child in sorted(os.listdir(path)):  # An uninitialized submodule: a gitlink with no repository.
-            add_path(manifest, os.path.join(path, child), f'{name}/{child}', scope)
+            add_path(manifest, os.path.join(path, child), f'{name}/{child}', scope, base_env)
     manifest[name] = fingerprint(path)
 
 

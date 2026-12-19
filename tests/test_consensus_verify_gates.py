@@ -1234,8 +1234,13 @@ class VerificationGates(unittest.TestCase):
             cls.runtime[provider] = metadata
             if reason is not None:
                 cls.unavailable[provider] = reason
+        from consensus_core import sleep_guard
+        cls._sleep_guard = sleep_guard.prevent_idle_sleep(enabled=sleep_guard.idle_sleep_requested())
+        cls._sleep_guard.start()
+        cls.addClassCleanup(cls._sleep_guard.close)
         (cls.artifacts / 'runtime.json').write_text(json.dumps({
             **cls.runtime, 'unavailable': cls.unavailable, 'settings': settings(),
+            'idle_sleep_guard': cls._sleep_guard.status,
         }, indent=2))
 
     def cli(self, repo, *args, stdin='', expected=(0,), timeout=None):

@@ -133,6 +133,7 @@ see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
 | `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT`, `CONSENSUS_GROK_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude and Grok `--effort`, Codex `model_reasoning_effort`. Antigravity encodes effort in its model names. |
 | `XDG_STATE_HOME` | Parent of the run archive (default `~/.local/state`). |
 | `AGENT_CHECK_ROOT` | agent-check checkout for `tools/install.py` (default `../agent-check`). |
+| `CONSENSUS_PREVENT_IDLE_SLEEP` | Set to `1` on macOS to opt in to process-lifetime idle-sleep prevention (`caffeinate -i -w`) during long gates or `tools/disposable_copy.py`, with cleanup on exit. |
 
 ## Runs and the archive
 
