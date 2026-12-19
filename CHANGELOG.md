@@ -29,6 +29,10 @@
     and `core.eol`, and reports omitted local configuration. A repository
     boolean that overrides a global `core.autocrlf = input` or
     `core.safecrlf = warn` no longer blocks the copy.
+  - Copy destinations must stay outside the worktree and its private and
+    shared Git directories. Copies preserve local `info/attributes` rules.
+    The helper rejects symlinks at `index`, `info`, `info/exclude` and
+    `info/attributes` and checks these files for replacement before launch.
   - Finish pending merges, rebases, cherry-picks and reverts before copying.
     Symlinked Git metadata directories are refused. The helper skips Git
     locks and temporary object files and checks selected metadata for
@@ -39,6 +43,8 @@
   - **Opt-in process-lifetime idle-sleep prevention** (`CONSENSUS_PREVENT_IDLE_SLEEP=1`,
     Darwin `caffeinate -i -w <pid>`) with explicit cleanup on exit, wired into
     `tests/test_consensus_verify_gates.py` and `tools/disposable_copy.py`.
+    Repeated starts reuse the active child. Use a fresh guard after closing
+    it or after the child exits.
   - Documented parallel blind discovery and `agy` search experiment boundaries
     under `references/maintenance.md`.
 - Added verified macOS (Darwin) native Seatbelt sandbox profile for Codex and

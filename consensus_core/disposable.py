@@ -151,16 +151,21 @@ def _metadata_stat(path: Path) -> os.stat_result:
 
 
 def _metadata_manifest(git_dir: Path, common: Path, max_files: int) -> dict:
-    """Map destination names to source, size and mtime. Recheck before handoff."""
+    """Track source, inode, size and mtime to catch replacements before handoff."""
     files = {}
 
-    def record(path, name):
-        info = _metadata_stat(path)
+    def record(path, name, *, optional=False):
+        try:
+            info = _metadata_stat(path)
+        except FileNotFoundError:
+            if optional:
+                return
+            raise
         if not stat.S_ISREG(info.st_mode):
             raise Failed(f'disposable copy refused special file inside Git metadata: {path}')
         if len(files) >= max_files:
             raise Failed(f'disposable copy exceeded bounded file count limit ({max_files})')
-        files[name] = (path, info.st_size, info.st_mtime_ns)
+        files[name] = (path, info.st_ino, info.st_size, info.st_mtime_ns)
 
     def tree(base, name, skip=()):
         root = base / name
@@ -191,9 +196,19 @@ def _metadata_manifest(git_dir: Path, common: Path, max_files: int) -> dict:
                 if os.path.lexists(git_dir / name):
                     tree(git_dir, name)
         record(git_dir / 'HEAD', Path('HEAD'))
+        record(git_dir / 'index', Path('index'), optional=True)
         for name in ('packed-refs', 'shallow'):
-            if os.path.lexists(common / name):
-                record(common / name, Path(name))
+            record(common / name, Path(name), optional=True)
+        info_dir = common / 'info'
+        try:
+            info = _metadata_stat(info_dir)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise Failed(f'disposable copy expected Git directory: {info_dir}')
+            for name in ('exclude', 'attributes'):
+                record(info_dir / name, Path('info') / name, optional=True)
     except FileNotFoundError:
         raise Failed(_METADATA_CHANGED) from None
     return files
@@ -341,15 +356,18 @@ def _copy_checkout_settings(repo: Path, config: Path, env: dict) -> None:
         integrity.git(repo, 'config', '--file', str(config), key, value, base_env=env)
 
 
-def _materialize_self_contained_git(repo_canon: Path, dest_canon: Path, stats: dict, *,
-                                    allow_clone: bool, max_bytes: int, max_files: int, env: dict):
-    """Select and copy shared Git metadata and the selected worktree's private state."""
+def _git_directories(repo_canon: Path, env: dict) -> tuple[Path, Path]:
     def git_path(flag):
         raw = integrity.git(repo_canon, 'rev-parse', '--path-format=absolute', flag, base_env=env)
         return platform_policy.canonical_path(os.fsdecode(raw.removesuffix(b'\n')))
 
-    git_dir = git_path('--git-dir')
-    common_dir = git_path('--git-common-dir')
+    return git_path('--git-dir'), git_path('--git-common-dir')
+
+
+def _materialize_self_contained_git(repo_canon: Path, dest_canon: Path, stats: dict, *,
+                                    git_dir: Path, common_dir: Path, allow_clone: bool,
+                                    max_bytes: int, max_files: int, env: dict):
+    """Select and copy shared Git metadata and the selected worktree's private state."""
     _check_operation(git_dir)
     filemode = _check_repository_format(repo_canon, env)
     manifest = _metadata_manifest(git_dir, common_dir, max_files)
@@ -359,13 +377,10 @@ def _materialize_self_contained_git(repo_canon: Path, dest_canon: Path, stats: d
         (dest_git / name).mkdir()
     copy_args = dict(allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files)
     try:
-        for name, (source, _, _) in manifest.items():
+        for name, (source, *_) in manifest.items():
             _copy_file_cow_or_bounded(source, dest_git / name, stats, **copy_args)
     except FileNotFoundError:
         raise Failed(_METADATA_CHANGED) from None
-    for src_file, name in ((git_dir / 'index', 'index'), (common_dir / 'info/exclude', 'info/exclude')):
-        if src_file.is_file() and not src_file.is_symlink():
-            _copy_file_cow_or_bounded(src_file, dest_git / name, stats, **copy_args)
 
     # Minimal clean config: zero live remotes, zero core.worktree, zero hooksPath.
     ci = platform_policy.volume_case_insensitive(dest_canon) is True
@@ -379,7 +394,7 @@ def _materialize_self_contained_git(repo_canon: Path, dest_canon: Path, stats: d
 
     _copy_checkout_settings(repo_canon, dest_git / 'config', env)
     stats['limitations'].append('Minimal local Git config omits identity, remotes, hooks and custom drivers')
-    return git_dir, common_dir, manifest
+    return manifest
 
 
 def _remove_owned_tree(target: Path) -> None:
@@ -497,6 +512,7 @@ def create_disposable_copy(
             f'({", ".join(sorted(submodules))}); fidelity without live Git pointers cannot be established'
         )
 
+    git_dir, common_dir = _git_directories(repo_canon, env)
     owns_parent: Path | None = None
     if destination is None:
         try:
@@ -509,8 +525,6 @@ def create_disposable_copy(
         dest_canon = owns_parent / 'repo'
     else:
         dest_canon = platform_policy.canonical_path(destination)
-        if platform_policy.paths_overlap(dest_canon, repo_canon):
-            raise Failed(f'disposable copy destination {destination} must not overlap live repository {repo}')
 
     stats = {
         'cloned_files': 0,
@@ -523,6 +537,10 @@ def create_disposable_copy(
     created = False
     try:
         try:
+            # A linked worktree or separate Git directory can store metadata outside the checkout.
+            for live in {repo_canon, git_dir, common_dir}:
+                if platform_policy.paths_overlap(owns_parent or dest_canon, live):
+                    raise Failed(f'disposable copy destination {dest_canon} must not overlap live repository {live}')
             if owns_parent is None:
                 dest_canon.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -532,6 +550,7 @@ def create_disposable_copy(
                 raise Failed(f'disposable copy destination already exists: {destination or dest_canon}') from None
             created = True
             copy = _materialize(repo_canon, dest_canon, stats, env=env, base_sha=base_sha,
+                                git_dir=git_dir, common_dir=common_dir,
                                 source_scope=source_scope, allow_clone=allow_clone,
                                 max_bytes=max_bytes, max_files=max_files)
         except OSError as error:
@@ -554,10 +573,11 @@ def create_disposable_copy(
 
 
 def _materialize(repo_canon: Path, dest_canon: Path, stats: dict, *, env: dict, base_sha,
+                 git_dir: Path, common_dir: Path,
                  source_scope: str, allow_clone: bool, max_bytes: int, max_files: int) -> DisposableCopy:
     copy_args = dict(allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files)
-    git_dir, common_dir, manifest = _materialize_self_contained_git(
-        repo_canon, dest_canon, stats, env=env, **copy_args,
+    manifest = _materialize_self_contained_git(
+        repo_canon, dest_canon, stats, env=env, git_dir=git_dir, common_dir=common_dir, **copy_args,
     )
 
     # Copy ONLY tracked + non-ignored untracked entries (excludes gitignored/unrelated data).

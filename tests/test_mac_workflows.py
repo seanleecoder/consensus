@@ -409,6 +409,94 @@ class CopyWorkflowRegressions(unittest.TestCase):
             capture_output=True, text=True, timeout=60,
         )
 
+    def test_rejects_destinations_inside_live_git_directories(self):
+        linked = self.root / 'linked'
+        _git(self.repo, 'worktree', 'add', '--detach', str(linked))
+        separate = self.root / 'separate'
+        metadata = self.root / 'metadata'
+        _git(self.root, 'init', '--separate-git-dir', str(metadata), str(separate))
+        private = Path(_git(linked, 'rev-parse', '--absolute-git-dir'))
+        for repo, live in ((linked, private), (linked, self.repo / '.git'), (separate, metadata)):
+            with self.subTest(live=live):
+                parent = live / 'new-parent'
+                with self.assertRaisesRegex(Failed, 'overlap'):
+                    with disposable.create_disposable_copy(repo, destination=parent / 'copy'):
+                        pass
+                self.assertFalse(parent.exists())
+        scratch = tempfile.TemporaryDirectory(dir=metadata)
+        with mock.patch.object(disposable.check_env, 'scratch', return_value=scratch):
+            with self.assertRaisesRegex(Failed, 'overlap'):
+                disposable.create_disposable_copy(separate)
+        self.assertFalse(Path(scratch.name).exists())
+        with disposable.create_disposable_copy(linked, destination=self.dest) as copy:
+            self.assertEqual(copy.path, self.dest)
+
+    def test_optional_metadata_validation_and_replacement(self):
+        git = self.repo / '.git'
+        info = git / 'info'
+        info.mkdir(exist_ok=True)
+        (info / 'exclude').write_text('local-output\n')
+        (info / 'attributes').write_text('# local rules\n')
+        with disposable.create_disposable_copy(self.repo, destination=self.dest) as copy:
+            self.assertEqual(_git(copy.path, 'check-ignore', 'local-output'), 'local-output')
+
+        for path in (info, git / 'index', info / 'exclude', info / 'attributes'):
+            with self.subTest(link=path):
+                external = self.root / path.name
+                path.rename(external)
+                path.symlink_to(external)
+                try:
+                    with self.assertRaisesRegex(Failed, 'symlink'):
+                        with disposable.create_disposable_copy(self.repo, destination=self.dest):
+                            pass
+                    self.assertFalse(self.dest.exists())
+                finally:
+                    path.unlink()
+                    external.rename(path)
+
+        original = disposable._copy_file_cow_or_bounded
+        replaced = []
+
+        def replace_after_copy(src, *args, **kwargs):
+            original(src, *args, **kwargs)
+            if src == target:
+                before = src.stat()
+                tmp = self.root / 'replacement'
+                tmp.write_bytes(src.read_bytes())
+                os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns))
+                tmp.replace(src)
+                replaced.append(src)
+
+        for target in (git / 'index', info / 'exclude', info / 'attributes'):
+            with self.subTest(replacement=target):
+                replaced.clear()
+                with mock.patch.object(disposable, '_copy_file_cow_or_bounded', side_effect=replace_after_copy):
+                    with self.assertRaisesRegex(Failed, 'retry'):
+                        with disposable.create_disposable_copy(self.repo, destination=self.dest):
+                            pass
+                self.assertEqual(replaced, [target])
+                self.assertFalse(self.dest.exists())
+
+        empty = self.root / 'empty'
+        _git(self.root, 'init', str(empty))
+        if (empty / '.git/info').exists():
+            (empty / '.git/info').rename(self.root / 'unused-info')
+        with disposable.create_disposable_copy(empty, destination=self.dest) as copy:
+            self.assertEqual(_git(copy.path, 'ls-files'), '')
+
+    def test_local_attributes_preserve_clean_crlf_checkout(self):
+        _git(self.repo, 'config', 'core.autocrlf', 'false')
+        info = self.repo / '.git/info'
+        info.mkdir(exist_ok=True)
+        (info / 'attributes').write_text('win text eol=crlf\n')
+        (self.repo / 'win').write_bytes(b'hello\r\n')
+        _git(self.repo, 'add', 'win')
+        _git(self.repo, 'commit', '-qm', 'windows')
+        with disposable.create_disposable_copy(self.repo, destination=self.dest) as copy:
+            for repo in (self.repo, copy.path):
+                self.assertEqual(_git(repo, 'check-attr', 'eol', 'win'), 'win: eol: crlf')
+                self.assertEqual(_git(repo, 'status', '--porcelain'), '')
+
     def test_child_pwd_points_into_copy(self):
         before = integrity.snapshot(self.repo)
         result = self.cli(sys.executable, '-B', '-c',
@@ -571,6 +659,33 @@ class CopyWorkflowRegressions(unittest.TestCase):
 
 
 class IdleSleepGuardTests(unittest.TestCase):
+    def test_repeated_start_and_start_after_close(self):
+        with mock.patch.object(subprocess, 'Popen') as launch:
+            child = launch.return_value
+            child.poll.return_value = None
+            guard = sleep_guard.prevent_idle_sleep(enabled=True, platform_name='darwin', caffeinate_bin='fake')
+            started = guard.start()
+            self.assertTrue(started['active'])
+            self.assertEqual(guard.start(), started)
+            with guard:
+                launch.assert_called_once()
+            guard.close()
+            child.terminate.assert_called_once()
+            child.wait.assert_called_once()
+            closed = guard.start()
+            launch.assert_called_once()
+            self.assertFalse(closed['active'])
+            self.assertIsNone(closed['pid'])
+            self.assertEqual(closed['reason'], 'closed')
+
+        with mock.patch.object(subprocess, 'Popen') as launch:
+            launch.return_value.poll.return_value = 0
+            with sleep_guard.prevent_idle_sleep(enabled=True, platform_name='darwin', caffeinate_bin='fake') as guard:
+                self.assertFalse(guard.start()['active'])
+                self.assertIsNone(guard.start()['pid'])
+            launch.assert_called_once()
+            launch.return_value.terminate.assert_not_called()
+
     def test_disabled_by_default_and_non_darwin_noop(self):
         self.assertFalse(sleep_guard.idle_sleep_requested({}))
         self.assertFalse(sleep_guard.idle_sleep_requested({sleep_guard.IDLE_SLEEP_ENV: '0'}))

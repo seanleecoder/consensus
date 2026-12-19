@@ -30,7 +30,7 @@ def _find_caffeinate(caffeinate_bin=None) -> str | None:
 
 
 class IdleSleepGuard:
-    """Context manager managing an optional process-lifetime caffeinate child."""
+    """Own at most one caffeinate child. Use a fresh guard after close or child exit."""
 
     def __init__(self, *, enabled: bool = False, pid: int | None = None,
                  platform_name: str | None = None, caffeinate_bin: str | None = None):
@@ -49,6 +49,15 @@ class IdleSleepGuard:
         }
 
     def start(self) -> dict:
+        if self._closed:
+            self.status = {**self.status, 'active': False, 'pid': None, 'reason': 'closed'}
+            return dict(self.status)
+        if self._proc is not None:
+            if self._proc.poll() is not None:
+                self._proc = None
+                self._closed = True
+                self.status = {**self.status, 'active': False, 'pid': None, 'reason': 'caffeinate exited'}
+            return dict(self.status)
         if not self._enabled:
             return dict(self.status)
         plat = platform_policy.platform_kind(self._platform_name)
@@ -117,7 +126,7 @@ class IdleSleepGuard:
         except OSError:
             pass
         finally:
-            self.status = {**self.status, 'active': False}
+            self.status = {**self.status, 'active': False, 'pid': None}
 
     def __enter__(self) -> 'IdleSleepGuard':
         self.start()
