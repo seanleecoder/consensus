@@ -2,6 +2,11 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Updated rollout documentation across `README.md`, `CONTRIBUTING.md` and
+  `docs/grok.md` covering `tools/platform_check.py`, `tools/disposable_copy.py`,
+  `CONSENSUS_PREVENT_IDLE_SLEEP=1`, macOS cancellation coverage via
+  `tests/procfs.py`, per-provider Darwin sandbox status, fallback limits and
+  separate Termux re-qualification after shared contract changes.
 - Added Stage 5 macOS workflow improvements (`consensus_core/disposable.py`,
   `consensus_core/sleep_guard.py`, `tools/disposable_copy.py`, and
   `tests/test_mac_workflows.py`):

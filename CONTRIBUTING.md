@@ -18,10 +18,18 @@ python3 -B agent-check/run-check.py --blocked-exit 125 --log "$TMPDIR/consensus-
 An empty collection is a failure, and a missing prerequisite is reported as
 blocked, not passed. The native Termux sandbox tests are skipped unless
 `CONSENSUS_TERMUX_SANDBOX=1` is set (see [docs](docs/antigravity.md#live-gates));
-report them as blocked when they did not run. It takes about five minutes on a phone. Three offline
-cancellation controls in `tests/test_antigravity_gates.py` need procfs
-(`/proc/PID/stat`) and are skipped where it is missing, as on macOS; they run on
-Linux and Termux.
+report them as blocked when they did not run. It takes about five minutes on a phone. The offline
+cancellation controls in `tests/test_antigravity_gates.py` use `tests/procfs.py`
+(`/proc/PID/stat` on Linux/Termux and `libproc`/`sysctl` on macOS) and run on
+macOS, Linux and Termux.
+
+Before running live gates or qualifying a new host, check readiness and replay
+the sanitized acceptance corpus without model calls:
+
+```bash
+python3 -B tools/platform_check.py --repo .
+agent-check -- python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
+```
 
 ## Live gates
 
@@ -251,6 +259,17 @@ On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock
 and can then time out mid-turn.
 
+On macOS, only the verification gates (`CONSENSUS_VERIFY=1`) and
+`tools/disposable_copy.py` honor `CONSENSUS_PREVENT_IDLE_SLEEP=1`. The helper
+also accepts `--prevent-idle-sleep`. Both try to prevent idle sleep with
+`caffeinate -i -w` and clean up on exit. Other live gates and ordinary
+`consult.py` runs do not start this guard.
+
+Promote one working profile or driver pairing at a time on evidence without
+requiring every provider to pass first. Track shared contract changes (such as
+`agy_qualifications.contract_digest()`) and re-qualify affected Termux
+workflows separately before claiming renewed device support.
+
 A missing CLI or failed version probe makes its dependent cases fail as
 `BLOCKED`. Other cases start with their own prerequisites. The verification
 gates append every attempt to `attempts.jsonl` in their
@@ -260,6 +279,24 @@ Verification gates can exceed agent-check's default 900 s
 deadline; pass `agent-check --timeout 5400`. Record the CLI versions, models and
 executed/skipped counts with the result, and update "Supported CLI versions" in
 the README when they pass on a new version.
+
+## Disposable copies
+
+For checks that write files, `tools/disposable_copy.py` runs a command in a
+temporary copy of the checkout. It preserves staged and unstaged changes and
+includes non-ignored untracked files. It uses APFS copy-on-write when available
+and a bounded ordinary copy otherwise.
+
+From the installed checkout root, this example compiles Python files and
+writes bytecode in the temporary copy.
+
+```bash
+agent-check -- python3 -B tools/disposable_copy.py --repo . -- python3 -I -m compileall -q -f consensus_core
+```
+
+The helper needs the installed checkout’s `agent-check` link to start. The
+copy excludes ignored untracked files, including that link. For the unit
+suite, follow [Tests](#tests) in the installed checkout.
 
 ## Pull requests
 

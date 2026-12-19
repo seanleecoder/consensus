@@ -142,12 +142,24 @@ Every run lives under `$XDG_STATE_HOME/agent-config/consensus/` (default
 historical name kept so existing archives stay in place; nothing else from
 agent-config is needed. Completed runs are never rewritten and stay readable;
 `consult.py list` summarises them. Delete a run directory to discard it.
-Read-only tools, no provider calls:
+
+These read-only tools make no model calls. By default, `platform_check.py`
+probes local provider CLIs with `--version` and `--help`. Pass
+`--no-cli-probe` to skip those probes.
 
 ```bash
+python3 -B tools/platform_check.py --repo .             # host, CLI, scratch and policy readiness
 python3 -I -B tools/replay.py --run RUN                 # pins, ledgers, telemetry
 python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
 python3 -I -B tools/aggregate.py --root ~/.local/state/agent-config/consensus
+```
+
+Opt-in disposable copy for write-requiring tests (APFS copy-on-write on macOS
+where available, bounded ordinary copy otherwise; bound to `scope_digest`,
+cleaned up on exit):
+
+```bash
+python3 -B tools/disposable_copy.py --repo . -- COMMAND ARGUMENTS
 ```
 
 For a local baseline, explicitly select a personal archive cohort:
@@ -203,13 +215,18 @@ The adapters depend on specific CLI flags and JSON event shapes (for example
 
 | CLI | Version |
 |---|---|
-| Claude Code | 2.1.332 |
-| Codex CLI | 0.172.0 |
-| Antigravity | 1.5.25 for read-only mode (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`) |
+| Claude Code | 2.1.332 (full live gates); macOS probes on 2.1.352/2.1.353 |
+| Codex CLI | 0.172.0 (full live gates); macOS Seatbelt `consensus_verify` probes on 0.179.0 |
+| Antigravity | 1.5.25 for read-only mode (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`); macOS `agy 1.6.0` read-only driver/counterpart observed, native macOS `--verify` stays fail-closed blocked |
+| Grok Build | 2.0.13 (offline fixture baseline); macOS `2.0.21`/`2.0.25` stay on `GROK_SANDBOX=off` until `--sandbox` passes live gates |
 
 Read-only Antigravity builds without matching gate results run labelled
 unverified. The Termux verification runner has separate workflow qualifications
-for exact CLI and runner identities in `AGY_PROBE_QUALIFICATIONS`.
+for exact CLI and runner identities in `AGY_PROBE_QUALIFICATIONS`; shared
+contract changes require separate Termux re-qualification before claiming
+renewed device support. On macOS, Codex's verified inline Seatbelt profile is
+active while Claude's Darwin Seatbelt block (`.git` startup directory creation)
+and Grok's Darwin `--sandbox` remain held back until gated.
 
 A CLI update that changes these surfaces makes a call fail with a `consult:`
 error. After updating agy, [check or qualify the verified workflow you
