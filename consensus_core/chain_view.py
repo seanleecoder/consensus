@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import re
 
 from . import discovery, integrity, reports
 from .config import LOCAL_OBJECTS, MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, PINNED
@@ -64,6 +65,39 @@ def pinned_chain(run, saved, files):
     return list(reversed(chain))
 
 
+def inherited_target(repo, anchor, branch):
+    """Resolve checkout-relative bases at discovery time, independent refs at inspection time."""
+    ref = anchor.get('base')
+    if not ref:
+        return None
+    # Split only at revision operators. Names like HEAD-base and @work are independent.
+    root = re.split(r'[~^]|@\{', ref, maxsplit=1)[0]
+    if re.search(r'@\{(?:u|upstream|push|-\d+)\}', ref, re.IGNORECASE):
+        return ref
+    if root in ('HEAD', '@') or ref.startswith('@{'):
+        return anchor['base_sha']
+    if not branch or branch != anchor.get('branch') or not branch.startswith('refs/heads/'):
+        return ref
+    if root == branch:
+        return anchor['base_sha']
+    if root in (branch.removeprefix('refs/'), branch.removeprefix('refs/heads/')):
+        # A tag can shadow the short branch name. Only exempt an unambiguous branch.
+        full = integrity.git(repo, 'rev-parse', '-q', '--verify', '--symbolic-full-name',
+                             '--end-of-options', root, quiet=True, extra_env=LOCAL_OBJECTS)
+        if not full.strip():
+            return None
+        if full.decode().strip() == branch:
+            return anchor['base_sha']
+    return ref
+
+
+def recorded_unborn(state):
+    branch = state.get('branch')
+    return ('head' in state and state['head'] is None and isinstance(branch, str)
+            and re.fullmatch(r'refs/heads/.+', branch) and not state.get('base')
+            and 'base_sha' in state and state['base_sha'] is None and not state.get('branch_discovery'))
+
+
 def checkout_match(state, inherited_base=None):
     """Only the exact checkout, refs, and scope hash can make a result current."""
     try:
@@ -77,16 +111,23 @@ def checkout_match(state, inherited_base=None):
         if top != repo:
             return 'unknown', 'recorded path is not the Git checkout root'
         base = state.get('base')
-        inherited_ref, inherited_sha = inherited_base or (None, None)
+        inherited_sha = inherited_base.get('base_sha') if inherited_base else None
+        unborn = recorded_unborn(state) and inherited_base is None
 
         def anchors():
-            return (integrity.head(repo, extra_env=LOCAL_OBJECTS),
-                    integrity.current_branch(repo, extra_env=LOCAL_OBJECTS),
+            head = integrity.head(repo, extra_env=LOCAL_OBJECTS)
+            branch = integrity.current_branch(repo, extra_env=LOCAL_OBJECTS)
+            # HEAD^{commit} also fails when the ref points to an unavailable object.
+            if unborn and head is None and integrity.git(repo, 'rev-parse', '-q', '--verify', 'HEAD',
+                                                         quiet=True, extra_env=LOCAL_OBJECTS):
+                raise Failed('HEAD exists but cannot be resolved to a commit')
+            target = inherited_target(repo, inherited_base, state.get('branch')) if inherited_base else None
+            return (head, branch,
                     integrity.head(repo, base, extra_env=LOCAL_OBJECTS) if base else None,
-                    integrity.head(repo, inherited_ref, extra_env=LOCAL_OBJECTS) if inherited_ref else None)
+                    integrity.head(repo, target, extra_env=LOCAL_OBJECTS) if target else None)
 
         head, branch, base_sha, resolved_inherited = before = anchors()
-        if state.get('head') and state['head'] != head:
+        if (state.get('head') or unborn) and state['head'] != head:
             return 'historical', 'HEAD changed'
         if 'branch' in state and branch != state['branch']:
             return 'historical', 'branch changed'
@@ -94,19 +135,23 @@ def checkout_match(state, inherited_base=None):
             return 'historical', 'base ref moved'
         if resolved_inherited and inherited_sha and resolved_inherited != inherited_sha:
             return 'historical', 'inherited discovery base ref moved'
-        if (not head or not state.get('head') or 'branch' not in state or 'base_sha' not in state
+        if (not (unborn or (head and state.get('head'))) or 'branch' not in state or 'base_sha' not in state
                 or not state.get('scope') or (base and not base_sha) or base_sha != state['base_sha']
                 or type(state.get('dirty')) is not bool):
             return 'unknown', 'snapshot pins or refs unavailable'
         if inherited_base is not None and not (resolved_inherited and inherited_sha):
             return 'unknown', 'inherited discovery base ref unavailable'
         scope, ambiguous_index = integrity.scope_fingerprint(state, check_legacy_index=True)
+        range_base = base_sha or inherited_sha
+        range_available = not range_base or bool(discovery.merge_bases(repo, range_base, head, extra_env=LOCAL_OBJECTS))
         if anchors() != before:
             return 'unknown', 'checkout refs changed during inspection'
         if scope != state['scope']:
             return 'historical', 'index or working-tree snapshot changed'
         if ambiguous_index:
             return 'unknown', 'legacy index pin cannot verify intent-to-add'
+        if not range_available:
+            return 'unknown', 'reviewed range merge base unavailable'
         return 'current', 'exact recorded snapshot matches'
     except UNREADABLE:
         return 'unknown', 'recorded checkout or snapshot unreadable'
@@ -187,12 +232,12 @@ def render_chain(run):
         registry, proposal = snapshot['registry'], snapshot['proposal']
         inherited_base = None
         if not state.get('base') and state.get('branch_discovery') is True:
-            inherited_base = ((anchor['base'], anchor['base_sha']) if anchor and anchor['dirty'] is False
-                              else (None, None))
+            inherited_base = anchor if anchor and anchor.get('dirty') is False else {}
         current, why = checkout_match(state, inherited_base)
         boundary, new_anchor = discovery.inheritance_boundary(state)
         if boundary:
-            anchor = new_anchor
+            # Keep the discovery branch alongside its pins only for this read-only view.
+            anchor = {**new_anchor, 'branch': state.get('branch')} if new_anchor else None
         if state['status'] != 'agreed' or merge_policy(state):
             kind, verdict, ids = reports.merge_verdict(state, registry, proposal)
         else:
@@ -202,17 +247,18 @@ def render_chain(run):
         blockers = ({roots[i]: (i, tags[i]) for i in ids}
                     if kind not in (None, 'UNRESOLVED') else None)
         branch = state.get('branch', 'unknown') or '(detached)'
+        head = state.get('head') or ('unborn' if recorded_unborn(state) else 'unknown')
         base = state.get('base') or ('none' if 'base_sha' in state and state['base_sha'] is None else 'unknown')
         dirty = {True: 'yes', False: 'no'}.get(state.get('dirty'), 'unknown')
         inherited_line = []
         if inherited_base is not None:
-            ref, sha = inherited_base
+            ref, sha = inherited_base.get('base'), inherited_base.get('base_sha')
             inherited_line = ['   Inherited discovery base: ' + (f'{ref} ({sha})' if ref and sha else 'unknown')]
         lines += ['', f'{depth}. {json.dumps(str(path), ensure_ascii=False)}',
                   f'   {state["mode"]}: {state["status"]}; revision {state["revision"]}; '
                   f'{state.get("driver", "unknown")} → {state.get("with", "unknown")}; scope: {scope}',
                   f'   Checkout: {json.dumps(state["repo"], ensure_ascii=False)}; branch: {branch}',
-                  f'   Base: {base} ({state.get("base_sha") or "—"}); HEAD: {state.get("head") or "unknown"}',
+                  f'   Base: {base} ({state.get("base_sha") or "—"}); HEAD: {head}',
                   *inherited_line,
                   f'   Dirty: {dirty}; snapshot: {state.get("scope") or "unknown"}',
                   f'   Snapshot: {current} ({why})',

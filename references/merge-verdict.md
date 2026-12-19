@@ -165,9 +165,19 @@ ancestor checkout does not hide its pinned decisions.
 
 `current` means the recorded checkout, branch, HEAD, base and full scope
 fingerprint matched at inspection time. `historical` means a known mismatch;
-`unknown` means a checkout, ref or pin could not be verified. A candidate-only
-follow-up without its own base must also match the pinned base from any discovery
-it inherited. Same HEAD is not enough when staged entries or file contents differ.
+`unknown` means a checkout, ref or pin could not be verified. For a review
+before the first commit, an explicit null HEAD matches only on the same unborn
+branch with no base and an unchanged scope. A missing HEAD pin or a ref pointing
+to an unavailable object cannot establish a match.
+
+A candidate-only follow-up without its own base must also match the discovery
+base it inherited. For expressions relative to HEAD or the same advancing local
+branch (such as `HEAD~1`), status uses the commit pinned at discovery. It still
+checks independently moving refs such as `origin/main` against their live values.
+Both explicit and inherited ranges require a locally available merge base.
+If shallow history cuts it off, the snapshot is `unknown`.
+
+Staged entries and file contents must also match.
 New runs distinguish an intent-to-add entry (`git add -N`) from a staged empty
 file. An older fingerprint that cannot distinguish them reports `unknown` even
 if its hash matches. Committing previously reviewed dirty changes also changes

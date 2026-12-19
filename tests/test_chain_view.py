@@ -7,7 +7,7 @@ import unittest
 
 from tests.test_consensus import ConsultFixture, run_git, tree
 
-from consensus_core import discovery, integrity
+from consensus_core import chain_view, discovery, integrity
 from consensus_core.config import PINNED, RESPOND_FORMAT, REVIEW_FORMAT
 from consensus_core.errors import Failed
 from consensus_core.registry import archive_snapshot, in_scope, load_parent, source_pins
@@ -207,6 +207,119 @@ class ChainView(ConsultFixture, unittest.TestCase):
         working = self.archived('working-tree-only', based=False)
         unanchored = self.archived('unanchored', parent=working, based=False, inherited=True)
         self.assertIn('Snapshot: unknown (inherited discovery base ref unavailable)', self.chain(unanchored))
+
+    def test_inherited_base_relative_to_the_reviewed_checkout(self):
+        run_git(self.repo, 'checkout', '-qb', 'topic')
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Reviewed change')
+        run_git(self.repo, 'branch', 'HEAD-base')
+        run_git(self.repo, 'branch', '--set-upstream-to=HEAD-base')
+        refs = ('HEAD', '@', 'HEAD~1', '@^', 'topic~1', 'refs/heads/topic', 'HEAD@{0}', 'HEAD-base', '@{u}')
+        roots = {ref: self.archived(f'root-{i}', base_ref=ref) for i, ref in enumerate(refs)}
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Follow-up')
+        for i, (ref, root) in enumerate(roots.items()):
+            with self.subTest(ref=ref):
+                anchor = load_parent(root, self.repo)['discovery_anchor']
+                self.assertTrue(discovery.inherited_branch_discovery(self.repo, anchor, integrity.head(self.repo), None))
+                child = self.archived(f'child-{i}', parent=root, based=False, inherited=True)
+                out = self.chain(child)
+                self.assertIn(f'Inherited discovery base: {ref} ({anchor["base_sha"]})', out)
+                self.assertIn('Snapshot: current', out)
+                self.assertIn('Owner decision: Merge.', out)
+                if ref == '@{u}':
+                    run_git(self.repo, 'branch', '-f', 'HEAD-base', 'HEAD~2')
+                    self.assertIn('Snapshot: historical (inherited discovery base ref moved)', self.chain(child))
+
+        run_git(self.repo, 'tag', 'topic', 'HEAD~1')
+        ambiguous = self.archived('ambiguous', parent=roots['topic~1'], based=False, inherited=True)
+        self.assertIn('Snapshot: unknown (inherited discovery base ref unavailable)', self.chain(ambiguous))
+        run_git(self.repo, 'tag', '-d', 'topic')
+
+        # Neither a lookalike nor the old branch after switching advances with this checkout.
+        run_git(self.repo, 'checkout', '-qb', 'other')
+        for name, ref in [('HEAD-base', 'HEAD-base'), ('topic', 'refs/heads/topic')]:
+            with self.subTest(independent=name):
+                run_git(self.repo, 'branch', '-f', name, 'HEAD~1')
+                child = self.archived(f'other-{name}', parent=roots[ref], based=False, inherited=True)
+                self.assertIn('Owner decision: Merge.', self.chain(child))
+                run_git(self.repo, 'branch', '-f', name, 'HEAD~2')
+                out = self.chain(child)
+                self.assertIn('Snapshot: historical (inherited discovery base ref moved)', out)
+                self.assertIn('Owner decision: The selected verdict is not current', out)
+
+    def test_range_must_still_have_a_local_merge_base(self):
+        fork = integrity.head(self.repo)
+        run_git(self.repo, 'checkout', '-qb', 'review-base')
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Upstream')
+        base = integrity.head(self.repo)
+        run_git(self.repo, 'checkout', '-qb', 'topic', fork)
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Reviewed change')
+        root = self.archived('root', base_ref='review-base')
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Follow-up')
+        tip = integrity.head(self.repo)
+        anchor = load_parent(root, self.repo)['discovery_anchor']
+        self.assertTrue(discovery.inherited_branch_discovery(self.repo, anchor, tip, None))
+        child = self.archived('child', parent=root, based=False, inherited=True)
+        direct = self.archived('direct', base_ref='review-base')
+        shallow = self.repo / '.git/shallow'
+        self.assertFalse(shallow.exists())
+        for boundary, expected in [(fork, [fork]), (tip, [])]:
+            shallow.write_text(boundary + '\n')
+            self.assertEqual(integrity.head(self.repo), tip)
+            self.assertEqual(integrity.head(self.repo, 'review-base'), base)
+            self.assertEqual(discovery.merge_bases(self.repo, base, tip), expected)
+            for run in (direct, child):
+                with self.subTest(run=run.name, boundary=boundary):
+                    state = json.loads((run / 'state.json').read_text())
+                    self.assertEqual(integrity.scope_digest(state), state['scope'])
+                    out = self.chain(run).split(json.dumps(str(run), ensure_ascii=False))[1]
+                    self.assertIn('Archived verdict: READY TO MERGE', out)
+                    if expected:
+                        self.assertIn('Snapshot: current', out)
+                        self.assertIn('Owner decision: Merge.', out)
+                    else:
+                        self.assertIn('Snapshot: unknown (reviewed range merge base unavailable)', out)
+                        self.assertIn('Owner decision: The selected verdict is not current', out)
+
+    def test_unborn_snapshot_requires_an_absent_ref_and_explicit_null_head(self):
+        self.repo = self.home / 'unborn'
+        self.repo.mkdir()
+        run_git(self.repo, 'init', '-q', '-b', 'topic')
+        path = self.repo / 'first.txt'
+        path.write_text('reviewed\n')
+        run_git(self.repo, 'add', 'first.txt')
+        run = self.archived('before-first-commit', based=False, versioned=True)
+        out = self.chain(run)
+        self.assertIn('Snapshot: current', out)
+        self.assertIn('HEAD: unborn', out)
+        self.assertIn('Archived verdict: CHECKED SCOPE CLEAR', out)
+        self.assertIn('Owner decision: The checked scope has no open blockers', out)
+
+        for key in ('head', 'branch', 'base_sha'):
+            with self.subTest(missing=key):
+                state = json.loads((run / 'state.json').read_text())
+                del state[key]
+                self.assertEqual(chain_view.checkout_match(state)[0], 'unknown')
+        path.write_text('edited\n')
+        self.assertIn('Snapshot: historical (index or working-tree snapshot changed)', self.chain(run))
+        path.write_text('reviewed\n')
+        run_git(self.repo, 'symbolic-ref', 'HEAD', 'refs/heads/other')
+        self.assertIn('Snapshot: historical (branch changed)', self.chain(run))
+        run_git(self.repo, 'symbolic-ref', 'HEAD', 'refs/heads/topic')
+        self.assertIn('Snapshot: current', self.chain(run))
+
+        # A ref naming an unavailable object also fails HEAD^{commit}.
+        ref = self.repo / '.git/refs/heads/topic'
+        missing = '1' * len(integrity.git(self.repo, 'hash-object', 'first.txt').strip())
+        with ref.open('x') as stream:
+            stream.write(missing + '\n')
+        self.assertIsNone(integrity.head(self.repo))
+        self.assertIn('Snapshot: unknown', self.chain(run))
+        self.assertEqual(ref.read_text(), missing + '\n')
+        ref.unlink()
+        run_git(self.repo, 'commit', '-qm', 'First commit')
+        out = self.chain(run)
+        self.assertIn('Snapshot: historical (HEAD changed)', out)
+        self.assertIn('Owner decision: The selected verdict is not current', out)
 
     def test_intent_to_add_invalidates_versioned_scopes_and_makes_legacy_ambiguous(self):
         path = 'empty\tfile.txt'

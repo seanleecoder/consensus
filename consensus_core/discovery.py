@@ -32,9 +32,9 @@ def target(data):
     return f'{data["start"]}...{data["end"]}'
 
 
-def merge_bases(repo, a, b):
+def merge_bases(repo, a, b, *, extra_env=None):
     """Every best common ancestor of a and b; empty when they share none."""
-    return git(repo, 'merge-base', '--all', a, b, quiet=True).decode().split()
+    return git(repo, 'merge-base', '--all', a, b, quiet=True, extra_env=extra_env).decode().split()
 
 
 def comparison_base(repo, base, tip):
