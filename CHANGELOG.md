@@ -2,6 +2,20 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Added Stage 5 macOS workflow improvements (`consensus_core/disposable.py`,
+  `consensus_core/sleep_guard.py`, `tools/disposable_copy.py`, and
+  `tests/test_mac_workflows.py`):
+  - **Opt-in private disposable repository copies** for write-requiring tests
+    using Darwin APFS copy-on-write (`clonefile(2)`) where available and
+    bounded ordinary copy otherwise, bound to `integrity.scope_digest` (frozen
+    dirty/staged snapshot), excluding ignored/unrelated files, avoiding live
+    symlinks or Git pointers (including linked worktrees), reporting actual
+    `cwd` and `limitations`, and blocking when fidelity cannot be established.
+  - **Opt-in process-lifetime idle-sleep prevention** (`CONSENSUS_PREVENT_IDLE_SLEEP=1`,
+    Darwin `caffeinate -i -w <pid>`) with explicit cleanup on exit, wired into
+    `tests/test_consensus_verify_gates.py` and `tools/disposable_copy.py`.
+  - Documented parallel blind discovery and `agy` search experiment boundaries
+    under `references/maintenance.md`.
 - Added verified macOS (Darwin) native Seatbelt sandbox profile for Codex and
   Darwin file-tool deny rules for Claude (`consensus_core/platform_policy.py`
   and `consensus_core/providers.py`), preserving existing Linux and Android
