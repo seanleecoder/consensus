@@ -42,7 +42,8 @@ _WORKTREE_PRIVATE_REFS = frozenset({'bisect', 'worktree', 'rewritten'})
 GIT_ROUTING_ENV = frozenset({
     'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
     'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE',
-    'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT',
+    'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG', 'GIT_SHALLOW_FILE',
+    'GIT_REPLACE_REF_BASE', 'GIT_NO_REPLACE_OBJECTS', 'GIT_QUARANTINE_PATH',
 })
 _GIT_CONFIG_PREFIXES = ('GIT_CONFIG_KEY_', 'GIT_CONFIG_VALUE_')
 
@@ -132,34 +133,70 @@ def _raise_walk_error(error: OSError) -> None:
     raise error  # os.walk skips unreadable directories unless told otherwise.
 
 
-def _copy_tree_regular(src_root: Path, dst_root: Path, stats: dict, *, allow_clone: bool,
-                       max_bytes: int, max_files: int, skip_names: frozenset[str] = frozenset(),
-                       skip_root_dirs: frozenset[str] = frozenset()) -> None:
-    """Copy a directory tree of regular files (no symlinks) with CoW or bounded fallback.
+_METADATA_CHANGED = 'Git metadata changed during disposable copy; retry after maintenance'
 
-    skip_names are skipped at every level; skip_root_dirs only directly under src_root.
-    """
-    if not src_root.exists():
-        return
-    for directory, dirs, files in os.walk(src_root, followlinks=False, onerror=_raise_walk_error):
-        rel_dir = Path(directory).relative_to(src_root)
-        dirs[:] = sorted(d for d in dirs if d not in skip_names
-                         and not (rel_dir == Path('.') and d in skip_root_dirs))
-        target_dir = dst_root / rel_dir
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for name in sorted(files):
-            if name in skip_names:
-                continue
-            src_path = Path(directory) / name
-            st = os.lstat(src_path)
-            if stat.S_ISLNK(st.st_mode):
-                raise Failed(f'disposable copy refused symlink inside Git metadata: {src_path}')
-            if not stat.S_ISREG(st.st_mode):
-                raise Failed(f'disposable copy refused special file inside Git metadata: {src_path}')
-            _copy_file_cow_or_bounded(
-                src_path, target_dir / name, stats,
-                allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files,
-            )
+
+def _check_operation(git_dir: Path) -> None:
+    for marker in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD',
+                   'rebase-merge', 'rebase-apply', 'sequencer'):
+        if os.path.lexists(git_dir / marker):
+            raise Failed(f'disposable copy blocked: finish or abort the Git operation ({marker}) first')
+
+
+def _metadata_stat(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        raise Failed(f'disposable copy refused symlink inside Git metadata: {path}')
+    return info
+
+
+def _metadata_manifest(git_dir: Path, common: Path, max_files: int) -> dict:
+    """Map destination names to source, size and mtime. Recheck before handoff."""
+    files = {}
+
+    def record(path, name):
+        info = _metadata_stat(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise Failed(f'disposable copy refused special file inside Git metadata: {path}')
+        if len(files) >= max_files:
+            raise Failed(f'disposable copy exceeded bounded file count limit ({max_files})')
+        files[name] = (path, info.st_size, info.st_mtime_ns)
+
+    def tree(base, name, skip=()):
+        root = base / name
+        if not stat.S_ISDIR(_metadata_stat(root).st_mode):
+            raise Failed(f'disposable copy expected Git directory: {root}')
+        for directory, dirs, names in os.walk(root, onerror=_raise_walk_error):
+            parent = Path(directory)
+            if parent == root:
+                dirs[:] = [d for d in dirs if d not in skip]
+            for child in dirs:
+                _metadata_stat(parent / child)
+            for child in names:
+                if child.endswith('.lock') or (name == 'objects' and child.startswith('tmp_')):
+                    continue
+                path = parent / child
+                record(path, path.relative_to(base))
+
+    try:
+        tree(common, 'objects')
+        if Path('objects/info/alternates') in files:
+            raise Failed('disposable copy blocked: repository uses objects/info/alternates')
+        linked = git_dir != common
+        tree(common, 'refs', _WORKTREE_PRIVATE_REFS if linked else ())
+        if linked and os.path.lexists(git_dir / 'refs'):
+            _metadata_stat(git_dir / 'refs')
+            for namespace in sorted(_WORKTREE_PRIVATE_REFS):
+                name = Path('refs') / namespace
+                if os.path.lexists(git_dir / name):
+                    tree(git_dir, name)
+        record(git_dir / 'HEAD', Path('HEAD'))
+        for name in ('packed-refs', 'shallow'):
+            if os.path.lexists(common / name):
+                record(common / name, Path(name))
+    except FileNotFoundError:
+        raise Failed(_METADATA_CHANGED) from None
+    return files
 
 
 def _check_link_target(rel_path: Path, link_target: str) -> None:
@@ -271,46 +308,56 @@ def _check_repository_format(repo_canon: Path, env: dict) -> bool:
     return filemode != 'false'  # Git's effective default is true.
 
 
+def _copy_checkout_settings(repo: Path, config: Path, env: dict) -> None:
+    """Transfer effective scalar checkout settings only, never executable drivers or paths."""
+    choices = {
+        'core.autocrlf': {'input'},
+        'core.eol': {'lf', 'crlf', 'native'},
+        'core.safecrlf': {'warn'},
+        'core.symlinks': set(),
+        'core.precomposeunicode': set(),
+    }
+    pattern = r'^core\.(' + '|'.join(key.split('.')[1] for key in choices) + ')$'
+    raw = integrity.git(repo, 'config', '--includes', '-z', '--get-regexp', pattern,
+                        quiet=True, base_env=env)
+    values = {}
+    for item in raw.split(b'\0'):
+        if item:
+            key, _, value = item.partition(b'\n')
+            values[key.decode()] = os.fsdecode(value).lower()
+    for key, value in values.items():
+        if value not in choices[key]:
+            if key == 'core.eol':
+                raise Failed('disposable copy blocked: invalid core.eol')
+            # Git distinguishes an implicit true from an explicit empty (false).
+            value = integrity.git(repo, 'config', '--type=bool', '--get', key,
+                                  base_env=env).decode().strip()
+        integrity.git(repo, 'config', '--file', str(config), key, value, base_env=env)
+
+
 def _materialize_self_contained_git(repo_canon: Path, dest_canon: Path, stats: dict, *,
-                                    allow_clone: bool, max_bytes: int, max_files: int, env: dict) -> None:
-    """Create a self-contained dest/.git directory with no pointers back to the live repository."""
-    git_dir_raw = integrity.git(repo_canon, 'rev-parse', '--path-format=absolute', '--git-dir',
-                                base_env=env).decode().strip()
-    common_raw = integrity.git(repo_canon, 'rev-parse', '--path-format=absolute', '--git-common-dir',
-                               base_env=env).decode().strip()
-    git_dir = platform_policy.canonical_path(git_dir_raw)
-    common_dir = platform_policy.canonical_path(common_raw)
+                                    allow_clone: bool, max_bytes: int, max_files: int, env: dict):
+    """Select and copy shared Git metadata and the selected worktree's private state."""
+    def git_path(flag):
+        raw = integrity.git(repo_canon, 'rev-parse', '--path-format=absolute', flag, base_env=env)
+        return platform_policy.canonical_path(os.fsdecode(raw.removesuffix(b'\n')))
 
-    alternates = common_dir / 'objects/info/alternates'
-    if alternates.exists() or alternates.is_symlink():
-        raise Failed(
-            'disposable copy blocked: repository uses objects/info/alternates; '
-            'cannot guarantee self-contained fidelity without pointers back to live object stores'
-        )
+    git_dir = git_path('--git-dir')
+    common_dir = git_path('--git-common-dir')
+    _check_operation(git_dir)
     filemode = _check_repository_format(repo_canon, env)
-
+    manifest = _metadata_manifest(git_dir, common_dir, max_files)
     dest_git = dest_canon / '.git'
-    dest_git.mkdir(parents=True, exist_ok=False)
+    dest_git.mkdir()
+    for name in ('objects', 'refs'):
+        (dest_git / name).mkdir()
     copy_args = dict(allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files)
-
-    # Copy shared object store and refs from common_dir (never worktrees/, hooks/, or live config).
-    linked_worktree = git_dir != common_dir
-    if (common_dir / 'objects').is_dir():
-        _copy_tree_regular(common_dir / 'objects', dest_git / 'objects', stats,
-                           skip_names=frozenset({'alternates'}), **copy_args)
-    if (common_dir / 'refs').is_dir():
-        # A linked worktree's private refs live in its own git_dir; common_dir's are the main worktree's.
-        _copy_tree_regular(common_dir / 'refs', dest_git / 'refs', stats,
-                           skip_root_dirs=_WORKTREE_PRIVATE_REFS if linked_worktree else frozenset(),
-                           **copy_args)
-    if linked_worktree:
-        for namespace in sorted(_WORKTREE_PRIVATE_REFS):
-            private = git_dir / 'refs' / namespace
-            if private.is_dir() and not private.is_symlink():
-                _copy_tree_regular(private, dest_git / 'refs' / namespace, stats, **copy_args)
-    for src_file, name in ((common_dir / 'packed-refs', 'packed-refs'), (git_dir / 'HEAD', 'HEAD'),
-                           (common_dir / 'shallow', 'shallow'), (git_dir / 'index', 'index'),
-                           (common_dir / 'info/exclude', 'info/exclude')):
+    try:
+        for name, (source, _, _) in manifest.items():
+            _copy_file_cow_or_bounded(source, dest_git / name, stats, **copy_args)
+    except FileNotFoundError:
+        raise Failed(_METADATA_CHANGED) from None
+    for src_file, name in ((git_dir / 'index', 'index'), (common_dir / 'info/exclude', 'info/exclude')):
         if src_file.is_file() and not src_file.is_symlink():
             _copy_file_cow_or_bounded(src_file, dest_git / name, stats, **copy_args)
 
@@ -324,6 +371,32 @@ def _materialize_self_contained_git(repo_canon: Path, dest_canon: Path, stats: d
         f'\tignorecase = {"true" if ci else "false"}\n'
     )
 
+    _copy_checkout_settings(repo_canon, dest_git / 'config', env)
+    stats['limitations'].append('Minimal local Git config omits identity, remotes, hooks and custom drivers')
+    return git_dir, common_dir, manifest
+
+
+def _remove_owned_tree(target: Path) -> None:
+    """Retry read-only fixtures without changing files, links or the parent of target."""
+    def unlock(directory):
+        mode = directory.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            directory.chmod(stat.S_IMODE(mode) | stat.S_IRWXU)
+
+    try:
+        try:
+            shutil.rmtree(target)
+        except PermissionError:
+            unlock(target)
+            for directory, dirs, _ in os.walk(target, onerror=_raise_walk_error):
+                for child in dirs:
+                    unlock(Path(directory) / child)
+            shutil.rmtree(target)
+    except OSError as error:
+        if isinstance(error, FileNotFoundError) and not os.path.lexists(target):
+            return
+        raise Failed(f'disposable copy cleanup failed at {target}: {error}') from error
+
 
 class DisposableCopy:
     """Handle for a private disposable repository copy with explicit cleanup and reporting."""
@@ -332,6 +405,7 @@ class DisposableCopy:
                  cloned_files: int, copied_files: int, copied_bytes: int, total_files: int,
                  limitations: list[str], owns_parent: Path | None = None):
         self.path = path
+        self.cwd = path
         self.source_repo = source_repo
         self.scope_digest = scope_digest
         self.copy_mode = copy_mode
@@ -345,7 +419,7 @@ class DisposableCopy:
 
     def report(self) -> dict:
         return {
-            'cwd': str(self.path),
+            'cwd': str(self.cwd),
             'source_repo': str(self.source_repo),
             'scope_digest': self.scope_digest,
             'copy_mode': self.copy_mode,
@@ -359,10 +433,8 @@ class DisposableCopy:
     def cleanup(self) -> None:
         if self._cleaned:
             return
+        _remove_owned_tree(self._owns_parent if self._owns_parent is not None else self.path)
         self._cleaned = True
-        target = self._owns_parent if self._owns_parent is not None else self.path
-        if target.exists():
-            shutil.rmtree(target)
 
     def __enter__(self) -> 'DisposableCopy':
         return self
@@ -387,13 +459,20 @@ def create_disposable_copy(
     bounded ordinary copy otherwise. Excludes ignored/unrelated files, avoids links
     or Git pointers back to the live repository, and raises Failed if fidelity
     (exact integrity.scope_digest equality) cannot be established. An explicit
-    destination must not exist; it is created private (0700) and removed on failure
-    only when this call created it.
+    destination must not exist. It is created private (0700) and removed on failure
+    only when this call created it. For subdirectory inputs, path is the full copy
+    root and cwd is the corresponding starting directory within it.
     """
     env = git_env()
-    repo_canon = platform_policy.canonical_path(repo)
-    if not repo_canon.is_dir():
+    start = platform_policy.canonical_path(repo)
+    if not start.is_dir():
         raise Failed(f'disposable copy source is not a directory: {repo}')
+    raw = integrity.git(start, 'rev-parse', '--show-toplevel', base_env=env)
+    repo_canon = platform_policy.canonical_path(os.fsdecode(raw.removesuffix(b'\n')))
+    try:
+        offset = platform_policy.relative_within(start, repo_canon)
+    except ValueError as error:
+        raise Failed(f'invalid disposable copy starting directory: {error}') from None
 
     scope_state = {'repo': str(repo_canon), 'base_sha': base_sha}
     source_scope = integrity.scope_digest(scope_state, base_env=env)
@@ -453,19 +532,27 @@ def create_disposable_copy(
             raise Failed(
                 f'disposable copy failed: {error.filename or dest_canon}: {error.strerror or error}'
             ) from None
+        copy.cwd = copy.path / offset
+        if not copy.cwd.is_dir() or not platform_policy.path_within(copy.cwd.resolve(), copy.path):
+            raise Failed(f'disposable copy starting directory is absent or outside the copy: {offset}')
         copy._owns_parent = owns_parent
         return copy
-    except BaseException:
+    except BaseException as original:
         cleanup_target = owns_parent if owns_parent is not None else (dest_canon if created else None)
-        if cleanup_target is not None and cleanup_target.exists():
-            shutil.rmtree(cleanup_target, ignore_errors=True)
+        if cleanup_target is not None:
+            try:
+                _remove_owned_tree(cleanup_target)
+            except Failed as cleanup_error:
+                raise Failed(f'{original}. {cleanup_error}') from original
         raise
 
 
 def _materialize(repo_canon: Path, dest_canon: Path, stats: dict, *, env: dict, base_sha,
                  source_scope: str, allow_clone: bool, max_bytes: int, max_files: int) -> DisposableCopy:
     copy_args = dict(allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files)
-    _materialize_self_contained_git(repo_canon, dest_canon, stats, env=env, **copy_args)
+    git_dir, common_dir, manifest = _materialize_self_contained_git(
+        repo_canon, dest_canon, stats, env=env, **copy_args,
+    )
 
     # Copy ONLY tracked + non-ignored untracked entries (excludes gitignored/unrelated data).
     # Directories and regular files first; links last, so no copy write traverses a copied link.
@@ -522,6 +609,10 @@ def _materialize(repo_canon: Path, dest_canon: Path, stats: dict, *, env: dict, 
             f'disposable copy blocked: copy snapshot {dest_scope[:12]} does not match '
             f'live snapshot {source_scope[:12]}'
         )
+
+    _check_operation(git_dir)
+    if manifest != _metadata_manifest(git_dir, common_dir, max_files):
+        raise Failed(_METADATA_CHANGED)
 
     if stats['cloned_files'] and stats['copied_files']:
         copy_mode = 'mixed'

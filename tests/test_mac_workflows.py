@@ -394,6 +394,156 @@ class DisposableCopyTests(unittest.TestCase):
             self.assertFalse(Path(report['cwd']).exists())
 
 
+class CopyWorkflowRegressions(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repo = _make_repo(self.root / 'source')
+        self.dest = self.root / 'dest'
+
+    def cli(self, *command, cwd=None, **env):
+        tool = Path(__file__).resolve().parents[1] / 'tools/disposable_copy.py'
+        return subprocess.run(
+            [sys.executable, '-B', str(tool), '--', *command], cwd=cwd or self.repo,
+            env={**os.environ, 'TMPDIR': str(self.root), **env},
+            capture_output=True, text=True, timeout=60,
+        )
+
+    def test_child_pwd_points_into_copy(self):
+        before = integrity.snapshot(self.repo)
+        result = self.cli(sys.executable, '-B', '-c',
+                          "import os, pathlib; p = pathlib.Path(os.environ['PWD']) / 'marker'; "
+                          "p.write_text('ok'); print(p.parent, p.read_text())", PWD=str(self.repo))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), json.loads(result.stderr)['cwd'] + ' ok')
+        self.assertEqual(integrity.changes(before, integrity.snapshot(self.repo)), [])
+
+    def test_subdirectory_preserves_start_and_whole_tree(self):
+        sub = self.repo / 'sub'
+        sub.mkdir()
+        (sub / 'tracked').touch()
+        _git(self.repo, 'add', 'sub')
+        scope = integrity.scope_digest({'repo': str(self.repo), 'base_sha': None})
+        result = self.cli(sys.executable, '-B', '-c',
+                          "import os; print(os.getcwd()); print(open('../app.py').read().strip())", cwd=sub)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stderr)
+        self.assertEqual(report['scope_digest'], scope)
+        self.assertEqual(report['source_repo'], str(self.repo))
+        self.assertEqual(Path(report['cwd']).name, 'sub')
+        self.assertEqual(result.stdout.splitlines(), [report['cwd'], 'VALUE = 1'])
+        ignored = self.repo / '.venv'
+        ignored.mkdir()
+        result = self.cli('git', 'status', cwd=ignored)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('starting directory', result.stderr)
+
+    def test_git_environment_preserves_copy_history(self):
+        _git(self.repo, 'commit', '--allow-empty', '-qm', 'second')
+        shallow = self.root / 'shallow'
+        shallow.write_text(_git(self.repo, 'rev-parse', 'HEAD') + '\n')
+        overrides = dict(GIT_SHALLOW_FILE=str(shallow), GIT_REPLACE_REF_BASE='refs/other/',
+                         GIT_NO_REPLACE_OBJECTS='1', GIT_QUARANTINE_PATH=str(self.root),
+                         GIT_CONFIG=str(self.repo / '.git/config'))
+        args = ('git', 'rev-list', '--count', 'HEAD')
+        self.assertEqual(subprocess.check_output(args, cwd=self.repo, text=True,
+                                                env={**os.environ, 'GIT_SHALLOW_FILE': str(shallow)}).strip(), '1')
+        result = self.cli(*args, **overrides)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '2')
+        self.assertEqual(disposable.git_env({**overrides, 'KEEP': 'yes'}), {'KEEP': 'yes'})
+
+    def test_crlf_checkout_stays_clean(self):
+        _git(self.repo, 'config', 'core.autocrlf', 'true')
+        _git(self.repo, 'config', 'core.safecrlf', 'warn')
+        (self.repo / 'win').write_bytes(b'hello\r\n')
+        _git(self.repo, 'add', 'win')
+        _git(self.repo, 'commit', '-qm', 'windows')
+        with disposable.create_disposable_copy(self.repo) as copy:
+            self.assertEqual(_git(copy.path, 'status', '--porcelain'), '')
+            self.assertEqual(_git(copy.path, 'config', 'core.safecrlf'), 'warn')
+            (copy.path / 'win').write_bytes(b'changed\r\n')
+            self.assertIn('M win', _git(copy.path, 'status', '--porcelain'))
+            self.assertEqual(_git(self.repo, 'status', '--porcelain'), '')
+
+    def test_symlinked_tag_directory_refused(self):
+        tags = self.repo / '.git/refs/tags'
+        tags.rename(self.repo / '.git/mytags')
+        tags.symlink_to('../mytags')
+        _git(self.repo, 'tag', 'v1')
+        self.assertEqual(_git(self.repo, 'tag', '-l'), 'v1')
+        with self.assertRaisesRegex(Failed, 'symlink'):
+            disposable.create_disposable_copy(self.repo, destination=self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_pending_merge_refused_until_aborted(self):
+        branch = _git(self.repo, 'branch', '--show-current')
+        _git(self.repo, 'switch', '-qc', 'topic-copy')
+        _git(self.repo, 'commit', '--allow-empty', '-qm', 'topic')
+        _git(self.repo, 'switch', '-q', branch)
+        _git(self.repo, 'merge', '--no-ff', '--no-commit', 'topic-copy')
+        self.assertTrue((self.repo / '.git/MERGE_HEAD').exists())
+        with self.assertRaisesRegex(Failed, 'MERGE_HEAD'):
+            disposable.create_disposable_copy(self.repo, destination=self.dest)
+        self.assertFalse(self.dest.exists())
+        _git(self.repo, 'merge', '--abort')
+        with disposable.create_disposable_copy(self.repo, destination=self.dest) as copy:
+            self.assertEqual(_git(copy.path, 'rev-parse', 'HEAD'), _git(self.repo, 'rev-parse', 'HEAD'))
+
+    def test_metadata_locks_and_concurrent_changes(self):
+        ref = Path('.git') / _git(self.repo, 'symbolic-ref', 'HEAD')
+        lock = Path(str(ref) + '.lock')
+        (self.repo / lock).touch()
+        (self.repo / 'important.lock').touch()
+        with disposable.create_disposable_copy(self.repo, destination=self.dest) as copy:
+            self.assertTrue((copy.path / ref).is_file())
+            self.assertTrue((copy.path / 'important.lock').is_file())
+            self.assertFalse((copy.path / lock).exists())
+        original = disposable._copy_file_cow_or_bounded
+
+        def add_object(src, *args, **kwargs):
+            if src == self.repo / 'app.py':
+                _git(self.repo, 'hash-object', '-w', 'app.py')
+            return original(src, *args, **kwargs)
+
+        (self.repo / 'app.py').write_text('new object\n')
+        with mock.patch.object(disposable, '_copy_file_cow_or_bounded', side_effect=add_object):
+            with self.assertRaisesRegex(Failed, 'retry'):
+                disposable.create_disposable_copy(self.repo, destination=self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_cleanup_read_only_tree_and_retry(self):
+        sentinel = self.root / 'outside'
+        sentinel.mkdir(mode=0o755)
+        (sentinel / 'keep').write_text('safe')
+        sentinel.chmod(0o555)
+        self.addCleanup(sentinel.chmod, 0o755)
+        mode = sentinel.stat().st_mode
+        result = self.cli(sys.executable, '-B', '-c',
+                          "from pathlib import Path; import sys; p = Path('ro/a'); "
+                          "p.mkdir(parents=True); (p/'file').touch(); (p/'link').symlink_to(sys.argv[1]); "
+                          "p.chmod(0o555); p.parent.chmod(0); sys.exit(3)", str(sentinel))
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('cwd', json.loads(result.stderr))
+        self.assertFalse(Path(json.loads(result.stderr)['cwd']).parent.exists())
+        self.assertEqual(sentinel.stat().st_mode, mode)
+        self.assertEqual((sentinel / 'keep').read_text(), 'safe')
+        copy = disposable.create_disposable_copy(self.repo, destination=self.dest)
+        with mock.patch.object(disposable.shutil, 'rmtree', side_effect=PermissionError('denied')):
+            with self.assertRaisesRegex(Failed, 'cleanup failed'):
+                copy.cleanup()
+        self.assertTrue(copy.path.exists())
+        copy.cleanup()
+        self.assertFalse(copy.path.exists())
+
+    def test_report_only_confirms_removal(self):
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['source_repo'], str(self.repo))
+        self.assertTrue(report['cwd_removed'])
+        self.assertFalse(Path(report['cwd']).exists())
+
+
 class IdleSleepGuardTests(unittest.TestCase):
     def test_disabled_by_default_and_non_darwin_noop(self):
         self.assertFalse(sleep_guard.idle_sleep_requested({}))

@@ -22,6 +22,18 @@
     and repository extensions (such as sha256 or reftable), a non-zero format
     version and a split index are refused. Copy-time `OSError` becomes `Failed`,
     and a command that cannot start exits 127 without a traceback.
+  - Running from a subdirectory copies the entire worktree and sets the
+    command's cwd and `PWD` to the corresponding directory in the copy.
+    Git routing, shallow-history and replacement overrides are stripped.
+    The copy preserves safe checkout settings including `core.autocrlf`
+    and `core.eol`, and reports omitted local configuration.
+  - Finish pending merges, rebases, cherry-picks and reverts before copying.
+    Symlinked Git metadata directories are refused. The helper skips Git
+    locks and temporary object files and checks selected metadata for
+    changes before launch. Retry after concurrent maintenance finishes.
+    This check cannot guarantee an atomic snapshot.
+  - Cleanup retries read-only directories and reports any remaining path.
+    With no command, JSON is printed after cleanup with `cwd_removed: true`.
   - **Opt-in process-lifetime idle-sleep prevention** (`CONSENSUS_PREVENT_IDLE_SLEEP=1`,
     Darwin `caffeinate -i -w <pid>`) with explicit cleanup on exit, wired into
     `tests/test_consensus_verify_gates.py` and `tools/disposable_copy.py`.
