@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from consensus_core import disposable, integrity, platform_policy, sleep_guard
+from consensus_core import disposable, integrity, platform_policy, registry, sleep_guard
 from consensus_core.errors import Failed
 from tests import procfs
 
@@ -408,6 +408,48 @@ class CopyWorkflowRegressions(unittest.TestCase):
             env={**os.environ, 'TMPDIR': str(self.root), **env},
             capture_output=True, text=True, timeout=60,
         )
+
+    def test_expected_scope_accepts_frozen_versions_and_detects_intent_to_add(self):
+        base = _git(self.repo, 'rev-parse', 'HEAD')
+        snapshot = {'repo': str(self.repo), 'head': base, 'base_sha': base}
+        tool = Path(__file__).resolve().parents[1] / 'tools/disposable_copy.py'
+
+        def freeze():
+            state = dict(snapshot, scope=None)
+            registry.in_scope(state)
+            self.assertEqual(state['scope_version'], integrity.SCOPE_VERSION)
+            return state['scope']
+
+        def copy_with(scope):
+            return subprocess.run(
+                [sys.executable, '-B', str(tool), '--repo', str(self.repo),
+                 '--base-sha', base, '--expected-scope', scope],
+                capture_output=True, text=True, timeout=60,
+            )
+
+        (self.repo / 'empty').touch()
+        _git(self.repo, 'add', 'empty')
+        staged = _git(self.repo, 'ls-files', '--stage')
+        legacy = integrity.scope_digest(snapshot)
+        frozen = freeze()
+        with disposable.create_disposable_copy(self.repo, base_sha=base, expected_scope=legacy) as copy:
+            self.assertEqual(copy.scope_digest, legacy)
+        result = copy_with(frozen)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['scope_digest'], frozen)
+
+        _git(self.repo, 'rm', '--cached', 'empty')
+        _git(self.repo, 'add', '-N', 'empty')
+        self.assertEqual(_git(self.repo, 'ls-files', '--stage'), staged)
+        self.assertEqual(integrity.scope_digest(snapshot), legacy)
+        intent = freeze()
+        self.assertNotEqual(intent, frozen)
+        result = copy_with(frozen)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('does not match expected frozen scope', result.stderr)
+        result = copy_with(intent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['scope_digest'], intent)
 
     def test_rejects_destinations_inside_live_git_directories(self):
         linked = self.root / 'linked'
