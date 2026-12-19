@@ -75,7 +75,8 @@ class DisposableCopyTests(unittest.TestCase):
                 # Mutating the disposable copy never mutates the live repo.
                 (copy.path / 'app.py').write_text('VALUE = 999\n')
                 _git(copy.path, 'add', 'app.py')
-                _git(copy.path, 'commit', '-qm', 'disposable write')
+                _git(copy.path, '-c', 'user.email=test@example.com', '-c', 'user.name=Test',
+                     'commit', '-qm', 'disposable write')
                 copy_dir = copy.path
             self.assertFalse(copy_dir.exists(), 'disposable copy must be removed on exit')
             self.assertEqual(integrity.changes(live_before, integrity.snapshot(repo)), [])
@@ -464,6 +465,31 @@ class CopyWorkflowRegressions(unittest.TestCase):
             (copy.path / 'win').write_bytes(b'changed\r\n')
             self.assertIn('M win', _git(copy.path, 'status', '--porcelain'))
             self.assertEqual(_git(self.repo, 'status', '--porcelain'), '')
+
+    def test_local_boolean_overrides_shadowed_global_keyword(self):
+        home = self.root / 'home'
+        home.mkdir()
+        (home / '.gitconfig').write_text('[core]\n\tautocrlf = input\n\tsafecrlf = warn\n')
+        env = {'HOME': str(home), 'GIT_CONFIG_GLOBAL': str(home / '.gitconfig'), 'GIT_CONFIG_NOSYSTEM': '1'}
+        local = self.repo / '.git/config'
+        with mock.patch.dict(os.environ, env):
+            _git(self.repo, 'config', 'core.autocrlf', 'true')
+            _git(self.repo, 'config', 'core.safecrlf', 'false')
+            (self.repo / 'win').write_bytes(b'hello\r\n')
+            _git(self.repo, 'add', 'win')
+            _git(self.repo, 'commit', '-qm', 'windows')
+            base = local.read_text()
+            for line, autocrlf, safecrlf in (('', 'true', 'false'),
+                                             ('\tautocrlf\n', 'true', 'false'),
+                                             ('\tautocrlf =\n', 'false', 'false')):
+                with self.subTest(line=line):
+                    local.write_text(base + ('[core]\n' + line if line else ''))
+                    with disposable.create_disposable_copy(self.repo) as copy:
+                        copied = str(copy.path / '.git/config')
+                        self.assertEqual(_git(copy.path, 'config', '--file', copied, 'core.autocrlf'), autocrlf)
+                        self.assertEqual(_git(copy.path, 'config', '--file', copied, 'core.safecrlf'), safecrlf)
+                        if autocrlf == 'true':
+                            self.assertEqual(_git(copy.path, 'status', '--porcelain'), '')
 
     def test_symlinked_tag_directory_refused(self):
         tags = self.repo / '.git/refs/tags'

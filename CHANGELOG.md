@@ -26,7 +26,9 @@
     command's cwd and `PWD` to the corresponding directory in the copy.
     Git routing, shallow-history and replacement overrides are stripped.
     The copy preserves safe checkout settings including `core.autocrlf`
-    and `core.eol`, and reports omitted local configuration.
+    and `core.eol`, and reports omitted local configuration. A repository
+    boolean that overrides a global `core.autocrlf = input` or
+    `core.safecrlf = warn` no longer blocks the copy.
   - Finish pending merges, rebases, cherry-picks and reverts before copying.
     Symlinked Git metadata directories are refused. The helper skips Git
     locks and temporary object files and checks selected metadata for

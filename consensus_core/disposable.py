@@ -323,15 +323,21 @@ def _copy_checkout_settings(repo: Path, config: Path, env: dict) -> None:
     values = {}
     for item in raw.split(b'\0'):
         if item:
-            key, _, value = item.partition(b'\n')
-            values[key.decode()] = os.fsdecode(value).lower()
-    for key, value in values.items():
-        if value not in choices[key]:
-            if key == 'core.eol':
-                raise Failed('disposable copy blocked: invalid core.eol')
-            # Git distinguishes an implicit true from an explicit empty (false).
-            value = integrity.git(repo, 'config', '--type=bool', '--get', key,
-                                  base_env=env).decode().strip()
+            # A valueless key (no newline) is Git's implicit true; `key =` is an explicit empty (false).
+            key, sep, value = item.partition(b'\n')
+            values[key.decode()] = (bool(sep), os.fsdecode(value).lower())
+    for key, (has_value, value) in values.items():
+        if has_value and value in choices[key]:
+            pass
+        elif key == 'core.eol':
+            raise Failed('disposable copy blocked: invalid core.eol')
+        elif not has_value:
+            value = 'true'
+        else:
+            # Parse only the effective value: shadowed entries such as a global
+            # `autocrlf = input` must not be re-read as booleans.
+            value = integrity.git(repo, 'config', '--no-includes', '--file', os.devnull, '--type=bool',
+                                  f'--default={value}', '--get', key, base_env=env).decode().strip()
         integrity.git(repo, 'config', '--file', str(config), key, value, base_env=env)
 
 
