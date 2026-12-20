@@ -161,7 +161,8 @@ def process_info(pid):
             fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
             return {'pid': pid, 'state': fields[0], 'parent': int(fields[1]), 'group': int(fields[2]),
                     'session': int(fields[3]), 'start': fields[19]}
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # A process can vanish before open (ENOENT) or before the subsequent read (ESRCH).
             return None
     if sys.platform == 'darwin':
         return _darwin_process_info(pid)
