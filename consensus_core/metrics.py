@@ -82,11 +82,21 @@ def number(value):
 
 EVENT_TYPES = ('assistant', 'thinking', 'tool_call', 'retry', 'result', 'error',
                'item.started', 'item.completed', 'turn.completed', 'turn.failed')
-LAST_EVENTS = (*EVENT_TYPES, 'tool_call.started', 'tool_call.completed', 'result.error')
+AGY_EVENT_TYPES = ('init', 'step_update')
+LAST_EVENTS = (*EVENT_TYPES, *AGY_EVENT_TYPES, 'tool_call.started', 'tool_call.completed', 'result.error')
 
 
-def last_event(events):
+def last_event(events, provider=None):
     # Closed labels only. Never copy a type, tool name or message from an unknown event.
+    if provider == 'antigravity':
+        for event in reversed(events):
+            kind = event.get('event')
+            if kind == 'result':
+                result = event.get('result')
+                return 'result' if isinstance(result, dict) and result.get('status') == 'SUCCESS' else 'result.error'
+            if kind in AGY_EVENT_TYPES:
+                return kind
+        return None
     for event in reversed(events):
         kind = event.get('type')
         if kind == 'result' and event.get('is_error') is True:
@@ -201,7 +211,7 @@ def call(started, prompt, output, stderr, *, error=None, model=True, invocation_
     record = record_context(context)
     events = lenient_events(output)
     if model:
-        record['last_event'] = last_event(events)
+        record['last_event'] = last_event(events, context['provider'])
     record.update(event='provider-call' if model else 'runtime-check', monotonic_start=started, monotonic_end=ended,
                   elapsed_seconds=ended - started, prompt_bytes=len(prompt.encode()),
                   output_bytes=len(output.encode()), error=error,

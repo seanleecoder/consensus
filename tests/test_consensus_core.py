@@ -309,6 +309,78 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
         path.symlink_to(self.home / 'outside')
         self.assertIn('unavailable', report())
 
+    def test_timing_recognizes_antigravity_stream_events_and_error_status(self):
+        run = self.new()
+        metrics = fixtures.consult.metrics
+        private = 'private-canary'
+        cases = (
+            (10, 'exit 1', {'event': 'init', 'conversation_id': private}, 'init'),
+            (20, 'timeout', {'event': 'step_update', 'step_update': {'tool_name': private}}, 'step_update'),
+            (30, None, {'event': 'result', 'result': {'status': 'SUCCESS', 'message': private}}, 'result'),
+            (40, None, {'event': 'result', 'result': {'status': 'FAILED', 'message': private}}, 'result.error'),
+            (50, None, {'event': 'result', 'result': private}, 'result.error'),
+            (60, None, {'event': private, 'message': private}, None),
+        )
+        for elapsed, error, event, _ in cases:
+            with metrics.phase(run, phase='review', provider='antigravity', side='counterpart'):
+                key = metrics.start(0, private)
+                with mock.patch.object(metrics.time, 'monotonic', return_value=elapsed):
+                    metrics.call(0, private, json.dumps(event) + '\n', private, error=error, invocation_id=key)
+                if elapsed == 30:
+                    metrics.answer(private)
+        rows = [json.loads(line) for line in (run / 'metrics.jsonl').read_text().splitlines()]
+        recorded = [row['last_event'] for row in rows if row.get('event') == 'provider-call']
+        self.assertEqual(recorded, [expected for _, _, _, expected in cases])
+        self.assertNotIn(private, (run / 'metrics.jsonl').read_text())
+        code, out, err = self.consult('status', str(run), '--timing')
+        self.assertEqual((code, err), (0, ''))
+        self.assertNotIn(private, out)
+        for expected in ('review / counterpart / antigravity: 6 attempt(s)',
+                         '1. nonzero exit, 10.0s, last event=init',
+                         '2. timeout, 20.0s, last event=step_update',
+                         '3. answer returned, 30.0s, last event=result',
+                         '4. provider error, 40.0s, last event=result.error',
+                         '5. provider error, 50.0s, last event=result.error',
+                         '6. exit 0, answer unknown, 60.0s, last event=unknown'):
+            self.assertIn(expected, out)
+
+    def test_timing_preserves_antigravity_quota_on_timeout(self):
+        run = self.new()
+        metrics = fixtures.consult.metrics
+        with metrics.phase(run, phase='review', provider='antigravity', side='counterpart'):
+            key = metrics.start(0, 'p')
+            with mock.patch.object(metrics.time, 'monotonic', return_value=120):
+                metrics.call(0, 'p', '', '', error='timeout', invocation_id=key)
+            metrics.account_exhausted()
+        with metrics.phase(run, phase='review', provider='antigravity', side='counterpart'):
+            key = metrics.start(0, 'p')
+            with mock.patch.object(metrics.time, 'monotonic', return_value=30):
+                metrics.call(0, 'p', '', '', error='timeout', invocation_id=key)
+        code, out, err = self.consult('status', str(run), '--timing')
+        self.assertEqual((code, err), (0, ''))
+        for expected in ('review / counterpart / antigravity: 2 attempt(s)',
+                         '1. account quota exhausted (timeout), 120.0s, last event=unknown',
+                         '2. timeout, 30.0s, last event=unknown',
+                         'Observed timeout time: 150.0s. Slowest recorded answer: unknown.'):
+            self.assertIn(expected, out)
+
+    def test_timing_labels_prompted_providers_in_native_review(self):
+        run = self.new(mode='review', plan=None)
+        metrics = fixtures.consult.metrics
+        for phase, provider in (('native-review', 'antigravity'), ('native-review', 'grok'),
+                                ('native-review', 'codex'), ('inventory', 'antigravity')):
+            with metrics.phase(run, phase=phase, provider=provider, side='counterpart'):
+                key = metrics.start(0, 'p')
+                with mock.patch.object(metrics.time, 'monotonic', return_value=5):
+                    metrics.call(0, 'p', '', '', error=None, invocation_id=key)
+        code, out, err = self.consult('status', str(run), '--timing')
+        self.assertEqual((code, err), (0, ''))
+        for expected in ('native-review (prompted) / counterpart / antigravity: 1 attempt(s)',
+                         'native-review (prompted) / counterpart / grok: 1 attempt(s)',
+                         'native-review / counterpart / codex: 1 attempt(s)',
+                         'inventory / counterpart / antigravity: 1 attempt(s)'):
+            self.assertIn(expected, out)
+
     def test_raw_output_open_failure_records_no_provider_attempt(self):
         run = self.new()
         raw = self.home / 'missing' / 'raw.ndjson'

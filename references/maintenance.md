@@ -130,8 +130,9 @@ answers and cap consecutive invalid attempts. Do not merge these acceptance gate
 ### Provider attempts
 
 `status RUN --timing` reads only run state and bounded local metrics. It groups
-provider CLI invocations by phase, side and provider. Grok's `native-review`
-phase uses a prompted review. A start without a matching result remains
+provider CLI invocations by phase, side and provider. Prompted providers
+(Antigravity and Grok) use a prompted review in the `native-review` phase. A
+start without a matching result remains
 unfinished. CLI retries inside a provider stream are events within an attempt.
 Runtime probes and separate agent-check deadlines are excluded.
 

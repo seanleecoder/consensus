@@ -4,7 +4,7 @@ import json
 import math
 import re
 
-from .config import PROVIDERS, SIDES
+from .config import PROMPTED_PROVIDERS, PROVIDERS, SIDES
 from .metrics import LAST_EVENTS, number
 from .replay import LIMIT
 
@@ -103,9 +103,13 @@ def label(value, allowed):
 def cause(row, outcome, last):
     if row['event'] == 'provider-call-start':
         return 'unfinished'
-    if timeout_observation(row):
+    timed_out = bool(timeout_observation(row))
+    quota = outcome == 'quota' and row.get('provider') == 'antigravity'
+    if timed_out and quota:
+        return 'account quota exhausted (timeout)'
+    if timed_out:
         return 'timeout'
-    if outcome == 'quota' and row.get('provider') == 'antigravity':
+    if quota:
         return 'account quota exhausted'
     if last in ('error', 'turn.failed', 'result.error'):
         return 'provider error'
@@ -138,14 +142,14 @@ def timing_report(run):
         key = (label(row.get('phase'), PHASES), label(row.get('side'), SIDES),
                label(row.get('provider'), PROVIDERS))
         last = label(row.get('last_event'), LAST_EVENTS)
-        groups[key].append((cause(row, outcome, last), duration(row), last))
+        groups[key].append((cause(row, outcome, last), duration(row), last, bool(timeout_observation(row))))
     for (phase, side, provider), calls in groups.items():
-        kind = ' (prompted)' if phase == 'native-review' and provider == 'grok' else ''
+        kind = ' (prompted)' if phase == 'native-review' and provider in PROMPTED_PROVIDERS else ''
         lines.append(f'{phase}{kind} / {side} / {provider}: {len(calls)} attempt(s)')
-        for n, (reason, elapsed, last) in enumerate(calls, 1):
+        for n, (reason, elapsed, last, _) in enumerate(calls, 1):
             lines.append(f'  {n}. {reason}, {seconds(elapsed)}, last event={last}')
-        lost = [t for reason, t, _ in calls if reason == 'timeout']
-        answers = [t for reason, t, _ in calls if reason == 'answer returned' and t is not None]
+        lost = [t for _, t, _, timed_out in calls if timed_out]
+        answers = [t for reason, t, _, _ in calls if reason == 'answer returned' and t is not None]
         if lost:
             known = [t for t in lost if t is not None]
             total = sum(known, 0.0) if known else None
