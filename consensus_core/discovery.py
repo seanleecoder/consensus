@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .config import NO_FILTERS, PINNED, SIDES, static_respond
 from .errors import Failed
-from .integrity import git, head
+from .integrity import git, head, replacement_pin, scope_fingerprint
 from .protocol import since
 from .rendering import prompted_review, side_harness, side_record
 
@@ -72,12 +72,16 @@ def inheritance_boundary(state):
     if not native_discovery(state):
         return True, None
     return True, {'base': state.get('base'), 'base_sha': state['base_sha'], 'head': state['head'],
-                  'dirty': state.get('dirty')}
+                  'dirty': state.get('dirty'), 'replacement_digest': replacement_pin(state)}
 
 
-def inherited_branch_discovery(repo, anchor, current_head, current_base):
+def inherited_branch_discovery(repo, anchor, current_head, current_base, replacements=None):
     """A committed discovery range can cover a linear fix on the same branch base."""
     if not anchor or anchor['dirty'] is not False or not current_head:
+        return False
+    if replacements is None:
+        _, _, replacements = scope_fingerprint({'repo': repo, 'base_sha': current_base}, check_legacy_index=True)
+    if anchor.get('replacement_digest') != replacements:
         return False
     old_base = anchor['base_sha']
     return linear_continuation(repo, old_base, anchor['head'], current_base or old_base, current_head) is None
@@ -162,6 +166,8 @@ def ineligible(state, parent):
         return 'the previous run reviewed uncommitted changes (or did not record whether it did)'
     if state['dirty']:
         return 'the current checkout has uncommitted changes'
+    if not replacement_pin(state) or replacement_pin(previous) != replacement_pin(state):
+        return 'Git replacement refs changed or could not be verified'
     return linear_continuation(repo, previous.get('base_sha'), previous.get('head'), state['base_sha'], current)
 
 

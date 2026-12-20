@@ -13,10 +13,12 @@ from .errors import Failed
 from .process import file_size_limited, grouped
 from .storage import record
 
-SCOPE_VERSION = 2
+SCOPE_VERSION = 3
+SCOPE_VERSIONS = (2, SCOPE_VERSION)
 
 
-def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, stdout_limit=None, base_env=None):
+def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, stdout_limit=None, base_env=None,
+        reject_warnings=False):
     """git's stdout; any failure raises. With quiet, exit 1 and no stderr is an empty
     answer, as for an unborn or detached HEAD, not a failure. Grouped like a counterpart
     turn: `git status` and `git diff` run configured clean filters, which can fork.
@@ -33,7 +35,7 @@ def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, 
         code, out, err = grouped(argv, env=env, stdout_file=stdout_file)
     except OSError as error:  # No git to start: the same diagnostic as an unreadable snapshot path.
         raise Failed(f'cannot read {error.filename or "git"}: {error.strerror or error}') from None
-    if code and not (quiet and code == 1 and not err.strip()):
+    if (reject_warnings and err.strip()) or (code and not (quiet and code == 1 and not err.strip())):
         raise Failed(f'git {args[0]} in {repo} failed: {err.decode(errors="replace").strip()}')
     return out
 
@@ -78,25 +80,63 @@ def snapshot(repo):
 
 
 def scope_digest(state, base_env=None):
-    """Pin reviewed HEADs, staged entries, working files and the base, not Git bookkeeping."""
+    """Pin the reviewed trees, index, working files and version-specific Git inputs."""
     return scope_fingerprint(state, base_env=base_env)[0]
 
 
+def replacement_refs(repo, base_env=None):
+    """Read the full mapping, including packed refs. Git may warn and skip a broken ref."""
+    env = os.environ if base_env is None else base_env
+    if any(key in env for key in ('GIT_REPLACE_REF_BASE', 'GIT_NO_REPLACE_OBJECTS')):
+        raise Failed('Git replacement configuration is overridden')
+    refs = git(repo, 'for-each-ref', '--sort=refname', '--format=%(refname) %(objectname)', 'refs/replace/',
+               extra_env=LOCAL_OBJECTS, base_env=base_env, reject_warnings=True)
+    if not refs:
+        return None
+    enabled = git(repo, 'config', '--bool', '--get', 'core.useReplaceRefs', quiet=True,
+                  extra_env=LOCAL_OBJECTS, base_env=base_env, reject_warnings=True)
+    return entry(enabled.strip() != b'false', refs)
+
+
+NO_REPLACEMENTS = entry()
+
+
+def replacement_pin(state):
+    """An old archive can only be reused in the absence of live replacements."""
+    if 'scope_version' not in state or state['scope_version'] == 2:
+        return NO_REPLACEMENTS
+    if state['scope_version'] == SCOPE_VERSION:
+        return state.get('replacement_digest')
+    return None
+
+
 def scope_fingerprint(state, base_env=None, *, check_legacy_index=False):
-    """Return the digest and whether an old index pin could hide intent-to-add changes."""
+    """Return scope, legacy index ambiguity and the independently comparable replacement pin."""
     versioned = 'scope_version' in state
-    if versioned and (type(state['scope_version']) is not int or state['scope_version'] != SCOPE_VERSION):
+    version = state.get('scope_version')
+    if versioned and (type(version) is not int or version not in SCOPE_VERSIONS):
         raise Failed('unsupported scope fingerprint version')
     empty_blobs = {} if versioned or check_legacy_index else None
     manifest = walk(state['repo'], True, base_env, empty_blobs=empty_blobs)
     if versioned:
         for prefix, (repo, paths) in empty_blobs.items():
             manifest[prefix, 'intent-to-add'] = entry(*intent_to_add(repo, paths, base_env=base_env))
-    # Domain separate the new digest even when there are no intent-to-add entries.
-    domain = (f'scope-v{SCOPE_VERSION}',) if versioned else ()
+    # Only repositories with mappings contribute. Adding a normal submodule in a
+    # linear follow-up must not by itself change the discovery replacement pin.
+    replacements = None
+    if version == SCOPE_VERSION or check_legacy_index:
+        mappings = []
+        for prefix, (repo, _) in sorted(empty_blobs.items()):
+            mapping = replacement_refs(repo, base_env)
+            if mapping is not None:
+                mappings.extend((os.fsencode(prefix), mapping))
+        replacements = entry(*mappings)
+    domain = (f'scope-v{version}',) if versioned else ()
+    if version == SCOPE_VERSION:
+        domain += (replacements,)
     fields = (field for key in sorted(manifest, key=repr) for field in (repr(key), manifest[key]))
     ambiguous = not versioned and any(paths for _, paths in (empty_blobs or {}).values())
-    return entry(*domain, state['base_sha'] or '', *fields), ambiguous
+    return entry(*domain, state['base_sha'] or '', *fields), ambiguous, replacements
 
 
 def walk(repo, scope, base_env=None, *, empty_blobs=None):

@@ -832,7 +832,8 @@ def cmd_supply(args):
             state['branch_discovery'] = bool(
                 parent and not state['discover']
                 and discovery.inherited_branch_discovery(state['repo'], parent['discovery_anchor'],
-                                                         state['head'], state['base_sha']))
+                                                         state['head'], state['base_sha'],
+                                                         state['replacement_digest']))
             root = run / 'sources'
             root.mkdir(exist_ok=True)
             atomic(root / 'supplied.raw', data.get('raw', json.dumps(data)))

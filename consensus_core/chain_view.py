@@ -36,10 +36,16 @@ def pinned_chain(run, saved, files):
         seen.add(run)
         manifest = snapshot['files']
         path = PINNED['discovery']
+        recorded_mb = None
         if path in manifest:
-            scope = discovery.validate_manifest(json.loads(blobs[manifest[path]]), state)['effective']
+            data = discovery.validate_manifest(json.loads(blobs[manifest[path]]), state)
+            scope = data['effective']
+            recorded_mb = data['merge_base'] or None
         elif state['mode'] == 'review':
             scope = 'full branch' if state.get('base_sha') else 'working tree'
+            # Later runs carry the root's growth baseline, not their own range.
+            if 'parent' not in sources and state.get('root_base') == state.get('base_sha'):
+                recorded_mb = state.get('root_merge_base') or None
         elif state.get('discover') is True:
             if since(state, 'pinned_scope'):
                 raise Failed('missing pinned discovery scope')
@@ -48,7 +54,7 @@ def pinned_chain(run, saved, files):
             scope = 'candidates only'
         else:
             scope = 'unknown'
-        chain.append((run, snapshot, digest, scope))
+        chain.append((run, snapshot, digest, scope, recorded_mb))
         path = PINNED['bundle']
         bundle = json.loads(blobs[manifest[path]]) if path in manifest else {}
         parent = bundle.get('parent')
@@ -70,6 +76,16 @@ def inherited_target(repo, anchor, branch):
     ref = anchor.get('base')
     if not ref:
         return None
+    # Git resolves HEAD@{u} and @{u} against the currently checked-out branch.
+    # An explicit selector takes a short branch name, not refs/heads/<name>.
+    selector = re.match(r'^(?:HEAD|@)?(@\{(?i:u|upstream|push)\}.*)$', ref)
+    if selector:
+        original = anchor.get('branch')
+        if not isinstance(original, str) or not original.startswith('refs/heads/'):
+            return None
+        if not integrity.head(repo, original, extra_env=LOCAL_OBJECTS):
+            return None
+        return original.removeprefix('refs/heads/') + selector[1]
     # Split only at revision operators. Names like HEAD-base and @work are independent.
     root = re.split(r'[~^]|@\{', ref, maxsplit=1)[0]
     if re.search(r'@\{(?:u|upstream|push|-\d+)\}', ref, re.IGNORECASE):
@@ -98,7 +114,7 @@ def recorded_unborn(state):
             and 'base_sha' in state and state['base_sha'] is None and not state.get('branch_discovery'))
 
 
-def checkout_match(state, inherited_base=None):
+def checkout_match(state, inherited_base=None, expected_mb=None, coverage=None):
     """Only the exact checkout, refs, and scope hash can make a result current."""
     try:
         repo = Path(state['repo'])
@@ -122,11 +138,11 @@ def checkout_match(state, inherited_base=None):
                                                          quiet=True, extra_env=LOCAL_OBJECTS):
                 raise Failed('HEAD exists but cannot be resolved to a commit')
             target = inherited_target(repo, inherited_base, state.get('branch')) if inherited_base else None
-            return (head, branch,
+            return (head, branch, integrity.replacement_refs(repo),
                     integrity.head(repo, base, extra_env=LOCAL_OBJECTS) if base else None,
                     integrity.head(repo, target, extra_env=LOCAL_OBJECTS) if target else None)
 
-        head, branch, base_sha, resolved_inherited = before = anchors()
+        head, branch, _, base_sha, resolved_inherited = before = anchors()
         if (state.get('head') or unborn) and state['head'] != head:
             return 'historical', 'HEAD changed'
         if 'branch' in state and branch != state['branch']:
@@ -141,17 +157,32 @@ def checkout_match(state, inherited_base=None):
             return 'unknown', 'snapshot pins or refs unavailable'
         if inherited_base is not None and not (resolved_inherited and inherited_sha):
             return 'unknown', 'inherited discovery base ref unavailable'
-        scope, ambiguous_index = integrity.scope_fingerprint(state, check_legacy_index=True)
+        scope, ambiguous_index, replacements = integrity.scope_fingerprint(state, check_legacy_index=True)
         range_base = base_sha or inherited_sha
-        range_available = not range_base or bool(discovery.merge_bases(repo, range_base, head, extra_env=LOCAL_OBJECTS))
+        bases = discovery.merge_bases(repo, range_base, head, extra_env=LOCAL_OBJECTS) if range_base else []
         if anchors() != before:
             return 'unknown', 'checkout refs changed during inspection'
+        if integrity.replacement_pin(state) != replacements:
+            if state.get('scope_version') != integrity.SCOPE_VERSION:
+                return 'unknown', 'legacy scope cannot verify Git replacement refs'
+            if not state.get('replacement_digest'):
+                return 'unknown', 'missing Git replacement pin'
+            return 'historical', 'Git replacement refs changed'
+        if coverage is not None and coverage.get('replacement_digest') != replacements:
+            if not coverage.get('replacement_digest') or coverage.get('legacy_replacements'):
+                return 'unknown', 'inherited Git replacement pin unavailable'
+            return 'historical', 'inherited Git replacement refs changed'
         if scope != state['scope']:
             return 'historical', 'index or working-tree snapshot changed'
         if ambiguous_index:
             return 'unknown', 'legacy index pin cannot verify intent-to-add'
-        if not range_available:
+        if range_base and not bases:
             return 'unknown', 'reviewed range merge base unavailable'
+        if expected_mb:
+            if len(bases) != 1:
+                return 'unknown', 'reviewed range merge base ambiguous'
+            if bases[0] != expected_mb:
+                return 'historical', 'reviewed range merge base changed'
         return 'current', 'exact recorded snapshot matches'
     except UNREADABLE:
         return 'unknown', 'recorded checkout or snapshot unreadable'
@@ -221,7 +252,7 @@ def render_chain(run):
     lines = ['Review chain (selected run and its pinned ancestors only).',
              'Recorded agreement is not merge readiness. No review or override is started.']
     before, discoveries, anchor = None, 0, None
-    for depth, (path, snapshot, digest, scope) in enumerate(chain, 1):
+    for depth, (path, snapshot, digest, scope, recorded_mb) in enumerate(chain, 1):
         state = snapshot['state']
         if discoveries is not None:
             if state['mode'] == 'respond' and type(state.get('discover')) is not bool:
@@ -231,13 +262,20 @@ def render_chain(run):
         state = {**state, 'chain_depth': depth, 'discovery_runs': discoveries}
         registry, proposal = snapshot['registry'], snapshot['proposal']
         inherited_base = None
-        if not state.get('base') and state.get('branch_discovery') is True:
-            inherited_base = anchor if anchor and anchor.get('dirty') is False else {}
-        current, why = checkout_match(state, inherited_base)
+        expected_mb = recorded_mb
+        coverage = None
+        if state.get('branch_discovery') is True:
+            coverage = anchor if anchor and anchor.get('dirty') is False else {}
+            if not state.get('base'):
+                inherited_base = coverage
+            expected_mb = recorded_mb or coverage.get('merge_base')
+        current, why = checkout_match(state, inherited_base, expected_mb, coverage)
         boundary, new_anchor = discovery.inheritance_boundary(state)
         if boundary:
             # Keep the discovery branch alongside its pins only for this read-only view.
-            anchor = {**new_anchor, 'branch': state.get('branch')} if new_anchor else None
+            anchor = ({**new_anchor, 'branch': state.get('branch'), 'merge_base': recorded_mb,
+                       'legacy_replacements': state.get('scope_version') != integrity.SCOPE_VERSION}
+                      if new_anchor else None)
         if state['status'] != 'agreed' or merge_policy(state):
             kind, verdict, ids = reports.merge_verdict(state, registry, proposal)
         else:

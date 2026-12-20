@@ -12,7 +12,8 @@ from .config import (
     THREAD_KEYS, static_respond,
 )
 from .errors import Failed, FindingLocation, InvalidListing, LookupFailed
-from .integrity import SCOPE_VERSION, changes, current_branch, dirty, entry, head, plan_digest, scope_digest, snapshot
+from .integrity import (SCOPE_VERSION, changes, current_branch, dirty, entry, head, plan_digest,
+                        scope_digest, scope_fingerprint, snapshot)
 from .protocol import (
     by_root, closures_for, commit_id, coverage, fixed_history, merge_policy, resolution_problems, string_fields,
     structured_decisions,
@@ -42,10 +43,11 @@ def in_scope(state):
     """Scope freezes at first findings (review) or supply (respond). Check it inside
     the bracket: status and diff can run clean filters."""
     if state['scope'] is None:
-        digest = scope_digest({**state, 'scope_version': SCOPE_VERSION})
+        digest, _, replacements = scope_fingerprint({**state, 'scope_version': SCOPE_VERSION})
         if head(state['repo']) != state['head']:
             raise Failed('HEAD moved as the run started; nothing was sent. Start a new run with `new`')
-        state.update(scope=digest, scope_version=SCOPE_VERSION, branch=current_branch(state['repo']))
+        state.update(scope=digest, scope_version=SCOPE_VERSION, replacement_digest=replacements,
+                     branch=current_branch(state['repo']))
         if state.get('chain_depth') == 1:
             state.update(growth_baseline(state['repo'], state))
             state['diff_stat'] = state['root_stat']
@@ -216,7 +218,7 @@ def lineage(saved, files):
 def archive_snapshot(parent, repo=None):
     """Read a consistent terminal record and its pinned files under a read-only lock."""
     parent = Path(parent).resolve()
-    with locked(parent, create=False):
+    with locked(parent, create=False, shared=True):
         state = load(parent)
         if repo is not None:
             try:

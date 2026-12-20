@@ -2791,7 +2791,7 @@ FOLLOWUP_MUTATIONS = [
         ("if candidate_mode(state) and readiness.readable(state) and",
          "if readiness.readable(state) and candidate_mode(state) and",
          'test_status_without_mode_reports_unsupported_state_cleanly'),
-        ("with locked(parent, create=False):", "with locked(parent):",
+        ("with locked(parent, create=False, shared=True):", "with locked(parent, shared=True):",
          'test_read_only_parent_lock_can_be_imported_without_changes'),
         ("identity = (state['lineage_namespace'], *identity)", "identity = identity",
          'test_independent_anonymous_pastes_do_not_reopen_historical_roots'),

@@ -7,6 +7,10 @@
   It checks inherited discovery bases and keeps pinned history readable after
   checkout aliases disappear. New snapshot pins distinguish intent-to-add from
   staged empty files; ambiguous older pins cannot certify current advice.
+  Chain status detects changes to pinned merge bases, follows the discovery
+  branch’s upstream and push targets, and allows concurrent archive readers.
+  Version 3 snapshots include Git replacement refs. Disposable copies still
+  accept unversioned and version 2 fingerprints.
 - Updated rollout documentation across `README.md`, `CONTRIBUTING.md` and
   `docs/grok.md` covering `tools/platform_check.py`, `tools/disposable_copy.py`,
   `CONSENSUS_PREVENT_IDLE_SLEEP=1`, macOS cancellation coverage via

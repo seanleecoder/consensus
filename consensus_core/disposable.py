@@ -504,9 +504,12 @@ def create_disposable_copy(
     scope_options = {'base_sha': base_sha}
     source_scope = _scope_digest(repo_canon, scope_options, env)
     if expected_scope is not None and source_scope != expected_scope:
-        scope_options['scope_version'] = integrity.SCOPE_VERSION
-        source_scope = _scope_digest(repo_canon, scope_options, env)
-        if source_scope != expected_scope:
+        for version in integrity.SCOPE_VERSIONS:
+            scope_options['scope_version'] = version
+            source_scope = _scope_digest(repo_canon, scope_options, env)
+            if source_scope == expected_scope:
+                break
+        else:
             raise Failed(
                 f'disposable copy blocked: repository snapshot {source_scope[:12]} does not match '
                 f'expected frozen scope {expected_scope[:12]}'

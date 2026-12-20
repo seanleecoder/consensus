@@ -434,6 +434,11 @@ class CopyWorkflowRegressions(unittest.TestCase):
         frozen = freeze()
         with disposable.create_disposable_copy(self.repo, base_sha=base, expected_scope=legacy) as copy:
             self.assertEqual(copy.scope_digest, legacy)
+        v2 = integrity.scope_digest(dict(snapshot, scope_version=2))
+        self.assertNotEqual(v2, frozen)
+        result = copy_with(v2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['scope_digest'], v2)
         result = copy_with(frozen)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['scope_digest'], frozen)
@@ -450,6 +455,14 @@ class CopyWorkflowRegressions(unittest.TestCase):
         result = copy_with(intent)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['scope_digest'], intent)
+
+        alt = _git(self.repo, 'commit-tree', 'HEAD^{tree}', '-m', 'alternate')
+        _git(self.repo, 'replace', base, alt)
+        replaced = freeze()
+        self.assertNotEqual(replaced, intent)
+        self.assertIn('does not match expected frozen scope', copy_with(intent).stderr)
+        _git(self.repo, 'replace', '-d', base)
+        self.assertIn('does not match expected frozen scope', copy_with(replaced).stderr)
 
     def test_rejects_destinations_inside_live_git_directories(self):
         linked = self.root / 'linked'

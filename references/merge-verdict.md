@@ -174,8 +174,30 @@ A candidate-only follow-up without its own base must also match the discovery
 base it inherited. For expressions relative to HEAD or the same advancing local
 branch (such as `HEAD~1`), status uses the commit pinned at discovery. It still
 checks independently moving refs such as `origin/main` against their live values.
+Unqualified upstream and push selectors (`@{u}`, `@{upstream}`, `@{push}`) follow
+the discovery branch even if the child switches branches. If that branch or
+its tracking target cannot be verified, the inherited snapshot is `unknown`.
+
 Both explicit and inherited ranges require a locally available merge base.
-If shallow history cuts it off, the snapshot is `unknown`.
+If shallow history cuts it off, the snapshot is `unknown`. When the review
+recorded a unique merge base, a different live merge base makes the snapshot
+`historical`, and multiple live merge bases make it `unknown`. Git can identify
+a shallow checkout, but a different merge base beyond its boundary stays hidden
+until more history is available. For runs without a unique pin (including some
+legacy runs, dirty root reviews and ambiguous ranges), status checks only that
+a merge base is available.
+
+Version 3 snapshots record Git replacement refs and whether Git uses them in
+each checkout, including initialized submodules. Adding, removing or retargeting
+a mapping can change the reviewed diff without moving either tip. A change to
+any mapping makes the snapshot historical, even if unrelated to that diff.
+Inherited coverage and delta discovery also require matching replacement state.
+Overriding replacement behavior with `GIT_NO_REPLACE_OBJECTS` or
+`GIT_REPLACE_REF_BASE` prevents verification and new freezes.
+
+Unversioned and version 2 archives remain readable. With replacement refs
+present, their replacement state is unknown. Without refs, the old comparison
+still applies and cannot detect a replacement removed since the review.
 
 Staged entries and file contents must also match.
 New runs distinguish an intent-to-add entry (`git add -N`) from a staged empty

@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+import unittest.mock
 
 from tests.test_consensus import ConsultFixture, run_git, tree
 
@@ -11,13 +12,13 @@ from consensus_core import chain_view, discovery, integrity
 from consensus_core.config import PINNED, RESPOND_FORMAT, REVIEW_FORMAT
 from consensus_core.errors import Failed
 from consensus_core.registry import archive_snapshot, in_scope, load_parent, source_pins
-from consensus_core.storage import dumps, sha256_text
+from consensus_core.storage import dumps, locked, sha256_text
 
 
 class ChainView(ConsultFixture, unittest.TestCase):
     def archived(self, name, blockers=(), *, parent=None, disputed=False, based=True, legacy=False,
                  override=False, discovery=None, mode=None, base_ref='HEAD', inherited=False,
-                 versioned=False):
+                 versioned=False, prompted=False):
         run = self.home / name
         run.mkdir()
         (run / 'lock').touch()
@@ -34,7 +35,14 @@ class ChainView(ConsultFixture, unittest.TestCase):
                  'over_budget': ['run exceeds chain depth'] if override else [],
                  'sides': {side: {'source_sha': None, 'phase': 'inventory-complete'}
                            for side in ('driver', 'counterpart')}}
-        if versioned:
+        if prompted:
+            state['sides']['counterpart'].update(review_kind='prompted', coverage_limits=[])
+        if versioned == 2:
+            state['scope_version'] = 2
+            state['scope'] = integrity.scope_digest(state)
+        elif versioned:
+            if not parent:
+                state['chain_depth'] = 1
             state['scope'] = None
             in_scope(state)
         else:
@@ -65,10 +73,13 @@ class ChainView(ConsultFixture, unittest.TestCase):
             artifact('bundle', PINNED['bundle'], dumps(bundle).encode())
             if discovery:
                 state['discovery_scope'] = 'auto' if discovery == 'delta' else 'full'
-                target = f'{head}...{head}'
+                base = state['base_sha']
+                start = head if discovery == 'delta' else base
+                target = f'{start}...{head}'
+                merge_base = integrity.git(repo, 'merge-base', base, head).decode().strip()
                 manifest = {'policy': 1, 'requested': state['discovery_scope'], 'effective': discovery,
-                            'start': head, 'end': head, 'base': state['base'], 'base_sha': head,
-                            'merge_base': head, 'parent_snapshot': '', 'parent_run': str(parent or ''),
+                            'start': start, 'end': head, 'base': state['base'], 'base_sha': base,
+                            'merge_base': merge_base, 'parent_snapshot': '', 'parent_run': str(parent or ''),
                             'parent_head': head, 'reason': 'fixture', 'delta_stat': '', 'full_stat': '',
                             'chain': [{'run': str(parent or run), 'range': target, 'scope': 'full'}]}
                 if discovery == 'delta':
@@ -245,6 +256,161 @@ class ChainView(ConsultFixture, unittest.TestCase):
                 out = self.chain(child)
                 self.assertIn('Snapshot: historical (inherited discovery base ref moved)', out)
                 self.assertIn('Owner decision: The selected verdict is not current', out)
+
+    def test_discovery_tracking_refs_after_branch_switch(self):
+        def git(*args):
+            run_git(self.repo, *args)
+
+        git('remote', 'add', 'tracking', '.')
+        git('config', 'push.default', 'current')
+        git('commit', '--allow-empty', '-qm', 'base')
+        base = integrity.head(self.repo)
+
+        def checkout(name):
+            git('checkout', '-qb', name)
+            git('update-ref', 'refs/remotes/tracking/' + name, base)
+            git('branch', '--set-upstream-to=tracking/' + name)
+            git('commit', '--allow-empty', '-qm', name)
+
+        checkout('topic')
+        refs = ('@{u}', 'HEAD@{upstream}', '@{push}', '@{u}~1', '@@{u}')
+        roots = [self.archived(f'root-{i}', base_ref=ref) for i, ref in enumerate(refs)]
+        same = self.archived('same', parent=roots[0], based=False, inherited=True)
+        self.assertIn('Owner decision: Merge.', self.chain(same))
+        checkout('other')
+        for i, root in enumerate(roots):
+            with self.subTest(ref=refs[i]):
+                anchor = load_parent(root, self.repo)['discovery_anchor']
+                self.assertTrue(discovery.inherited_branch_discovery(self.repo, anchor, integrity.head(self.repo), None))
+                child = self.archived(f'child-{i}', parent=root, based=False, inherited=True)
+                self.assertIn('Owner decision: Merge.', self.chain(child))
+                git('update-ref', 'refs/remotes/tracking/topic', 'HEAD')
+                self.assertIn('Snapshot: historical (inherited discovery base ref moved)', self.chain(child))
+                git('update-ref', 'refs/remotes/tracking/topic', base)
+                git('update-ref', 'refs/remotes/tracking/other', 'HEAD')
+                self.assertIn('Owner decision: Merge.', self.chain(child))
+                git('update-ref', 'refs/remotes/tracking/other', base)
+        git('branch', '-D', 'topic')
+        self.assertIn('Snapshot: unknown (inherited discovery base ref unavailable)', self.chain(child))
+
+    def test_replacement_pins(self):
+        def git(*args):
+            run_git(self.repo, *args)
+
+        def diff():
+            return integrity.git(self.repo, 'diff', '--name-only', 'base...HEAD')
+
+        base = integrity.head(self.repo)
+        git('branch', 'base')
+        (self.repo / 'new.txt').write_text('change')
+        git('add', 'new.txt')
+        git('commit', '-qm', 'add file')
+        tip = integrity.head(self.repo)
+        alt = subprocess.check_output(['git', '-C', str(self.repo), '-c', 'user.name=t', '-c', 'user.email=t@t',
+                                       'commit-tree', 'HEAD^{tree}', '-m', 'alternate']).decode().strip()
+        clean = self.archived('clean', base_ref='base', versioned=True)
+        older = [self.archived(f'old-{v}', base_ref='base', versioned=v) for v in (False, 2)]
+        git('replace', base, alt)
+        self.assertEqual(diff(), b'')
+        root = self.archived('root', base_ref='base', versioned=True)
+        child = self.archived('child', parent=root, based=False, inherited=True, versioned=True)
+        anchor = load_parent(root, self.repo)['discovery_anchor']
+        parent = load_parent(root, self.repo)
+        state = json.loads((clean / 'state.json').read_text())
+        state.update(discovery_scope='auto', mode='respond', discover=True)
+        self.assertIn('replacement refs changed', discovery.ineligible(state, parent))
+        with self.assertRaisesRegex(Failed, 'reviewed code changed'):
+            in_scope(state)
+        git('pack-refs', '--all')
+        self.assertIn('Owner decision: Merge.', self.chain(child))
+        git('replace', '-d', base)
+        self.assertEqual(diff(), b'new.txt\n')
+        self.assertEqual(integrity.head(self.repo), tip)
+        self.assertEqual(integrity.head(self.repo, 'base'), base)
+        self.assertEqual(discovery.merge_bases(self.repo, base, tip), [base])
+        out = self.chain(child)
+        self.assertEqual(out.count('Snapshot: historical'), 2)
+        self.assertNotIn('Owner decision: Merge.', out)
+        self.assertFalse(discovery.inherited_branch_discovery(self.repo, anchor, tip, None))
+        for based in (True, False):
+            later = self.archived(f'later-{based}', parent=root, based=based, base_ref='base',
+                                  inherited=True, versioned=True)
+            self.assertNotIn('Owner decision: Merge.', self.chain(later))
+        for run in older:
+            self.assertIn('Owner decision: Merge.', self.chain(run))
+        git('replace', base, alt)
+        self.assertIn('Snapshot: historical', self.chain(clean))
+        for run in older:
+            self.assertIn('Snapshot: unknown', self.chain(run))
+        git('config', 'core.useReplaceRefs', 'false')
+        self.assertIn('Snapshot: historical', self.chain(root))
+        git('config', '--unset', 'core.useReplaceRefs')
+        other = subprocess.check_output(['git', '-C', str(self.repo), '-c', 'user.name=t', '-c', 'user.email=t@t',
+                                         'commit-tree', 'HEAD^{tree}', '-m', 'retarget']).decode().strip()
+        git('replace', '-f', base, other)
+        self.assertIn('Snapshot: historical', self.chain(root))
+        for key in ('GIT_NO_REPLACE_OBJECTS', 'GIT_REPLACE_REF_BASE'):
+            with unittest.mock.patch.dict(self.env, {key: '1'}):
+                self.assertIn('Snapshot: unknown', self.chain(root))
+
+    def test_deepening_history_changes_the_reviewed_merge_base(self):
+        root = integrity.head(self.repo)
+        run_git(self.repo, 'checkout', '-qb', 'review-base')
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'A')
+        fork = integrity.head(self.repo)
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'C')
+        base = integrity.head(self.repo)
+        run_git(self.repo, 'checkout', '-qb', 'side', root)
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'S')
+        run_git(self.repo, 'checkout', '-qb', 'topic', fork)
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'F0')
+        boundary = integrity.head(self.repo)
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'F1')
+        run_git(self.repo, 'merge', '-qm', 'H', 'side')
+        tip = integrity.head(self.repo)
+        shallow = self.repo / '.git/shallow'
+        self.assertFalse(shallow.exists())
+        shallow.write_text(boundary + '\n')
+        self.assertEqual(discovery.merge_bases(self.repo, base, tip), [root])
+
+        direct = self.archived('direct', mode='respond', discovery='full', base_ref='review-base')
+        child = self.archived('child', parent=direct, based=False, inherited=True)
+        explicit = self.archived('explicit', parent=direct, base_ref='review-base', inherited=True)
+        review = self.archived('review', base_ref='review-base', versioned=True)
+        prompted = self.archived('prompted', mode='respond', discovery='full', base_ref='review-base',
+                                 prompted=True)
+        self.assertEqual(json.loads((review / 'state.json').read_text())['root_merge_base'], root)
+        self.assertFalse(discovery.native_discovery(json.loads((prompted / 'state.json').read_text())))
+        runs = (direct, child, explicit, review, prompted)
+        for run in runs:
+            out = self.chain(run)
+            self.assertIn('Snapshot: current', out)
+            self.assertIn('Owner decision: Merge.', out)
+
+        shallow.unlink()
+        self.assertEqual(integrity.head(self.repo), tip)
+        self.assertEqual(integrity.head(self.repo, 'review-base'), base)
+        self.assertEqual(discovery.merge_bases(self.repo, base, tip), [fork])
+        for run in runs:
+            with self.subTest(run=run.name):
+                state = json.loads((run / 'state.json').read_text())
+                self.assertEqual(integrity.scope_digest(state), state['scope'])
+                out = self.chain(run)
+                self.assertEqual(out.count('Snapshot: historical (reviewed range merge base changed)'),
+                                 2 if run in (child, explicit) else 1)
+                self.assertIn('Owner decision: The selected verdict is not current', out)
+
+    def test_archive_readers_share_the_lock_but_exclude_writers(self):
+        run = self.archived('shared')
+        before = tree(run)
+        with archive_snapshot(run):
+            self.assertIn('Snapshot: current', self.chain(run))
+            with self.assertRaisesRegex(Failed, 'another consult.py is running'):
+                with locked(run, create=False):
+                    self.fail('writer acquired a shared archive')
+        with locked(run):
+            self.assertIn('chain unknown: another consult.py is running', self.chain(run, status=1))
+        self.assertEqual(before, tree(run))
 
     def test_range_must_still_have_a_local_merge_base(self):
         fork = integrity.head(self.repo)
