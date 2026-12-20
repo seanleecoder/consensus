@@ -603,6 +603,17 @@ def claude_sandbox_settings(*, platform_name=None, repo=None, run=None, state_ro
     return {'permissions': {'deny': rules}} if rules else {}
 
 
+def grok_sandbox_profile(platform_name=None):
+    """Grok CLI sandbox profile for the host platform.
+
+    Darwin uses the verified built-in `read-only` Seatbelt profile (repo/.git
+    write-denied, network-denied, scratch writable via TMPDIR, session-consistent
+    across read-only and verified turns). Linux and Android stay on `off`
+    (Android requires the guarded text wrapper and refuses the ELF binary).
+    """
+    return 'read-only' if platform_kind(platform_name) == 'darwin' else 'off'
+
+
 def provider_policy(provider, phase, *, role='counterpart', platform_name=None, verify=False, static_only=False):
     """Explicit policy descriptor for one (provider, role, phase, platform) combination.
 
@@ -725,10 +736,14 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
         if plat == 'android':
             notes.append('Android requires the guarded Grok text wrapper (GROK_SANDBOX=off); ELF is refused.')
         elif plat == 'darwin':
-            notes.append('Grok stays on GROK_SANDBOX=off on Darwin; live --sandbox trial was quota-blocked '
-                         'and is not promoted without gate proof.')
+            notes.append('Darwin Grok turns run under built-in --sandbox read-only (GROK_SANDBOX=read-only, '
+                         'writable scratch via TMPDIR, denied repo/.git writes, no network) with --deny rules '
+                         'and read-only staging.')
         if verify and phase in ('assess', 'ask', 'review'):
-            mech, enf = 'grok-shell-always-approve-deny-rules-staging', 'detection-tripwire-only'
+            if plat == 'darwin':
+                mech, enf = 'grok-darwin-seatbelt-read-only-deny-rules-staging', 'unverified-cli-sandbox'
+            else:
+                mech, enf = 'grok-shell-always-approve-deny-rules-staging', 'detection-tripwire-only'
         else:
             mech, enf = 'grok-read-only-no-shell-deny-rules-staging', 'read-only-tools-only'
         return {

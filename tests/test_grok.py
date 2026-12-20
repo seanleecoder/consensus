@@ -220,41 +220,58 @@ class GrokUnit(unittest.TestCase):
 
     def test_env_is_isolated(self):
         os.environ.update(BUN_OPTIONS='--preload x', CLAUDECODE='1', ANTHROPIC_API_KEY='k', XAI_API_KEY='k')
+        expected_sandbox = 'read-only' if consult.platform_policy.is_darwin() else 'off'
         env = grok.grok_env(Path('/s/root'))
         for key, value in config.GROK_ISOLATION.items():
-            self.assertEqual(env[key], value)
+            self.assertEqual(env[key], expected_sandbox if key == 'GROK_SANDBOX' else value)
         self.assertEqual(len([k for k in env if k.startswith(('GROK_CLAUDE_', 'GROK_CURSOR_'))]), 10)
         self.assertEqual(env['CONSENSUS_COUNTERPART'], '/s/root')
-        self.assertEqual(env['GROK_SANDBOX'], 'off')
+        self.assertEqual(env['GROK_SANDBOX'], expected_sandbox)
         for key in ('BUN_OPTIONS', 'CLAUDECODE', 'ANTHROPIC_API_KEY', 'XAI_API_KEY', 'PYTHONDONTWRITEBYTECODE'):
             self.assertNotIn(key, env)
         self.assertEqual(grok.grok_env(Path('/s'), verified=True)['PYTHONDONTWRITEBYTECODE'], '1')
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(consult.platform_policy, 'platform_kind', return_value='darwin'):
+                d_env = grok.grok_env(Path('/s'), verified=True, scratch=tmp)
+                self.assertEqual(d_env['GROK_SANDBOX'], 'read-only')
+                self.assertEqual(d_env['TMPDIR'], str(consult.platform_policy.canonical_path(tmp)))
+            for plat in ('linux', 'android'):
+                with mock.patch.object(consult.platform_policy, 'platform_kind', return_value=plat):
+                    other_env = grok.grok_env(Path('/s'), verified=True, scratch=tmp)
+                    self.assertEqual(other_env['GROK_SANDBOX'], 'off')
 
     def test_argv_profiles_and_denies(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'state'
-            for verified in (False, True):
-                argv = grok.grok_argv('/bin/grok', Path('/p'), None, 'u-1', verified, root)
-                joined = ' '.join(argv)
-                for forbidden in ('--sandbox', '--trust', '--json-schema', '--system-prompt', '--add-dir', '--allow ',
-                                  '--permission-mode', 'spawn_subagent', 'list_dir'):
-                    self.assertNotIn(forbidden, joined)
-                for flag in ('--no-wait-for-background', '--no-subagents', '--no-plan', '--disable-web-search'):
-                    self.assertIn(flag, argv)
-                self.assertEqual(argv[argv.index('--tools') + 1],
-                                 'read_file,grep,glob' + (',run_terminal_cmd' if verified else ''))
-                self.assertEqual(argv[argv.index('--disallowed-tools') + 1], 'search_tool,use_tool')
-                self.assertEqual('--always-approve' in argv, verified)
-                denies = [argv[i + 1] for i, arg in enumerate(argv) if arg == '--deny']
-                for tool in ('Read', 'Grep', 'Glob'):  # Every turn, verified ones too (R4a).
-                    self.assertIn(f'{tool}({root}/**)', denies)
-                    self.assertIn(f'{tool}({Path.home().resolve()}/.grok/agent-host/**)', denies)
-                    self.assertIn(f'{tool}({Path.home().resolve()}/.grok/sessions/**)', denies)
-                for rule in ('Bash(git push*)', 'Bash(*consult.py*)', 'MCPTool(*)'):
-                    self.assertIn(rule, denies)
-                self.assertFalse(any('skills' in rule for rule in denies))
-                self.assertEqual(argv[-2:], ['-s', 'u-1'])
-            self.assertEqual(grok.grok_argv('/bin/grok', Path('/p'), 'u-2', None, False, root)[-2:], ['-r', 'u-2'])
+            for plat, expect_sb in (('darwin', ['--sandbox', 'read-only']), ('linux', None), ('android', None)):
+                with mock.patch.object(consult.platform_policy, 'platform_kind', return_value=plat):
+                    for verified in (False, True):
+                        argv = grok.grok_argv('/bin/grok', Path('/p'), None, 'u-1', verified, root)
+                        joined = ' '.join(argv)
+                        if expect_sb:
+                            idx = argv.index('--sandbox')
+                            self.assertEqual(argv[idx:idx + 2], expect_sb)
+                        else:
+                            self.assertNotIn('--sandbox', joined)
+                        for forbidden in ('--trust', '--json-schema', '--system-prompt', '--add-dir', '--allow ',
+                                          '--permission-mode', 'spawn_subagent', 'list_dir'):
+                            self.assertNotIn(forbidden, joined)
+                        for flag in ('--no-wait-for-background', '--no-subagents', '--no-plan', '--disable-web-search'):
+                            self.assertIn(flag, argv)
+                        self.assertEqual(argv[argv.index('--tools') + 1],
+                                         'read_file,grep,glob' + (',run_terminal_cmd' if verified else ''))
+                        self.assertEqual(argv[argv.index('--disallowed-tools') + 1], 'search_tool,use_tool')
+                        self.assertEqual('--always-approve' in argv, verified)
+                        denies = [argv[i + 1] for i, arg in enumerate(argv) if arg == '--deny']
+                        for tool in ('Read', 'Grep', 'Glob'):  # Every turn, verified ones too (R4a).
+                            self.assertIn(f'{tool}({root}/**)', denies)
+                            self.assertIn(f'{tool}({Path.home().resolve()}/.grok/agent-host/**)', denies)
+                            self.assertIn(f'{tool}({Path.home().resolve()}/.grok/sessions/**)', denies)
+                        for rule in ('Bash(git push*)', 'Bash(*consult.py*)', 'MCPTool(*)'):
+                            self.assertIn(rule, denies)
+                        self.assertFalse(any('skills' in rule for rule in denies))
+                        self.assertEqual(argv[-2:], ['-s', 'u-1'])
+                    self.assertEqual(grok.grok_argv('/bin/grok', Path('/p'), 'u-2', None, False, root)[-2:], ['-r', 'u-2'])
             for bad in ('st*ate', 'st[a]te', 'st(a)te', 'a,b', 'a\\b', 'wh?'):
                 with self.assertRaisesRegex(consult.Failed, 'permission-rule syntax'):
                     grok.deny_rules(Path(tmp) / bad)

@@ -112,8 +112,12 @@ see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
   represent (`?`, `\`, `(`, `)`). These file-tool rules do not confine verified
   Bash: Claude's native Seatbelt `sandbox` block remains held back because
   Claude Code's sandbox startup creates `.git` subdirectories in fresh
-  repositories and trips the integrity snapshot. Grok stays on `GROK_SANDBOX=off` with deny rules and staging until
-  Darwin `--sandbox` passes live gates. In every mode
+  repositories and trips the integrity snapshot. On macOS, Grok runs under its
+  built-in `--sandbox read-only` Seatbelt profile (`GROK_SANDBOX=read-only`,
+  writable scratch via `TMPDIR`, denied repository/`.git` writes, network
+  disabled) alongside deny rules and staging; on Linux and Termux, Grok stays
+  on `GROK_SANDBOX=off` (Android requires the guarded text wrapper and refuses
+  the ELF binary). In every mode
   `consult.py` hashes the repository before and after each turn and aborts the
   run if anything changed; this detects changes, it does not contain them
   ([troubleshooting](references/troubleshooting.md)). Do not run it on a
@@ -219,15 +223,15 @@ The adapters depend on specific CLI flags and JSON event shapes (for example
 | Claude Code | 2.1.332 (full live gates); macOS probes on 2.1.352/2.1.353 |
 | Codex CLI | 0.172.0 (full live gates); macOS Seatbelt `consensus_verify` probes on 0.179.0 |
 | Antigravity | 1.5.25 for read-only mode (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`); macOS `agy 1.6.0` read-only driver/counterpart observed, native macOS `--verify` stays fail-closed blocked |
-| Grok Build | 2.0.13 (offline fixture baseline); macOS `2.0.21`/`2.0.25` stay on `GROK_SANDBOX=off` until `--sandbox` passes live gates |
+| Grok Build | 2.0.13 (offline fixture baseline); macOS `2.0.25` verified under built-in `--sandbox read-only` |
 
 Read-only Antigravity builds without matching gate results run labelled
 unverified. The Termux verification runner has separate workflow qualifications
 for exact CLI and runner identities in `AGY_PROBE_QUALIFICATIONS`; shared
 contract changes require separate Termux re-qualification before claiming
-renewed device support. On macOS, Codex's verified inline Seatbelt profile is
-active while Claude's Darwin Seatbelt block (`.git` startup directory creation)
-and Grok's Darwin `--sandbox` remain held back until gated.
+renewed device support. On macOS, Codex's verified inline Seatbelt profile and
+Grok's built-in `--sandbox read-only` profile are active, while Claude's Darwin
+Seatbelt block (`.git` startup directory creation) remains held back until gated.
 
 A CLI update that changes these surfaces makes a call fail with a `consult:`
 error. After updating agy, [check or qualify the verified workflow you

@@ -2,6 +2,13 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Promoted Grok's built-in `--sandbox read-only` Seatbelt profile on macOS
+  (Darwin) after live `grok 2.0.25` probes verified repository/`.git` write
+  denial, outbound network denial, writable scratch via `TMPDIR`, `git`,
+  `agent-check`, `grok_check.py`, `grok inspect --json` hooks check and
+  session-consistent resume (`consensus_core/platform_policy.py`,
+  `consensus_core/grok.py`). Linux and Android retain `GROK_SANDBOX=off` (with
+  Android's guarded text wrapper and ELF refusal unchanged).
 - `consult.py status RUN --chain` shows a selected review/respond chain, its
   archived decisions and whether the reviewed snapshots match the checkout.
   It checks inherited discovery bases and keeps pinned history readable after
