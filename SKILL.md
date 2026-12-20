@@ -63,7 +63,12 @@ you can also use its exact eight-character suffix if unique in this state root.
 Use the full path for files and to resolve collisions. Choose the parent explicitly.
 `new` pins it and `supply` checks it again.
 
-Plan/debug use `RUN/plan.md` with numbered items. Review/respond
+Use `--compact` on `findings`, `assess` or `review` for a summary with evidence
+paths. Omit it for full output. Read both raw reports and reconcile them with
+the registry even when the summary lists no new IDs. Read the saved evidence
+before acting on objections, changes or blocked checks.
+
+For plan/debug, create `RUN/plan.md` with numbered items before review. Review/respond
 use `RUN/proposal.json`; the script renders plan.md. Registry, sources, answers,
 transcript and final outcome remain saved. Agreed reviews add `threads.md`.
 `--rounds` defaults to six for review/respond, three otherwise.

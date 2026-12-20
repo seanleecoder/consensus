@@ -52,8 +52,8 @@ from .registry import (
     pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    driver_note, earlier_note, grok_model_note, listed, outcome, prompted_review, render, render_proposal, round_table,
-    run_notes, static_respond_note, suggested, unverified_note, where, wording_objected,
+    compact_decisions, driver_note, earlier_note, grok_model_note, listed, outcome, prompted_review, render,
+    render_proposal, round_table, run_notes, static_respond_note, suggested, unverified_note, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
 from .sources import normalize_bundle, reopening, source_map, source_root, validate_responses
@@ -583,8 +583,6 @@ def cmd_new(args):
             state['sides'] = {'driver': {'phase': 'not-started', 'session': None, 'briefed': False,
                                          'source_sha': None},
                               'counterpart': {'phase': 'not-started', 'source_sha': None}}
-    else:
-        (run / 'plan.md').write_text('')
     save(run, state)
     metrics.write_runtime(run, Path(__file__).parent.parent)
     warnings = [w for w in (unverified_note(state), earlier_note(state), static_respond_note(state)) if w]
@@ -725,7 +723,13 @@ def findings(args, state, registry):
         save(run, state)
         log(run, f'{side} ({harness}) runs a prompted blind review (no native review command)' if prompted
             else f'{side} ({harness}) runs its own /review', text + notes)
-        print(text + notes)
+        if not args.compact:
+            print(text + notes)
+        elif notes:
+            print(notes)
+    if args.compact:
+        print(f'Raw {side} review: {source}')
+        print(f'Reconcile both raw reviews against the registry before discussion: {run / "candidates.json"}')
     binding = inventory_binding(state, side)
     text, _ = turn(run, state, STRUCTURE.format(review=source.read_text().strip()) + inventory_note(state, side),
                    INVENTORY, side, brief=False)
@@ -756,7 +760,10 @@ def findings(args, state, registry):
     save(run, state)
     found = listed(added) or 'none: the review is clean'
     log(run, f'{side} ({harness}) lists its findings', found)
-    print(f'\nregistered from the {side} review:\n{found}')
+    if args.compact:
+        print(f'Registered {side} IDs: ' + (', '.join(c['id'] for c in added) or 'none'))
+    else:
+        print(f'\nregistered from the {side} review:\n{found}')
     return OK
 
 
@@ -963,9 +970,15 @@ def cmd_assess(args):
         state['assess_invalid'] = 0
         state.pop('retry_hint', None)
         save(run, state)
-        execution = execution_note(execution_history(run, state)) if state['verify'] else ''
+        history = execution_history(run, state) if state['verify'] else []
+        execution = execution_note(history) if state['verify'] else ''
         log(run, 'independent counterpart assessment', text + notes + execution)
-        print(text + notes)
+        if args.compact:
+            items = {item['id']: item for item in answer['items']}
+            print(compact_decisions(run, path, items, added, history, pinned_json(run, 'initial')) + notes)
+            print(f'Compare with initial decisions: {run / PINNED["initial"]}')
+        else:
+            print(text + notes)
         print('Assessment complete; no agreement or round used. Decide additions, then review RUN </dev/null.')
         return OK
 
@@ -1032,10 +1045,16 @@ def cmd_review(args):
 def review(args, state, registry):
     run = Path(args.run)
     if candidate_mode(state):
-        return review_candidates(run, state, registry)
-    plan = (run / 'plan.md').read_text()
+        return review_candidates(run, state, registry, compact=args.compact)
+    path = run / 'plan.md'
+    try:
+        plan = path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        raise Failed(f'{path} is missing: create a numbered plan before asking for a review') from None
+    except (OSError, UnicodeError) as error:
+        raise Failed(f'cannot read {path}: {error}') from None
     if not plan.strip():
-        raise Failed(f'{run / "plan.md"} is empty: write the plan before asking for a review')
+        raise Failed(f'{path} is empty: write the plan before asking for a review')
     ids = plan_ids(plan)
     sha = sha256_text(plan)
     revise(run, state, sha, {'plan.r{}.md': plan})
@@ -1081,7 +1100,14 @@ def review(args, state, registry):
     answer = render(verdict) + notes
     log(run, f'round {state["rounds"]}: driver sends revision {state["revision"]}', note or '(plan only)')
     log(run, f'round {state["rounds"]}: {state["with"]} verdict', answer)
-    print(answer)
+    if args.compact:
+        print(f'verdict: {verdict["verdict"]}' + notes)
+        print(', '.join(f'{item["id"]} {item["position"]}' for item in verdict['items']))
+        revision = state['revision']
+        print(f'Plan: {run / f"plan.r{revision}.md"}')
+        print(f'Full verdict: {run / "transcript.md"}')
+    else:
+        print(answer)
     if agreed(verdict):
         state['status'], code = 'agreed', AGREED
         outcome(run, state, plan, verdict, f'Agreed: revision {state["revision"]}')
@@ -1116,7 +1142,7 @@ def conclude(run, state, code, threads_md=None, verdict=None):
     return code
 
 
-def review_candidates(run, state, registry):
+def review_candidates(run, state, registry, *, compact=False):
     """A review run's round: proposal.json must decide every registered candidate before
     anything is sent, and the answer must decide every one again. Agreement is computed
     here, from both sides' dispositions and the counterpart's approval of each thread
@@ -1241,7 +1267,12 @@ def review_candidates(run, state, registry):
     log(run, f'round {round_}: driver sends revision {state["revision"]}', note or '(proposal only)')
     table = round_table(rows, added) + notes + execution
     log(run, f'round {round_}: {state["with"]} answers', table)
-    print(table)
+    if compact:
+        path = rounds_dir / f'{round_:03}.json'
+        initial = pinned_json(run, 'initial') if responding else None
+        print(compact_decisions(run, path, rows, added, history[-1:], initial) + notes)
+    else:
+        print(table)
     threads_md = verdict = None
     if not unresolved and not added:
         state['status'], code, headline = 'agreed', AGREED, f'Agreed: revision {state["revision"]}'
@@ -1398,6 +1429,9 @@ def main(argv=None):
                           'to the commits since a completed linear previous review when safe')
     for verb in ('findings', 'supply', 'assess', 'register', 'ask', 'review', 'status', 'roots'):
         sub.add_parser(verb).add_argument('run', help='absolute path or exact 8-character run suffix')
+    for verb in ('findings', 'assess', 'review'):
+        sub.choices[verb].add_argument('--compact', action='store_true',
+                                      help='summarize the turn and print paths to full evidence')
     status_view = sub.choices['status'].add_mutually_exclusive_group()
     status_view.add_argument('--details', action='store_true')
     status_view.add_argument('--chain', action='store_true', help='show the selected completed run and pinned ancestry')

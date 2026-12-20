@@ -542,6 +542,63 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         # A closed run takes no further turns.
         self.assertEqual(self.consult('review', str(run))[0], 1)
 
+    def test_plan_and_debug_wait_for_a_driver_file_and_allow_retry(self):
+        for mode in ('plan', 'debug'):
+            run = self.new(mode=mode, plan=None)
+            path = run / 'plan.md'
+            self.assertFalse(path.exists())
+            before = len(self.calls('codex'))
+            for content, diagnostic in ((None, 'missing'), (' \n', 'empty')):
+                if content is not None:
+                    path.write_text(content)
+                code, out, err = self.consult('review', str(run))
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn(str(path), err)
+                self.assertIn(diagnostic, err)
+                self.assertNotIn('Traceback', err)
+                self.assertEqual(self.state(run)['revision'], 0)
+                self.assertEqual(len(self.calls('codex')), before)
+            path.write_text('1. a\n2. b\n')
+            reply = verdict(positions=('object', 'agree'), adds=1)
+            reply['items'][0]['evidence'] = 'full evidence ' * 200
+            self.script('codex', {'text': reply}, {'text': verdict()})
+            code, out, err = self.consult('review', str(run), '--compact')
+            self.assertEqual(code, 3, err)
+            for value in ('1 object', 'add-0 add', 'CONSENSUS: objections', str(run / 'plan.r1.md'),
+                          str(run / 'transcript.md')):
+                self.assertIn(value, out)
+            self.assertNotIn('full evidence', out)
+            self.assertIn('full evidence', (run / 'transcript.md').read_text())
+            code, out, err = self.consult('review', str(run))
+            self.assertEqual(code, 0, err)
+            self.assertIn('evidence: e1', out)
+
+    def test_compact_findings_preserve_raw_reports_and_round_changes(self):
+        run = self.review_run()
+        raw = 'raw evidence ' * 300
+        for side, provider in (('driver', 'claude'), ('counterpart', 'codex')):
+            self.queue(provider, {'text': raw}, {'text': listing(['issue'] if side == 'driver' else [])})
+            code, out, err = self.consult('findings', str(run), '--side', side, '--compact')
+            self.assertEqual(code, 0, err)
+            path = run / 'sources' / f'{side}-review.md'
+            self.assertIn(str(path), out)
+            self.assertIn(str(run / 'candidates.json'), out)
+            self.assertIn('Reconcile', out)
+            self.assertNotIn('raw evidence', out)
+            self.assertIn(raw.strip(), path.read_text())
+        self.propose(run, {'1': 'retain'})
+        self.queue('codex', answer({'1': 'withdraw'}), answer({'1': 'retain'}))
+        for n, status, expected in ((1, 'disputed', 3), (2, 'agreed', 0)):
+            code, out, err = self.consult('review', str(run), '--compact')
+            self.assertEqual(code, expected, err)
+            self.assertIn(f'ID 1: {status}', out)
+            self.assertIn(f'changed round {n}', out)
+            self.assertIn(str(run / 'rounds' / f'{n:03}.json'), out)
+            self.assertNotIn('because 1', out)
+        self.assertIn('MERGE VERDICT:', out)
+        self.assertIn(str(run / 'outcome.md'), out)
+        self.assertIn('because 1', (run / 'transcript.md').read_text())
+
     def test_plans_without_usable_item_numbers_are_refused_before_any_turn(self):
         for plan, message in (('  \n', 'is empty'), ('- a\n- b\n', 'no numbered items'),
                               ('1. a\n1. b\n', "numbers an item twice: ['1']")):

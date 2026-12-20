@@ -2,6 +2,10 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- Plan and debug runs leave `plan.md` for the driver to create. Review
+  reports a missing or empty file before calling a provider. The optional
+  `--compact` flag on `findings`, `assess` and `review` prints summaries and
+  evidence paths while preserving the full transcript and raw reports.
 - CLI run arguments and `--previous` accept unique eight-character suffixes.
   Follow-ups validate and pin the selected parent at creation and recheck it
   at supply. Restart older unsupplied children that lack a parent pin.
