@@ -89,12 +89,14 @@ def replacement_refs(repo, base_env=None):
     env = os.environ if base_env is None else base_env
     if any(key in env for key in ('GIT_REPLACE_REF_BASE', 'GIT_NO_REPLACE_OBJECTS')):
         raise Failed('Git replacement configuration is overridden')
+    # Keep trace output off stderr so genuine ref warnings still fail the read.
+    env = {key: value for key, value in env.items() if not key.startswith('GIT_TRACE')}
     refs = git(repo, 'for-each-ref', '--sort=refname', '--format=%(refname) %(objectname)', 'refs/replace/',
-               extra_env=LOCAL_OBJECTS, base_env=base_env, reject_warnings=True)
+               extra_env=LOCAL_OBJECTS, base_env=env, reject_warnings=True)
     if not refs:
         return None
     enabled = git(repo, 'config', '--bool', '--get', 'core.useReplaceRefs', quiet=True,
-                  extra_env=LOCAL_OBJECTS, base_env=base_env, reject_warnings=True)
+                  extra_env=LOCAL_OBJECTS, base_env=env, reject_warnings=True)
     return entry(enabled.strip() != b'false', refs)
 
 

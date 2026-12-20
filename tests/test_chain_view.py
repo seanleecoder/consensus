@@ -192,10 +192,11 @@ class ChainView(ConsultFixture, unittest.TestCase):
         run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Discovery base')
         run_git(self.repo, 'branch', 'review-base')
         run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Reviewed change')
-        root = self.archived('discovery', [('root-a', 'fix')], base_ref='review-base')
+        root = self.archived('discovery', [('root-a', 'fix')], base_ref='review-base', versioned=True)
         run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Follow-up change')
-        anchor = load_parent(root, self.repo)['discovery_anchor']
-        self.assertTrue(discovery.inherited_branch_discovery(self.repo, anchor, integrity.head(self.repo), None))
+        parent = load_parent(root, self.repo)
+        self.assertTrue(discovery.inherited_branch_discovery(
+            self.repo, parent['discovery_anchor'], integrity.head(self.repo), None, parent['discovery_pins']))
         child = self.archived('child', parent=root, based=False, inherited=True)
         self.assertIn('Owner decision: Merge.', self.chain(child))
 
@@ -214,7 +215,8 @@ class ChainView(ConsultFixture, unittest.TestCase):
         scoped = self.archived('scoped', parent=root, based=False)
         self.assertIn('Snapshot: current', self.chain(scoped))
         self.assertNotIn('Owner decision: Merge.', self.chain(scoped))
-        self.assertIn('Owner decision: Merge.', self.chain(self.archived('explicit', parent=root, inherited=True)))
+        explicit = self.archived('explicit', parent=root, inherited=True, base_ref=parent['discovery_anchor']['base_sha'])
+        self.assertIn('Owner decision: Merge.', self.chain(explicit))
         working = self.archived('working-tree-only', based=False)
         unanchored = self.archived('unanchored', parent=working, based=False, inherited=True)
         self.assertIn('Snapshot: unknown (inherited discovery base ref unavailable)', self.chain(unanchored))
@@ -225,15 +227,16 @@ class ChainView(ConsultFixture, unittest.TestCase):
         run_git(self.repo, 'branch', 'HEAD-base')
         run_git(self.repo, 'branch', '--set-upstream-to=HEAD-base')
         refs = ('HEAD', '@', 'HEAD~1', '@^', 'topic~1', 'refs/heads/topic', 'HEAD@{0}', 'HEAD-base', '@{u}')
-        roots = {ref: self.archived(f'root-{i}', base_ref=ref) for i, ref in enumerate(refs)}
+        roots = {ref: self.archived(f'root-{i}', base_ref=ref, versioned=True) for i, ref in enumerate(refs)}
         run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Follow-up')
         for i, (ref, root) in enumerate(roots.items()):
             with self.subTest(ref=ref):
-                anchor = load_parent(root, self.repo)['discovery_anchor']
-                self.assertTrue(discovery.inherited_branch_discovery(self.repo, anchor, integrity.head(self.repo), None))
+                parent = load_parent(root, self.repo)
+                self.assertTrue(discovery.inherited_branch_discovery(
+                    self.repo, parent['discovery_anchor'], integrity.head(self.repo), None, parent['discovery_pins']))
                 child = self.archived(f'child-{i}', parent=root, based=False, inherited=True)
                 out = self.chain(child)
-                self.assertIn(f'Inherited discovery base: {ref} ({anchor["base_sha"]})', out)
+                self.assertIn(f'Inherited discovery base: {ref} ({parent["discovery_anchor"]["base_sha"]})', out)
                 self.assertIn('Snapshot: current', out)
                 self.assertIn('Owner decision: Merge.', out)
                 if ref == '@{u}':
@@ -274,14 +277,15 @@ class ChainView(ConsultFixture, unittest.TestCase):
 
         checkout('topic')
         refs = ('@{u}', 'HEAD@{upstream}', '@{push}', '@{u}~1', '@@{u}')
-        roots = [self.archived(f'root-{i}', base_ref=ref) for i, ref in enumerate(refs)]
+        roots = [self.archived(f'root-{i}', base_ref=ref, versioned=True) for i, ref in enumerate(refs)]
         same = self.archived('same', parent=roots[0], based=False, inherited=True)
         self.assertIn('Owner decision: Merge.', self.chain(same))
         checkout('other')
         for i, root in enumerate(roots):
             with self.subTest(ref=refs[i]):
-                anchor = load_parent(root, self.repo)['discovery_anchor']
-                self.assertTrue(discovery.inherited_branch_discovery(self.repo, anchor, integrity.head(self.repo), None))
+                parent = load_parent(root, self.repo)
+                self.assertTrue(discovery.inherited_branch_discovery(
+                    self.repo, parent['discovery_anchor'], integrity.head(self.repo), None, parent['discovery_pins']))
                 child = self.archived(f'child-{i}', parent=root, based=False, inherited=True)
                 self.assertIn('Owner decision: Merge.', self.chain(child))
                 git('update-ref', 'refs/remotes/tracking/topic', 'HEAD')
@@ -292,6 +296,32 @@ class ChainView(ConsultFixture, unittest.TestCase):
                 git('update-ref', 'refs/remotes/tracking/other', base)
         git('branch', '-D', 'topic')
         self.assertIn('Snapshot: unknown (inherited discovery base ref unavailable)', self.chain(child))
+
+    def test_replacement_refs_with_git_tracing(self):
+        base = integrity.head(self.repo)
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'tip')
+        run_git(self.repo, 'replace', 'HEAD', base)
+        self.assertEqual(integrity.git(self.repo, 'config', '--get', 'core.useReplaceRefs', quiet=True), b'')
+        clean = self.state(self.archived('clean', versioned=True))
+        self.assertNotEqual(clean['replacement_digest'], integrity.NO_REPLACEMENTS)
+        trace = {'GIT_TRACE': '1', 'GIT_TRACE2': '1'}
+        with unittest.mock.patch.dict('os.environ', trace), unittest.mock.patch.dict(self.env, trace):
+            run = self.archived('traced', versioned=True)
+            traced = self.state(run)
+            for key in ('scope', 'replacement_digest'):
+                self.assertEqual(traced[key], clean[key])
+            out = self.chain(run)
+            self.assertIn('Snapshot: current', out)
+            self.assertIn('Owner decision: Merge.', out)
+
+            broken = self.repo / '.git/refs/replace' / ('1' * len(base))
+            self.assertFalse(broken.exists())
+            broken.write_text('broken\n')
+            probe = subprocess.run(['git', 'for-each-ref', 'refs/replace/'], cwd=self.repo,
+                                   capture_output=True, check=True)
+            self.assertIn(b'ignoring broken ref', probe.stderr)
+            with self.assertRaisesRegex(Failed, 'ignoring broken ref'):
+                integrity.replacement_refs(self.repo)
 
     def test_replacement_pins(self):
         def git(*args):
@@ -314,7 +344,6 @@ class ChainView(ConsultFixture, unittest.TestCase):
         self.assertEqual(diff(), b'')
         root = self.archived('root', base_ref='base', versioned=True)
         child = self.archived('child', parent=root, based=False, inherited=True, versioned=True)
-        anchor = load_parent(root, self.repo)['discovery_anchor']
         parent = load_parent(root, self.repo)
         state = json.loads((clean / 'state.json').read_text())
         state.update(discovery_scope='auto', mode='respond', discover=True)
@@ -331,7 +360,8 @@ class ChainView(ConsultFixture, unittest.TestCase):
         out = self.chain(child)
         self.assertEqual(out.count('Snapshot: historical'), 2)
         self.assertNotIn('Owner decision: Merge.', out)
-        self.assertFalse(discovery.inherited_branch_discovery(self.repo, anchor, tip, None))
+        self.assertFalse(discovery.inherited_branch_discovery(
+            self.repo, parent['discovery_anchor'], tip, None, parent['discovery_pins']))
         for based in (True, False):
             later = self.archived(f'later-{based}', parent=root, based=based, base_ref='base',
                                   inherited=True, versioned=True)
@@ -443,11 +473,12 @@ class ChainView(ConsultFixture, unittest.TestCase):
         base = integrity.head(self.repo)
         run_git(self.repo, 'checkout', '-qb', 'topic', fork)
         run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Reviewed change')
-        root = self.archived('root', base_ref='review-base')
+        root = self.archived('root', base_ref='review-base', versioned=True)
         run_git(self.repo, 'commit', '--allow-empty', '-qm', 'Follow-up')
         tip = integrity.head(self.repo)
-        anchor = load_parent(root, self.repo)['discovery_anchor']
-        self.assertTrue(discovery.inherited_branch_discovery(self.repo, anchor, tip, None))
+        parent = load_parent(root, self.repo)
+        self.assertTrue(discovery.inherited_branch_discovery(
+            self.repo, parent['discovery_anchor'], tip, None, parent['discovery_pins']))
         child = self.archived('child', parent=root, based=False, inherited=True)
         direct = self.archived('direct', base_ref='review-base')
         shallow = self.repo / '.git/shallow'

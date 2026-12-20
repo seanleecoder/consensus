@@ -1078,6 +1078,47 @@ registry.append = append
         self.assertEqual(state['discovery_runs'], 3)
         self.assertEqual(state['over_budget'], ['run 4 of a chain capped at 3'])
 
+    def test_candidate_only_after_deepening_history(self):
+        def git(*args):
+            fixtures.run_git(self.repo, *args)
+
+        root = consult.head(self.repo)
+        git('checkout', '-qb', 'review-base')
+        fork = self.commit('guard')
+        git('commit', '--allow-empty', '-qm', 'C')
+        base = consult.head(self.repo)
+        git('checkout', '-qb', 'side', root)
+        git('commit', '--allow-empty', '-qm', 'S')
+        git('checkout', '-qb', 'topic', fork)
+        git('rm', '-q', 'guard')
+        git('commit', '-qm', 'F0')
+        boundary = consult.head(self.repo)
+        git('commit', '--allow-empty', '-qm', 'F1')
+        git('merge', '-qm', 'H', 'side')
+        shallow = self.repo / '.git/shallow'
+        self.assertFalse(shallow.exists())
+        shallow.write_text(boundary + '\n')
+
+        parent = self.branch_parent('review-base')
+        state = self.state(parent)
+        self.assertEqual(state['base_sha'], base)
+        self.assertEqual(state['root_merge_base'], root)
+        for deepen in (False, True):
+            with self.subTest(deepen=deepen):
+                if deepen:
+                    git('checkout', '-qb', 'deepened', state['head'])
+                    shallow.unlink()
+                self.assertEqual(consult.head(self.repo), state['head'])
+                self.assertEqual(consult.head(self.repo, 'review-base'), base)
+                fix = self.commit('earlier.txt', 'fixed\n')
+                live = consult.discovery.merge_bases(self.repo, base, fix)
+                self.assertEqual(live, [fork if deepen else root])
+                child = self.child(parent)
+                self.assertIs(self.state(child)['branch_discovery'], not deepen)
+                self.agree(child, {'1': 'withdraw'}, closures={'1': 'fixed'})
+                verdict = 'CHECKED SCOPE CLEAR' if deepen else 'READY TO MERGE'
+                self.assertIn(f'## Merge verdict: {verdict}\n', (child / 'outcome.md').read_text())
+
     def test_candidate_only_requires_compatible_inherited_discovery(self):
         base = self.commit('shared_api.py', 'def format_count(value):\n    return str(value)\n')
         upstream = consult.current_branch(self.repo).removeprefix('refs/heads/')

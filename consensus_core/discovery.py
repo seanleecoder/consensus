@@ -75,7 +75,7 @@ def inheritance_boundary(state):
                   'dirty': state.get('dirty'), 'replacement_digest': replacement_pin(state)}
 
 
-def inherited_branch_discovery(repo, anchor, current_head, current_base, replacements=None):
+def inherited_branch_discovery(repo, anchor, current_head, current_base, pins, replacements=None):
     """A committed discovery range can cover a linear fix on the same branch base."""
     if not anchor or anchor['dirty'] is not False or not current_head:
         return False
@@ -84,7 +84,17 @@ def inherited_branch_discovery(repo, anchor, current_head, current_base, replace
     if anchor.get('replacement_digest') != replacements:
         return False
     old_base = anchor['base_sha']
-    return linear_continuation(repo, old_base, anchor['head'], current_base or old_base, current_head) is None
+    base = current_base or old_base
+    return (linear_continuation(repo, old_base, anchor['head'], base, current_head) is None
+            and pins_hold(repo, base, current_head, pins))
+
+
+def pins_hold(repo, base, current, pins):
+    """Every discovery must have recorded the same unique merge base still visible today."""
+    if not pins or None in pins:
+        return False
+    bases = merge_bases(repo, base, current)
+    return len(bases) == 1 and all(pin == bases[0] for pin in pins)
 
 
 def linear_continuation(repo, old_base, old_head, base, current):
@@ -180,9 +190,7 @@ def ineligible(state, parent):
     reason = linear_continuation(repo, previous.get('base_sha'), previous.get('head'), state['base_sha'], current)
     if reason:
         return reason
-    pins = parent.get('discovery_pins')
-    bases = merge_bases(repo, state['base_sha'], current)
-    if not pins or any(bases != [pin] for pin in pins):
+    if not pins_hold(repo, state['base_sha'], current, parent.get('discovery_pins')):
         return "the earlier discovery's recorded merge base is unavailable or changed"
     return None
 

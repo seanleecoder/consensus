@@ -192,7 +192,10 @@ each checkout, including initialized submodules. Adding, removing or retargeting
 a mapping can change the reviewed diff without moving either tip. A change to
 any mapping makes the snapshot historical, even if unrelated to that diff.
 Inherited coverage and delta discovery also require matching replacement state.
-Delta discovery and coverage inherited through it require the merge base of each earlier discovery since the last full review to remain unchanged.
+Delta discovery and new candidate-only follow-ups that inherit merge readiness
+require an available, unchanged merge base for every discovery since and
+including the last full review. Consensus ignores `GIT_TRACE*` variables when
+it reads replacement refs.
 Overriding replacement behavior with `GIT_NO_REPLACE_OBJECTS` or
 `GIT_REPLACE_REF_BASE` prevents verification and new freezes.
 

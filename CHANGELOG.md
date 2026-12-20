@@ -12,6 +12,8 @@
   Version 3 snapshots include Git replacement refs. Disposable copies still
   accept unversioned and version 2 fingerprints.
 - Delta discovery and chain status now check earlier merge bases after shallow history deepens.
+- Candidate-only follow-ups inherit merge readiness only when all discovery merge bases remain available and unchanged.
+- Git tracing no longer causes replacement-ref checks to fail.
 - Disposable copies preserve `core.useReplaceRefs=false` when Git replacements exist.
 - Updated rollout documentation across `README.md`, `CONTRIBUTING.md` and
   `docs/grok.md` covering `tools/platform_check.py`, `tools/disposable_copy.py`,
