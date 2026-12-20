@@ -1,4 +1,5 @@
 """Offline tests for tools/platform_check.py, platform_policy and Darwin process observation."""
+import errno
 import io
 import json
 import os
@@ -1425,6 +1426,32 @@ class PlatformCheckToolTests(unittest.TestCase):
 
 
 class ProcessObservationTests(unittest.TestCase):
+    def test_procfs_only_treats_disappearance_as_absence(self):
+        stat = mock.Mock()
+        paths = {'/proc/self/stat': mock.Mock(), '/proc/101/stat': stat}
+        paths['/proc/self/stat'].exists.return_value = True
+        with mock.patch.object(procfs, 'Path', side_effect=paths.__getitem__):
+            for error in (FileNotFoundError(), ProcessLookupError(errno.ESRCH, 'No such process')):
+                with self.subTest(error=error):
+                    stat.read_text.side_effect = error
+                    self.assertIsNone(procfs.process_info(101))
+            for error in (PermissionError(), OSError(errno.EIO, 'I/O error')):
+                with self.subTest(error=error), self.assertRaises(type(error)):
+                    stat.read_text.side_effect = error
+                    procfs.process_info(101)
+
+    def test_procfs_scan_continues_past_vanished_and_denied_processes(self):
+        paths = {name: mock.Mock() for name in (
+            '/proc/self/stat', '/proc', '/proc/101/stat', '/proc/102/stat', '/proc/103/stat')}
+        paths['/proc/self/stat'].exists.return_value = True
+        paths['/proc'].iterdir.return_value = [Path('/proc') / str(pid) for pid in (101, 102, 103)]
+        paths['/proc/101/stat'].read_text.side_effect = ProcessLookupError(errno.ESRCH, 'No such process')
+        paths['/proc/102/stat'].read_text.side_effect = PermissionError()
+        # Fields 7–21 are unused between the session ID and start time.
+        paths['/proc/103/stat'].read_text.return_value = '103 (child) S 42 42 42 ' + '0 ' * 15 + '123'
+        with mock.patch.object(procfs, 'Path', side_effect=paths.__getitem__):
+            self.assertEqual(procfs.direct_children(42), [103])
+
     @unittest.skipUnless(procfs.supported(), 'needs process observation')
     def test_live_group_session_children_zombie_and_exit_controls(self):
         me = procfs.process_info(os.getpid())
