@@ -145,3 +145,68 @@ Below the verdict come the following lines:
 - the **Valid, non-blocking** section.
 
 `threads.md` lists non-blockers in a footer and never as paste blocks.
+
+## Inspect a completed chain
+
+Use `consult.py list` to find the completed review or respond archive you want
+to inspect, then run `python3 -I -B consult.py status RUN --chain </dev/null`.
+The view shows that run and its pinned ancestors, oldest first. Pick a tip
+explicitly when a chain forks; the command never picks a sibling or follows a
+newer run. It does not write archives or call providers.
+
+Each entry shows the archived verdict, review scope, provider-call telemetry,
+budget and any recorded override. Blocker changes use stable finding roots,
+since a finding's local ID can change between runs. Unresolved or legacy
+verdicts do not imply that previously listed blockers were fixed. An ancestor
+can still be displayed if its original archive moved; its optional call
+telemetry is unknown unless the original archive still matches the pinned copy.
+Each run's recorded checkout is checked separately, so a renamed or unavailable
+ancestor checkout does not hide its pinned decisions.
+
+`current` means the recorded checkout, branch, HEAD, base and full scope
+fingerprint matched at inspection time. `historical` means a known mismatch;
+`unknown` means a checkout, ref or pin could not be verified. For a review
+before the first commit, an explicit null HEAD matches only on the same unborn
+branch with no base and an unchanged scope. A missing HEAD pin or a ref pointing
+to an unavailable object cannot establish a match.
+
+A candidate-only follow-up without its own base must also match the discovery
+base it inherited. For expressions relative to HEAD or the same advancing local
+branch (such as `HEAD~1`), status uses the commit pinned at discovery. It still
+checks independently moving refs such as `origin/main` against their live values.
+Unqualified upstream and push selectors (`@{u}`, `@{upstream}`, `@{push}`) follow
+the discovery branch even if the child switches branches. If that branch or
+its tracking target cannot be verified, the inherited snapshot is `unknown`.
+
+Both explicit and inherited ranges require a locally available merge base.
+If shallow history cuts it off, the snapshot is `unknown`. When the review
+recorded a unique merge base, a different live merge base makes the snapshot
+`historical`, and multiple live merge bases make it `unknown`. Git can identify
+a shallow checkout, but a different merge base beyond its boundary stays hidden
+until more history is available. For runs without a unique pin (including some
+legacy runs, dirty root reviews and ambiguous ranges), status checks only that
+a merge base is available.
+
+Version 3 snapshots record Git replacement refs and whether Git uses them in
+each checkout, including initialized submodules. Adding, removing or retargeting
+a mapping can change the reviewed diff without moving either tip. A change to
+any mapping makes the snapshot historical, even if unrelated to that diff.
+Inherited coverage and delta discovery also require matching replacement state.
+Delta discovery and new candidate-only follow-ups that inherit merge readiness
+require an available, unchanged merge base for every discovery since and
+including the last full review. Consensus ignores `GIT_TRACE*` variables when
+it reads replacement refs.
+Overriding replacement behavior with `GIT_NO_REPLACE_OBJECTS` or
+`GIT_REPLACE_REF_BASE` prevents verification and new freezes.
+
+Unversioned and version 2 archives remain readable. With replacement refs
+present, their replacement state is unknown. Without refs, the old comparison
+still applies and cannot detect a replacement removed since the review.
+
+Staged entries and file contents must also match.
+New runs distinguish an intent-to-add entry (`git add -N`) from a staged empty
+file. An older fingerprint that cannot distinguish them reports `unknown` even
+if its hash matches. Committing previously reviewed dirty changes also changes
+the snapshot. The archived verdict remains visible, but only a current selected
+tip supplies a current next step. A damaged required pin is an error, and no
+archived override grants another run.

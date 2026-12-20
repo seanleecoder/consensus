@@ -10,9 +10,9 @@ from .errors import Failed
 
 
 @contextmanager
-def locked(run, *, create=True):
-    """One consult.py per run at a time; the kernel drops the lock even on SIGKILL.
-    Parent reads require an existing lock and never create a file."""
+def locked(run, *, create=True, shared=False):
+    """Writers require exclusive access. Archive readers can share an existing lock.
+    create controls file creation independently of the lock mode."""
     try:
         state_exists = (Path(run) / 'state.json').is_file()
     except OSError as error:
@@ -28,7 +28,8 @@ def locked(run, *, create=True):
         raise Failed(f'cannot open consensus lock at {lock}: {error.strerror}') from None
     with f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(f, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failed(f'another consult.py is running {run}') from None
         yield

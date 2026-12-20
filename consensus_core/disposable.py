@@ -331,6 +331,7 @@ def _copy_checkout_settings(repo: Path, config: Path, env: dict) -> None:
         'core.safecrlf': {'warn'},
         'core.symlinks': set(),
         'core.precomposeunicode': set(),
+        'core.usereplacerefs': set(),
     }
     pattern = r'^core\.(' + '|'.join(key.split('.')[1] for key in choices) + ')$'
     raw = integrity.git(repo, 'config', '--includes', '-z', '--get-regexp', pattern,
@@ -464,6 +465,10 @@ class DisposableCopy:
         self.cleanup()
 
 
+def _scope_digest(repo: Path, scope_options: dict, env: dict) -> str:
+    return integrity.scope_digest({'repo': str(repo), **scope_options}, base_env=env)
+
+
 def create_disposable_copy(
     repo,
     *,
@@ -495,13 +500,21 @@ def create_disposable_copy(
     except ValueError as error:
         raise Failed(f'invalid disposable copy starting directory: {error}') from None
 
-    scope_state = {'repo': str(repo_canon), 'base_sha': base_sha}
-    source_scope = integrity.scope_digest(scope_state, base_env=env)
+    # The CLI receives a bare digest. Keep legacy reports by default and select
+    # the version once, before copying, using the domain-separated fingerprints.
+    scope_options = {'base_sha': base_sha}
+    source_scope = _scope_digest(repo_canon, scope_options, env)
     if expected_scope is not None and source_scope != expected_scope:
-        raise Failed(
-            f'disposable copy blocked: repository snapshot {source_scope[:12]} does not match '
-            f'expected frozen scope {expected_scope[:12]}'
-        )
+        for version in integrity.SCOPE_VERSIONS:
+            scope_options['scope_version'] = version
+            source_scope = _scope_digest(repo_canon, scope_options, env)
+            if source_scope == expected_scope:
+                break
+        else:
+            raise Failed(
+                f'disposable copy blocked: repository snapshot {source_scope[:12]} does not match '
+                f'expected frozen scope {expected_scope[:12]}'
+            )
 
     # Refuse repositories with initialized submodules (gitdir pointers cannot be safely cloned flat).
     staged_raw = integrity.git(repo_canon, 'ls-files', '--stage', '-z', base_env=env)
@@ -549,7 +562,7 @@ def create_disposable_copy(
             except FileExistsError:
                 raise Failed(f'disposable copy destination already exists: {destination or dest_canon}') from None
             created = True
-            copy = _materialize(repo_canon, dest_canon, stats, env=env, base_sha=base_sha,
+            copy = _materialize(repo_canon, dest_canon, stats, env=env, scope_options=scope_options,
                                 git_dir=git_dir, common_dir=common_dir,
                                 source_scope=source_scope, allow_clone=allow_clone,
                                 max_bytes=max_bytes, max_files=max_files)
@@ -572,7 +585,7 @@ def create_disposable_copy(
         raise
 
 
-def _materialize(repo_canon: Path, dest_canon: Path, stats: dict, *, env: dict, base_sha,
+def _materialize(repo_canon: Path, dest_canon: Path, stats: dict, *, env: dict, scope_options: dict,
                  git_dir: Path, common_dir: Path,
                  source_scope: str, allow_clone: bool, max_bytes: int, max_files: int) -> DisposableCopy:
     copy_args = dict(allow_clone=allow_clone, max_bytes=max_bytes, max_files=max_files)
@@ -626,10 +639,10 @@ def _materialize(repo_canon: Path, dest_canon: Path, stats: dict, *, env: dict, 
             raise Failed(f'disposable copy blocked: unexpected Git pointer {forbidden} in copy')
 
     # Verify exact frozen dirty/staged snapshot fidelity against live source.
-    source_after = integrity.scope_digest({'repo': str(repo_canon), 'base_sha': base_sha}, base_env=env)
+    source_after = _scope_digest(repo_canon, scope_options, env)
     if source_after != source_scope:
         raise Failed('disposable copy blocked: live repository changed during copy')
-    dest_scope = integrity.scope_digest({'repo': str(dest_canon), 'base_sha': base_sha}, base_env=env)
+    dest_scope = _scope_digest(dest_canon, scope_options, env)
     if dest_scope != source_scope:
         raise Failed(
             f'disposable copy blocked: copy snapshot {dest_scope[:12]} does not match '

@@ -153,6 +153,7 @@ probes local provider CLIs with `--version` and `--help`. Pass
 
 ```bash
 python3 -B tools/platform_check.py --repo .             # host, CLI, scratch and policy readiness
+python3 -I -B consult.py status RUN --chain            # archived review chain and current applicability
 python3 -I -B tools/replay.py --run RUN                 # pins, ledgers, telemetry
 python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
 python3 -I -B tools/aggregate.py --root ~/.local/state/agent-config/consensus

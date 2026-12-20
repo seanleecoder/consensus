@@ -12,7 +12,8 @@ from .config import (
     THREAD_KEYS, static_respond,
 )
 from .errors import Failed, FindingLocation, InvalidListing, LookupFailed
-from .integrity import changes, current_branch, dirty, entry, head, plan_digest, scope_digest, snapshot
+from .integrity import (SCOPE_VERSION, changes, current_branch, dirty, entry, head, plan_digest,
+                        scope_digest, scope_fingerprint, snapshot)
 from .protocol import (
     by_root, closures_for, commit_id, coverage, fixed_history, merge_policy, resolution_problems, string_fields,
     structured_decisions,
@@ -41,12 +42,12 @@ def growth_baseline(repo, state):
 def in_scope(state):
     """Scope freezes at first findings (review) or supply (respond). Check it inside
     the bracket: status and diff can run clean filters."""
-    digest = scope_digest(state)
     if state['scope'] is None:
+        digest, _, replacements = scope_fingerprint({**state, 'scope_version': SCOPE_VERSION})
         if head(state['repo']) != state['head']:
             raise Failed('HEAD moved as the run started; nothing was sent. Start a new run with `new`')
-        state['scope'] = digest
-        state['branch'] = current_branch(state['repo'])
+        state.update(scope=digest, scope_version=SCOPE_VERSION, replacement_digest=replacements,
+                     branch=current_branch(state['repo']))
         if state.get('chain_depth') == 1:
             state.update(growth_baseline(state['repo'], state))
             state['diff_stat'] = state['root_stat']
@@ -54,7 +55,7 @@ def in_scope(state):
             base = state.get('base_sha') or state['root_base']  # Reporting only, never review scope.
             if discovery.comparison_base(state['repo'], base, state['head']) == root_merge_base:
                 state['diff_stat'] = discovery.numstat(state['repo'], f'{root_merge_base}..{state["head"]}')
-    elif digest != state['scope']:
+    elif scope_digest(state) != state['scope']:
         start = 'supply' if state['mode'] == 'respond' else 'first findings'
         raise Failed(f'the reviewed code changed since the {start} (a commit, the index or a file in the '
                      'working tree); nothing was sent. Start a new run with `new`')
@@ -203,34 +204,36 @@ def lineage(saved, files):
     """Chain counts, based discovery and the chain's root state from pinned parent snapshots."""
     depth = discoveries = 0
     discovery_anchor, anchored = None, False
-    for snapshot, _, _ in ancestry(saved, files):
+    pins, need_pins = [], True
+    for snapshot, sources, blobs in ancestry(saved, files):
         state = snapshot['state']
         depth += 1
-        discovered = discovery.ran_discovery(state)
-        discoveries += discovered
-        if not anchored and (static_respond(state) or (discovered and state.get('base_sha'))):
-            # The latest based discovery or static-only follow-up decides whether a child
-            # can inherit native coverage. Keep walking to count the full review chain.
-            anchored = True
-            if discovery.native_discovery(state):
-                discovery_anchor = {'base_sha': state['base_sha'], 'head': state['head'],
-                                    'dirty': state.get('dirty')}
+        discoveries += discovery.ran_discovery(state)
+        if not anchored:
+            anchored, discovery_anchor = discovery.inheritance_boundary(state)
+        if need_pins and discovery.ran_discovery(state):
+            digest = snapshot['files'].get(PINNED['discovery'])
+            manifest = discovery.validate_manifest(json.loads(blobs[digest]), state) if digest else None
+            pins.append(discovery.recorded_merge_base(state, manifest, 'parent' in sources))
+            need_pins = manifest is not None and manifest['effective'] == 'delta'
     return {'chain_depth': depth, 'discovery_runs': discoveries, 'discovery_anchor': discovery_anchor,
-            'root_state': state}
+            'discovery_pins': pins[::-1], 'root_state': state}
 
 
-def parent_snapshot(parent, repo):
-    """Copy a consistent terminal record, without claiming legacy records are authenticated."""
+@contextmanager
+def archive_snapshot(parent, repo=None):
+    """Read a consistent terminal record and its pinned files under a read-only lock."""
     parent = Path(parent).resolve()
-    with locked(parent, create=False):
+    with locked(parent, create=False, shared=True):
         state = load(parent)
-        try:
-            same_repo = (isinstance(state.get('repo'), str) and bool(state['repo'])
-                         and platform_policy.same_location(state['repo'], repo))
-        except (OSError, RuntimeError, ValueError) as error:
-            raise Failed(f'cannot verify previous run repository: {error}') from None
-        if not same_repo:
-            raise Failed('previous run belongs to a different repository/checkout; use an explicit source snapshot')
+        if repo is not None:
+            try:
+                same_repo = (isinstance(state.get('repo'), str) and bool(state['repo'])
+                             and platform_policy.same_location(state['repo'], repo))
+            except (OSError, RuntimeError, ValueError) as error:
+                raise Failed(f'cannot verify previous run repository: {error}') from None
+            if not same_repo:
+                raise Failed('previous run belongs to a different repository/checkout; use an explicit source snapshot')
         if not completed_archive(state):
             raise Failed('previous run must be a supported completed review/respond; use an explicit source snapshot')
         # Verify files from older formats too, without calling their readiness gates.
@@ -240,7 +243,7 @@ def parent_snapshot(parent, repo):
         for c in registry:
             if not isinstance(c['claim'], str) or not c['claim'].strip():
                 raise Failed('previous registry has an invalid claim')
-            located(repo, c['path'], c['line'], 'previous candidate')
+            located(state['repo'] if repo is None else repo, c['path'], c['line'], 'previous candidate')
         last = json.loads((parent / 'rounds' / f'{state["rounds"]:03}.json').read_text())
         proposal = json.loads((parent / f'proposal.r{state["revision"]}.json').read_text())
         ids = [c['id'] for c in registry]
@@ -271,6 +274,14 @@ def parent_snapshot(parent, repo):
         # Keep exact bytes in flat, content-addressed blobs. Embedding all raw files
         # into each next snapshot would recursively duplicate the entire ancestry.
         saved = {'state': state, 'registry': registry, 'proposal': proposal, 'round': last, 'files': blobs}
+        yield saved, files
+
+
+def parent_snapshot(parent, repo):
+    """Copy a consistent terminal record, without claiming legacy records are authenticated."""
+    parent = Path(parent).resolve()
+    with archive_snapshot(parent, repo) as (saved, files):
+        state, registry, proposal, last = (saved[key] for key in ('state', 'registry', 'proposal', 'round'))
         digest = entry(json.dumps(saved, sort_keys=True))
         earlier = json.loads(files[PINNED['history']])['items'] if PINNED['history'] in files else []
         history = by_root(earlier)
