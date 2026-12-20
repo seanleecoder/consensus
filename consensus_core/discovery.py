@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .config import NO_FILTERS, PINNED, SIDES, static_respond
 from .errors import Failed
-from .integrity import git, head
+from .integrity import git, head, replacement_pin, scope_fingerprint
 from .protocol import since
 from .rendering import prompted_review, side_harness, side_record
 
@@ -32,9 +32,9 @@ def target(data):
     return f'{data["start"]}...{data["end"]}'
 
 
-def merge_bases(repo, a, b):
+def merge_bases(repo, a, b, *, extra_env=None):
     """Every best common ancestor of a and b; empty when they share none."""
-    return git(repo, 'merge-base', '--all', a, b, quiet=True).decode().split()
+    return git(repo, 'merge-base', '--all', a, b, quiet=True, extra_env=extra_env).decode().split()
 
 
 def comparison_base(repo, base, tip):
@@ -65,12 +65,36 @@ def native_discovery(state):
     return based_discovery(state) and not any(prompted_review(state, side) for side in SIDES)
 
 
-def inherited_branch_discovery(repo, anchor, current_head, current_base):
+def inheritance_boundary(state):
+    """Return whether this run replaces earlier coverage and its native anchor, if any."""
+    if not (static_respond(state) or (ran_discovery(state) and state.get('base_sha'))):
+        return False, None
+    if not native_discovery(state):
+        return True, None
+    return True, {'base': state.get('base'), 'base_sha': state['base_sha'], 'head': state['head'],
+                  'dirty': state.get('dirty'), 'replacement_digest': replacement_pin(state)}
+
+
+def inherited_branch_discovery(repo, anchor, current_head, current_base, pins, replacements=None):
     """A committed discovery range can cover a linear fix on the same branch base."""
     if not anchor or anchor['dirty'] is not False or not current_head:
         return False
+    if replacements is None:
+        _, _, replacements = scope_fingerprint({'repo': repo, 'base_sha': current_base}, check_legacy_index=True)
+    if anchor.get('replacement_digest') != replacements:
+        return False
     old_base = anchor['base_sha']
-    return linear_continuation(repo, old_base, anchor['head'], current_base or old_base, current_head) is None
+    base = current_base or old_base
+    return (linear_continuation(repo, old_base, anchor['head'], base, current_head) is None
+            and pins_hold(repo, base, current_head, pins))
+
+
+def pins_hold(repo, base, current, pins):
+    """Every discovery must have recorded the same unique merge base still visible today."""
+    if not pins or None in pins:
+        return False
+    bases = merge_bases(repo, base, current)
+    return len(bases) == 1 and all(pin == bases[0] for pin in pins)
 
 
 def linear_continuation(repo, old_base, old_head, base, current):
@@ -110,6 +134,15 @@ def numstat(repo, rng):
         insertions += int(added) if added.isdigit() else 0
         deletions += int(removed) if removed.isdigit() else 0
     return {'files': files, 'insertions': insertions, 'deletions': deletions}
+
+
+def recorded_merge_base(state, manifest, has_parent):
+    if manifest is not None:
+        return manifest['merge_base'] or None
+    # Later runs carry the root's growth baseline, not their own range.
+    if not has_parent and state['mode'] == 'review' and state.get('root_base') == state.get('base_sha'):
+        return state.get('root_merge_base') or None
+    return None
 
 
 def parent_chain(parent):
@@ -152,7 +185,14 @@ def ineligible(state, parent):
         return 'the previous run reviewed uncommitted changes (or did not record whether it did)'
     if state['dirty']:
         return 'the current checkout has uncommitted changes'
-    return linear_continuation(repo, previous.get('base_sha'), previous.get('head'), state['base_sha'], current)
+    if not replacement_pin(state) or replacement_pin(previous) != replacement_pin(state):
+        return 'Git replacement refs changed or could not be verified'
+    reason = linear_continuation(repo, previous.get('base_sha'), previous.get('head'), state['base_sha'], current)
+    if reason:
+        return reason
+    if not pins_hold(repo, state['base_sha'], current, parent.get('discovery_pins')):
+        return "the earlier discovery's recorded merge base is unavailable or changed"
+    return None
 
 
 def select(run, state, parent):
@@ -203,6 +243,11 @@ def manifest(run, state):
         data = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise Failed(f'discovery manifest unreadable: {error}') from None
+    return validate_manifest(data, state)
+
+
+def validate_manifest(data, state):
+    """Validate a discovery record against its frozen state, including snapshot copies."""
     validate_shape(data)
     expected_start = data['parent_head'] if data['effective'] == 'delta' else state['base_sha']
     if (data['requested'] != state.get('discovery_scope') or data['end'] != state['head']

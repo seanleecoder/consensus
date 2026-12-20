@@ -13,8 +13,12 @@ from .errors import Failed
 from .process import file_size_limited, grouped
 from .storage import record
 
+SCOPE_VERSION = 3
+SCOPE_VERSIONS = (2, SCOPE_VERSION)
 
-def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, stdout_limit=None, base_env=None):
+
+def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, stdout_limit=None, base_env=None,
+        reject_warnings=False):
     """git's stdout; any failure raises. With quiet, exit 1 and no stderr is an empty
     answer, as for an unborn or detached HEAD, not a failure. Grouped like a counterpart
     turn: `git status` and `git diff` run configured clean filters, which can fork.
@@ -31,7 +35,7 @@ def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, 
         code, out, err = grouped(argv, env=env, stdout_file=stdout_file)
     except OSError as error:  # No git to start: the same diagnostic as an unreadable snapshot path.
         raise Failed(f'cannot read {error.filename or "git"}: {error.strerror or error}') from None
-    if code and not (quiet and code == 1 and not err.strip()):
+    if (reject_warnings and err.strip()) or (code and not (quiet and code == 1 and not err.strip())):
         raise Failed(f'git {args[0]} in {repo} failed: {err.decode(errors="replace").strip()}')
     return out
 
@@ -43,8 +47,8 @@ def head(repo, rev='HEAD', *, extra_env=None, base_env=None):
     return resolved.strip().decode() or None
 
 
-def current_branch(repo):
-    return git(repo, 'symbolic-ref', '--quiet', 'HEAD', quiet=True).decode().strip() or None
+def current_branch(repo, *, extra_env=None):
+    return git(repo, 'symbolic-ref', '--quiet', 'HEAD', quiet=True, extra_env=extra_env).decode().strip() or None
 
 
 def entry(*fields):
@@ -76,27 +80,79 @@ def snapshot(repo):
 
 
 def scope_digest(state, base_env=None):
-    """What a review run reviewed: the pinned base, then the snapshot's walk with each
-    repository's HEAD and staged entries (`ls-files --stage`) in place of its git
-    directory. So every commit, staging change and file content change moves it, binary
-    files and dirty submodules included, which a textual diff misses ("Binary files
-    differ", "-dirty"), while a fetch or a gc, which rewrite only git's own files, do not."""
-    manifest = walk(state['repo'], True, base_env)
-    return entry(state['base_sha'] or '', *(field for key in sorted(manifest, key=repr)
-                                            for field in (repr(key), manifest[key])))
+    """Pin the reviewed trees, index, working files and version-specific Git inputs."""
+    return scope_fingerprint(state, base_env=base_env)[0]
 
 
-def walk(repo, scope, base_env=None):
+def replacement_refs(repo, base_env=None):
+    """Read the full mapping, including packed refs. Git may warn and skip a broken ref."""
+    env = os.environ if base_env is None else base_env
+    if any(key in env for key in ('GIT_REPLACE_REF_BASE', 'GIT_NO_REPLACE_OBJECTS')):
+        raise Failed('Git replacement configuration is overridden')
+    # Keep trace output off stderr so genuine ref warnings still fail the read.
+    env = {key: value for key, value in env.items() if not key.startswith('GIT_TRACE')}
+    refs = git(repo, 'for-each-ref', '--sort=refname', '--format=%(refname) %(objectname)', 'refs/replace/',
+               extra_env=LOCAL_OBJECTS, base_env=env, reject_warnings=True)
+    if not refs:
+        return None
+    enabled = git(repo, 'config', '--bool', '--get', 'core.useReplaceRefs', quiet=True,
+                  extra_env=LOCAL_OBJECTS, base_env=env, reject_warnings=True)
+    return entry(enabled.strip() != b'false', refs)
+
+
+NO_REPLACEMENTS = entry()
+
+
+def replacement_pin(state):
+    """An old archive can only be reused in the absence of live replacements."""
+    if 'scope_version' not in state or state['scope_version'] == 2:
+        return NO_REPLACEMENTS
+    if state['scope_version'] == SCOPE_VERSION:
+        return state.get('replacement_digest')
+    return None
+
+
+def scope_fingerprint(state, base_env=None, *, check_legacy_index=False):
+    """Return scope, legacy index ambiguity and the independently comparable replacement pin."""
+    versioned = 'scope_version' in state
+    version = state.get('scope_version')
+    if versioned and (type(version) is not int or version not in SCOPE_VERSIONS):
+        raise Failed('unsupported scope fingerprint version')
+    empty_blobs = {} if versioned or check_legacy_index else None
+    manifest = walk(state['repo'], True, base_env, empty_blobs=empty_blobs)
+    if versioned:
+        for prefix, (repo, paths) in empty_blobs.items():
+            manifest[prefix, 'intent-to-add'] = entry(*intent_to_add(repo, paths, base_env=base_env))
+    # Only repositories with mappings contribute. Adding a normal submodule in a
+    # linear follow-up must not by itself change the discovery replacement pin.
+    replacements = None
+    if version == SCOPE_VERSION or check_legacy_index:
+        mappings = []
+        for prefix, (repo, _) in sorted(empty_blobs.items()):
+            mapping = replacement_refs(repo, base_env)
+            if mapping is not None:
+                mappings.extend((os.fsencode(prefix), mapping))
+        replacements = entry(*mappings)
+    domain = (f'scope-v{version}',) if versioned else ()
+    if version == SCOPE_VERSION:
+        domain += (replacements,)
+    fields = (field for key in sorted(manifest, key=repr) for field in (repr(key), manifest[key]))
+    ambiguous = not versioned and any(paths for _, paths in (empty_blobs or {}).values())
+    return entry(*domain, state['base_sha'] or '', *fields), ambiguous, replacements
+
+
+def walk(repo, scope, base_env=None, *, empty_blobs=None):
     manifest = {}
     try:
-        add_repo(manifest, repo, '', scope, base_env)
+        add_repo(manifest, repo, '', scope, base_env, empty_blobs)
     except OSError as error:  # Unreadable is unverified: fail, never a traceback or a skip.
         raise Failed(f'cannot read {error.filename or repo}: {error.strerror or error}') from None
     return manifest
 
 
-def repository_entries(repo, base_env=None):
-    paths = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', base_env=base_env)
+def repository_entries(repo, base_env=None, *, extra_env=None):
+    paths = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+                extra_env=extra_env, base_env=base_env)
     return (os.fsdecode(path) for path in paths.split(b'\0') if path)
 
 
@@ -124,10 +180,36 @@ def repository_files(repo):
                 yield f'{name}/{child}'
 
 
-def add_repo(manifest, repo, prefix, scope, base_env=None):
+def stage_zero_empty_blobs(repo, staged, base_env=None):
+    """The stage listing uses the empty blob for intent-to-add, omitting its index flag."""
+    if not staged:
+        return set()
+    empty = git(repo, 'hash-object', '-t', 'blob', '--stdin', '--no-filters',
+                extra_env=LOCAL_OBJECTS, base_env=base_env).strip()
+    paths = (row.split(b'\t', 1) for row in staged.split(b'\0') if row)
+    return {path for meta, path in paths if meta.split()[1:] == [empty, b'0']}
+
+
+def intent_to_add(repo, paths, base_env=None):
+    if not paths:
+        return ()
+    # With the empty tree as the baseline, every ordinary staged path appears as an
+    # addition, even if its blob matches HEAD. Intent-to-add paths are omitted.
+    empty = git(repo, 'hash-object', '-t', 'tree', '--stdin',
+                extra_env=LOCAL_OBJECTS, base_env=base_env).strip().decode('ascii')
+    indexed = git(repo, 'diff-index', '--cached', '--ita-invisible-in-index', '--name-only', '-z', '--no-renames',
+                  '--ignore-submodules=none', *NO_FILTERS, empty, '--',
+                  extra_env=LOCAL_OBJECTS, base_env=base_env)
+    return sorted(paths.difference(indexed.split(b'\0')))
+
+
+def add_repo(manifest, repo, prefix, scope, base_env=None, empty_blobs=None):
     if scope:
-        manifest[prefix, 'HEAD'] = head(repo, base_env=base_env) or 'unborn'
-        manifest[prefix, 'stage'] = entry(git(repo, 'ls-files', '-z', '--stage', base_env=base_env))
+        manifest[prefix, 'HEAD'] = head(repo, extra_env=LOCAL_OBJECTS, base_env=base_env) or 'unborn'
+        staged = git(repo, 'ls-files', '-z', '--stage', extra_env=LOCAL_OBJECTS, base_env=base_env)
+        manifest[prefix, 'stage'] = entry(staged)
+        if empty_blobs is not None:
+            empty_blobs[prefix] = (repo, stage_zero_empty_blobs(repo, staged, base_env=base_env))
     else:
         # Git's own state as files, not as answers to queries: each query family missed
         # something (symrefs, intent-to-add, a middle stash entry's reflog).
@@ -136,8 +218,8 @@ def add_repo(manifest, repo, prefix, scope, base_env=None):
                    base_env=base_env).decode().splitlines()
         for gitdir in dict.fromkeys(dirs):
             add_tree(manifest, gitdir, prefix)
-    for name in repository_entries(repo, base_env):
-        add_path(manifest, os.path.join(repo, name), prefix + name, scope, base_env)
+    for name in repository_entries(repo, base_env, extra_env=LOCAL_OBJECTS if scope else None):
+        add_path(manifest, os.path.join(repo, name), prefix + name, scope, base_env, empty_blobs)
 
 
 def add_tree(manifest, root, prefix):
@@ -163,14 +245,14 @@ def fingerprint(path):
     return entry('dir' if stat.S_ISDIR(st.st_mode) else 'other', st.st_mode)
 
 
-def add_path(manifest, path, name, scope, base_env=None):
+def add_path(manifest, path, name, scope, base_env=None, empty_blobs=None):
     if os.path.isdir(path) and not os.path.islink(path):
         if os.path.lexists(os.path.join(path, '.git')):
             # A submodule, or an untracked repository (listed as `name/`): a repository of its own.
-            add_repo(manifest, path, name.rstrip('/') + '/', scope, base_env)
+            add_repo(manifest, path, name.rstrip('/') + '/', scope, base_env, empty_blobs)
             return
         for child in sorted(os.listdir(path)):  # An uninitialized submodule: a gitlink with no repository.
-            add_path(manifest, os.path.join(path, child), f'{name}/{child}', scope, base_env)
+            add_path(manifest, os.path.join(path, child), f'{name}/{child}', scope, base_env, empty_blobs)
     manifest[name] = fingerprint(path)
 
 

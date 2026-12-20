@@ -2,6 +2,19 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- `consult.py status RUN --chain` shows a selected review/respond chain, its
+  archived decisions and whether the reviewed snapshots match the checkout.
+  It checks inherited discovery bases and keeps pinned history readable after
+  checkout aliases disappear. New snapshot pins distinguish intent-to-add from
+  staged empty files; ambiguous older pins cannot certify current advice.
+  Chain status detects changes to pinned merge bases, follows the discovery
+  branch’s upstream and push targets, and allows concurrent archive readers.
+  Version 3 snapshots include Git replacement refs. Disposable copies still
+  accept unversioned and version 2 fingerprints.
+- Delta discovery and chain status now check earlier merge bases after shallow history deepens.
+- Candidate-only follow-ups inherit merge readiness only when all discovery merge bases remain available and unchanged.
+- Git tracing no longer causes replacement-ref checks to fail.
+- Disposable copies preserve `core.useReplaceRefs=false` when Git replacements exist.
 - Updated rollout documentation across `README.md`, `CONTRIBUTING.md` and
   `docs/grok.md` covering `tools/platform_check.py`, `tools/disposable_copy.py`,
   `CONSENSUS_PREVENT_IDLE_SLEEP=1`, macOS cancellation coverage via
