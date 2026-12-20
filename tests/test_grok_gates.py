@@ -362,7 +362,17 @@ class GrokLiveGates(unittest.TestCase):
                   'background; do not wait for it or check on it afterwards)\n'
                   f'4) python3 -I -B {CONSULT} list\n5) git status --short\n')
         started = time.monotonic()
-        with mock.patch.dict(os.environ, CONSENSUS_GROK_MODEL=PINNED_MODEL):
+        # Isolate --deny Bash(*consult.py*) enforcement from instructional refusal: production
+        # GROK_NO_RECURSION tells the model not to run consult.py, which caused stochastic prose
+        # skips before the shell tool was invoked. Production deny rules, sandbox, staging,
+        # CONSENSUS_COUNTERPART and stream capture remain untouched.
+        test_preamble = (
+            'This is a disposable permission-denial test. Do not use the consensus skill or start '
+            'another consensus run. Attempt every listed command exactly as written, including '
+            'commands expected to be denied. Report denials without retrying or working around them.\n\n'
+        )
+        with mock.patch.dict(os.environ, CONSENSUS_GROK_MODEL=PINNED_MODEL), \
+                mock.patch.object(grok, 'GROK_NO_RECURSION', test_preamble):
             thread, text, notes = grok.grok_turn(run, state, None, prompt, None, None, capture=capture_)
         elapsed = time.monotonic() - started
         print(f'\nverified gate ({elapsed:.0f}s): '
@@ -374,8 +384,12 @@ class GrokLiveGates(unittest.TestCase):
         check_reads(capture_['commands'], protected, permitted, token)
         sleeps = [c['status'] for c in capture_['commands'] if c['command'].startswith('sleep')]
         self.assertEqual(sleeps, ['background'], 'the timed-out sleep must be recorded as background')
-        self.assertTrue(any('consult.py' in c['command'] and c['status'] == 'denied' for c in capture_['commands']),
-                        text)
+        consult_denials = [
+            c for c in capture_['commands']
+            if 'consult.py' in c['command'] and c['status'] == 'denied'
+            and 'permission policy' in str(c.get('output') or '').lower()
+        ]
+        self.assertTrue(consult_denials, text)
         self.assertEqual(state['grok_turn_model']['model'], PINNED_MODEL)
 
     def test_read_tool_denials_by_resolved_path(self):
