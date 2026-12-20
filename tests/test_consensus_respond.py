@@ -46,7 +46,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         return run
 
     def assess(self, run, choices=None, checks=None, additions=(), events=(), closures=None, relations=None,
-               prerequisites=None, **spec):
+               prerequisites=None, compact=False, **spec):
         choices = choices or {c['id']: 'retain' for c in self.registry(run)}
         items = [{'id': id_, 'disposition': choice, 'reason': 'independent reason',
                   'evidence': 'tracked.txt:1 causal trace', 'check': (checks or {}).get(id_, 'static'),
@@ -56,7 +56,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
                  for id_, choice in choices.items()]
         self.queue(self.counterpart, {'text': {'items': items, 'additions': list(additions)},
                                       **({'events': events} if events else {}), **spec})
-        return self.consult('assess', str(run))
+        return self.consult('assess', str(run), *(['--compact'] if compact else []))
 
     def review(self, run, choices=None, checks=None, closures=None, relations=None, **kwargs):
         choices = choices or {c['id']: 'retain' for c in self.registry(run)}
@@ -138,6 +138,28 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertNotIn('start a new', text)
         supplied.write_text(supplied.read_text() + ' ')
         self.assertIn('does not match its hash', status('--details')[1])
+
+    def test_compact_assessment_keeps_blocked_checks_and_evidence_paths(self):
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        code, out, err = self.assess(run, {'1': 'retain', '2': 'withdraw'}, checks={'1': 'blocked'}, compact=True)
+        self.assertEqual(code, 0, err)
+        for value in ('ID 1: retain', 'check=blocked', 'fixture-tool is not installed', 'ID 2: withdraw',
+                      'no agreement', str(run / 'sources/counterpart-assessment.json'),
+                      str(run / 'executions/001/commands.json'), str(run / 'transcript.md')):
+            self.assertIn(value, out)
+        self.assertNotIn('independent reason', out)
+        self.assertIn('independent reason', (run / 'transcript.md').read_text())
+        code, out, err = self.consult('assess', str(run), '--compact')
+        self.assertEqual(code, 1)
+        self.assertIn('already complete', err)
+        choices = {'1': 'retain', '2': 'withdraw'}
+        self.propose(run, choices)
+        self.queue(self.counterpart, fixtures.answer(choices, checks={'1': 'static', '2': 'static'}))
+        code, out, err = self.consult('review', str(run), '--compact')
+        self.assertEqual(code, 0, err)
+        self.assertIn('initial=retain', next(line for line in out.splitlines() if line.startswith('ID 2:')))
+        self.assertIn('closure=refuted', out)
 
     def test_workflow_is_candidate_only_and_does_not_repost_supplied_findings(self):
         before = consult.snapshot(self.repo)

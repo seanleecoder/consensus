@@ -34,7 +34,7 @@ def lookup_failures():
 
 def in_process(test, command, run, patch):
     """One consult command in this process, so that a lookup can be made to fail."""
-    args = type('Args', (), {'run': str(run)})
+    args = type('Args', (), {'run': str(run), 'compact': True})
     with patch, mock.patch.dict(os.environ, test.env, clear=True), mock.patch('sys.stdin', io.StringIO('')), \
             contextlib.redirect_stderr(io.StringIO()) as err, test.assertRaises(consult.Failed) as failure:
         command(args)
@@ -497,12 +497,15 @@ class InventoryLocations(fixtures.ConsultFixture, unittest.TestCase):
                    *({'text': reply} for reply in unchecked), {'text': control})
         self.assertEqual(self.consult('findings', str(run))[0], 1)
         hint = self.state(run)['sides']['counterpart']['retry_hint']
-        args = type('Args', (), {'run': str(run), 'side': 'counterpart'})
+        args = type('Args', (), {'run': str(run), 'side': 'counterpart', 'compact': True})
         for n in (1, 2):
             with mock.patch.object(sources, 'present', side_effect=consult.Failed('git ls-files failed')), \
                     mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    contextlib.redirect_stdout(io.StringIO()) as out, \
                     self.assertRaisesRegex(sources.LookupFailed, 'cannot check path'):
                 consult.cmd_findings(args)
+            self.assertIn(str(run / 'sources/counterpart-review.md'), out.getvalue())
+            self.assertNotIn('Registered counterpart IDs', out.getvalue())
             saved = list((run / 'sources').glob('counterpart-inventory-002-*.unchecked.json'))
             self.assertEqual(len(saved), n)
             self.assertEqual({p.read_text() for p in saved}, set(unchecked[:n]))

@@ -216,6 +216,49 @@ def render_proposal(proposal, registry):
     return '\n'.join(parts)
 
 
+def compact_decisions(run, artifact, items, added, history, initial=None):
+    """Show every decision and limitation. Keep long evidence in the saved turn."""
+    lines = []
+    original = {item['id']: item for item in initial['items']} if initial else {}
+    fields = (*RELATION_KEYS, 'check', 'limitation', 'unresolved_prerequisite')
+    for id_, row in items.items():
+        if 'status' in row:
+            decision = (f'{row["status"]}, changed round {row["changed"]}, '
+                        f'driver={row["driver"]}, counterpart={row["counterpart"]}, wording={row["wording"]}')
+        else:
+            decision = row['disposition']
+        details = [f'{key}={row[key]}' for key in fields if row.get(key)]
+        if id_ in original:
+            before = original[id_]
+            current = row['driver'] if 'driver' in row else row['disposition']
+            prefix = 'driver_' if 'driver' in row else ''
+            if current != before['disposition']:
+                details.append(f'initial={before["disposition"]}')
+            for key in RELATION_KEYS:
+                if before.get(key) != row.get(prefix + key):
+                    details.append(f'initial_{key}={before.get(key) or "none"}')
+        for key in RELATION_KEYS:
+            if row.get('driver_' + key) != row.get(key) and 'driver_' + key in row:
+                details.append(f'driver_{key}={row["driver_" + key] or "none"}')
+        lines.append(f'ID {id_}: ' + ', '.join([decision, *details]))
+    if not items:
+        lines.append('No existing IDs to decide.')
+    if added:
+        lines.append('Added IDs: ' + ', '.join(c['id'] for c in added))
+        lines.append(f'Registry: {run / "candidates.json"}')
+    for turn in history:
+        commands = turn['commands']
+        problems = [f'{c["status"]} exit={c["exit_code"]}' for c in commands
+                    if c['status'] != 'completed' or c['exit_code'] != 0]
+        lines.append(f'Commands ({len(commands)}): {turn["artifact"]}')
+        if problems:
+            lines.append('Check command results: ' + ', '.join(problems))
+        if turn['limitations']:
+            lines.append('Capture incomplete: ' + '; '.join(turn['limitations']))
+    lines.extend([f'Full evidence: {artifact}', f'Transcript: {run / "transcript.md"}'])
+    return '\n'.join(lines)
+
+
 def round_table(rows, added):
     lines = ['| ID | Driver | Driver\'s reason | Counterpart | Counterpart\'s reason | Evidence | Status |',
              '| --- | --- | --- | --- | --- | --- | --- |']
