@@ -869,7 +869,7 @@ class PlatformCheckToolTests(unittest.TestCase):
         expected_darwin = {
             'claude': ('claude-dontAsk-bash-allowlisted-env', 'detection-tripwire-only',
                        'claude-dontAsk-read-only-tools-allowlisted-env'),
-            'grok': ('grok-shell-always-approve-deny-rules-staging', 'detection-tripwire-only',
+            'grok': ('grok-darwin-seatbelt-read-only-deny-rules-staging', 'unverified-cli-sandbox',
                      'grok-read-only-no-shell-deny-rules-staging'),
         }
         for provider, (shell_mech, shell_enf, ro_mech) in expected_darwin.items():

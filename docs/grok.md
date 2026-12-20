@@ -79,11 +79,17 @@ These are limits of the Cursor login, found by probes, not choices:
 
 Every Grok turn runs with an allowlisted environment and the following settings:
 
-- `GROK_SANDBOX=off`, memory, workflows, telemetry and the auto-updater off, and all
-  ten `GROK_{CLAUDE,CURSOR}_{SKILLS,HOOKS,RULES,MCPS,AGENTS}_ENABLED=false`. On
-  macOS (Darwin), `GROK_SANDBOX=off` remains in force until Grok's `--sandbox`
-  profile passes live gates; on Android (Termux), the guarded text wrapper is
-  required and the direct ELF binary is refused.
+- `GROK_SANDBOX=off` on Linux and Android, and `--sandbox read-only`
+  (`GROK_SANDBOX=read-only`, with verified turns pointing `TMPDIR` at writable
+  scratch) on macOS (Darwin), plus memory, workflows, telemetry and the
+  auto-updater off, and all ten `GROK_{CLAUDE,CURSOR}_{SKILLS,HOOKS,RULES,MCPS,AGENTS}_ENABLED=false`.
+  On macOS (grok 2.0.25), `--sandbox read-only` blocks repository/`.git` writes
+  and outbound network while permitting repository/staged reads, `git`,
+  `agent-check`, `grok_check.py`, writable scratch and session-consistent
+  resume (`--sandbox strict` is not used because it refuses external prompt
+  files and does not enforce OS-level network isolation on macOS). On Android
+  (Termux), the guarded text wrapper is required and the direct ELF binary is
+  refused.
 - Before each launch, including a resume, the guarded executable runs
   `grok inspect --json` in the same directory and environment. The turn proceeds
   only if the hook list is empty or every entry is explicitly disabled. Waiting

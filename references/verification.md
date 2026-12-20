@@ -112,7 +112,9 @@ fresh repositories and trips the integrity snapshot, so verified Claude Bash
 remains unrestricted on macOS (Darwin file-tool `permissions.deny` rules on
 `Read`/`Grep`/`Glob` cover current-run and sibling-run sensitive files including
 `plan.r*.md`, and fail before launch on unrepresentable state-path characters),
-and Grok stays on `GROK_SANDBOX=off` until live Darwin `--sandbox` gates pass. The post-turn snapshot
+and on macOS Grok uses its built-in `--sandbox read-only` Seatbelt profile
+(writable scratch via `TMPDIR`, denied repo/`.git` writes, no network) alongside
+`--deny` rules and staging (Linux and Termux keep `GROK_SANDBOX=off`). The post-turn snapshot
 tripwire always runs as an independent check; gitignored/external files and escaped
 process groups remain outside it. Codex's read-only setting is not enforced on Termux.
 

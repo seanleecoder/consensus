@@ -94,11 +94,16 @@ def check_hooks(path, repo, env):
             raise Failed('active or ambiguous Grok hooks; disable them and check grok inspect --json')
 
 
-def grok_env(state_root, verified=False):
+def grok_env(state_root, verified=False, *, scratch=None):
     """A child environment for Grok; the parent's is never changed. CONSENSUS_COUNTERPART
     makes a consult.py started inside the turn refuse to mutate this state root."""
-    return harness_config.base_env(**QUIET_GIT, **GROK_ISOLATION, CONSENSUS_COUNTERPART=str(state_root),
-                                   **({'PYTHONDONTWRITEBYTECODE': '1'} if verified else {}))
+    sandbox = platform_policy.grok_sandbox_profile()
+    extra = {**GROK_ISOLATION, 'GROK_SANDBOX': sandbox, 'CONSENSUS_COUNTERPART': str(state_root)}
+    if verified:
+        extra['PYTHONDONTWRITEBYTECODE'] = '1'
+        if sandbox != 'off' and scratch is not None:
+            extra['TMPDIR'] = str(platform_policy.canonical_path(scratch))
+    return harness_config.base_env(**QUIET_GIT, **extra)
 
 
 def check_checkout(repo, state_root):
@@ -137,7 +142,9 @@ def deny_rules(state_root):
 
 def grok_argv(path, prompt_file, session, new_session, verified, state_root):
     tools = GROK_VERIFY_TOOLS if verified else GROK_TOOLS
-    argv = [path, '--prompt-file', str(prompt_file), *GROK_FLAGS, *model_flags('grok'),
+    sandbox = platform_policy.grok_sandbox_profile()
+    sandbox_flags = ['--sandbox', sandbox] if sandbox != 'off' else []
+    argv = [path, '--prompt-file', str(prompt_file), *GROK_FLAGS, *sandbox_flags, *model_flags('grok'),
             '--tools', tools, '--disallowed-tools', GROK_DISALLOWED_TOOLS, *deny_rules(state_root)]
     argv += ['--always-approve'] if verified else []
     return argv + (['-r', session] if session else ['-s', new_session])
@@ -401,7 +408,7 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
     blind = prompt is None
     if blind and (session or verified):
         raise Failed('grok runs its prompted review only as the first turn of a review thread')
-    env = grok_env(state_root, verified)
+    env = grok_env(state_root, verified, scratch=capture['scratch'] if verified else None)
     path = executable(env)
     check_hooks(path, repo, env)
     limits, extra = None, []
