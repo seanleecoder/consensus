@@ -2,6 +2,9 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- `status RUN --timing` compares provider attempts, timeout durations and
+  returned answers by phase. New telemetry records recognized event labels
+  and confirmed Antigravity quota exhaustion without adding message text.
 - Plan and debug runs leave `plan.md` for the driver to create. Review
   reports a missing or empty file before calling a provider. The optional
   `--compact` flag on `findings`, `assess` and `review` prints summaries and

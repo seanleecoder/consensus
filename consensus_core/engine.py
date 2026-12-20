@@ -1299,6 +1299,11 @@ def cmd_list(args):
 
 
 def cmd_status(args):
+    if args.timing:
+        from .timing import timing_report
+        load(args.run)
+        print(timing_report(Path(args.run)))
+        return OK
     if args.chain:
         from .chain_view import chain_report
         print(chain_report(args.run))
@@ -1434,6 +1439,8 @@ def main(argv=None):
                                       help='summarize the turn and print paths to full evidence')
     status_view = sub.choices['status'].add_mutually_exclusive_group()
     status_view.add_argument('--details', action='store_true')
+    status_view.add_argument('--timing', action='store_true',
+                             help='show provider attempts, timeouts and event labels without message text')
     status_view.add_argument('--chain', action='store_true', help='show the selected completed run and pinned ancestry')
     listing = sub.add_parser('list', help='read-only lifecycle summary')
     listing.add_argument('--limit', type=int, default=20)
