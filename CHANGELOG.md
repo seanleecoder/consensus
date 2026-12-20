@@ -11,6 +11,8 @@
   branch’s upstream and push targets, and allows concurrent archive readers.
   Version 3 snapshots include Git replacement refs. Disposable copies still
   accept unversioned and version 2 fingerprints.
+- Delta discovery and chain status now check earlier merge bases after shallow history deepens.
+- Disposable copies preserve `core.useReplaceRefs=false` when Git replacements exist.
 - Updated rollout documentation across `README.md`, `CONTRIBUTING.md` and
   `docs/grok.md` covering `tools/platform_check.py`, `tools/disposable_copy.py`,
   `CONSENSUS_PREVENT_IDLE_SLEEP=1`, macOS cancellation coverage via

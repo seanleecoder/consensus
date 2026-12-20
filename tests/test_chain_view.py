@@ -117,7 +117,7 @@ class ChainView(ConsultFixture, unittest.TestCase):
         return result.stdout if status == 0 else result.stderr
 
     def test_selected_fork_and_blocker_delta_are_pinned_even_without_parent_archive(self):
-        root = self.archived('original', [('root-a', 'fix'), ('root-b', 'discuss')])
+        root = self.archived('original', [('root-a', 'fix'), ('root-b', 'discuss')], versioned=True)
         child = self.archived('child', [('root-c', 'fix'), ('root-a', 'discuss')], parent=root, discovery='delta')
         sibling = self.archived('other-fork', [('root-sibling', 'fix')], parent=root)
         (root / 'metrics.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in [
@@ -356,14 +356,17 @@ class ChainView(ConsultFixture, unittest.TestCase):
     def test_deepening_history_changes_the_reviewed_merge_base(self):
         root = integrity.head(self.repo)
         run_git(self.repo, 'checkout', '-qb', 'review-base')
-        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'A')
+        (self.repo / 'guard').write_text('guard')
+        run_git(self.repo, 'add', 'guard')
+        run_git(self.repo, 'commit', '-qm', 'X')
         fork = integrity.head(self.repo)
         run_git(self.repo, 'commit', '--allow-empty', '-qm', 'C')
         base = integrity.head(self.repo)
         run_git(self.repo, 'checkout', '-qb', 'side', root)
         run_git(self.repo, 'commit', '--allow-empty', '-qm', 'S')
         run_git(self.repo, 'checkout', '-qb', 'topic', fork)
-        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'F0')
+        run_git(self.repo, 'rm', '-q', 'guard')
+        run_git(self.repo, 'commit', '-qm', 'F0')
         boundary = integrity.head(self.repo)
         run_git(self.repo, 'commit', '--allow-empty', '-qm', 'F1')
         run_git(self.repo, 'merge', '-qm', 'H', 'side')
@@ -399,6 +402,27 @@ class ChainView(ConsultFixture, unittest.TestCase):
                 self.assertEqual(out.count('Snapshot: historical (reviewed range merge base changed)'),
                                  2 if run in (child, explicit) else 1)
                 self.assertIn('Owner decision: The selected verdict is not current', out)
+
+        run_git(self.repo, 'commit', '--allow-empty', '-qm', 'linear fix')
+        parent = load_parent(review, self.repo)
+        followup = dict(parent['saved']['state'], mode='respond', discover=True,
+                        head=integrity.head(self.repo), discovery_scope='auto')
+        reason = "the earlier discovery's recorded merge base is unavailable or changed"
+        self.assertEqual(discovery.ineligible(followup, parent), reason)
+
+        delta = self.archived('delta', parent=review, discovery='delta', base_ref='review-base')
+        inherited = self.archived('inherited', parent=delta, based=False, inherited=True)
+        for run in (delta, inherited):
+            out = self.chain(run)
+            self.assertIn('Snapshot: historical (inherited discovery merge base changed)', out)
+            self.assertNotIn('Snapshot: current', out)
+            self.assertNotIn('Owner decision: Merge.', out)
+            loaded = load_parent(run, self.repo)
+            self.assertEqual(loaded['discovery_pins'], [root, fork])
+        self.assertEqual(discovery.ineligible(followup, load_parent(delta, self.repo)), reason)
+        fresh = self.archived('fresh', parent=delta, discovery='full', base_ref='review-base')
+        self.assertEqual(load_parent(fresh, self.repo)['discovery_pins'], [fork])
+        self.assertIn('Snapshot: current', self.chain(fresh))
 
     def test_archive_readers_share_the_lock_but_exclude_writers(self):
         run = self.archived('shared')

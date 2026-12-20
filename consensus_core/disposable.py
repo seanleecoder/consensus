@@ -331,6 +331,7 @@ def _copy_checkout_settings(repo: Path, config: Path, env: dict) -> None:
         'core.safecrlf': {'warn'},
         'core.symlinks': set(),
         'core.precomposeunicode': set(),
+        'core.usereplacerefs': set(),
     }
     pattern = r'^core\.(' + '|'.join(key.split('.')[1] for key in choices) + ')$'
     raw = integrity.git(repo, 'config', '--includes', '-z', '--get-regexp', pattern,

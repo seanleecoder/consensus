@@ -409,6 +409,24 @@ class CopyWorkflowRegressions(unittest.TestCase):
             capture_output=True, text=True, timeout=60,
         )
 
+    def test_copy_preserves_disabled_replacement_refs(self):
+        base = _git(self.repo, 'rev-parse', 'HEAD')
+        _git(self.repo, 'commit', '--allow-empty', '-qm', 'tip')
+        tip = _git(self.repo, 'rev-parse', 'HEAD')
+        _git(self.repo, 'replace', tip, base)
+        log = ('log', '--format=%s')
+        self.assertEqual(_git(self.repo, *log), 'init')
+        _git(self.repo, 'config', '--local', 'core.useReplaceRefs', 'false')
+        history = _git(self.repo, *log)
+        self.assertEqual(history, 'tip\ninit')
+        state = {'repo': str(self.repo), 'head': tip, 'base_sha': base, 'scope': None}
+        registry.in_scope(state)
+        self.assertEqual(state['scope_version'], 3)
+        with disposable.create_disposable_copy(self.repo, base_sha=base, expected_scope=state['scope']) as copy:
+            self.assertEqual(copy.scope_digest, state['scope'])
+            self.assertEqual(_git(copy.path, 'rev-parse', f'refs/replace/{tip}'), base)
+            self.assertEqual(_git(copy.path, *log), history)
+
     def test_expected_scope_accepts_frozen_versions_and_detects_intent_to_add(self):
         base = _git(self.repo, 'rev-parse', 'HEAD')
         snapshot = {'repo': str(self.repo), 'head': base, 'base_sha': base}

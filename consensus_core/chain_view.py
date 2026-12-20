@@ -36,16 +36,12 @@ def pinned_chain(run, saved, files):
         seen.add(run)
         manifest = snapshot['files']
         path = PINNED['discovery']
-        recorded_mb = None
+        data = None
         if path in manifest:
             data = discovery.validate_manifest(json.loads(blobs[manifest[path]]), state)
             scope = data['effective']
-            recorded_mb = data['merge_base'] or None
         elif state['mode'] == 'review':
             scope = 'full branch' if state.get('base_sha') else 'working tree'
-            # Later runs carry the root's growth baseline, not their own range.
-            if 'parent' not in sources and state.get('root_base') == state.get('base_sha'):
-                recorded_mb = state.get('root_merge_base') or None
         elif state.get('discover') is True:
             if since(state, 'pinned_scope'):
                 raise Failed('missing pinned discovery scope')
@@ -54,6 +50,7 @@ def pinned_chain(run, saved, files):
             scope = 'candidates only'
         else:
             scope = 'unknown'
+        recorded_mb = discovery.recorded_merge_base(state, data, 'parent' in sources)
         chain.append((run, snapshot, digest, scope, recorded_mb))
         path = PINNED['bundle']
         bundle = json.loads(blobs[manifest[path]]) if path in manifest else {}
@@ -114,7 +111,7 @@ def recorded_unborn(state):
             and 'base_sha' in state and state['base_sha'] is None and not state.get('branch_discovery'))
 
 
-def checkout_match(state, inherited_base=None, expected_mb=None, coverage=None):
+def checkout_match(state, inherited_base=None, expected_mb=None, coverage=None, pins=()):
     """Only the exact checkout, refs, and scope hash can make a result current."""
     try:
         repo = Path(state['repo'])
@@ -183,6 +180,13 @@ def checkout_match(state, inherited_base=None, expected_mb=None, coverage=None):
                 return 'unknown', 'reviewed range merge base ambiguous'
             if bases[0] != expected_mb:
                 return 'historical', 'reviewed range merge base changed'
+        if any(pins):
+            if len(bases) != 1:
+                return 'unknown', 'reviewed range merge base ambiguous'
+            if any(pin and pin != bases[0] for pin in pins):
+                return 'historical', 'inherited discovery merge base changed'
+        if len(pins) > 1 and None in pins:
+            return 'unknown', 'inherited discovery merge base unavailable'
         return 'current', 'exact recorded snapshot matches'
     except UNREADABLE:
         return 'unknown', 'recorded checkout or snapshot unreadable'
@@ -264,16 +268,20 @@ def render_chain(run):
         inherited_base = None
         expected_mb = recorded_mb
         coverage = None
+        pins = [recorded_mb]
+        if scope == 'delta':
+            pins = (anchor['pins'] if anchor else [None]) + pins
         if state.get('branch_discovery') is True:
             coverage = anchor if anchor and anchor.get('dirty') is False else {}
             if not state.get('base'):
                 inherited_base = coverage
             expected_mb = recorded_mb or coverage.get('merge_base')
-        current, why = checkout_match(state, inherited_base, expected_mb, coverage)
+            pins = coverage.get('pins', [])
+        current, why = checkout_match(state, inherited_base, expected_mb, coverage, pins)
         boundary, new_anchor = discovery.inheritance_boundary(state)
         if boundary:
             # Keep the discovery branch alongside its pins only for this read-only view.
-            anchor = ({**new_anchor, 'branch': state.get('branch'), 'merge_base': recorded_mb,
+            anchor = ({**new_anchor, 'branch': state.get('branch'), 'merge_base': recorded_mb, 'pins': pins,
                        'legacy_replacements': state.get('scope_version') != integrity.SCOPE_VERSION}
                       if new_anchor else None)
         if state['status'] != 'agreed' or merge_policy(state):

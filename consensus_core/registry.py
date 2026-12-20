@@ -204,14 +204,20 @@ def lineage(saved, files):
     """Chain counts, based discovery and the chain's root state from pinned parent snapshots."""
     depth = discoveries = 0
     discovery_anchor, anchored = None, False
-    for snapshot, _, _ in ancestry(saved, files):
+    pins, need_pins = [], True
+    for snapshot, sources, blobs in ancestry(saved, files):
         state = snapshot['state']
         depth += 1
         discoveries += discovery.ran_discovery(state)
         if not anchored:
             anchored, discovery_anchor = discovery.inheritance_boundary(state)
+        if need_pins and discovery.ran_discovery(state):
+            digest = snapshot['files'].get(PINNED['discovery'])
+            manifest = discovery.validate_manifest(json.loads(blobs[digest]), state) if digest else None
+            pins.append(discovery.recorded_merge_base(state, manifest, 'parent' in sources))
+            need_pins = manifest is not None and manifest['effective'] == 'delta'
     return {'chain_depth': depth, 'discovery_runs': discoveries, 'discovery_anchor': discovery_anchor,
-            'root_state': state}
+            'discovery_pins': pins[::-1], 'root_state': state}
 
 
 @contextmanager

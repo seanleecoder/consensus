@@ -126,6 +126,15 @@ def numstat(repo, rng):
     return {'files': files, 'insertions': insertions, 'deletions': deletions}
 
 
+def recorded_merge_base(state, manifest, has_parent):
+    if manifest is not None:
+        return manifest['merge_base'] or None
+    # Later runs carry the root's growth baseline, not their own range.
+    if not has_parent and state['mode'] == 'review' and state.get('root_base') == state.get('base_sha'):
+        return state.get('root_merge_base') or None
+    return None
+
+
 def parent_chain(parent):
     """The ranges the parent's discovery covered, oldest first, from its pinned record."""
     state, files = parent['saved']['state'], parent['files']
@@ -168,7 +177,14 @@ def ineligible(state, parent):
         return 'the current checkout has uncommitted changes'
     if not replacement_pin(state) or replacement_pin(previous) != replacement_pin(state):
         return 'Git replacement refs changed or could not be verified'
-    return linear_continuation(repo, previous.get('base_sha'), previous.get('head'), state['base_sha'], current)
+    reason = linear_continuation(repo, previous.get('base_sha'), previous.get('head'), state['base_sha'], current)
+    if reason:
+        return reason
+    pins = parent.get('discovery_pins')
+    bases = merge_bases(repo, state['base_sha'], current)
+    if not pins or any(bases != [pin] for pin in pins):
+        return "the earlier discovery's recorded merge base is unavailable or changed"
+    return None
 
 
 def select(run, state, parent):
