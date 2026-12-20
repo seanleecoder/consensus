@@ -2,6 +2,10 @@
 
 ## Unreleased — Grok Build provider (experimental)
 
+- CLI run arguments and `--previous` accept unique eight-character suffixes.
+  Follow-ups validate and pin the selected parent at creation and recheck it
+  at supply. Restart older unsupplied children that lack a parent pin.
+  Blocker reports include a follow-up example when the scope permits it.
 - Promoted Grok's built-in `--sandbox read-only` Seatbelt profile on macOS
   (Darwin) after live `grok 2.0.25` probes verified repository/`.git` write
   denial, outbound network denial, writable scratch via `TMPDIR`, `git`,

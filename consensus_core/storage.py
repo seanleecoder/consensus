@@ -4,6 +4,7 @@ from pathlib import Path
 import fcntl
 import hashlib
 import json
+import re
 import sys
 
 from .errors import Failed
@@ -58,6 +59,24 @@ def sha256(path):
             return hashlib.file_digest(f, 'sha256').hexdigest()
     except FileNotFoundError:
         return None
+
+
+def resolve_run(value, root):
+    """Bare suffixes select one generated directory across the entire archive."""
+    if not value or value == 'latest':
+        raise Failed('choose an explicit run ID or path')
+    if not re.fullmatch(r'[a-z0-9_]{8}', value):
+        return value
+    try:
+        matches = [p for p in root.iterdir()
+                   if re.fullmatch(r'\d{8}-\d{4}-.+-' + value, p.name)]
+        if len(matches) > 1:
+            raise Failed(f'ambiguous run ID {value}, use an absolute path')
+        if matches and not matches[0].is_symlink() and matches[0].is_dir():
+            return str(matches[0].resolve(strict=True))
+    except (OSError, RuntimeError) as error:
+        raise Failed(f'cannot resolve run ID {value}: {error}') from None
+    raise Failed(f'unknown run ID {value}, use an absolute path')
 
 
 def load(run):

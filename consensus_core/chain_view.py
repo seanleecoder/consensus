@@ -331,5 +331,5 @@ def render_chain(run):
     elif discoveries is None and kind == 'FIX':
         next_ = 'Resolve the blocking IDs. Discovery budget is unknown; no follow-up is suggested.'
     else:
-        next_ = reports.next_action(state, kind)
+        next_ = reports.next_action(state, kind, run)
     return '\n'.join([*lines, '', f'Owner decision: {next_}'])

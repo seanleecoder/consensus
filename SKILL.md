@@ -58,7 +58,12 @@ python3 -I -B consult.py status RUN </dev/null
 python3 -I -B consult.py list </dev/null
 ```
 
-`new` prints RUN. Plan/debug use `RUN/plan.md` with numbered items. Review/respond
+`new` prints the absolute run path. For any CLI RUN or `--previous` argument,
+you can also use its exact eight-character suffix if unique in this state root.
+Use the full path for files and to resolve collisions. Choose the parent explicitly.
+`new` pins it and `supply` checks it again.
+
+Plan/debug use `RUN/plan.md` with numbered items. Review/respond
 use `RUN/proposal.json`; the script renders plan.md. Registry, sources, answers,
 transcript and final outcome remain saved. Agreed reviews add `threads.md`.
 `--rounds` defaults to six for review/respond, three otherwise.
