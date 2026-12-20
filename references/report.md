@@ -34,6 +34,12 @@ the user, concisely:
   5. **MR review threads** (an agreed review): give the path of `RUN/threads.md`.
   6. Nothing: the run stays on disk.
 
+  For FIX BLOCKERS, show the optional follow-up command from the current
+  `status RUN --chain` when available. It uses the selected parent and, while
+  discovery budget remains, its pinned comparison commit. Confirm that base
+  still matches the intended scope. If no base was recorded, ask which to use.
+  Keep shell continuations intact and run only after the user chooses.
+
   At CHAIN LIMIT or UNRESOLVED, the user decides; never start another follow-up
   on your own.
 

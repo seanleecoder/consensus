@@ -1,6 +1,7 @@
 """Reports boundary for the consensus CLI."""
 from pathlib import Path
 import json
+import shlex
 import textwrap
 
 from .capture import execution_history, execution_note
@@ -13,6 +14,9 @@ from .protocol import checks_required, decisions, last_items
 from .readiness import pre_bundle_archive
 from .registry import history_items, lineage_note, pinned_json
 from .rendering import cell, earlier_note, prompted_review, round_table, run_notes, suggested, where, wording_objected
+from .storage import resolve_run
+from .errors import Failed
+from .config import STATE_ROOT
 from .sources import head_mismatch, provenance, risk_response
 
 
@@ -207,13 +211,35 @@ NEXT = {'READY': 'Merge. No follow-up review is needed; the non-blocking finding
                        'This review covers those changes.',
         'SCOPED': 'The checked scope has no open blockers. '
                   'This chain has no confirmed branch-wide discovery for the current branch range.',
-        'FIX': FIX_FIRST + 'Then run a candidate-only follow-up: `respond --previous RUN`, without `--discover`.',
+        'FIX': FIX_FIRST + 'Then run a candidate-only follow-up without `--discover`.',
         'CHAIN': ('The user decides: merge as is, verify the remaining blockers with a candidate-only run (needs '
                   'the user\'s --allow-extra-followup), or split further hardening into a new branch.'),
         'UNRESOLVED': 'The user decides the unresolved candidates. See "Not agreed" for details.'}
 
 
-def next_action(state, kind):
+def followup_example(run, state, discover):
+    if run is None:
+        return ''
+    if discover and not state.get('base_sha'):
+        return ' Choose a comparison base before starting discovery.'
+    path = Path(run).resolve()
+    token = path.name.rsplit('-', 1)[-1]
+    try:
+        use_short = resolve_run(token, STATE_ROOT) == str(path)
+    except Failed:
+        use_short = False
+    previous = token if use_short else str(path)
+    script = Path(__file__).resolve().parents[1] / 'consult.py'
+    command = [f'python3 -I -B {shlex.quote(str(script))} new',
+               f'--mode respond --previous {shlex.quote(previous)}']
+    if discover:
+        command.append('--discover --base ' + shlex.quote(state['base_sha']))
+    command.append('--title "Follow up" </dev/null')
+    return '\n\nFrom the reviewed checkout with Claude or Codex driving, after owner approval\n\n    ' + \
+        ' \\\n      '.join(command)
+
+
+def next_action(state, kind, run=None):
     """The Next line. While discovery budget remains, a blocker fix is followed by a full-branch
     re-review, preferably from the other harness (recommended, never enforced)."""
     if kind == 'SCOPED' and static_respond(state):
@@ -248,13 +274,15 @@ def next_action(state, kind):
             swap = ' (for example claude driving with codex as counterpart, so that both reviews are native)'
         else:
             swap = ''
-        return (FIX_FIRST + 'Then run a full-branch follow-up, `respond --previous RUN --discover --base REF`, '
+        return (FIX_FIRST + 'Then run a full-branch follow-up, '
                 f'preferably from the other harness{swap}: fresh full reviews found blockers that the first '
-                'review missed.')
+                'review missed.' + followup_example(run, state, True))
+    if kind == 'FIX':
+        return NEXT[kind] + followup_example(run, state, False)
     return NEXT[kind]
 
 
-def verdict_section(state, registry, proposal):
+def verdict_section(state, registry, proposal, run=None):
     kind, verdict, ids = merge_verdict(state, registry, proposal)
     by_id = {c['id']: c for c in registry}
     items = {i['id']: i for i in decisions(proposal)}
@@ -270,7 +298,7 @@ def verdict_section(state, registry, proposal):
             location = thread if kind != 'UNRESOLVED' and 'path' in thread else by_id[id_]
             lines.append(f'- **{id_}** {where(location)}{label}')
         lines.append('')
-    lines.append(f'Next: {next_action(state, kind)}\n')
+    lines.append(f'Next: {next_action(state, kind, run)}\n')
     deferred = non_blocking(state, registry)
     if deferred:
         lines.append('## Valid, non-blocking (does not block merge)\n')
@@ -285,7 +313,7 @@ def review_outcome(run, state, registry, plan, headline, proposal):
     side's last decision, and the round in which any of that last changed. Disputes show both
     sides' case. Returns the verdict."""
     last = last_items(state)
-    verdict, section = verdict_section(state, registry, proposal)
+    verdict, section = verdict_section(state, registry, proposal, run)
     reviewed_head = f'HEAD {(state["head"] or "none")[:12]}'
     if state.get('dirty'):
         reviewed_head += ' with uncommitted working-tree changes'

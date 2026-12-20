@@ -57,7 +57,7 @@ from .rendering import (
 )
 from .reports import review_outcome, threads, validation_index
 from .sources import normalize_bundle, reopening, source_map, source_root, validate_responses
-from .storage import atomic, dumps, load, locked, log, read_message, save, sha256, sha256_text
+from .storage import atomic, dumps, load, locked, log, read_message, resolve_run, save, sha256, sha256_text
 
 
 def output_checklist(phase, history, prerequisite=False, additions=True):
@@ -545,6 +545,7 @@ def cmd_new(args):
                        new=True, mode=args.mode, discover=args.discover)
     if agy_headless:
         agy_qualifications.check_grants((repo, *(args.read if agy_counterpart else ())))
+    parent = load_parent(args.previous, repo) if args.previous else None
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
                                else ([], None))
     slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:40] or 'run'
@@ -574,7 +575,8 @@ def cmd_new(args):
                      over_budget=[])
         if args.mode == 'respond':
             state.update(supplied=None, initial=None, assessment=None, assess_attempts=0, assess_invalid=0,
-                         discover=args.discover, previous=str(Path(args.previous).resolve()) if args.previous else None,
+                         discover=args.discover, previous=parent['path'] if parent else None,
+                         previous_digest=parent['digest'] if parent else None,
                          discovery_scope=(args.discovery_scope or 'full') if args.discover else None,
                          artifacts={}, lineage_namespace=entry(str(run)))
         if args.mode == 'review' or args.discover:
@@ -774,6 +776,8 @@ def cmd_supply(args):
         parent = None
         if state['previous']:
             parent = load_parent(state['previous'], state['repo'])
+            if parent['digest'] != state.get('previous_digest') or parent['path'] != state['previous']:
+                raise Failed('previous snapshot changed or lacks a pin from new, restart with the intended parent')
         place_in_chain(state, parent)
         history = parent['history'] if parent else []
         if not bundle['items'] and not state['discover'] and not (parent and (parent['active'] or parent['empty'])):
@@ -1383,7 +1387,7 @@ def main(argv=None):
     new.add_argument('--verify', action='store_true', help='capture verification in review; native respond always verifies')
     new.add_argument('--static-only', action='store_true',
                      help='Antigravity respond only: source-based checks, scoped verdict; discovery uses a chain slot')
-    new.add_argument('--previous', metavar='RUN', help='respond: import a completed review/respond parent at supply')
+    new.add_argument('--previous', metavar='RUN', help='respond: pin a completed parent by absolute path or exact 8-character suffix')
     new.add_argument('--discover', action='store_true', help='respond: two independent reviews before assessment; requires --base')
     new.add_argument('--goal', help='review/respond: what the branch is for and which adversaries are out of '
                                     'scope; findings are judged against it (a follow-up inherits its parent\'s)')
@@ -1393,7 +1397,7 @@ def main(argv=None):
                      help='with --discover: full (default) reviews base...HEAD; auto narrows native discovery '
                           'to the commits since a completed linear previous review when safe')
     for verb in ('findings', 'supply', 'assess', 'register', 'ask', 'review', 'status', 'roots'):
-        sub.add_parser(verb).add_argument('run')
+        sub.add_parser(verb).add_argument('run', help='absolute path or exact 8-character run suffix')
     status_view = sub.choices['status'].add_mutually_exclusive_group()
     status_view.add_argument('--details', action='store_true')
     status_view.add_argument('--chain', action='store_true', help='show the selected completed run and pinned ancestry')
@@ -1445,6 +1449,14 @@ def main(argv=None):
                 parser.error(str(error))
     except SystemExit as exit_:
         return USAGE if exit_.code else OK
+    try:
+        if hasattr(args, 'run'):
+            args.run = resolve_run(args.run, STATE_ROOT)
+        if args.verb == 'new' and args.previous is not None:
+            args.previous = resolve_run(args.previous, STATE_ROOT)
+    except Failed as error:
+        print(f'consult: {error}', file=sys.stderr)
+        return FAILED
     if args.verb in MUTATING and (destination := protected_destination(args)):
         print('consult: this consult.py runs inside a consensus turn on the same state root '
               f'({destination}); a counterpart cannot start or change consensus runs there', file=sys.stderr)

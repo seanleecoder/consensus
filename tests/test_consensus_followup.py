@@ -377,6 +377,7 @@ registry.append = append
 
     def test_parent_proposal_hash_is_required_even_if_round_matches_archive(self):
         parent = self.parent()
+        child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
         path = parent / 'proposal.r1.json'
         proposal = json.loads(path.read_text())
         proposal['items'][0]['reason'] = 'consistent but unpinned edit'
@@ -385,7 +386,6 @@ registry.append = append
         last = json.loads(path.read_text())
         last['proposal'] = proposal
         path.write_text(json.dumps(last))
-        child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
         result = self.consult('supply', str(child))
         self.assertEqual(result[0], 1, result)
         self.assertIn('plan_sha', result[2])
@@ -488,6 +488,66 @@ registry.append = append
         self.assertNotIn('not previously decided', report)
         self.assertNotIn('## 1.', (child / 'threads.md').read_text())
 
+    def start_followup(self, previous):
+        return self.consult('new', '--mode', 'respond', '--driver', 'codex', '--title', 'Follow up',
+                            '--previous', str(previous))
+
+    def test_short_ids_pin_the_selected_parent_until_supply(self):
+        parent = self.parent()
+        token = parent.name[-8:]
+        roots = self.consult('roots', token)
+        self.assertEqual(roots, self.consult('roots', str(parent)))
+        child = self.new(mode='respond', plan=None, extra=('--previous', token))
+        self.assertEqual(self.state(child)['previous'], str(parent))
+        self.assertEqual(self.state(child)['previous_digest'], json.loads(roots[1])['parent_snapshot'])
+        original = self.state(parent)
+        consult.save(parent, {**original, 'title': 'different valid snapshot'})
+        self.assertIn('previous snapshot changed', self.consult('supply', child.name[-8:])[2])
+        self.assertIsNone(self.state(child)['supplied'])
+        consult.save(parent, original)
+        blocked = self.consult('supply', child.name[-8:],
+                               env={**self.env, 'CONSENSUS_COUNTERPART': str(parent.parent)})
+        self.assertIn('counterpart cannot', blocked[2])
+        self.assertEqual(self.consult('supply', child.name[-8:])[0], 0)
+
+    def test_short_ids_are_exact_and_never_choose_between_chains(self):
+        parent = self.parent()
+        token = parent.name[-8:]
+        duplicate = parent.with_name(parent.name[:14] + 'another-' + token)
+        shutil.copytree(parent, duplicate)
+        before = tree(parent.parent)
+        for verb in ('roots', 'status', 'review'):
+            self.assertIn('ambiguous run ID', self.consult(verb, token)[2])
+        self.assertIn('ambiguous run ID', self.start_followup(token)[2])
+        self.assertIn('explicit run ID', self.start_followup('latest')[2])
+        self.assertEqual(self.consult('status', token[:-1])[0], 1)
+        self.assertEqual(tree(parent.parent), before)
+        self.assertEqual(self.consult('roots', str(parent))[0], 0)
+        self.assertEqual(self.start_followup(duplicate)[0], 0)
+
+    def test_explicit_parent_survives_detach_and_branch_reuse_without_auto_selection(self):
+        base = consult.head(self.repo)
+        fixtures.run_git(self.repo, 'checkout', '-qb', 'topic')
+        parent = self.branch_parent(base)
+        token = parent.name[-8:]
+        fixtures.run_git(self.repo, 'checkout', '--detach', '-q', base)
+        for detached in (True, False):
+            if not detached:
+                fixtures.run_git(self.repo, 'checkout', '-qB', 'topic', base)
+                self.commit('unrelated.txt')
+            fresh = self.new(mode='respond', plan=None)
+            self.assertIsNone(self.state(fresh)['previous'])
+            self.assertIsNone(self.state(fresh)['earlier_parent'])
+            selected = self.start_followup(token)
+            self.assertEqual(selected[0], 0, selected)
+            self.assertEqual(self.state(Path(selected[1].strip()))['previous'], str(parent))
+            bad = self.consult('new', '--mode', 'respond', '--driver', 'codex', '--title', 'Follow up',
+                               '--previous', token, '--discover', '--base', 'absent-ref')
+            self.assertIn('is not a commit', bad[2])
+            chain = self.consult('status', token, '--chain')
+            self.assertEqual(chain[0], 0, chain)
+            self.assertNotIn('--mode respond', chain[1])
+
     def test_invalid_previous_directory_is_not_modified(self):
         unrelated = self.home / 'unrelated-state'
         unrelated.mkdir()
@@ -496,13 +556,12 @@ registry.append = append
             directory.mkdir(exist_ok=True)
             with self.subTest(directory=directory):
                 before = tree(directory)
-                run = self.new(mode='respond', plan=None, extra=('--previous', str(directory)))
-                result = self.consult('supply', str(run))
+                result = self.start_followup(directory)
                 self.assertEqual(result[0], 1, result)
                 message = 'missing consensus lock' if directory == unrelated else 'no consensus run at'
                 self.assertIn(message, result[2])
                 self.assertEqual(tree(directory), before)
-                self.assertIsNone(self.state(run)['supplied'])
+                self.assertEqual(result[1], '')
 
     def test_read_only_parent_lock_can_be_imported_without_changes(self):
         parent = self.parent()
@@ -754,6 +813,7 @@ registry.append = append
 
     def test_parent_inconsistent_hash_round_busy_lock_and_other_repo_are_refused(self):
         parent = self.parent()
+        child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
         for name in ('sources/supplied.json', 'proposal.r1.json', 'rounds/001.json'):
             path = parent / name
             original = path.read_bytes()
@@ -765,18 +825,17 @@ registry.append = append
             else:
                 obj['raw'] = 'forged raw'
             path.write_text(json.dumps(obj))
-            child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
+            self.assertEqual(self.start_followup(parent)[0], 1)
             result = self.consult('supply', str(child), stdin='')
             self.assertEqual(result[0], 1, (name, result))
             self.assertIsNone(self.state(child)['supplied'])
             path.write_bytes(original)
         with open(parent / 'lock', 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
+            self.assertIn('another consult.py', self.start_followup(parent)[2])
             self.assertIn('another consult.py', self.consult('supply', str(child))[2])
         self.repo = fixtures.make_repo(self.home / 'other-repo')
-        child = self.new(mode='respond', plan=None, extra=('--previous', str(parent)))
-        self.assertIn('different repository', self.consult('supply', str(child))[2])
+        self.assertIn('different repository', self.start_followup(parent)[2])
 
     def test_source_bound_replies_and_namespaced_additions(self):
         one = self.envelope(claims=('one claim',))
@@ -1003,6 +1062,7 @@ registry.append = append
         self.assertEqual((self.state(grandchild)['chain_depth'], self.state(grandchild)['discovery_runs']), (3, 0))
         self.agree(grandchild, {'1': 'retain'})
         self.assertIn('CHAIN LIMIT', (grandchild / 'outcome.md').read_text())
+        self.assertNotIn('--mode respond', (grandchild / 'outcome.md').read_text())
         roots = json.loads(self.consult('roots', str(grandchild))[1])
         self.assertEqual((roots['chain_depth'], roots['discovery_runs']), (3, 0))
         over = self.new(mode='respond', plan=None, rounds=None, extra=('--previous', str(grandchild)))
@@ -1038,6 +1098,18 @@ registry.append = append
         self.assertIn('Chain: run 2/3, discovery 2/2', outcome)
         self.assertIn('Then run a candidate-only follow-up', outcome)
         self.assertNotIn('full-branch follow-up', outcome)
+        for report, previous, discover in ((first, parent, True), (outcome, run, False)):
+            command = report.split('\n    python3 ', 1)[1].split('</dev/null', 1)[0]
+            args = shlex.split(command.replace('\\\n', ''))
+            self.assertEqual(args[:4], ['-I', '-B', str(self.entry.resolve()), 'new'])
+            self.assertEqual(args[args.index('--previous') + 1], previous.name[-8:])
+            self.assertEqual('--discover' in args, discover)
+            self.assertEqual('--base' in args, discover)
+            if discover:
+                self.assertEqual(args[args.index('--base') + 1], base)
+            result = self.consult(*args[3:], env={**self.env, 'CODEX_THREAD_ID': 'example'})
+            self.assertEqual(result[0], 0, result)
+            self.assertEqual(self.state(Path(result[1].strip()))['previous'], str(previous))
         self.commit('third.txt', 'more changes\n' * 150)
         refused = self.followup(run, base, expect=1)
         self.assertIsNone(self.state(refused)['supplied'])
@@ -2891,6 +2963,10 @@ FOLLOWUP_MUTATIONS = [
          'test_candidate_only_does_not_incur_a_historical_discovery_overrun'),
         ('and risk_response(item, c, responses) is not None)', ')',
          'test_legacy_wont_fix_is_still_active_on_direct_import'),
+        ("parent['digest'] != state.get('previous_digest') or ", '',
+         'test_short_ids_pin_the_selected_parent_until_supply'),
+        ('if len(matches) > 1:', 'if False:',
+         'test_short_ids_are_exact_and_never_choose_between_chains'),
 ]
 
 

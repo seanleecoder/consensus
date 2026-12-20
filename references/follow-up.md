@@ -109,8 +109,16 @@ native-review permissions; verified shell access starts at assess.
 ## Previous findings and identity
 
 `--previous` accepts completed agreed/no-consensus/stalled review/respond runs
-from the same canonical checkout. A busy parent lock refuses import. Unsupported,
-interrupted, failed, active or different-checkout records need an explicit source
+from the same canonical checkout. Select the absolute path or exact eight-character
+suffix from `list`. Suffixes must be unique across the state root, even between
+checkouts. There is no `latest` selector. Use `roots` to confirm the intended parent.
+
+Before creating the child, `new` checks the parent and stores its canonical path
+and snapshot digest. At `supply` the importer reads that path again and verifies
+both pins. A busy parent lock refuses either operation. Retry once the lock is free.
+Restart an unsupplied child if the parent changed or the child predates pinning.
+
+Unsupported, interrupted, failed, active or different-checkout records need an explicit source
 snapshot and cannot supply an inherited agreement claim.
 
 The importer verifies the registry/source pins and the archived proposal hash,
@@ -120,7 +128,7 @@ Pending additions at a round cap remain pending. Format-5 state and counterpart
 answers were not authenticated: these checks establish a consistent recorded
 history, not proof against coordinated edits of old records.
 Wrong-type parent decision maps use the normal malformed-snapshot refusal in
-both `roots` and `supply`, without a traceback or changes to the parent archive.
+`roots`, `new` and `supply`, without a traceback or changes to the parent archive.
 
 Review findings taken from uncommitted parent content have no inferred commit
 anchor. A clean child at the same HEAD still reports them as unanchored, including
