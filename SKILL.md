@@ -55,6 +55,7 @@ python3 -I -B consult.py assess RUN </dev/null
 python3 -I -B consult.py ask RUN < question.txt
 python3 -I -B consult.py review RUN < note.txt
 python3 -I -B consult.py status RUN </dev/null
+python3 -I -B consult.py status RUN --timing </dev/null
 python3 -I -B consult.py list </dev/null
 ```
 
@@ -62,6 +63,10 @@ python3 -I -B consult.py list </dev/null
 you can also use its exact eight-character suffix if unique in this state root.
 Use the full path for files and to resolve collisions. Choose the parent explicitly.
 `new` pins it and `supply` checks it again.
+
+Use `status RUN --timing` to compare provider timeouts with slow answers by
+phase. An event label alone establishes neither progress nor quota exhaustion.
+The report leaves deadlines, provider choice and retry decisions unchanged.
 
 Use `--compact` on `findings`, `assess` or `review` for a summary with evidence
 paths. Omit it for full output. Read both raw reports and reconcile them with

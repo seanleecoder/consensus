@@ -2624,6 +2624,10 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         self.assertEqual((state['rounds'], state['revision'], state['status']), (0, 1, 'open'))
         self.assertTrue((run / 'plan.r1.md').exists())
         self.assertIn('Individual quota reached', (run / 'antigravity/stderr.txt').read_text())
+        code, timing, err = self.consult('status', str(run), '--timing')
+        self.assertEqual(code, 0, err)
+        self.assertIn('account quota exhausted', timing)
+        self.assertNotIn('67h8m13s', timing)
 
     def test_other_agy_failures_are_not_called_quota(self):
         for label, stderr in (
@@ -2638,6 +2642,10 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                 self.assertEqual(code, 1, err)
                 self.assertIn('exited 3', err)
                 self.assertNotIn('quota exhausted', err)
+                code, timing, err = self.consult('status', str(run), '--timing')
+                self.assertEqual(code, 0, err)
+                self.assertIn('nonzero exit', timing)
+                self.assertNotIn('quota', timing)
 
     def test_non_object_agy_errors_are_skipped(self):
         quota = consult.antigravity.quota_exhausted

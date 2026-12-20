@@ -239,6 +239,76 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
                     self.assertNotIn('Traceback', err)
                     self.assertEqual(fixtures.tree(run), before)
 
+    def test_timing_pairs_discovery_attempts_without_messages_or_writes(self):
+        run = self.new(mode='review', plan=None)
+        metrics = fixtures.consult.metrics
+        private = 'private-canary'
+        for duration, error, event in (
+                (900, 'timeout', {'type': 'tool_call', 'subtype': 'completed'}),
+                (810, None, {'type': 'result', 'is_error': False}),
+                (2, 'exit 1', {'type': 'error'}),
+                (3, None, {'type': 'result', 'is_error': True})):
+            with metrics.phase(run, phase='native-review', provider='grok', side='driver'):
+                key = metrics.start(0, private)
+                stream = json.dumps({**event, 'message': private}) + '\n{partial'
+                with mock.patch.object(metrics.time, 'monotonic', return_value=duration):
+                    metrics.call(0, private, stream, private, error=error, invocation_id=key)
+                if duration == 810:
+                    metrics.answer(private)
+        with metrics.phase(run, phase='inventory', provider='grok', side='driver'):
+            metrics.start(0, private)
+            metrics.call(0, private, private, private, model=False)
+        metrics.append(run, 'failures.jsonl', {'event': 'phase-failure', 'message': private})
+        self.assertIn(private, self.consult('status', str(run))[1])
+        self.assertNotIn(private, (run / 'metrics.jsonl').read_text())
+        before = fixtures.tree(run)
+        code, out, err = self.consult('status', run.name[-8:], '--timing')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(fixtures.tree(run), before)
+        self.assertNotIn(private, out)
+        for expected in ('native-review (prompted) / driver / grok: 4 attempt(s)',
+                         '1. timeout, 900.0s, last event=tool_call.completed',
+                         '2. answer returned, 810.0s', '3. provider error', '4. provider error',
+                         'Observed timeout time: 900.0s', 'Slowest recorded answer: 810.0s',
+                         'inventory / driver / grok: 1 attempt(s)', 'unfinished, unknown'):
+            self.assertIn(expected, out)
+        self.assertNotIn('quota', out)
+
+    def test_timing_handles_missing_legacy_and_hostile_telemetry(self):
+        run = self.new()
+
+        def report():
+            code, out, err = self.consult('status', str(run), '--timing')
+            self.assertEqual((code, err), (0, ''))
+            return out
+        self.assertIn('unavailable', report())
+        path = run / 'metrics.jsonl'
+        path.write_bytes(b'\xff\n{}\n')
+        self.assertIn('Attempts and durations unknown', report())
+        unsafe = 'private-canary'
+        row = dict(event='provider-call', phase=unsafe, side=[], provider=unsafe, last_event=unsafe,
+                   error=unsafe, elapsed_seconds=False)
+        with path.open('a') as log:
+            for record in (row, dict(row, error='timeout', elapsed_seconds=4),
+                           dict(row, error='timeout'), dict(row, error=None, invocation_id='a'),
+                           dict(row, error=None, invocation_id='a')):
+                print(json.dumps(record), file=log)
+        result = report()
+        self.assertIn('Partial telemetry', result)
+        self.assertIn('unknown / unknown / unknown: 4 attempt(s)', result)
+        self.assertIn('Observed timeout time: 4.0s (partial)', result)
+        self.assertIn('exit 0, answer unknown', result)
+        self.assertNotIn(unsafe, result)
+        with path.open('a') as log:
+            print(json.dumps(dict(row, invocation_id='a', error='timeout', elapsed_seconds=800)), file=log)
+        result = report()
+        self.assertIn('Observed timeout time: 4.0s', result)
+        self.assertNotIn('800.0s', result)
+        self.assertNotIn('exit 0', result)
+        path.rename(self.home / 'outside')
+        path.symlink_to(self.home / 'outside')
+        self.assertIn('unavailable', report())
+
     def test_raw_output_open_failure_records_no_provider_attempt(self):
         run = self.new()
         raw = self.home / 'missing' / 'raw.ndjson'

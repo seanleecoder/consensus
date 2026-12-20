@@ -479,6 +479,7 @@ def antigravity_exchange(run, workspace, runtime, session, prompt, schema, grant
                 raise  # A quota notice cannot make an interrupted verified exchange resumable.
             exhausted = quota_exhausted(err)
             if exhausted is not None:
+                metrics.account_exhausted()
                 raise Failed(f'antigravity quota exhausted{exhausted}: the provider returned no verdict and '
                              'no round was consumed; retry after the reset.\n'
                              f'Original process failure: {failure}') from None

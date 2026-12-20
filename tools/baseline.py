@@ -3,9 +3,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import hashlib
 import json
-import math
 import os
-import re
 import stat
 
 from consensus_core import agent_check, platform_policy  # noqa: F401 — metrics uses the shared check_env
@@ -14,19 +12,14 @@ from consensus_core.config import (
 )
 from consensus_core.errors import Failed
 from consensus_core.integrity import entry, plan_digest
-from consensus_core.metrics import number
 from consensus_core.protocol import candidate_mode, closures_for, since
 from consensus_core.readiness import completed_archive, expected_format, readable
 from consensus_core.registry import pin_path, source_pins
 from consensus_core.replay import LIMIT, read
 from consensus_core.storage import dumps, locked, sha256_text
+from consensus_core.timing import PHASES, attempts, duration, timeout_observation
 
 UNREADABLE = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, Failed)
-TIMEOUT = re.compile(
-    r'(?P<launcher>[^\r\n]+) timed out after '
-    r'(?P<seconds>[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)s \(CONSENSUS_TIMEOUT\)')
-EXIT_ERROR = re.compile(r'exit -?[1-9][0-9]*')
-PHASES = {'ask', 'review', 'native-review', 'inventory', 'assess'}
 ORIGINS = {'supplied', 'driver-review', 'counterpart-review', 'driver-added', 'counterpart-added'}
 UNFINISHED = ('open', 'in-progress', 'failed', 'aborted')
 HISTORICAL = {'review': (5, 7, 9), 'respond': (5, 6, 8, 10)}
@@ -56,75 +49,22 @@ def counter(value):
     return value if type(value) is int and value >= 0 else None
 
 
-def timeout_observation(row):
-    if row['event'] != 'provider-call' or 'error' not in row:
-        return None
-    error = row['error']
-    if error is None:
-        return 0
-    if not isinstance(error, str):
-        return None
-    if error == 'timeout':
-        return 1
-    if EXIT_ERROR.fullmatch(error):
-        return 0
-    match = TIMEOUT.fullmatch(error)
-    if (match and match['launcher'].strip() and not error.startswith(('cannot run ', 'cannot capture '))
-            and math.isfinite(float(match['seconds']))):
-        return 1
-    # Capture errors can replace the original timeout in older and current logs.
-    return None
-
-
 def calls(run):
     """Keep good lines in partial logs; one start/result pair is one attempt."""
-    starts, ends, legacy, malformed = {}, {}, [], 0
     try:
-        with local_file(run, 'metrics.jsonl').open('rb') as source:
-            raw = source.read(LIMIT + 1)
+        records, malformed, unfinished = attempts(local_file(run, 'metrics.jsonl'), LIMIT)
     except UNREADABLE:
         return {'coverage': 'unavailable'}
-    if len(raw) > LIMIT:
-        return {'coverage': 'unavailable'}
-    # NDJSON uses LF, not the Unicode line separators accepted by splitlines().
-    for line in raw.removesuffix(b'\n').split(b'\n') if raw else ():
-        try:
-            row = json.loads(line.decode('utf-8'))
-            event = row['event']
-            if not isinstance(event, str):
-                raise ValueError('invalid event')
-            if event not in ('provider-call-start', 'provider-call'):
-                continue
-            start = event == 'provider-call-start'
-            identifier = row.get('invocation_id')
-            if identifier is None and not start:
-                legacy.append(row)
-            elif isinstance(identifier, str) and identifier:
-                target = starts if start else ends
-                if identifier in target and row != target[identifier]:
-                    malformed += 1
-                else:
-                    target[identifier] = row
-            else:
-                raise ValueError('invalid invocation identifier')
-        except UNREADABLE:
-            malformed += 1
-    unfinished = [row for key, row in starts.items() if key not in ends]
     elapsed, timeouts, phases = [], [], Counter()
-    for row in [*legacy, *ends.values(), *unfinished]:
+    for row, _ in records:
         phase = row.get('phase')
         phases[phase if isinstance(phase, str) and phase in PHASES else 'unknown'] += 1
-        is_end = row['event'] == 'provider-call'
-        duration = row.get('elapsed_seconds')
-        try:
-            elapsed.append(duration if is_end and number(duration) else None)
-        except OverflowError:
-            elapsed.append(None)
+        elapsed.append(duration(row))
         timeouts.append(timeout_observation(row))
     if not elapsed:
         return {'coverage': 'malformed' if malformed else 'no-call-records', 'malformed_lines': malformed}
     return {'coverage': 'partial' if malformed or None in elapsed or None in timeouts else 'observed',
-            'malformed_lines': malformed, 'unfinished': len(unfinished),
+            'malformed_lines': malformed, 'unfinished': unfinished,
             'attempts_observed': len(elapsed), 'by_phase': dict(phases),
             'summed_call_seconds': observed(elapsed), 'timeouts': observed(timeouts)}
 

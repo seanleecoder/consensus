@@ -127,6 +127,23 @@ reason/evidence as an incomplete ID and use a round; verification checks each ID
 through judge(). Both preserve valid additions from invalid answers, pin raw
 answers and cap consecutive invalid attempts. Do not merge these acceptance gates.
 
+### Provider attempts
+
+`status RUN --timing` reads only run state and bounded local metrics. It groups
+provider CLI invocations by phase, side and provider. Grok's `native-review`
+phase uses a prompted review. A start without a matching result remains
+unfinished. CLI retries inside a provider stream are events within an attempt.
+Runtime probes and separate agent-check deadlines are excluded.
+
+The timeout sum includes only observed timeouts with known durations. Compare
+it with the slowest answer in the group. A returned answer requires a recorded
+phase output and may still fail later validation. A zero exit alone leaves that
+outcome unknown. The last recognized event is a fixed label from the captured
+stream. It carries no timestamp or claim of progress. Older logs can lack
+these labels. The Antigravity adapter records confirmed account exhaustion
+after its normal checks. A transient 429 alone cannot establish that diagnosis.
+The view never reads failure messages, changes limits or launches a retry.
+
 ## Native inventory feasibility
 
 A read-only inspection on 2026-11-02 found 184 retained `sources/*-review.md`

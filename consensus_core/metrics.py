@@ -80,7 +80,29 @@ def number(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+EVENT_TYPES = ('assistant', 'thinking', 'tool_call', 'retry', 'result', 'error',
+               'item.started', 'item.completed', 'turn.completed', 'turn.failed')
+LAST_EVENTS = (*EVENT_TYPES, 'tool_call.started', 'tool_call.completed', 'result.error')
+
+
+def last_event(events):
+    # Closed labels only. Never copy a type, tool name or message from an unknown event.
+    for event in reversed(events):
+        kind = event.get('type')
+        if kind == 'result' and event.get('is_error') is True:
+            return 'result.error'
+        if kind == 'tool_call' and event.get('subtype') in ('started', 'completed'):
+            return 'tool_call.' + event['subtype']
+        if kind in EVENT_TYPES:
+            return kind
+    return None
+
+
 def usage(provider, output):
+    return event_usage(provider, lenient_events(output))
+
+
+def event_usage(provider, events):
     """Read only observed terminal usage; missing or malformed stays unknown.
 
     Codex input includes cached input. Claude input/cache-write/cache-read are
@@ -91,7 +113,7 @@ def usage(provider, output):
               'session_cumulative_cost_usd': None, 'native_duration_ms': None}
     # Non-captured Codex can include informational prose, so unparsable lines are
     # skipped. This parser is not the execution-stream validator and must not repair that stream.
-    terminal = [e for e in lenient_events(output) if e.get('type') ==
+    terminal = [e for e in events if e.get('type') ==
                 ('turn.completed' if provider == 'codex' else 'result')]
     if len(terminal) != 1:
         return result
@@ -177,19 +199,29 @@ def call(started, prompt, output, stderr, *, error=None, model=True, invocation_
         context['_native'] = {'stdout': output, 'stderr': stderr}
     ended = time.monotonic()
     record = record_context(context)
+    events = lenient_events(output)
+    if model:
+        record['last_event'] = last_event(events)
     record.update(event='provider-call' if model else 'runtime-check', monotonic_start=started, monotonic_end=ended,
                   elapsed_seconds=ended - started, prompt_bytes=len(prompt.encode()),
                   output_bytes=len(output.encode()), error=error,
                   prompt_bytes_basis=('CLI stdin or --prompt-file UTF-8 bytes; '
                                       'excludes system prompts and session history'),
                   output_bytes_basis='native stdout stream UTF-8 bytes',
-                  invocation_id=invocation_id, command_seconds=None, usage=usage(context['provider'], output))
+                  invocation_id=invocation_id, command_seconds=None, usage=event_usage(context['provider'], events))
     append(context['run'], 'metrics.jsonl', record)
     if error:
         # Full diagnostics are ancillary; capture/ledger validation stays authoritative.
         append(context['run'], 'failures.jsonl', {**record, 'stdout': output, 'stderr': stderr})
         # Logged in full once; the phase-failure record need not repeat the streams.
         context.pop('_native', None)
+
+
+def account_exhausted():
+    # Only the provider adapter can confirm this after its integrity checks.
+    context = _CURRENT.get()
+    if context is not None:
+        context['account_exhausted'] = True
 
 
 def answer(text):
