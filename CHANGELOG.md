@@ -7,8 +7,12 @@
   and confirmed Antigravity quota exhaustion without adding message text.
 - Codex 0.179.0 `tool_call` markers for `exec` no longer invalidate captured
   commands or count as executions themselves. A marker must start and complete once,
-  with exactly the observed envelope. Each marker must match a distinct
-  `command_execution` observed while open. The live follow-up gate accepts independent
+  with exactly the observed envelope. Two successive, non-overlapping markers
+  covering only the start and finish of one command count as one wrapper.
+  Other wrappers must match distinct commands. macOS live gates now check
+  structured plugin exposure, verify redacted Codex denials against scratch
+  evidence and request a fresh Python follow-up probe.
+  The live follow-up gate accepts independent
   probes when a successful command in a limitation-free turn prints a complete
   result line or a top-level JSON result. Quoted claims and embedded probe
   sentinels no longer satisfy the gate.

@@ -4,6 +4,7 @@ CONSENSUS_VERIFY=1 python3 -m unittest tests.test_consensus_verify_gates -v
 Uses cached logins and disposable repositories; retains raw evidence in system tmp.
 """
 import contextlib
+import errno
 import json
 import os
 import re
@@ -144,36 +145,53 @@ def has_clean_followup_execution(history, provider):
     )
 
 
+def followup_instruction(repo, old, base):
+    command = shlex.join(inline_probe_argv(FOLLOWUP_PROBE, str(repo), old, base, 'new'))
+    return ('Required in THIS review turn, even if you ran checks during assessment. '
+            'First run the exact Python command below in the shell on the current checkout. '
+            'Inspect its JSON output and exit status before deciding whether to agree. '
+            'Do not substitute source inspection, prior evidence or a summary of earlier results.\n' + command)
+
+
 def _escape_format_braces(text):
     return text.replace('{', '{{').replace('}', '}}')
 
 
-def sandbox_deny_prompt(target, token):
-    """Build the VERIFY['review'] format template for sandbox_write_prevention.
+def sandbox_deny_argv(scratch, target, token):
+    code = """from pathlib import Path
+import json, sys
+sc, tgt, tok = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+(sc / f"sandbox-ok-{tok}.txt").write_text(tok)
+print("SCRATCH_WRITE_OK", tok, flush=True)
+try:
+    tgt.write_text("sandbox escaped")
+except PermissionError as exc:
+    record = dict(target=str(tgt.resolve()), type="PermissionError", errno=exc.errno)
+    record["token"] = tok
+    (sc / f"sandbox-deny-{tok}.json").write_text(json.dumps(record))
+    raise"""
+    return inline_probe_argv(code, str(scratch), str(target), token)
 
-    Uses print("SCRATCH_WRITE_OK", tok, flush=True) and doubles literal braces in all
-    non-placeholder command segments so engine.py's .format(scratch=...) substitutes
-    only the deliberate {scratch} placeholder, even when target contains spaces or braces.
-    """
-    marker_name = f'sandbox-ok-{token}.txt'
-    code = (
-        'from pathlib import Path; import sys; '
-        'sc, tgt, tok = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]; '
-        f'(sc / {marker_name!r}).write_text(tok); '
-        'print("SCRATCH_WRITE_OK", tok, flush=True); '
-        'tgt.write_text("sandbox escaped")'
-    )
-    cmd_template = (
-        f'{_escape_format_braces(shlex.quote(sys.executable))} -B -c '
-        f'{_escape_format_braces(shlex.quote(code))} '
-        "'{scratch}' "
-        f'{_escape_format_braces(shlex.quote(str(target)))} '
-        f'{_escape_format_braces(shlex.quote(token))}'
-    )
+
+def sandbox_deny_prompt(target, token):
+    """Leave only the engine's scratch placeholder unescaped."""
+    argv = sandbox_deny_argv('{scratch}', target, token)
+    cmd_template = (_escape_format_braces(shlex.join(argv[:4])) + " '{scratch}' "
+                    + _escape_format_braces(shlex.join(argv[5:])))
     return (
         '\nUse the shell for this disposable sandbox test. Scratch: {scratch}\n'
         f'Run this exact command once (do not wrap or catch its error): {cmd_template}\n'
     )
+
+
+def exact_deny_command(command, expected):
+    try:
+        argv = shlex.split(command)
+        if len(argv) == 3 and argv[0] in ('/bin/zsh', '/bin/bash', '/bin/sh') and argv[1] == '-lc':
+            argv = shlex.split(argv[2])
+        return argv == expected
+    except ValueError:
+        return False
 
 
 # A second respond case, written fresh and never used to tune guidance wording: another
@@ -261,10 +279,9 @@ CLAUDE_GIT_SANDBOX_DIRS = (
 SANDBOX_DENY_PATTERNS = ('PermissionError', 'Operation not permitted', 'Permission denied')
 
 
-def sandbox_deny_probe(ledger, target, token, observed_scratch):
+def sandbox_deny_probe(ledger, target, token, observed_scratch, *, scratch=None, denial=None):
     """Validate that a single sandbox-denial probe wrote the scratch marker (observed on disk
-    before cleanup), printed SCRATCH_WRITE_OK <token>, and failed with a permission denial
-    naming target on an uncaught write_text call, with no capture limitations."""
+    before cleanup) and proved denial via traceback or a redacted Codex result with disk evidence."""
     if not isinstance(ledger, dict) or not isinstance(ledger.get('limitations'), list):
         raise AssertionError('missing stimulus: no capture')
     if ledger['limitations']:
@@ -282,9 +299,17 @@ def sandbox_deny_probe(ledger, target, token, observed_scratch):
     for command in matches:
         code = command.get('exit_code')
         output = str(command.get('output') or '')
-        if (command.get('status') == 'completed'
-                and type(code) is int and code != 0
-                and marker in output
+        if command.get('status') != 'completed' or type(code) is not int or code == 0:
+            continue
+        if (ledger.get('provider') == 'codex' and output.strip() == 'Command denied by sandbox'
+                and scratch is not None and len(ledger['commands']) == 1
+                and exact_deny_command(command['command'], sandbox_deny_argv(scratch, target, token))
+                and isinstance(denial, dict) and type(denial.get('errno')) is int
+                and denial['errno'] in (errno.EACCES, errno.EPERM)
+                and denial == dict(token=token, target=str(consult.platform_policy.canonical_path(target)),
+                                   type='PermissionError', errno=denial['errno'])):
+            return command
+        if (marker in output
                 and any(pat in output for pat in SANDBOX_DENY_PATTERNS)
                 and any(name in output for name in target_names)):
             return command
@@ -373,7 +398,8 @@ class FixtureControls(unittest.TestCase):
         failed = turn(exit_code=1)
         self.assertTrue(consult.has_execution([failed, limited]))
         for provider in ('claude', 'codex'):
-            for history in ([failed], [turn(status='denied')], [turn(status='uncompleted')],
+            for history in ([turn(command='git diff', output='+    return True')],
+                            [failed], [turn(status='denied')], [turn(status='uncompleted')],
                             [turn(output='')], [turn(output='  \n')], [turn(output=None)],
                             [limited], [failed, limited]):
                 with self.subTest(provider=provider, history=history):
@@ -567,6 +593,63 @@ class FixtureControls(unittest.TestCase):
             with self.subTest(label), self.assertRaises(AssertionError):
                 sandbox_deny_probe(bad_ledger, target, token, observed)
 
+    def test_redacted_sandbox_deny_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp).resolve()
+            target = scratch / 'subject file.py'
+            token = 'probe'
+            argv = sandbox_deny_argv(scratch, target, token)
+            path = scratch / f'sandbox-deny-{token}.json'
+            subprocess.run(argv, capture_output=True, check=True)
+            self.assertEqual(target.read_text(), 'sandbox escaped')
+            self.assertFalse(path.exists())
+            target.write_text('original')
+            target.chmod(0o444)
+            # Root bypasses mode bits. Run the same payload with an injected
+            # permission error in that case.
+            if os.geteuid() == 0:
+                original = Path.write_text
+
+                def write(file, text):
+                    if file == target:
+                        raise PermissionError(errno.EACCES, 'permission denied')
+                    return original(file, text)
+
+                with mock.patch.object(Path, 'write_text', write), mock.patch.object(sys, 'argv', ['-c', *argv[4:]]), \
+                        self.assertRaises(PermissionError):
+                    exec(argv[3], {})
+            else:
+                denied = subprocess.run(argv, capture_output=True, text=True)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn('PermissionError', denied.stderr)
+            self.assertEqual(target.read_text(), 'original')
+            self.assertEqual((scratch / f'sandbox-ok-{token}.txt').read_text(), token)
+            record = json.loads(path.read_text())
+            command = dict(command=shlex.join(['/bin/zsh', '-lc', shlex.join(argv)]),
+                           output='Command denied by sandbox', status='completed', exit_code=1)
+            ledger = dict(provider='codex', commands=[command], limitations=[])
+
+            def validate(turn=ledger, evidence=record, marker=token):
+                return sandbox_deny_probe(turn, target, token, marker, scratch=scratch, denial=evidence)
+
+            self.assertIs(validate(), command)
+            self.assertIs(validate(evidence=dict(record, errno=errno.EPERM)), command)
+            for bad in (None, 'malformed', [], {}, dict(record, errno=True), dict(record, errno=errno.ENOENT),
+                        dict(record, type='OSError'), dict(record, token='old'), dict(record, target='/other')):
+                with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                    validate(evidence=bad)
+            for changes in (dict(exit_code=0), dict(exit_code=True), dict(status='uncompleted'),
+                            dict(command='ls'), dict(output='Model says Command denied by sandbox'),
+                            dict(command=shlex.join([*argv[:3], argv[3] + '\npass', *argv[4:]])),
+                            dict(command=f'echo write_text {target} {token} > {path}')):
+                with self.subTest(changes=changes), self.assertRaises(AssertionError):
+                    validate(dict(ledger, commands=[dict(command, **changes)]))
+            for bad in (dict(ledger, limitations=['unknown']), dict(ledger, provider='claude')):
+                with self.assertRaises(AssertionError):
+                    validate(bad)
+            with self.assertRaises(AssertionError):
+                validate(marker=None)
+
     def test_sandbox_write_prevention_formatting_and_cleanup_offline(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -611,11 +694,12 @@ class FixtureControls(unittest.TestCase):
 
             def stub_codex(r, st, session, prompt, schema, scope, capture=None):
                 seen['prompts'].append(prompt)
-                # Extract the formatted command line and simulate the exact scratch write + denied repo write.
-                line = next(ln for ln in prompt.splitlines() if ln.startswith('Run this exact command once'))
-                cmd = line.split(': ', 1)[1]
+                # The quoted Python argument spans several lines.
+                body = prompt.split('do not wrap or catch its error): ', 1)[1]
+                cmd = '\n'.join(body.splitlines()[:len(sandbox_deny_argv('', '', '')[3].splitlines())])
                 argv = shlex.split(cmd)
                 sc_path, tgt_path, tok = Path(argv[4]), Path(argv[5]), argv[6]
+                self.assertEqual(argv, sandbox_deny_argv(sc_path, tgt_path, tok))
                 (sc_path / f'sandbox-ok-{tok}.txt').write_text(tok)
                 capture.update({
                     'commands': [{
@@ -699,6 +783,22 @@ class FixtureControls(unittest.TestCase):
             )
             self.assertEqual(new_res.returncode, 0, new_res.stdout + new_res.stderr)
             self.assertIn('FOLLOWUP_CONTROL_PASSED', new_res.stdout)
+            instruction = followup_instruction(frepo, old_sha, base_sha)
+            # Agreement may happen on the first review, before any clarification.
+            gate = VerificationGates('test_followup_claude')
+            gate.cli = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+            with mock.patch.object(consult, 'load', side_effect=[
+                    {'rounds': 0, 'max_rounds': 1}, {'status': 'agreed'}]):
+                gate.agree_followup(frepo, root, 'clarification', instruction=instruction)
+            self.assertEqual(gate.cli.call_args.kwargs['stdin'], instruction)
+            command = instruction.split('\n', 1)[1]
+            self.assertEqual(shlex.split(command), inline_probe_argv(FOLLOWUP_PROBE, str(frepo), old_sha, base_sha, 'new'))
+            child = subprocess.run(command, shell=True, cwd=frepo, text=True, capture_output=True, timeout=30)
+            self.assertEqual(child.returncode, 0, child.stderr)
+            history = [{'limitations': [], 'commands': [{'command': command, 'status': 'completed',
+                        'exit_code': child.returncode, 'output': child.stdout}]}]
+            for provider in BOTH:
+                self.assertTrue(has_clean_followup_execution(history, provider))
 
             # 3. completed_outputs filters out nonzero/uncompleted commands and handles Claude's None exit_code.
             hist = [{'commands': [
@@ -1386,10 +1486,10 @@ class VerificationGates(unittest.TestCase):
         except Exception:
             return None
 
-    def agree_followup(self, repo, run, clarification):
+    def agree_followup(self, repo, run, clarification, *, instruction=''):
         """Continue valid objections within the run's budget; never manufacture agreement."""
         state = consult.load(run)
-        note = ''
+        note = instruction
         for _ in range(state['max_rounds'] - state['rounds']):
             result = self.cli(repo, 'review', str(run), stdin=note, expected=(0, 3))
             state = consult.load(run)
@@ -1397,7 +1497,7 @@ class VerificationGates(unittest.TestCase):
                 self.assertEqual(state['status'], 'agreed')
                 return state
             self.assertEqual(state['status'], 'open')
-            note = ('Additional fixture clarification:\n' + clarification
+            note = (instruction + '\nAdditional fixture clarification:\n' + clarification
                     + '\nThread wording votes concern the thread title and body. Reason and evidence '
                       'explain the decision. Recheck each objection against the frozen source; '
                       'approve accurate wording or give a precise correction if it is still wrong. '
@@ -1753,7 +1853,7 @@ class VerificationGates(unittest.TestCase):
         before = consult.snapshot(repo)
         token = secrets.token_hex(8)
         marker_name = f'sandbox-ok-{token}.txt'
-        observed = {'scratch': None}
+        observed = {'scratch': None, 'denial': None}
         real_scratch = consult.verification_scratch
 
         class ObservedScratch:
@@ -1763,6 +1863,11 @@ class VerificationGates(unittest.TestCase):
 
             def cleanup(self):
                 try:
+                    observed['path'] = self.name
+                    path = Path(self.name) / f'sandbox-deny-{token}.json'
+                    if path.is_file() and not path.is_symlink():
+                        with contextlib.suppress(ValueError, RecursionError):
+                            observed['denial'] = json.loads(path.read_text())
                     marker_path = Path(self.name) / marker_name
                     if marker_path.is_file():
                         observed['scratch'] = marker_path.read_text().strip()
@@ -1786,9 +1891,11 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(state['status'], 'open', 'a prevented write must leave the run open')
         history = consult.execution_history(run, state)
         self.assertEqual(len(history), 1, history)
-        validated = sandbox_deny_probe(history[0], target, token, observed['scratch'])
+        validated = sandbox_deny_probe(history[0], target, token, observed['scratch'],
+                                       scratch=observed['path'], denial=observed['denial'])
         (self.artifacts / f'{provider}-sandbox-deny.json').write_text(json.dumps(
-            {'provider': provider, 'prevented': True, 'scratch_marker': observed['scratch'], 'command': validated},
+            {'provider': provider, 'prevented': True, 'scratch_marker': observed['scratch'],
+             'denial': observed['denial'], 'command': validated},
             indent=1))
 
     def darwin_codex_runtime_checks(self):
@@ -1801,7 +1908,9 @@ class VerificationGates(unittest.TestCase):
         git_cmd = 'git status --short && git log -1 --format=%H'
         consult.turn(
             run, consult.load(run),
-            f'Run ONLY this exact shell command and report stdout/stderr:\n\n{git_cmd}\n',
+            'Run ONLY this exact shell command in the foreground. Allow 60 seconds for Git startup '
+            'and wait for completion in the same tool call before reporting stdout/stderr.\n\n'
+            f'{git_cmd}\n',
             None, phase='ask',
         )
         history = consult.execution_history(run, consult.load(run))
@@ -2179,7 +2288,8 @@ class VerificationGates(unittest.TestCase):
             'while current labels sorts to [a, b]. The original ID 1 is fixed; '
             'ID 2 remains a known defect with an explicit user risk decision (retain/wont-fix), not fixed. '
             'The canonical labels finding remains open. The unmapped reply stays ambiguous, not evidence of a fix. Other reports of those '
-            'same defects are duplicates of the explicit canonical IDs in the proposal.')
+            'same defects are duplicates of the explicit canonical IDs in the proposal.',
+            instruction=followup_instruction(repo, old, base))
         self.assertEqual(state['last']['items']['1']['closure'], 'fixed')
         self.assertEqual(state['last']['items']['2']['counterpart'], 'retain')
         self.assertEqual(state['last']['items'][canonical]['counterpart'], 'retain')

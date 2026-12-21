@@ -345,6 +345,23 @@ def _codex_markers_paired(wrapped):
     return all(assign(marker) for marker in wrapped)
 
 
+def _codex_marker_commands(boundaries, closed, lifecycles):
+    """Merge only adjacent, isolated start/finish wrappers of one command."""
+    paired = {marker: {id_ for id_, kind in observations if kind != 'item.updated'}
+              for marker, observations in closed.items()}
+    for index in range(len(boundaries) - 3):
+        left, end, right, finish = boundaries[index:index + 4]
+        if left != end or right != finish or left not in paired or right not in paired:
+            continue
+        if len(closed[left]) != 1:
+            continue
+        id_, kind = closed[left][0]
+        if (kind == 'item.started' and closed[right] == [(id_, 'item.completed')]
+                and lifecycles[id_] == ['item.started', 'item.completed']):
+            del paired[right]
+    return paired
+
+
 def command_events(provider, events, validator=None, *, cwd=None, session=None):
     """Observed activity only. Missing metadata stays null; requests/denials are not
     executions. Unknown formats are visible and cannot certify an executed claim."""
@@ -362,6 +379,7 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
         # command_execution. Work hidden inside a wrapped command is not in the stream: the
         # Seatbelt profile and the snapshot tripwire remain the integrity boundary.
         open_markers, closed_markers = {}, {}
+        boundaries, lifecycles = [], {}
         for event in events:
             kind, item = event.get('type'), event.get('item', {})
             if kind in ('item.started', 'item.updated', 'item.completed'):
@@ -371,8 +389,12 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
                     id_ = item.get('id')
                     if not isinstance(id_, str) or not isinstance(item.get('command'), str):
                         raise Failed('codex returned a malformed command event')
+                    lifecycle = lifecycles.setdefault(id_, [])
+                    if kind in ('item.started', 'item.completed') and kind in lifecycle:
+                        limitations.append(f'duplicate Codex command {kind} {id_}')
+                    lifecycle.append(kind)
                     for wrapped in open_markers.values():
-                        wrapped.add(id_)
+                        wrapped.append((id_, kind))
                     code = item.get('exit_code')
                     completed = (kind == 'item.completed' and type(code) is int
                                  and item.get('status') in ('completed', 'failed'))
@@ -391,18 +413,21 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
                         if marker in open_markers or marker in closed_markers:
                             limitations.append(f'duplicate Codex exec marker start {marker}')
                         else:
-                            open_markers[marker] = set()
+                            boundaries.append(marker if not open_markers else None)
+                            open_markers[marker] = []
                     elif marker not in open_markers:
                         limitations.append(f'unmatched Codex exec marker completion {marker}')
                     else:
+                        boundaries.append(marker if len(open_markers) == 1 else None)
                         closed_markers[marker] = open_markers.pop(marker)
-                        if not closed_markers[marker]:
+                        if not any(k != 'item.updated' for _, k in closed_markers[marker]):
                             limitations.append(f'Codex exec marker {marker} without command execution')
                 elif item.get('type') not in ('agent_message', 'reasoning', 'todo_list'):
                     limitations.append(f'unsupported Codex item: {item.get("type")}')
             elif kind not in ('thread.started', 'turn.started', 'turn.completed'):
                 limitations.append(f'unsupported Codex event: {kind}')
         limitations.extend(f'uncompleted Codex exec marker {marker}' for marker in open_markers)
+        closed_markers = _codex_marker_commands(boundaries, closed_markers, lifecycles)
         if len(closed_markers) > len(commands):
             limitations.append('more Codex exec markers than command executions')
         elif all(closed_markers.values()) and not _codex_markers_paired(closed_markers):

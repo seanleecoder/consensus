@@ -1711,7 +1711,21 @@ class CodexToolCallCapture(unittest.TestCase):
         self.assertEqual(observed, capture('codex', [*extra, *events]))
         self.assertTrue(consult.has_execution([observed]))
         shared = [start, other_start, *events, end, other_end]
+        split = [start, events[0], end, other_start, events[1], other_end]
+        failed = [{**e, 'item': {**e['item'], 'id': 'cmd-2'}} for e in execution_events('codex', code=1)]
+        observed = capture('codex', [*split, third_start, *failed, third_end])
+        self.assertEqual(observed, capture('codex', [*events, *failed]))
+        self.assertEqual(observed['limitations'], [])
+        self.assertEqual([c['exit_code'] for c in observed['commands']], [0, 1])
+        update = dict(events[0], type='item.updated')
         for name, stream in (
+            ('overlapping endpoints', [start, events[0], other_start, end, events[1], other_end]),
+            ('reversed', [start, events[1], end, other_start, events[0], other_end]),
+            ('update only', [events[0], start, update, end, events[1]]),
+            ('missing completion', [start, events[0], end, other_start, update, other_end]),
+            ('extra update', [start, events[0], update, end, other_start, events[1], other_end]),
+            ('duplicate command start', [events[0], *split]),
+            ('intervening marker', [*split[:3], third_start, *extra, third_end, *split[3:]]),
             ('alone', [start, end]),
             ('never completed', [start, *events]),
             ('never started', [*events, end]),
@@ -4272,6 +4286,71 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         self.assertIn(str(escaping), seen)
 
 
+def plugin_indicators(request):
+    """Read Codex 0.179.0 tool definitions and developer directives only."""
+    found = set()
+    tools = list(request.get('tools', []))
+    sections = []
+    for item in request['input']:
+        if item.get('type') == 'additional_tools':
+            tools.extend(item['tools'])
+        elif item.get('role') == 'developer':
+            sections.extend(block['text'] for block in item['content'])
+    if not tools or not sections:
+        raise ValueError('missing tool definitions or developer instructions')
+    while tools:
+        tool = tools.pop()
+        name = tool['name']
+        if tool['type'] == 'namespace':
+            tools.extend(tool['tools'])
+        if name in ('mcp__cua_repl', 'request_plugin_install', 'mcp__codex_apps__plugin_management'):
+            found.add(name)
+    for section in sections:
+        if section.startswith('<tools>\nDeferred tool namespaces:'):
+            if re.search(r'^- mcp__codex_apps__plugin_management:', section, re.M):
+                found.add('deferred plugin management')
+        if section.startswith('<skills_instructions>') and re.search(
+                r'^- `r\d+` = `[^\n`]+/plugins/cache/', section, re.M):
+            found.add('plugin skills')
+        if '<recommended_plugins>' in section.splitlines():
+            found.add('recommended plugins')
+    return found
+
+
+def check_plugin_removal(control, flagged):
+    exposed = plugin_indicators(control)
+    if not {'mcp__cua_repl', 'deferred plugin management'} <= exposed:
+        raise AssertionError(f'Codex positive control incomplete, observed {sorted(exposed)}')
+    remaining = plugin_indicators(flagged)
+    if remaining:
+        raise AssertionError(f'Codex flags left plugin indicators {sorted(remaining)}')
+
+
+class PluginRequestControls(unittest.TestCase):
+    def test_plugin_removal(self):
+        def request(tool, instruction):
+            tools = [{'type': 'function', 'name': 'exec'}]
+            if tool:
+                tools.append({'type': 'namespace', 'name': 'mcp__cua_repl', 'tools': []})
+            text = '<tools>\nDeferred tool namespaces:\n'
+            if instruction:
+                text += '- mcp__codex_apps__plugin_management: Search plugins'
+            return {'input': [{'type': 'additional_tools', 'tools': tools},
+                              {'role': 'developer', 'content': [{'text': text}]},
+                              {'role': 'user', 'content': [{'text': 'request_plugin_install'}]}]}
+
+        control, clean = request(True, True), request(False, False)
+        check_plugin_removal(control, clean)
+        for partial in (request(True, False), request(False, True), control):
+            with self.assertRaisesRegex(AssertionError, 'left plugin'):
+                check_plugin_removal(control, partial)
+        with self.assertRaisesRegex(AssertionError, 'positive control'):
+            check_plugin_removal(clean, clean)
+        for malformed in ({}, {'input': []}, {'input': [{'type': 'additional_tools'}]}):
+            with self.assertRaises((KeyError, ValueError)):
+                check_plugin_removal(control, malformed)
+
+
 @unittest.skipUnless(os.environ.get('CONSENSUS_CAPTURE') == '1' and shutil.which('codex'),
                      'live: runs the installed codex with your config; set CONSENSUS_CAPTURE=1')
 class CodexCapture(unittest.TestCase):
@@ -4281,12 +4360,9 @@ class CodexCapture(unittest.TestCase):
     the user's Codex config and login.
 
     Output events cannot show this: they omit code-mode calls. The control run, with
-    the user's config and no flags, must show what the flags remove, or the capture
-    proves nothing. App connectors never load against a loopback provider, so this
-    cannot show their removal; that rests on `--disable apps`. Re-run after a Codex
-    update: feature and tool names move.
+    the user's config and no flags, must expose both the computer-use plugin
+    namespace and the deferred plugin management directive. Recheck after CLI updates.
     """
-    MARKERS = ('request_plugin_install', '<recommended_plugins>')
 
     def capture(self, argv):
         bodies = []
@@ -4321,16 +4397,17 @@ class CodexCapture(unittest.TestCase):
             except ValueError:
                 continue
             if meta.get('request_kind') == 'turn':
-                return body
-        return bodies[0]
+                return json.loads(body)
+        self.fail('Codex sent no recognizable turn request')
+
+    def check_flags(self, argv):
+        control = self.capture(['codex', 'exec', '-c', 'sandbox_mode="read-only"', '--json', '-o', os.devnull, '-'])
+        flagged = self.capture(argv)
+        check_plugin_removal(control, flagged)
+        return flagged
 
     def test_flags_remove_plugin_tools(self):
-        control = self.capture(['codex', 'exec', '-c', 'sandbox_mode="read-only"', '--json', '-o', os.devnull, '-'])
-        for marker in self.MARKERS:
-            self.assertIn(marker, control, 'positive control lost its marker: re-derive MARKERS')
-        flagged = self.capture(consult.providers.codex_argv(None, os.devnull, None))
-        for marker in self.MARKERS:
-            self.assertNotIn(marker, flagged)
+        self.check_flags(consult.providers.codex_argv(None, os.devnull, None))
 
     def test_verify_profile_flags_remove_plugin_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4343,11 +4420,9 @@ class CodexCapture(unittest.TestCase):
                 None, os.devnull, None, phase='verify',
                 repo=repo, scratch=scratch, state_root=root / 'state',
             )
-            flagged = self.capture(argv)
-            for marker in self.MARKERS:
-                self.assertNotIn(marker, flagged)
+            flagged = self.check_flags(argv)
             if consult.platform_policy.is_darwin():
-                meta = json.loads(json.loads(flagged).get('client_metadata', {}).get('x-codex-turn-metadata', '{}'))
+                meta = json.loads(flagged['client_metadata']['x-codex-turn-metadata'])
                 self.assertEqual(meta.get('sandbox'), 'seatbelt')
 
 
