@@ -1694,6 +1694,7 @@ class CodexToolCallCapture(unittest.TestCase):
 
         start, end = markers('tool-1')
         other_start, other_end = markers('tool-2')
+        third_start, third_end = markers('tool-3')
         events = execution_events('codex')
         capture = consult.capture.command_events
         # Both orderings observed from Codex 0.179.0: interleaved, and nested.
@@ -1703,13 +1704,23 @@ class CodexToolCallCapture(unittest.TestCase):
                 self.assertEqual(observed['commands'], capture('codex', events)['commands'])
                 self.assertEqual(observed['limitations'], [])
                 self.assertTrue(consult.has_execution([observed]))
+        # The first marker can take either command, the second only cmd-1.
+        extra = command('cmd-2')
+        overlap = [start, *extra, other_start, *events, end, other_end]
+        observed = capture('codex', overlap)
+        self.assertEqual(observed, capture('codex', [*extra, *events]))
+        self.assertTrue(consult.has_execution([observed]))
+        shared = [start, other_start, *events, end, other_end]
         for name, stream in (
             ('alone', [start, end]),
             ('never completed', [start, *events]),
             ('never started', [*events, end]),
             ('duplicate start', [start, *events, end, start, *command('cmd-2'), end]),
             ('wraps no command', [start, *events, end, other_start, other_end]),
-            ('shares one command', [start, other_start, *events, end, other_end]),
+            ('shares one command', shared),
+            ('unrelated before', [*extra, *shared]),
+            ('unrelated after', [*shared, *extra]),
+            ('third marker wraps two', [*shared, third_start, *extra, *command('cmd-3'), third_end]),
         ):
             with self.subTest(name=name):
                 observed = capture('codex', stream)

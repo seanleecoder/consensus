@@ -72,8 +72,10 @@ Codex 0.179.0 wraps each shell command in a bare `tool_call` marker pair: exactl
 `{type, item}` on `item.started`/`item.completed`, with `item` exactly `{id, type: tool_call,
 tool: exec}` and a nonblank string id. Markers grant no credit. A marker that is
 started twice, completed without a start, never completed or wraps no `command_execution`
-becomes a capture limitation. So does a turn with more markers than commands, and any other
-`tool_call` shape. Work hidden inside a wrapped command is not in the stream. The Seatbelt
+becomes a capture limitation. Each marker must be assignable to a distinct command ID
+observed while it was open. Overlap is allowed, but an unrelated command cannot make up
+for two markers that both saw only the same command. Any other `tool_call` shape also
+limits capture. Work hidden inside a wrapped command is not in the stream. The Seatbelt
 profile and the snapshot tripwire remain the integrity boundary.
 Claude's native nonzero error wrapper supplies its exit code. Successful stdout beginning
 with `Exit code N` remains ordinary output with missing exit metadata left unset. The reusable

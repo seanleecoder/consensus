@@ -318,6 +318,33 @@ def grok_events(events, validator=None):
     return {'commands': list(commands.values()), 'limitations': list(dict.fromkeys(limitations))}
 
 
+def _codex_markers_paired(wrapped):
+    """Can each marker take a distinct command it observed while open?"""
+    owner = {}
+
+    def assign(marker):
+        # Follow occupied commands to their owners until we find a free one.
+        pending = [marker]
+        previous = {marker: None}
+        while pending:
+            current = pending.pop()
+            for command in wrapped[current]:
+                if command not in owner:
+                    # Reassign along the path back to the new marker.
+                    owner[command] = current
+                    while current != marker:
+                        current, command = previous[current]
+                        owner[command] = current
+                    return True
+                other = owner[command]
+                if other not in previous:
+                    previous[other] = current, command
+                    pending.append(other)
+        return False
+
+    return all(assign(marker) for marker in wrapped)
+
+
 def command_events(provider, events, validator=None, *, cwd=None, session=None):
     """Observed activity only. Missing metadata stays null; requests/denials are not
     executions. Unknown formats are visible and cannot certify an executed claim."""
@@ -334,7 +361,7 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
         # earns no credit; it is accepted only when it opens, closes once and wraps a captured
         # command_execution. Work hidden inside a wrapped command is not in the stream: the
         # Seatbelt profile and the snapshot tripwire remain the integrity boundary.
-        open_markers, closed_markers = {}, set()
+        open_markers, closed_markers = {}, {}
         for event in events:
             kind, item = event.get('type'), event.get('item', {})
             if kind in ('item.started', 'item.updated', 'item.completed'):
@@ -368,8 +395,8 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
                     elif marker not in open_markers:
                         limitations.append(f'unmatched Codex exec marker completion {marker}')
                     else:
-                        closed_markers.add(marker)
-                        if not open_markers.pop(marker):
+                        closed_markers[marker] = open_markers.pop(marker)
+                        if not closed_markers[marker]:
                             limitations.append(f'Codex exec marker {marker} without command execution')
                 elif item.get('type') not in ('agent_message', 'reasoning', 'todo_list'):
                     limitations.append(f'unsupported Codex item: {item.get("type")}')
@@ -378,6 +405,8 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
         limitations.extend(f'uncompleted Codex exec marker {marker}' for marker in open_markers)
         if len(closed_markers) > len(commands):
             limitations.append('more Codex exec markers than command executions')
+        elif all(closed_markers.values()) and not _codex_markers_paired(closed_markers):
+            limitations.append('Codex exec markers cannot be paired with distinct command executions')
     else:
         uses, results, denials = {}, {}, set()
         progress = set()

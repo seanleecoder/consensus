@@ -7,10 +7,11 @@
   and confirmed Antigravity quota exhaustion without adding message text.
 - Codex 0.179.0 `tool_call` markers for `exec` no longer invalidate captured
   commands or count as executions themselves. A marker must start and complete once,
-  with exactly the observed envelope, and wrap a `command_execution`; anything else
-  is a capture limitation. The live follow-up gate accepts independent probes when
-  a successful command in a limitation-free turn prints an observation of the
-  fixture's behaviour.
+  with exactly the observed envelope. Each marker must match a distinct
+  `command_execution` observed while open. The live follow-up gate accepts independent
+  probes when a successful command in a limitation-free turn prints a complete
+  result line or a top-level JSON result. Quoted claims and embedded probe
+  sentinels no longer satisfy the gate.
 - Plan and debug runs leave `plan.md` for the driver to create. Review
   reports a missing or empty file before calling a provider. The optional
   `--compact` flag on `findings`, `assess` and `review` prints summaries and

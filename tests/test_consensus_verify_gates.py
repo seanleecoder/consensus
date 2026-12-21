@@ -105,18 +105,31 @@ def completed_outputs(history, provider):
     )
 
 
+RESULT_SEPARATOR = r'(?:\s+|\s*(?:[:=]|==|->|=>)\s*)'
 FOLLOWUP_OBSERVATIONS = (
-    re.compile(r'FOLLOWUP_CONTROL_PASSED'),
-    re.compile(r"""\[\s*['"]a['"]\s*,\s*['"]b['"]\s*\]"""),  # current labels() regression
-    re.compile(r'\b(?:fixed_case\s*\(\s*\)|now_fixed\b)[^\n]{0,20}\btrue\b', re.I),
-    re.compile(r'\ballowed\s*\(\s*0\s*\)[^\n]{0,20}\btrue\b', re.I),
-    re.compile(r'\bboundary\b[^\n]{0,20}\[\s*false\s*,\s*true\s*,\s*true\s*\]', re.I),
+    re.compile(rf'(?:(?:labels(?:\(\))?|now_labels){RESULT_SEPARATOR}|True\s+True\s+)?'
+               r"""\[\s*(?:'a'|"a")\s*,\s*(?:'b'|"b")\s*\]"""),
+    re.compile(rf'(?:fixed_case\s*\(\s*\)|now_fixed|allowed\s*\(\s*0\s*\)){RESULT_SEPARATOR}true', re.I),
+    re.compile(rf'(?:boundary|"boundary"){RESULT_SEPARATOR}\[\s*false\s*,\s*true\s*,\s*true\s*\]', re.I),
 )
 
 
 def observes_followup_fixture(output):
-    """A behavioural observation of the follow-up fixture, not pwd/git status or a source dump."""
-    return any(pattern.search(output) for pattern in FOLLOWUP_OBSERVATIONS)
+    """Match complete result lines so quoted claims and archived evidence don't count."""
+    for raw in output.splitlines():
+        line = raw.strip()
+        if line == 'FOLLOWUP_CONTROL_PASSED' or any(p.fullmatch(line) for p in FOLLOWUP_OBSERVATIONS):
+            return True
+        if line.startswith('{'):
+            try:
+                result = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            boundary = result.get('boundary')
+            if (result.get('now_fixed') is True or result.get('now_labels') == ['a', 'b']
+                    or (boundary == [False, True, True] and all(type(v) is bool for v in boundary))):
+                return True
+    return False
 
 
 def has_clean_followup_execution(history, provider):
@@ -327,22 +340,34 @@ class FixtureControls(unittest.TestCase):
 
     def test_clean_followup_execution(self):
         def turn(**changes):
-            command = {'status': 'completed', 'exit_code': 0, 'output': "['a', 'b']\n", **changes}
+            command = {'command': 'python3 -B /tmp/probe.py', 'status': 'completed',
+                       'exit_code': 0, 'output': "['a', 'b']\n", **changes}
             return {'commands': [command], 'limitations': []}
 
         observations = ('{"now_fixed": true}\nFOLLOWUP_CONTROL_PASSED\n', "['a', 'b']\n", '["a", "b"]',
-                        'fixed_case() -> True', 'allowed(0): True', '"boundary": [false, true, true]')
+                        'fixed_case() -> True', 'allowed(0): True', '"boundary": [false, true, true]',
+                        'result\nFOLLOWUP_CONTROL_PASSED\n', '{"now_fixed": true}',
+                        '{"now_labels":["a","b"]}', '{"boundary":[false,true,true]}',
+                        "labels() => ['a', 'b']", "True True ['a', 'b']", 'now_fixed=True')
+        claims = ('fixed_case() returns False, but the health flag must be True.\n'
+                  'allowed(0) returns True although only positive values are allowed.')
         unrelated = ('/tmp/repo\n', 'On branch main\nnothing to commit, working tree clean\n',
                      'abc1234 fix health flag and change labels\n', 'independent probe',
-                     'def fixed_case():\n    return True\n', 'return sorted(set(["b", "a", "b"]))\n')
+                     'def fixed_case():\n    return True\n', 'return sorted(set(["b", "a", "b"]))\n',
+                     claims, "labels() returns ['a', 'b'] instead of ['b', 'a']", FOLLOWUP_PROBE,
+                     json.dumps({'claim': claims}), json.dumps({'evidence': 'ok\nFOLLOWUP_CONTROL_PASSED\n'}),
+                     '{"boundary":[0,1,1]}', '{"now_fixed":1}', '{"previous":{"now_fixed":true}}',
+                     '{"now_fixed":true', 'print("FOLLOWUP_CONTROL_PASSED")')
         for output in observations:
             with self.subTest(output=output):
-                self.assertTrue(has_clean_followup_execution([turn(output=output)], 'codex'))
+                wrapped = turn(command="sh -lc 'python3 -B /tmp/probe.py'", output=output)
+                self.assertTrue(has_clean_followup_execution([wrapped], 'codex'))
                 self.assertTrue(has_clean_followup_execution([turn(output=output, exit_code=None)], 'claude'))
         for output in unrelated:
             for provider in ('claude', 'codex'):
                 with self.subTest(provider=provider, output=output):
-                    self.assertFalse(has_clean_followup_execution([turn(output=output)], provider))
+                    command = "jq -r '.registry[].claim' sources/parent-snapshot.json" if output == claims else 'cat file'
+                    self.assertFalse(has_clean_followup_execution([turn(command=command, output=output)], provider))
         self.assertFalse(has_clean_followup_execution([turn(exit_code=None)], 'codex'))
         limited = {**turn(), 'limitations': ['unsupported item']}
         failed = turn(exit_code=1)
