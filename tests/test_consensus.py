@@ -1681,6 +1681,43 @@ def execution_events(provider, code=0, denied=False, transport=False):
                  'decision': 'deny' if denied else 'accept'}}]}]
 
 
+class CodexToolCallCapture(unittest.TestCase):
+    marker = {'type': 'tool_call', 'id': 'tool-1', 'tool': 'exec'}
+
+    def test_exec_markers_never_supply_execution_evidence(self):
+        start = {'type': 'item.started', 'item': self.marker}
+        end = {'type': 'item.completed', 'item': self.marker}
+        events = execution_events('codex')
+        capture = consult.capture.command_events
+        observed = capture('codex', [start, *events, end])
+        self.assertEqual(observed['commands'], capture('codex', events)['commands'])
+        self.assertEqual(observed['limitations'], [])
+        self.assertTrue(consult.has_execution([observed]))
+        alone = capture('codex', [start, end])
+        self.assertEqual(alone, {'commands': [], 'limitations': []})
+        self.assertFalse(consult.has_execution([alone]))
+        unfinished = capture('codex', [start, events[0], end])
+        self.assertEqual(unfinished['commands'][0]['status'], 'uncompleted')
+        self.assertFalse(consult.has_execution([unfinished]))
+
+    def test_unsupported_items_limit_even_successful_commands(self):
+        for kind, item in (
+            ('item.started', {**self.marker, 'tool': 'mcp'}),
+            ('item.completed', {**self.marker, 'tool': 'apply_patch'}),
+            ('item.completed', {'type': 'tool_call', 'tool': 'exec'}),
+            ('item.started', {**self.marker, 'id': ''}),
+            ('item.completed', {**self.marker, 'id': 1}),
+            ('item.completed', {**self.marker, 'output': 'extra'}),
+            ('item.updated', self.marker),
+            ('item.completed', {**self.marker, 'type': 'unknown'}),
+        ):
+            with self.subTest(kind=kind, item=item):
+                events = [*execution_events('codex'), {'type': kind, 'item': item}]
+                observed = consult.capture.command_events('codex', events)
+                self.assertEqual(observed['limitations'], [f'unsupported Codex item: {item["type"]}'])
+                self.assertFalse(consult.has_execution([observed]))
+
+
 def claude_heartbeat(parent='cmd-1', n=1, **fields):
     """Sanitized native heartbeat envelope from retained Claude captures."""
     return {'type': 'tool_progress', 'tool_use_id': f'{parent}-heartbeat-{n}',

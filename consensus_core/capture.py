@@ -348,6 +348,12 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
                                      'metadata': {'event': kind, 'status': item.get('status')}}
                     if kind == 'item.completed' and not completed:
                         limitations.append(f'unrecognized command completion {id_}')
+                elif (kind in ('item.started', 'item.completed')
+                      and item.get('type') == 'tool_call' and item.get('tool') == 'exec'
+                      and set(item) == {'id', 'type', 'tool'}
+                      and isinstance(item['id'], str) and item['id']):
+                    # Codex 0.179.0 exec markers carry no execution evidence.
+                    continue
                 elif item.get('type') not in ('agent_message', 'reasoning', 'todo_list'):
                     limitations.append(f'unsupported Codex item: {item.get("type")}')
             elif kind not in ('thread.started', 'turn.started', 'turn.completed'):

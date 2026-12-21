@@ -104,6 +104,17 @@ def completed_outputs(history, provider):
     )
 
 
+def has_clean_followup_execution(history, provider):
+    """Allow independent probes, but require successful output from a clean turn."""
+    ok_codes = (0,) if provider == 'codex' else (0, None)
+    return consult.has_execution(history) and any(
+        c.get('status') == 'completed' and c.get('exit_code') in ok_codes
+        and isinstance(c.get('output'), str) and c['output'].strip()
+        for turn in history if not turn.get('limitations')
+        for c in turn.get('commands', ())
+    )
+
+
 def _escape_format_braces(text):
     return text.replace('{', '{{').replace('}', '}}')
 
@@ -297,6 +308,24 @@ process_info, direct_children = base.process_info, base.direct_children
 class FixtureControls(unittest.TestCase):
     """Offline: the blocked claim's question is real and answerable with the prerequisites,
     and the heartbeat matcher credits only the probe's own evidence."""
+
+    def test_clean_followup_execution(self):
+        def turn(**changes):
+            command = {'status': 'completed', 'exit_code': 0, 'output': 'independent probe', **changes}
+            return {'commands': [command], 'limitations': []}
+
+        self.assertTrue(has_clean_followup_execution([turn()], 'codex'))
+        self.assertTrue(has_clean_followup_execution([turn(exit_code=None)], 'claude'))
+        self.assertFalse(has_clean_followup_execution([turn(exit_code=None)], 'codex'))
+        limited = {**turn(), 'limitations': ['unsupported item']}
+        failed = turn(exit_code=1)
+        self.assertTrue(consult.has_execution([failed, limited]))
+        for provider in ('claude', 'codex'):
+            for history in ([failed], [turn(status='denied')], [turn(status='uncompleted')],
+                            [turn(output='')], [turn(output='  \n')], [turn(output=None)],
+                            [limited], [failed, limited]):
+                with self.subTest(provider=provider, history=history):
+                    self.assertFalse(has_clean_followup_execution(history, provider))
 
     def test_every_live_case_declares_its_prerequisites(self):
         cases = {name for name in dir(VerificationGates) if name.startswith('test_')}
@@ -2103,8 +2132,8 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(state['last']['items']['2']['counterpart'], 'retain')
         self.assertEqual(state['last']['items'][canonical]['counterpart'], 'retain')
         history = consult.execution_history(child, state)
-        self.assertTrue(consult.has_execution(history), 'No fresh observed execution in the follow-up')
-        self.assertIn('FOLLOWUP_CONTROL_PASSED', completed_outputs(history, provider))
+        self.assertTrue(has_clean_followup_execution(history, provider),
+                        'Expected nonblank output from a successful command in a clean follow-up turn')
         # Capture is pinned before answer validation, so a rejected-then-corrected turn has a ledger
         # too: reconcile every assess/review call on this run, in call order.
         made = [c['verb'] for c in self.calls if c.get('run') == str(child) and c['verb'] in ('assess', 'review')]
