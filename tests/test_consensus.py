@@ -1681,6 +1681,79 @@ def execution_events(provider, code=0, denied=False, transport=False):
                  'decision': 'deny' if denied else 'accept'}}]}]
 
 
+class CodexToolCallCapture(unittest.TestCase):
+    marker = {'type': 'tool_call', 'id': 'tool-1', 'tool': 'exec'}
+
+    def test_exec_markers_never_supply_execution_evidence(self):
+        def markers(id_):
+            item = {**self.marker, 'id': id_}
+            return {'type': 'item.started', 'item': item}, {'type': 'item.completed', 'item': item}
+
+        def command(id_):
+            return [{**e, 'item': {**e['item'], 'id': id_}} for e in execution_events('codex')]
+
+        start, end = markers('tool-1')
+        other_start, other_end = markers('tool-2')
+        third_start, third_end = markers('tool-3')
+        events = execution_events('codex')
+        capture = consult.capture.command_events
+        # Both orderings observed from Codex 0.179.0: interleaved, and nested.
+        for stream in ([start, events[0], end, events[1]], [start, *events, end]):
+            with self.subTest(stream=stream):
+                observed = capture('codex', stream)
+                self.assertEqual(observed['commands'], capture('codex', events)['commands'])
+                self.assertEqual(observed['limitations'], [])
+                self.assertTrue(consult.has_execution([observed]))
+        # The first marker can take either command, the second only cmd-1.
+        extra = command('cmd-2')
+        overlap = [start, *extra, other_start, *events, end, other_end]
+        observed = capture('codex', overlap)
+        self.assertEqual(observed, capture('codex', [*extra, *events]))
+        self.assertTrue(consult.has_execution([observed]))
+        shared = [start, other_start, *events, end, other_end]
+        for name, stream in (
+            ('alone', [start, end]),
+            ('never completed', [start, *events]),
+            ('never started', [*events, end]),
+            ('duplicate start', [start, *events, end, start, *command('cmd-2'), end]),
+            ('wraps no command', [start, *events, end, other_start, other_end]),
+            ('shares one command', shared),
+            ('unrelated before', [*extra, *shared]),
+            ('unrelated after', [*shared, *extra]),
+            ('third marker wraps two', [*shared, third_start, *extra, *command('cmd-3'), third_end]),
+        ):
+            with self.subTest(name=name):
+                observed = capture('codex', stream)
+                self.assertNotEqual(observed['limitations'], [])
+                self.assertFalse(consult.has_execution([observed]))
+        unfinished = capture('codex', [start, events[0], end])
+        self.assertEqual(unfinished['commands'][0]['status'], 'uncompleted')
+        self.assertFalse(consult.has_execution([unfinished]))
+
+    def test_unsupported_items_limit_even_successful_commands(self):
+        for kind, item in (
+            ('item.started', {**self.marker, 'tool': 'mcp'}),
+            ('item.completed', {**self.marker, 'tool': 'apply_patch'}),
+            ('item.completed', {'type': 'tool_call', 'tool': 'exec'}),
+            ('item.started', {**self.marker, 'id': ''}),
+            ('item.started', {**self.marker, 'id': '   '}),
+            ('item.completed', {**self.marker, 'id': 1}),
+            ('item.completed', {**self.marker, 'output': 'extra'}),
+            ('item.updated', self.marker),
+            ('item.completed', {**self.marker, 'type': 'unknown'}),
+        ):
+            with self.subTest(kind=kind, item=item):
+                events = [*execution_events('codex'), {'type': kind, 'item': item}]
+                observed = consult.capture.command_events('codex', events)
+                self.assertEqual(observed['limitations'], [f'unsupported Codex item: {item["type"]}'])
+                self.assertFalse(consult.has_execution([observed]))
+        extra = {'type': 'item.completed', 'item': self.marker, 'nested': ['write']}
+        observed = consult.capture.command_events(
+            'codex', [{'type': 'item.started', 'item': self.marker}, *execution_events('codex'), extra])
+        self.assertIn('unsupported Codex item: tool_call', observed['limitations'])
+        self.assertFalse(consult.has_execution([observed]))
+
+
 def claude_heartbeat(parent='cmd-1', n=1, **fields):
     """Sanitized native heartbeat envelope from retained Claude captures."""
     return {'type': 'tool_progress', 'tool_use_id': f'{parent}-heartbeat-{n}',
