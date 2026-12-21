@@ -330,6 +330,11 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
     commands, limitations = {}, []
     cwd = None
     if provider == 'codex':
+        # Codex 0.179.0 wraps each shell command in a bare tool_call/exec marker pair. A marker
+        # earns no credit; it is accepted only when it opens, closes once and wraps a captured
+        # command_execution. Work hidden inside a wrapped command is not in the stream: the
+        # Seatbelt profile and the snapshot tripwire remain the integrity boundary.
+        open_markers, closed_markers = {}, set()
         for event in events:
             kind, item = event.get('type'), event.get('item', {})
             if kind in ('item.started', 'item.updated', 'item.completed'):
@@ -339,6 +344,8 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
                     id_ = item.get('id')
                     if not isinstance(id_, str) or not isinstance(item.get('command'), str):
                         raise Failed('codex returned a malformed command event')
+                    for wrapped in open_markers.values():
+                        wrapped.add(id_)
                     code = item.get('exit_code')
                     completed = (kind == 'item.completed' and type(code) is int
                                  and item.get('status') in ('completed', 'failed'))
@@ -348,16 +355,29 @@ def command_events(provider, events, validator=None, *, cwd=None, session=None):
                                      'metadata': {'event': kind, 'status': item.get('status')}}
                     if kind == 'item.completed' and not completed:
                         limitations.append(f'unrecognized command completion {id_}')
-                elif (kind in ('item.started', 'item.completed')
+                elif (kind in ('item.started', 'item.completed') and set(event) == {'type', 'item'}
                       and item.get('type') == 'tool_call' and item.get('tool') == 'exec'
                       and set(item) == {'id', 'type', 'tool'}
-                      and isinstance(item['id'], str) and item['id']):
-                    # Codex 0.179.0 exec markers carry no execution evidence.
-                    continue
+                      and isinstance(item['id'], str) and item['id'].strip()):
+                    marker = item['id']
+                    if kind == 'item.started':
+                        if marker in open_markers or marker in closed_markers:
+                            limitations.append(f'duplicate Codex exec marker start {marker}')
+                        else:
+                            open_markers[marker] = set()
+                    elif marker not in open_markers:
+                        limitations.append(f'unmatched Codex exec marker completion {marker}')
+                    else:
+                        closed_markers.add(marker)
+                        if not open_markers.pop(marker):
+                            limitations.append(f'Codex exec marker {marker} without command execution')
                 elif item.get('type') not in ('agent_message', 'reasoning', 'todo_list'):
                     limitations.append(f'unsupported Codex item: {item.get("type")}')
             elif kind not in ('thread.started', 'turn.started', 'turn.completed'):
                 limitations.append(f'unsupported Codex event: {kind}')
+        limitations.extend(f'uncompleted Codex exec marker {marker}' for marker in open_markers)
+        if len(closed_markers) > len(commands):
+            limitations.append('more Codex exec markers than command executions')
     else:
         uses, results, denials = {}, {}, set()
         progress = set()

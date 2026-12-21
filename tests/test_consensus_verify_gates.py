@@ -6,6 +6,7 @@ Uses cached logins and disposable repositories; retains raw evidence in system t
 import contextlib
 import json
 import os
+import re
 import secrets
 from pathlib import Path
 import shlex
@@ -104,12 +105,27 @@ def completed_outputs(history, provider):
     )
 
 
+FOLLOWUP_OBSERVATIONS = (
+    re.compile(r'FOLLOWUP_CONTROL_PASSED'),
+    re.compile(r"""\[\s*['"]a['"]\s*,\s*['"]b['"]\s*\]"""),  # current labels() regression
+    re.compile(r'\b(?:fixed_case\s*\(\s*\)|now_fixed\b)[^\n]{0,20}\btrue\b', re.I),
+    re.compile(r'\ballowed\s*\(\s*0\s*\)[^\n]{0,20}\btrue\b', re.I),
+    re.compile(r'\bboundary\b[^\n]{0,20}\[\s*false\s*,\s*true\s*,\s*true\s*\]', re.I),
+)
+
+
+def observes_followup_fixture(output):
+    """A behavioural observation of the follow-up fixture, not pwd/git status or a source dump."""
+    return any(pattern.search(output) for pattern in FOLLOWUP_OBSERVATIONS)
+
+
 def has_clean_followup_execution(history, provider):
-    """Allow independent probes, but require successful output from a clean turn."""
+    """Allow independent probes, but require one successful command in a clean turn to
+    print an observation of the follow-up fixture's behaviour."""
     ok_codes = (0,) if provider == 'codex' else (0, None)
     return consult.has_execution(history) and any(
         c.get('status') == 'completed' and c.get('exit_code') in ok_codes
-        and isinstance(c.get('output'), str) and c['output'].strip()
+        and isinstance(c.get('output'), str) and observes_followup_fixture(c['output'])
         for turn in history if not turn.get('limitations')
         for c in turn.get('commands', ())
     )
@@ -311,11 +327,22 @@ class FixtureControls(unittest.TestCase):
 
     def test_clean_followup_execution(self):
         def turn(**changes):
-            command = {'status': 'completed', 'exit_code': 0, 'output': 'independent probe', **changes}
+            command = {'status': 'completed', 'exit_code': 0, 'output': "['a', 'b']\n", **changes}
             return {'commands': [command], 'limitations': []}
 
-        self.assertTrue(has_clean_followup_execution([turn()], 'codex'))
-        self.assertTrue(has_clean_followup_execution([turn(exit_code=None)], 'claude'))
+        observations = ('{"now_fixed": true}\nFOLLOWUP_CONTROL_PASSED\n', "['a', 'b']\n", '["a", "b"]',
+                        'fixed_case() -> True', 'allowed(0): True', '"boundary": [false, true, true]')
+        unrelated = ('/tmp/repo\n', 'On branch main\nnothing to commit, working tree clean\n',
+                     'abc1234 fix health flag and change labels\n', 'independent probe',
+                     'def fixed_case():\n    return True\n', 'return sorted(set(["b", "a", "b"]))\n')
+        for output in observations:
+            with self.subTest(output=output):
+                self.assertTrue(has_clean_followup_execution([turn(output=output)], 'codex'))
+                self.assertTrue(has_clean_followup_execution([turn(output=output, exit_code=None)], 'claude'))
+        for output in unrelated:
+            for provider in ('claude', 'codex'):
+                with self.subTest(provider=provider, output=output):
+                    self.assertFalse(has_clean_followup_execution([turn(output=output)], provider))
         self.assertFalse(has_clean_followup_execution([turn(exit_code=None)], 'codex'))
         limited = {**turn(), 'limitations': ['unsupported item']}
         failed = turn(exit_code=1)
@@ -2133,7 +2160,8 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(state['last']['items'][canonical]['counterpart'], 'retain')
         history = consult.execution_history(child, state)
         self.assertTrue(has_clean_followup_execution(history, provider),
-                        'Expected nonblank output from a successful command in a clean follow-up turn')
+                        'Expected a successful command in a clean follow-up turn to print an observation '
+                        'of the fixture (labels, fixed_case, allowed(0) or the probe sentinel)')
         # Capture is pinned before answer validation, so a rejected-then-corrected turn has a ledger
         # too: reconcile every assess/review call on this run, in call order.
         made = [c['verb'] for c in self.calls if c.get('run') == str(child) and c['verb'] in ('assess', 'review')]
