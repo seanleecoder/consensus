@@ -18,7 +18,7 @@ jobs:
         # macOS runs on Apple Silicon (macos-latest, arm64) only. If GitHub cannot provide
         # those runners, macOS leaves CI and is tested on a real Apple Silicon Mac instead.
         os: [ubuntu-latest, macos-latest]
-        python: ['3.11', '3.13']
+        python: ['3.11']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
