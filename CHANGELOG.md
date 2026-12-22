@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased — Grok Build provider (experimental)
+## v0.1.0 — 2026-12-22
+
+First tagged release (`agent-check` `v0.2.0` / `8f019f9899b66f61c3bb628bd7ebb70ca0c77e83`).
+
+- Raised `agent-check`'s timeout in `.github/workflows/tests.yml` to `--timeout 1800`
+  so the `macos-latest` Python 3.13 offline suite no longer hits the default 900 s
+  limit.
+- Updated `README.md` supported CLI versions and `CONTRIBUTING.md` live-gate records
+  for macOS Apple Silicon (`claude 2.1.353`, `codex-cli 0.179.0`, `grok 2.0.25`,
+  `agy 1.6.0`).
+
+### Grok Build provider (experimental) and macOS support
 
 - `status RUN --timing` compares provider attempts, timeout durations and
   returned answers by phase. New telemetry records recognized event labels
@@ -117,9 +128,10 @@
     block remains held back because Claude Code's sandbox startup creates
     `.git/{branches,glab-cli,remotes,worktrees,objects/info/commit-graphs}` in
     fresh repositories, tripping the integrity snapshot.
-  - **Grok on Darwin**: kept on `GROK_SANDBOX=off` (not promoted because live
-    `grok --sandbox` testing was quota-blocked); Android guarded wrapper and ELF
-    refusal remain intact.
+  - **Grok on Darwin**: initially kept on `GROK_SANDBOX=off` while live
+    `grok --sandbox` testing was quota-blocked (later promoted to built-in
+    `--sandbox read-only` above); Android guarded wrapper and ELF refusal remain
+    intact.
   - Updated `tests/test_consensus_verify_gates.py` with `sandbox_deny_probe`
     (verifying positive scratch writes before cleanup and uncaught repo-write
     permission denials for Darwin Codex independently of `injected_tripwire`),
@@ -239,7 +251,7 @@
 - `tools/install.py` links `~/.grok/skills/consensus` when `~/.grok` exists.
 - No archive format changes; the Antigravity review prompt digest is unchanged.
 
-## Unreleased — Antigravity qualification
+### Antigravity qualification
 
 - `tools/qualify_agy.py` and `--check` accept repeatable `--workflow` selections.
   Verified admission errors now give the command for the requested workflow.
@@ -249,7 +261,7 @@
 - The opt-in `--pilot compact` and `--pilot full` runs measure fresh suites
   without granting admission. See [live gates](docs/antigravity.md#live-gates).
 
-## Unreleased — agent-check 0.2.0 compatibility
+### agent-check 0.2.0 compatibility
 
 - `harness_config` moved into `consensus_core/harness_config.py`, so the
   source fingerprint covers it and consensus works with the narrowed
@@ -265,7 +277,7 @@
 - CI pins the agent-check v0.2.0 release commit. The skill runtime itself
   still loads with an agent-check 0.1.0 `lib/`.
 
-## Unreleased — Native Termux Antigravity verification
+### Native Termux Antigravity verification
 
 - Explicit `--verify` on a qualified Termux runtime lets read-only Antigravity
   request fixed Git history and Python unittest probes. The local seccomp
@@ -291,7 +303,7 @@
 - The read-only CLI gates passed on agy 1.5.23. The three Termux workflows
   qualified separately for the updated broker and probe catalog.
 
-## Unreleased — Static-only Antigravity follow-up
+### Static-only Antigravity follow-up
 
 - `new --mode respond --with antigravity --static-only` supports candidate-only
   and full-branch discovery follow-ups with either driver. Source-settled
@@ -306,7 +318,7 @@
   evidence policy. Claude/Codex follow-ups continue to require command capture
   and use format 12.
 
-## Unreleased — Antigravity review counterpart
+### Antigravity review counterpart
 
 Implements the plan agreed with Antigravity in revision 1 of
 `20261202-0427-plan-support-consensus-review-mode-with--xntf6v1x`.
@@ -345,7 +357,7 @@ plan agreed with Antigravity in revision 2 of
 - The prompted review names the context files its scope actually has.
 - `status` tolerates non-string agy runtime fields in a damaged record.
 
-## Unreleased — PR 2 follow-up repair
+### PR 2 follow-up repair
 
 Implements the plan agreed with Claude in revision 1 of
 `20261202-0258-pr-2-follow-up-repair-plan-hvkwhrof`.
@@ -369,7 +381,7 @@ Offline verification on Termux passed 601 tests and skipped 22 opt-in tests.
 The acceptance corpus and the completed follow-up archive replayed successfully.
 The live-gate measurements below apply to earlier revisions.
 
-## Unreleased — fixes from the PR 2 review
+### Fixes from the PR 2 review
 
 Implements the plan agreed with Codex (run `20261202-0046-fix-pr-2-review-findings-…`,
 revision 2) for the findings of the agreed review `20261201-2027-review-pr-2-…`.
@@ -402,7 +414,7 @@ Non-blocking:
 The live-gate results in CONTRIBUTING and the PR predate these fixes, which change prompts
 and validators the gates exercise; only the offline suite and replay corpora were rerun.
 
-## Unreleased — reliability fixes from the live-gate runs
+### Reliability fixes from the live-gate runs
 
 Implements the plan agreed with Codex (run `20261130-1922-improve-consensus-reliability-…`,
 revision 3):
@@ -531,7 +543,7 @@ revision 3):
   Claude `opus`/low to `haiku`/low and Codex `gpt-6-luna`/medium to
   `gpt-6-luna`/low. CONTRIBUTING lists the measurements.
 
-## Unreleased — public release preparation
+### Public release preparation
 
 - MIT license, security policy and contributing guide; the README now covers
   installing from the public repositories, uninstalling, what a run sends,
