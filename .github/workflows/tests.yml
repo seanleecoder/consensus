@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
       - name: Record the dependency commit
         run: git -C agent-check rev-parse HEAD
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
       - name: Install agent-check and link the skill, as the README does
@@ -55,7 +55,7 @@ jobs:
           grep -n -A60 -E '^(FAIL|ERROR): ' "$RUNNER_TEMP/consensus-tests.log" || tail -200 "$RUNNER_TEMP/consensus-tests.log"
       - name: Keep the suite log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: consensus-tests-${{ matrix.os }}-${{ matrix.python }}
           path: ${{ runner.temp }}/consensus-tests.log
