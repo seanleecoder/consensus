@@ -178,17 +178,17 @@ class Profile(Fixture):
                     probes.grants(self.repo, scratch, (self.run_,), runtime, tool)
 
     def test_shared_prefixes_grant_packages_not_service_data(self):
-        with mock.patch.object(probes.Path, 'is_dir', return_value=True):
-            directories, files = probes.toolchain(Path('/opt/homebrew/Cellar/git/1/bin/git'))
-        self.assertEqual(directories, [Path('/opt/homebrew') / name for name in ('Cellar', 'opt', 'lib')])
-        self.assertEqual(files[0], Path('/opt/homebrew/Cellar/git/1/bin/git'))
+        self.assertEqual(probes.SHARED_PREFIXES, (Path('/opt/homebrew'), Path('/usr/local')))
         with tempfile.TemporaryDirectory() as tmp:
             shared = Path(tmp).resolve()
             node, conf = shared / 'Cellar/node/1/bin/node', shared / 'etc/openssl@4/openssl.cnf'
-            write(shared, {'Cellar/node/1/bin/node': '', 'etc/openssl@4/openssl.cnf': '', 'etc/service.conf': '',
-                           'etc/openssl@4/private/key.pem': ''})
+            write(shared, {'Cellar/node/1/bin/node': '', 'opt/x': '', 'lib/x': '', 'var/db/x': '', 'etc/service.conf': '',
+                           'etc/openssl@4/openssl.cnf': '', 'etc/openssl@4/private/key.pem': ''})
             with mock.patch.object(probes, 'SHARED_PREFIXES', (shared,)):
-                self.assertEqual(probes.toolchain(node), ([shared / 'Cellar'], [node, conf]))
+                self.assertEqual(probes.toolchain(node), (
+                    [shared / name for name in ('Cellar', 'opt', 'lib')], [node, conf]))
+                shutil.rmtree(shared / 'etc')
+                self.assertEqual(probes.toolchain(node)[1], [node])  # No configuration, or no etc at all.
         self.assertEqual(probes.toolchain(Path('/x/node/v1/bin/node'))[0], [Path('/x/node/v1')])
         self.assertEqual(probes.toolchain(Path('/x/odd/node'))[0], [])
 
