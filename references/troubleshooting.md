@@ -111,7 +111,7 @@ movement ends the run as `stalled`.
 - **Antigravity** uses read-only access to the checkout, generated context and
   explicit grants. Its review is the consensus review prompt (`AGY_REVIEW`).
   Respond requires `--static-only` or explicit `--verify` on a qualified Termux
-  runtime. Only the local Termux runner executes verification probes. A grant
+  or macOS runtime. Only the local runner executes verification probes. A grant
   covering the state directory is refused because it would expose the driver
   review. A reported out-of-scope read retires the run. See the [adapter](../docs/antigravity.md#consensus-provider)
   for grant recovery, stream diagnostics, executable verification and the

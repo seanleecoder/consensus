@@ -18,7 +18,11 @@ python3 -B agent-check/run-check.py --blocked-exit 125 --log "$TMPDIR/consensus-
 An empty collection is a failure, and a missing prerequisite is reported as
 blocked, not passed. The native Termux sandbox tests are skipped unless
 `CONSENSUS_TERMUX_SANDBOX=1` is set (see [docs](docs/antigravity.md#live-gates));
-report them as blocked when they did not run. It takes about five minutes on a phone. The offline
+report them as blocked when they did not run. The native macOS sandbox tests
+(`tests.test_darwin_probes.DarwinSandbox`) run by default on macOS arm64 and are
+skipped where `sandbox-exec` cannot apply a profile. Set
+`CONSENSUS_JS_CHECKOUT=CHECKOUT:TEST_FILE[:TEST NAME]` to also run one passing test of
+a real Jest or Vitest installation. The suite takes about five minutes on a phone. The offline
 cancellation controls in `tests/test_antigravity_gates.py` use `tests/procfs.py`
 (`/proc/PID/stat` on Linux/Termux and `libproc`/`sysctl` on macOS) and run on
 macOS, Linux and Termux.
@@ -35,7 +39,7 @@ agent-check -- python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/a
 
 Opt-in gates make real, billed model calls against synthetic fixture
 repositories. Run full gates before a release and when investigating
-regressions. After an agy update, qualify verified Termux workflows on demand.
+regressions. After an agy update, qualify the verified workflows on demand.
 Use the [Antigravity gate instructions](docs/antigravity.md#live-gates) for
 scope selection, the unverified read-only option and the measurement pilot.
 For other providers, run the relevant gates after a CLI update.
@@ -283,7 +287,7 @@ also accepts `--prevent-idle-sleep`. Both try to prevent idle sleep with
 
 Promote one working profile or driver pairing at a time on evidence without
 requiring every provider to pass first. Track shared contract changes (such as
-`agy_qualifications.contract_digest()`) and re-qualify affected Termux
+`agy_qualifications.contract_digest()`) and re-qualify affected Termux and macOS
 workflows separately before claiming renewed device support.
 
 A missing CLI or failed version probe makes its dependent cases fail as

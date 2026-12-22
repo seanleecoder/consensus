@@ -115,7 +115,8 @@ def run_notes(state):
     # Archived runs keep the wording of the backend they ran with.
     darwin_runner = isinstance(runner, dict) and str(runner.get('backend', '')).startswith('darwin-')
     if darwin_runner:
-        runner_note = f'Verified Antigravity checks use the native macOS {runner["backend"]} runner.'
+        runner_note = (f'Verified Antigravity checks use the native macOS {runner["backend"]} runner for fixed Git '
+                       'history and single-process unittest, Jest or Vitest probes.')
     elif runner:
         kind = ('Landlock/seccomp' if isinstance(runner, dict) and runner.get('backend') == 'termux-landlock-seccomp'
                 else 'seccomp-broker')

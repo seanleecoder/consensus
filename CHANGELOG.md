@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `--with antigravity --verify` has a macOS arm64 runner for respond, respond
+  `--discover` and review. agy stays read-only: Consensus runs Git history, Python
+  unittest and single Jest or Vitest (Vite 8 or later) probes in its own Seatbelt
+  sandbox without network, child processes or checkout writes. It stays blocked until
+  `tools/qualify_agy.py` passes on the installed agy, and never falls back to
+  `--static-only`. The Termux runner and its built-in qualifications are unchanged.
+  Local receipts must be renewed, because shared gate sources changed.
+
 ## v0.1.0 — 2026-12-22
 
 First tagged release (`agent-check` `v0.2.0` / `8f019f9899b66f61c3bb628bd7ebb70ca0c77e83`).

@@ -552,8 +552,8 @@ def execution_note(history):
         for command in turn_['commands']:
             request = (command.get('metadata') or {}).get('request')
             target = ''
-            if isinstance(request, dict) and request.get('kind') == 'unittest':
-                target = f'unittest {request["path"]} {request["target"]}\n  '
+            if isinstance(request, dict) and request.get('kind') in ('unittest', 'js_test'):
+                target = f'{request["kind"]} {request["path"]} {request["target"]}'.rstrip() + '\n  '
             lines.append(f'- {command["status"]}; cwd={command["cwd"]!r}; exit={command["exit_code"]!r}; '
                          f'{target}{command["command"][:1000]}\n  output: {str(command["output"])[:1000]}')
         if not turn_['commands']:

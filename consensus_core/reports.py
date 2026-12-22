@@ -266,7 +266,7 @@ def next_action(state, kind, run=None):
         elif driver in DEFAULT_WITH and other == 'antigravity':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as '
                     'counterpart for a verified follow-up with native discovery; Antigravity respond requires --static-only '
-                    'or qualified Termux --verify)')
+                    'or --verify on a qualified runtime)')
         elif driver in DEFAULT_WITH and other == 'grok':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as counterpart, so that both '
                     'reviews are native)')

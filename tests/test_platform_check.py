@@ -14,7 +14,7 @@ import unicodedata
 import unittest
 from unittest import mock
 
-from consensus_core import agy_probes, agy_qualifications, antigravity, config, grok, platform_policy, providers
+from consensus_core import agy_qualifications, antigravity, config, grok, platform_policy, providers
 from consensus_core.errors import Failed
 from tests import procfs
 from tools import platform_check
@@ -27,13 +27,18 @@ class PlatformPolicyTests(unittest.TestCase):
                 p = platform_policy.provider_policy(provider, 'ask', role='counterpart', platform_name='darwin')
                 self.assertIn(p['workflow_status'], platform_policy.WORKFLOW_STATES)
                 self.assertNotEqual(p['isolation_enforcement'], 'enforced-by-qualified-broker')
-        # Antigravity verified workflows stay blocked on Darwin and Linux; only Android has a broker path.
-        for plat in ('darwin', 'linux'):
+        # Antigravity verified workflows have a runner on Android and Darwin arm64 only.
+        for plat, machine in (('darwin', 'x86_64'), ('linux', 'arm64')):
             p = platform_policy.provider_policy('antigravity', 'review', role='counterpart',
-                                                platform_name=plat, verify=True)
+                                                platform_name=plat, machine=machine, verify=True)
             self.assertFalse(p['supported'])
             self.assertEqual(p['workflow_status'], 'blocked')
             self.assertIn('no qualified backend', p['blocked_reason'])
+        darwin_v = platform_policy.provider_policy('antigravity', 'review', role='counterpart',
+                                                   platform_name='darwin', machine='arm64', verify=True)
+        self.assertTrue(darwin_v['supported'])
+        self.assertEqual(darwin_v['isolation_enforcement'], 'enforced-by-qualified-runner')
+        self.assertEqual(darwin_v['workflow_status'], 'blocked')  # Blocked until receipts match.
         android_v = platform_policy.provider_policy('antigravity', 'review', role='counterpart',
                                                     platform_name='android', verify=True)
         self.assertTrue(android_v['supported'])
@@ -76,7 +81,7 @@ class PlatformPolicyTests(unittest.TestCase):
                 self.assertEqual(platform_policy.platform_kind('linux'), 'linux')
                 self.assertFalse(platform_policy.is_android('linux'))
                 self.assertEqual(platform_policy.platform_kind('linux', has_android_api=True), 'android')
-                p = platform_policy.provider_policy('antigravity', 'review', platform_name='darwin', verify=True)
+                p = platform_policy.provider_policy('antigravity', 'review', platform_name='darwin', machine='x86_64', verify=True)
                 self.assertFalse(p['supported'])
                 self.assertEqual(p['platform'], 'darwin')
 
@@ -1287,7 +1292,7 @@ class PlatformCheckToolTests(unittest.TestCase):
 
         # Stable qualified control.
         with (mock.patch.object(agy_qualifications, 'read_only_provenance', return_value=fake_ro) as ro_spy,
-              mock.patch.object(agy_probes, 'identity', return_value={'sha256': 'r'}),
+              mock.patch.object(antigravity, 'verification_runner', return_value=mock.Mock()),
               mock.patch.object(agy_qualifications, 'require_qualification', return_value=fake_verified)):
             ok = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)
         self.assertEqual(ro_spy.call_count, 1)

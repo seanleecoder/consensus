@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from consensus_core import agy_qualifications as qualifications, config, rendering
+from consensus_core import agy_probes, agy_qualifications as qualifications, config, rendering
 from consensus_core.errors import Failed
 from consensus_core.storage import dumps
 from tests import test_antigravity_gates as gates
@@ -32,7 +32,8 @@ class Qualification(unittest.TestCase):
         self.enterContext(mock.patch.object(config, 'AGY_PROBE_QUALIFICATIONS', {}))
         self.agy = self.enterContext(mock.patch.object(qualify_agy.antigravity, 'antigravity_runtime',
                                                       return_value=AGY))
-        self.runner = self.enterContext(mock.patch.object(qualify_agy.agy_probes, 'identity', return_value=RUNNER))
+        self.runner = self.enterContext(mock.patch.object(agy_probes, 'identity', return_value=RUNNER))
+        self.enterContext(mock.patch.object(qualify_agy.antigravity, 'verification_runner', return_value=agy_probes))
         self.contract = self.enterContext(mock.patch.object(qualifications, 'contract_digest', return_value='contract'))
         self.stage = self.enterContext(mock.patch.object(qualify_agy, 'run_stage', side_effect=self.write_stage))
         self.output = self.enterContext(redirect_stdout(StringIO()))
@@ -77,16 +78,16 @@ class Qualification(unittest.TestCase):
             self.stage.assert_not_called()
             self.assertIn('--read-only', self.errors.getvalue())
 
-            # Non-Android --check without --read-only reports read-only status and Darwin block cleanly.
+            # --check without --read-only reports read-only status and the unavailable runner cleanly.
             self.assertEqual(qualify_agy.main(['--check']), 1)
-            self.assertIn('no qualified backend on darwin', self.errors.getvalue())
+            self.assertIn('runner unavailable', self.errors.getvalue())
 
             # Pilot never publishes a read-only receipt.
             self.assertEqual(qualify_agy.main(['--pilot', 'compact', '--read-only']), 0)
             self.assertEqual(self.stages(), ['compact-read-only'])
             self.assertIsNone(qualifications.read_only_provenance(AGY))
 
-            # Full --read-only publishes a host-bound receipt without calling agy_probes.identity().
+            # Full --read-only publishes a host-bound receipt without asking for a verification runner.
             self.stage.reset_mock()
             self.assertEqual(qualify_agy.main(['--read-only']), 0)
             self.assertEqual(self.stages(), ['read-only'])
@@ -104,8 +105,9 @@ class Qualification(unittest.TestCase):
     def test_darwin_backend_receipts_stay_separate_from_termux_and_render_mac_labels(self):
         darwin_runner = {
             'backend': 'darwin-native-v1', 'platform': 'darwin', 'machine': 'arm64',
-            'os_release': '27.2.0', 'policy_sha256': '1' * 64,
-            'python_sha256': '2' * 64, 'git_sha256': '3' * 64,
+            'os_release': '27.2.0', 'policy_sha256': '1' * 64, 'catalog_sha256': '4' * 64,
+            'sandbox_exec_sha256': '5' * 64, 'base_profile_sha256': '6' * 64,
+            'python_sha256': '2' * 64, 'git_sha256': '3' * 64, 'node': {'sha256': '7' * 64},
         }
         darwin_name, darwin_key = qualifications.cache_entry('verified', AGY, None, runner=darwin_runner, scope='review')
         termux_name, _ = qualifications.cache_entry('verified', AGY, None, runner=RUNNER, scope='review')
@@ -116,6 +118,13 @@ class Qualification(unittest.TestCase):
         self.assertNotEqual(darwin_name, termux_name)
         self.assertEqual(set(darwin_key['identity']['runner']), set(qualifications.DARWIN_RUNNER_FIELDS))
         self.assertFalse(qualifications.built_in_scope(AGY, darwin_runner, 'review'))
+        # Another Node reuses the receipt; another catalog, profile or sandbox-exec does not.
+        def name(**change):
+            return qualifications.cache_entry('verified', AGY, None, runner={**darwin_runner, **change},
+                                              scope='review')[0]
+        self.assertEqual(name(node={'sha256': '8' * 64}), darwin_name)
+        for field in ('policy_sha256', 'catalog_sha256', 'sandbox_exec_sha256', 'base_profile_sha256', 'os_release'):
+            self.assertNotEqual(name(**{field: 'changed'}), darwin_name, field)
 
         with self.assertRaisesRegex(Failed, 'unqualified on this macOS runtime'):
             qualifications.require_qualification(AGY, darwin_runner, 'review')
@@ -142,7 +151,7 @@ class Qualification(unittest.TestCase):
             'antigravity_runner': darwin_runner,
             'antigravity_verify_qualification': {'source': 'local', 'evidence': '/fixture/mac'},
         })
-        self.assertIn('Verified Antigravity checks use the native macOS darwin-native-v1 runner.', mac_notes)
+        self.assertTrue(any('use the native macOS darwin-native-v1 runner' in note for note in mac_notes), mac_notes)
         self.assertIn('Antigravity local macOS qualification evidence: /fixture/mac', mac_notes)
         self.assertFalse(any('Termux' in note for note in mac_notes))
 

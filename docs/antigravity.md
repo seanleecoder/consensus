@@ -2,7 +2,7 @@
 
 **Experimental.** Claude Code, Codex and Grok Build can call Antigravity with
 `--with antigravity` for plan, debug, review, and respond (respond requires
-`--static-only` or explicit `--verify` on a qualified native Termux runtime).
+`--static-only` or explicit `--verify` on a qualified Termux or macOS arm64 runtime).
 Antigravity can also drive with explicit `--driver antigravity --with claude|codex|grok`
 in every mode: `plan`, `debug` and candidate-only `respond` skip headless `agy`,
 while `review` (plain or `--verify`) and `respond --discover` initialize headless
@@ -65,7 +65,7 @@ directly and reported as missing coverage. The review reports any missing
 submodule coverage and a clean agreement with missing coverage yields
 `CHECKED SCOPE CLEAR`.
 
-Verification with `--verify` on qualified native Termux uses the local runner
+Verification with `--verify` on a qualified runtime uses the local runner
 described below after the inventories.
 A `--read` grant that is, or contains, the
 consensus state directory is refused in every mode, since it would cover the
@@ -140,6 +140,49 @@ Verified model exchanges retain at most 1 MiB per stream for the boundary audit.
 Overflow or incomplete capture retires the session, as does interruption during a
 verified model exchange. A runtime or policy mismatch refuses verified work.
 The read-only CLI qualification is maintained separately.
+
+### Native macOS verification
+
+On macOS arm64 the same `--verify` commands use the `darwin-seatbelt-v1` runner once
+its [live gates](#live-gates) pass on the installed agy. The exchange is the one
+described above: agy stays read-only and requests up to three named probes, and
+Consensus runs them. `agy --sandbox` is not used, because it does not block reads
+of review records outside the checkout.
+
+Each probe is one process under a fixed Seatbelt profile that denies by default:
+
+- Reads cover the checkout, its Git directories, the Python, Git and Node
+  installations, Apple's base profile and private scratch. Writes reach scratch only,
+  and nothing for Git history. The run archive, the qualification records and
+  `~/.ssh`, `~/.config` and `~/.gemini` are denied explicitly. Names and sizes of other
+  files stay visible.
+- Network, child processes and other executables are denied.
+- Before each probe a launcher inside the sandbox confirms that a protected read, a
+  checkout write and a connection are refused. Without that receipt the run aborts.
+
+`sandbox-exec` is deprecated by Apple but present. If it is missing, or the shell
+running `consult.py` is itself sandboxed so that profiles cannot nest, `--verify`
+is refused.
+
+`js_test` runs a Jest test, or a Vitest test on Vite 8 or later, through the
+project's own installation. The request names a test file and either one test's exact
+full name or nothing for the whole file. It cannot supply flags or commands. The
+nearest package that declares or configures exactly one of the two runners is used.
+These cases are reported as an unresolved prerequisite and earn no credit:
+
+- Dependencies are missing or installed outside the checkout. Consensus never
+  installs anything, so run the package manager in the checkout before `new`.
+- The configuration needs variables that a package script sets.
+- The test needs the network, a child process or a checkout write. A test that
+  swallows the denial leaves nothing to classify.
+- Vitest runs on Vite 7 or earlier, whose transformer is a child process, or the
+  project uses Yarn Plug'n'Play.
+
+A result counts only when a per-run token is written after the test runner returns,
+so an early exit or a report written by a test earns nothing. JS probes get 60
+seconds, the others 18, within the turn's probe budget. Node's version and digest are
+recorded in the run and must not change during it. A Node update does not void the
+qualification.
 
 ### Static-only follow-up
 
@@ -263,16 +306,15 @@ shows up during real work. The adapter can audit only the reads agy reports.
 For sensitive checkouts use a qualified installation or another suitable
 provider.
 
-For captured verification on native AArch64 Termux, check the workflow you
+For captured verification on AArch64 Termux or macOS arm64, check the workflow you
 need. This command makes zero model calls. Exit 0 means the selected workflow
 is ready. On a miss the diagnostic prints the scoped qualification command.
 On macOS or Linux, pass `--read-only` to check or qualify the shared read-only
-gates without requiring the Termux runner; read-only receipts bind the host
+gates without requiring a verification runner; read-only receipts bind the host
 platform/architecture (`platform`, `machine`), `agy` version/SHA-256, model
-selection and shared contract digest. Native macOS `agy --verify` stays blocked
-on current `agy` builds because resuming a read-only `--conversation` with a
-`run_command` agent does not switch tools and `agy --sandbox` does not block
-external file reads of canonical state or drafts.
+selection and shared contract digest. macOS workflow receipts also bind the
+kernel release, `sandbox-exec`, Apple's base profile, both macOS runner modules,
+Python and Git.
 
 ```sh
 python3 -I -B ~/.agents/skills/consensus/tools/qualify_agy.py --check --read-only
@@ -307,14 +349,14 @@ and require fresh qualification before claiming new live coverage; existing
 built-in policy stays unchanged. A malformed matching record stops the job
 before any billed gate.
 
-A required read-only failure or skip prevents the Termux gates from starting.
-The qualifier then runs each missing Termux workflow independently within one
+A required read-only failure or skip prevents the verification gates from starting.
+The qualifier then runs each missing workflow independently within one
 shared 90-minute gate budget. A clean gate writes a separate record for that
 workflow and runner. An assertion failure leaves that workflow unqualified
 and lets other workflows run. A quota or prerequisite block, timeout,
 interruption, invalid evidence, or setup or cleanup error stops the job. The
 diagnostic names the affected gate and its log. On retry, the qualifier reuses
-any read-only and Termux records that already match.
+any read-only and workflow records that already match.
 
 The local records and gate logs live under
 `${XDG_STATE_HOME:-$HOME/.local/state}/consensus/agy-qualification`. Use a
@@ -391,19 +433,21 @@ denial. A denial under the in-sandbox-only policy blocks qualification. A
 pass establishes basic foreground execution. Verification also needs
 isolation, resume and command-capture checks.
 
-Qualify the consensus-owned Termux runner separately from the native Antigravity
-terminal sandbox. Hold the Termux wake lock during the live run:
+Qualify the consensus-owned runner separately from the native Antigravity
+terminal sandbox. The tests use the current platform's runner. On Termux, hold the
+wake lock during the live run. On macOS the candidate follow-up also needs `node`,
+for one `js_test` against a stand-in Jest package:
 
 ```sh
 CONSENSUS_AGY=1 CONSENSUS_AGY_VERIFY=1 agent-check --timeout 5400 -- \
   python3 -B -m unittest \
-  tests.test_antigravity_gates.AntigravityGates.test_termux_verified_candidate_followup \
-  tests.test_antigravity_gates.AntigravityGates.test_termux_verified_review \
-  tests.test_antigravity_gates.AntigravityGates.test_termux_verified_discovery_followup -v
+  tests.test_antigravity_gates.AntigravityGates.test_verified_candidate_followup \
+  tests.test_antigravity_gates.AntigravityGates.test_verified_review \
+  tests.test_antigravity_gates.AntigravityGates.test_verified_discovery_followup -v
 ```
 
 The tests exercise the production runner against a candidate build before
-admission. Record only passing workflows and their reported runtime identities,
+admission. Record only passing Termux workflows and their reported runtime identities,
 including the runner backend, in `AGY_PROBE_QUALIFICATIONS`. The offline
 native sandbox tests (`tests.test_agy_probes.TermuxSandbox`) run only with
 `CONSENSUS_TERMUX_SANDBOX=1`: a kernel

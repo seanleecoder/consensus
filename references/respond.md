@@ -7,8 +7,9 @@ claims without seeing the driver's initial decisions, then they resolve differen
 This independent assessment concerns supplied candidates, not blind discovery.
 Either Codex or Claude can drive. Those counterparts always verify. To use
 Antigravity, pass `--with antigravity --static-only` for source-based checks
-and a scoped verdict, or explicit `--with antigravity --verify` on qualified
-[native Termux](../docs/antigravity.md#native-termux-verification).
+and a scoped verdict, or explicit `--with antigravity --verify` on a qualified
+[Termux](../docs/antigravity.md#native-termux-verification) or
+[macOS](../docs/antigravity.md#native-macos-verification) runtime.
 The default round limit is six.
 
 For previous review rounds, changed code, or human replies, also read

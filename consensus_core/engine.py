@@ -305,7 +305,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         if harness == 'antigravity':
             canonical_run = platform_policy.canonical_path(run)
             capture['reads'] = [canonical_run / 'executions' / f'{turn["turn"]:03}' / 'commands.json' for turn in history]
-            prompt += agy_probes.VERIFY_GUIDANCE + ledger_note
+            prompt += antigravity.verification_runner(state).VERIFY_GUIDANCE + ledger_note
         else:
             prompt += VERIFY[state['mode']].format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
                                           ledger=ledger_note, check_guidance=check_env.guidance().strip())
@@ -535,7 +535,7 @@ def cmd_new(args):
         agy = counterpart_state['antigravity_runtime']
         counterpart_state['antigravity_read_only_qualification'] = agy_qualifications.read_only_provenance(agy)
         if args.verify and agy_counterpart:
-            runner = agy_probes.identity()
+            runner = antigravity.verification_runner().identity()
             scope = agy_probes.workflow(args.mode, args.discover)
             counterpart_state['antigravity_verify_qualification'] = agy_qualifications.require_qualification(
                 agy, runner, scope)

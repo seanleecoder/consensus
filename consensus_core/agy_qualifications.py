@@ -23,8 +23,10 @@ FORMAT = 2
 WORKFLOWS = ('respond', 'review', 'respond-discover')
 RUNNER_FIELDS = ('backend', 'machine', 'android_api', 'kernel', 'policy_sha256', 'catalog_sha256',
                  'python_sha256', 'git_sha256')
-DARWIN_RUNNER_FIELDS = ('backend', 'platform', 'machine', 'os_release', 'policy_sha256',
-                        'python_sha256', 'git_sha256')
+# Node is pinned in each run but left out: the kernel confines a probe whatever Node it runs, and binding
+# Node would repeat the billed gates after each Node update.
+DARWIN_RUNNER_FIELDS = ('backend', 'platform', 'machine', 'os_release', 'policy_sha256', 'catalog_sha256',
+                        'sandbox_exec_sha256', 'base_profile_sha256', 'python_sha256', 'git_sha256')
 TOOL = agent_check.ROOT / 'tools/qualify_agy.py'
 ATTEMPT_NAME = re.compile(r'attempt-v2-([0-9]{1,20})')
 UNPUBLISHED_ATTEMPTS = 5
@@ -43,7 +45,7 @@ def qualify_command(scopes=(), *, read_only=False):
 
 
 def host_identity(plat=None, machine=None):
-    """Bind OS and architecture independently of the Termux probe runner."""
+    """Bind OS and architecture independently of the local probe runner."""
     return {
         'platform': platform_policy.platform_kind(plat),
         'machine': platform.machine() if machine is None else machine,
@@ -54,6 +56,11 @@ def is_darwin_runner(runner):
     return isinstance(runner, dict) and (
         runner.get('platform') == 'darwin' or str(runner.get('backend', '')).startswith('darwin-')
     )
+
+
+def track(runner):
+    """The receipt and evidence file prefix, which keeps the platforms' records apart."""
+    return 'darwin' if is_darwin_runner(runner) else 'termux'
 
 
 def directory():
@@ -86,11 +93,11 @@ def contract_digest():
     root = agent_check.ROOT
     gate_sources = (TOOL, root / 'tests/test_antigravity_gates.py', root / 'tests/procfs.py')
     # Default new runtime modules to shared. Grok's provider is never invoked by these
-    # gates. The runner binds termux_policy.py by digest. Keep agy_probes.py here
+    # gates. Each runner binds its own policy by digest, and the macOS runner its catalog. Keep agy_probes.py here
     # because its overlap check protects read grants even without verification.
     core = root / 'consensus_core'
     separate = {core / name for name in ('grok.py', 'grok_check.py', 'termux_policy.py',
-                                         'aggregate.py', 'replay.py')}
+                                         'darwin_policy.py', 'darwin_probes.py', 'aggregate.py', 'replay.py')}
     digest = hashlib.sha256()
     for path in (*metrics.runtime_sources(root), *gate_sources):
         if path in separate:
@@ -220,11 +227,11 @@ def cache_entry(contract, agy, model, *, runner=None, scope=None, host=None):
     key = {'format': FORMAT, 'contract_sha256': contract, 'identity': identity(agy, runner), 'model': model}
     if runner is not None:
         key['workflow'] = scope
-        track = 'darwin' if is_darwin_runner(runner) else 'termux'
+        prefix = track(runner)
     else:
         key['host'] = host_identity() if host is None else {'platform': host['platform'], 'machine': host['machine']}
-        track = 'read-only'
-    return f'{track}-{sha256_text(dumps(key))}.json', key
+        prefix = 'read-only'
+    return f'{prefix}-{sha256_text(dumps(key))}.json', key
 
 
 def load_local(root, contract, agy, model, *, runner=None, scope=None):
