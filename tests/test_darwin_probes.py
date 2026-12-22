@@ -1,4 +1,5 @@
 """Typed requests, runner selection and native macOS probe controls."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from consensus_core import (
     agy_probes, agy_qualifications, antigravity, capture, config, darwin_policy as policy, darwin_probes as probes,
     engine, platform_policy, rendering,
 )
-from consensus_core.errors import Aborted, Failed
+from consensus_core.errors import Aborted, BudgetExhausted, Failed
 from consensus_core.integrity import git, head, snapshot
 from consensus_core.storage import sha256
 
@@ -183,10 +184,18 @@ class Profile(Fixture):
             shared = Path(tmp).resolve()
             node, conf = shared / 'Cellar/node/1/bin/node', shared / 'etc/openssl@4/openssl.cnf'
             write(shared, {'Cellar/node/1/bin/node': '', 'opt/x': '', 'lib/x': '', 'var/db/x': '', 'etc/service.conf': '',
-                           'etc/openssl@4/openssl.cnf': '', 'etc/openssl@4/private/key.pem': ''})
+                           'etc/openssl@4/openssl.cnf': '', 'etc/openssl@4/private/key.pem': '',
+                           'etc/openssl/openssl.cnf': '', 'etc/openssl-site/openssl.cnf': '',
+                           'etc/openssl@5/openssl.cnf/x': '', 'etc/openssl@3/other': '', 'secret/openssl.cnf': ''})
+            (shared / 'etc/openssl@3/openssl.cnf').symlink_to(shared / 'secret/openssl.cnf')
+            (shared / 'etc/openssl@2').symlink_to(shared / 'secret')
             with mock.patch.object(probes, 'SHARED_PREFIXES', (shared,)):
-                self.assertEqual(probes.toolchain(node), (
-                    [shared / name for name in ('Cellar', 'opt', 'lib')], [node, conf]))
+                packages = [shared / name for name in ('Cellar', 'opt', 'lib')]
+                self.assertEqual(probes.toolchain(node), (packages, [node, shared / 'etc/openssl/openssl.cnf', conf]))
+                for name in ('python3', 'git'):  # Only Node needs it.
+                    self.assertEqual(probes.toolchain(node.with_name(name)), (packages, [node.with_name(name)]))
+                with mock.patch.object(probes, 'STATE_ROOT', conf.parent):
+                    self.assertNotIn(conf, probes.toolchain(node)[1])
                 shutil.rmtree(shared / 'etc')
                 self.assertEqual(probes.toolchain(node)[1], [node])  # No configuration, or no etc at all.
         self.assertEqual(probes.toolchain(Path('/x/node/v1/bin/node'))[0], [Path('/x/node/v1')])
@@ -217,27 +226,47 @@ class RunnerChoice(Fixture):
 
     def test_unusable_installations_are_named_prerequisites(self):
         outside = self.root / 'outside'
-        write(outside, {'package.json': '{"version": "30.0.0"}'})
+        write(outside, {'package.json': '{"version": "30.0.0", "devDependencies": {"jest": "*"}}'})
         jest = {'package.json': '{"devDependencies": {"jest": "*"}}'}
+        runner = 'node_modules/jest/package.json'
+        manifest, loop = outside / 'package.json', 'package.json'
         for name, files, link, message in (
                 ('none', {'package.json': '{}'}, False, 'names Jest or Vitest'),
                 ('no-package', {}, False, 'names Jest or Vitest'),
                 ('both', {**jest, 'vitest.config.ts': ''}, False, 'both Jest and Vitest'),
                 ('missing', jest, False, 'jest is not installed in this checkout'),
-                ('outside', jest, True, 'installed outside the checkout'),
+                ('outside', jest, {'node_modules/jest': outside}, 'node_modules/jest is outside the checkout'),
+                ('outside manifest', {}, {'package.json': manifest}, 'package.json is outside the checkout'),
+                ('outside runner manifest', jest, {runner: manifest}, 'jest/package.json is outside the checkout'),
+                ('outside vite manifest', fake_vitest(), {'node_modules/vite/package.json': manifest},
+                 'vite/package.json is outside the checkout'),
+                ('cyclic', {}, {'package.json': loop}, 'cannot re'),
+                ('special', jest, {runner: None}, 'not a regular file'),
                 ('malformed', {'package.json': '['}, False, 'cannot read'),
+                ('truncated runner', {**jest, runner: '{"name": "je'}, False, 'cannot read'),
+                ('no version', {**jest, runner: '{}'}, False, 'no usable version'),
+                ('odd vite version', fake_vitest('\u00b2.0.0'), False, 'no usable version'),
                 ('old-vite', fake_vitest('7.3.8'), False, 'Vite 8 or later, not 7.3.8')):
             with self.subTest(name=name):
                 shutil.rmtree(self.repo)
                 self.repo.mkdir()
                 write(self.repo, {**files, 'x.test.js': ''})
-                if link:
-                    (self.repo / 'node_modules').mkdir()
-                    (self.repo / 'node_modules/jest').symlink_to(outside)
+                for path, target in (link or {}).items():
+                    (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+                    (self.repo / path).unlink(missing_ok=True)
+                    (self.repo / path).symlink_to(target) if target else os.mkfifo(self.repo / path)
                 result = probes.run_probe(dict(kind='js_test', path='x.test.js', target=''), 'x', self.repo, self.scratch,
                                           (), {'node': {'path': '/none'}, 'node_unavailable': ''})
                 self.assertNoCredit(result, message)
                 self.assertIsNone(result['exit_code'])
+                self.assertNotIn('runner', result['metadata'])
+                self.assertEqual(list(self.scratch.iterdir()), [])
+        # Control: a link that stays in the checkout is followed.
+        shutil.rmtree(self.repo)
+        write(self.repo, {**jest, 'store/package.json': '{"version": "30.0.0"}', 'node_modules/jest/index.js': '',
+                          'x.test.js': ''})
+        (self.repo / runner).symlink_to(self.repo / 'store/package.json')
+        self.assertEqual(probes.installed_version(self.choose('x.test.js')[1], self.repo), '30.0.0')
         self.assertNoCredit(probes.run_probe(dict(kind='js_test', path='x.test.js', target=''), 'x', self.repo,
                                              self.scratch, (), {'node': None, 'node_unavailable': 'node is not on PATH'}),
                             'node is not on PATH')
@@ -302,6 +331,25 @@ describe('math (a+b)', () => {
                 self.assertNoCredit(self.probe(path='broken.test.js'), 'did not load')
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    def test_a_named_jest_test_needs_its_exact_name(self):
+        # Jest 30's circus runner compiles testNamePattern with the i flag.
+        old, new = 'new RegExp(argv.testNamePattern)', "new RegExp(argv.testNamePattern, 'i')"
+        self.assertEqual(FAKE_JEST.count(old), 1)
+        write(self.repo, {**fake_jest(''), 'node_modules/jest/index.js': FAKE_JEST.replace(old, new), 'x.test.js': '''
+test('Adds', () => {});
+test('fails', () => { throw new Error('assertion'); });
+test('case', () => {});
+test('Case', () => {});
+test('twice', () => {});
+test('twice', () => {});
+'''})
+        self.assertCredit(self.probe('Adds'), 0)
+        self.assertCredit(self.probe('fails'), 1)
+        for target in ('adds', 'FAILS', 'case', 'Case', 'twice'):
+            with self.subTest(target=target):
+                self.assertNoCredit(self.probe(target), 'not the exact full name of one test')
+        self.assertCredit(self.probe(), 1)  # A whole file still counts all of its tests.
+
     def test_vitest_falls_back_to_the_runner_config_loader(self):
         write(self.repo, {**fake_vitest(), 'vitest.config.ts': '', 'x.test.js': 'test("one", () => {});'})
         result = self.probe('one')
@@ -318,6 +366,129 @@ describe('math (a+b)', () => {
             self.assertFalse(agy_probes.terminal_result(directory, 'expected', 0))
             (directory / agy_probes.TERMINAL).write_text('expected 0\n')
             self.assertTrue(agy_probes.terminal_result(directory, 'expected', 0))
+
+
+class Budget(Fixture):
+    def test_a_probe_is_not_launched_without_time_to_start(self):
+        """A timeout before the receipt aborts the run, so too little time must not reach the launch."""
+        class Launched(Exception):
+            pass
+        write(self.repo, {'test_a.py': ''})
+        request, runtime = dict(kind='unittest', path='test_a.py', target='A.test_b'), {'python': sys.executable}
+        for budget, setup, launched in ((0.4, 0, False), (0.6, 0.2, False), (0.6, 0.05, True), (1.5, 0, True)):
+            clock = mock.Mock(monotonic=mock.Mock(side_effect=[100, 100 + setup]))
+            with (self.subTest(budget=budget, setup=setup), mock.patch.object(probes, 'time', clock),
+                  mock.patch.object(probes, 'grants', return_value=([self.repo], [], ())),
+                  mock.patch.object(probes.process, 'grouped', side_effect=Launched) as launch):
+                if launched:
+                    with self.assertRaises(Launched):
+                        probes.run_probe(request, 'x', self.repo, self.scratch, (), runtime, timeout=budget)
+                else:
+                    self.assertNoCredit(probes.run_probe(request, 'x', self.repo, self.scratch, (), runtime,
+                                                         timeout=budget), 'budget exhausted')
+                    with self.assertRaises(BudgetExhausted):
+                        clock.monotonic.side_effect = [100, 100 + setup]
+                        probes.execute('unittest', [sys.executable], self.repo, self.repo, self.scratch, (), runtime,
+                                       timeout=budget)
+                self.assertEqual(launch.called, launched)
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+
+class BeforeBilling(Fixture):
+    """What a verified macOS run refuses before it is created and before each paid exchange."""
+
+    class Reached(Exception):
+        pass
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.root / 'home'
+        self.archive = self.home / '.local/state/agent-config/consensus'
+        write(self.home, {'tools/bin/python3': '', 'tools/bin/git': '', '.local/bin/git': '', '.config/x': ''})
+        self.archive.mkdir(parents=True)
+        self.enterContext(mock.patch.object(Path, 'home', return_value=self.home))
+        self.enterContext(mock.patch.dict(os.environ, XDG_STATE_HOME=str(self.home / '.local/state')))
+        self.enterContext(mock.patch.object(probes.sys, 'base_prefix', str(self.home / 'tools')))
+        for module in (probes, antigravity, engine):
+            self.enterContext(mock.patch.object(module, 'STATE_ROOT', self.archive))
+        self.runner = {**dict.fromkeys(agy_qualifications.DARWIN_RUNNER_FIELDS, 'x'),
+                       'backend': probes.BACKEND, 'platform': 'darwin', 'node': None,
+                       'python': str(self.home / 'tools/bin/python3'), 'git': str(self.home / 'tools/bin/git')}
+        self.runtime = {'version': 'fixture', 'sha256': 'a' * 64}
+
+    def checkout(self, path):
+        path.mkdir(parents=True, exist_ok=True)
+        git(path, 'init', '-q', '--template=')
+        write(path, {'a': ''})
+        git(path, 'add', '-A')
+        git(path, *IDENTITY, 'commit', '-qm', 'Fixture')
+        return path
+
+    def create(self, repo, runner):
+        args = argparse.Namespace(base=None, counterpart='antigravity', driver='claude', mode='review', discover=False,
+                                  verify=True, read=[], previous=None, title='x', static_only=False)
+        with (mock.patch.object(engine, 'checkout_root', return_value=str(repo)),
+              mock.patch.object(antigravity, 'antigravity_runtime', return_value=self.runtime),
+              mock.patch.object(antigravity, 'verification_runner',
+                                return_value=mock.Mock(identity=mock.Mock(return_value=runner))),
+              mock.patch.object(agy_qualifications, 'admit', return_value={'source': 'unqualified'}),
+              mock.patch.object(engine.tempfile, 'mkdtemp', side_effect=self.Reached)):
+            engine.cmd_new(args)
+
+    def turn(self, repo, runner, **state):
+        run = self.archive / 'one'
+        run.mkdir(exist_ok=True)
+        state = {'mode': 'review', 'driver': 'claude', 'with': 'antigravity', 'verify': True, 'repo': str(repo),
+                 'antigravity_runner': runner, 'antigravity_runtime': self.runtime, **state}
+        cap = {'raw': run / 'raw.ndjson', 'scratch': str(self.scratch), 'reads': [], 'commits': []}
+        with (mock.patch.object(antigravity, 'antigravity_runtime', return_value=self.runtime),
+              mock.patch.object(antigravity, 'antigravity_workspace', return_value=self.root),
+              mock.patch.object(antigravity, 'write_context', return_value=''),
+              mock.patch.object(probes, 'identity', return_value=runner),
+              mock.patch.object(antigravity, 'antigravity_exchange', side_effect=self.Reached)):
+            antigravity.antigravity_turn(run, state, 'agy-1', 'verify', {}, None, capture=cap)
+
+    def test_locations_no_probe_could_use_are_refused(self):
+        good = self.checkout(self.home / 'work/repo')
+        config_ = self.checkout(self.home / '.config/nvim')
+        linked = self.home / 'work/linked'  # Its Git metadata stays under ~/.config.
+        git(config_, 'worktree', 'add', '-q', '--detach', str(linked))
+        local = {**self.runner, 'git': str(self.home / '.local/bin/git')}
+        for start in (self.create, self.turn):
+            for name, repo, runner, message in (
+                    ('git', good, local, r'overlaps a protected location: .*\.local$'),
+                    ('checkout', config_, self.runner, 'overlaps a protected location'),
+                    ('worktree', linked, self.runner, r'overlaps a protected location: .*\.config/nvim/\.git')):
+                with self.subTest(start=start.__name__, name=name), self.assertRaisesRegex(Failed, message):
+                    start(repo, runner)
+            with (self.subTest(start=start.__name__, name='python'), self.assertRaisesRegex(Failed, 'too broad'),
+                  mock.patch.object(probes.sys, 'base_prefix', str(self.home))):
+                start(good, self.runner)
+            with self.subTest(start=start.__name__, name='permitted'), self.assertRaises(self.Reached):
+                start(good, self.runner)
+        # Callers without a repository, such as the qualifier, learn about the tools from identity().
+        with (mock.patch.object(policy, 'native'), mock.patch.object(probes, 'node_identity', return_value=(None, '')),
+              mock.patch.object(probes, 'python_executable', return_value=Path(self.runner['python'])),
+              mock.patch.object(probes, 'git_executable', return_value=Path(local['git'])),
+              self.assertRaisesRegex(Failed, 'Git at .* cannot run macOS probes')):
+            probes.identity()
+
+    def test_a_lost_receipt_ends_the_run_before_the_next_call(self):
+        repo = self.checkout(self.home / 'work/repo')
+        receipt = {'source': 'local', 'contract_sha256': 'c' * 64, 'model': 'gate-model'}
+        unqualified = {'source': 'unqualified'}
+        for name, recorded, current, refused in (
+                ('unchanged', receipt, receipt, False), ('other gate model', receipt, {**receipt, 'model': 'x'}, False),
+                ('lost', receipt, unqualified, True), ('other contract', receipt, {**receipt, 'contract_sha256': 'd'}, True),
+                ('never qualified', unqualified, unqualified, False), ('qualified since', unqualified, receipt, False)):
+            with (self.subTest(name=name), mock.patch.object(agy_qualifications, 'admit', return_value=current),
+                  self.assertRaisesRegex(Failed, 'no longer applies; start a new run') if refused
+                  else self.assertRaises(self.Reached)):
+                self.turn(repo, self.runner, antigravity_verify_qualification=recorded)
+        broken = agy_qualifications.LocalQualificationError('invalid record')
+        with (mock.patch.object(agy_qualifications, 'admit', side_effect=broken),
+              self.assertRaisesRegex(Failed, 'invalid record')):
+            self.turn(repo, self.runner, antigravity_verify_qualification=receipt)
 
 
 class Dispatch(unittest.TestCase):
@@ -559,13 +730,18 @@ test('forges', () => process.reallyExit(0));
 
     def test_limits_do_not_earn_credit_or_leave_processes(self):
         limit = policy.OUTPUT_LIMIT
-        write(self.repo, {'test_limit.py': f'''import sys, time, unittest
+        write(self.repo, {'test_limit.py': f'''import sys, tempfile, time, unittest
 class Case(unittest.TestCase):
     def test_sleep(self): time.sleep(30)
     def test_exact(self): sys.stdout.write('x' * {limit})
     def test_over(self): sys.stdout.write('x' * {limit + 1})
     def test_flood(self):
         while True: sys.stdout.write('x' * 65536)
+    def file(self, size):
+        with tempfile.TemporaryFile() as handle: handle.write(b'x' * size)
+    def test_file(self): self.file(200 << 10)
+    def test_large_file(self): self.file((64 << 20) + 1)
+    def test_failure_after_a_file(self): self.file(200 << 10); self.fail()
 '''})
         started = time.monotonic()
         result = self.probe('unittest', 'test_limit.py', 'Case.test_sleep', timeout=1.5)
@@ -580,7 +756,64 @@ class Case(unittest.TestCase):
             self.assertTrue(result['metadata']['truncated'])
             self.assertEqual(len(result['metadata']['stdout']), limit)
             self.assertNoCredit(result, 'output limit reached')
+        self.assertCredit(self.probe('unittest', 'test_limit.py', 'Case.test_file'), 0)
+        self.assertCredit(self.probe('unittest', 'test_limit.py', 'Case.test_failure_after_a_file'), 1)
+        self.assertNoCredit(self.probe('unittest', 'test_limit.py', 'Case.test_large_file'), 'prerequisite unavailable: OSError')
         self.assertNoCredit(self.probe('unittest', 'test_limit.py', 'Case.test_exact', timeout=0), 'budget exhausted')
+
+    def test_a_library_the_sandbox_denies_is_a_prerequisite(self):
+        """Deny _ssl as a source-built Python's Homebrew libraries are denied. http.client swallows the ImportError."""
+        import _ssl
+        write(self.repo, {'test_tls.py': '''import http.client, unittest
+class Case(unittest.TestCase):
+    def test_https(self): http.client.HTTPSConnection('example.invalid')
+''', 'test_plain.py': 'import unittest\nclass Case(unittest.TestCase):\n def test_fails(self): self.assertEqual(1, 2)\n'
+                 ' def test_import(self):\n  try: import _absent\n  except ImportError: pass\n  self.fail()\n'})
+        self.assertCredit(self.probe('unittest', 'test_tls.py', 'Case.test_https'), 0)
+        real = policy.profile
+
+        def denied(*args, **kwargs):
+            text, parameters = real(*args, **kwargs)
+            return (text + '(deny file-read-data (literal (param "LIBRARY")))\n',
+                    {**parameters, 'LIBRARY': str(Path(_ssl.__file__).resolve())})
+        with mock.patch.object(policy, 'profile', side_effect=denied):
+            result = self.probe('unittest', 'test_tls.py', 'Case.test_https')
+            self.assertIn('HTTPSConnection', result['output'])  # The test saw only an AttributeError.
+            self.assertNoCredit(result, 'the sandbox blocked a library')
+            for name in ('test_fails', 'test_import'):
+                self.assertCredit(self.probe('unittest', 'test_plain.py', 'Case.' + name), 1)
+
+    @unittest.skipUnless(NODE, 'needs node')
+    def test_a_node_shim_is_never_run(self):
+        concrete, called = Path(self.runtime['node']['path']), self.root / 'called'
+        script = f'#!/bin/sh\necho x >> {called}\nexec {concrete} "$@"\n'
+        for name, target in (('.asdf/shims/node', script), ('.volta/bin/node', script), ('wrapper/node', script),
+                             ('mise/shims/node', concrete), ('dispatch/node', self.root / 'tools/mise')):
+            entry = self.root / name
+            entry.parent.mkdir(parents=True)
+            if isinstance(target, Path):
+                write(self.root, {'tools/mise': script})
+                entry.symlink_to(target)
+            else:
+                entry.write_text(target)
+            for path in (entry, self.root / 'tools/mise'):
+                if path.exists() and path.resolve() != concrete:
+                    path.chmod(0o755)
+            with self.subTest(name=name), mock.patch.dict(os.environ, PATH=str(entry.parent)):
+                node, reason = probes.node_identity()
+                self.assertIsNone(node)
+                self.assertIn('shim or a wrapper', reason)
+        self.assertFalse(called.exists())
+        subprocess.run([self.root / 'wrapper/node', '-p', '1'], check=True, capture_output=True)
+        self.assertTrue(called.exists())  # Control: running one leaves the marker.
+        (self.root / 'bin').mkdir()
+        (self.root / 'bin/node').symlink_to(concrete)
+        with mock.patch.dict(os.environ, PATH=str(self.root / 'bin')):
+            self.assertEqual(probes.node_identity(), (self.runtime['node'], ''))
+            # An image that starts a different executable is not the Node it claims to be.
+            other = subprocess.CompletedProcess([], 0, json.dumps([str(self.root / 'tools/mise'), '1']), '')
+            with mock.patch.object(probes.subprocess, 'run', return_value=other):
+                self.assertIn('started another executable', probes.node_identity()[1])
 
     def test_a_missing_receipt_aborts(self):
         write(self.repo, {'test_a.py': 'import unittest\nclass A(unittest.TestCase):\n def test_b(self): pass\n'})

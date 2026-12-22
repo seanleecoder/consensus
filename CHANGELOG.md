@@ -9,6 +9,11 @@
   has not passed `tools/qualify_agy.py` runs with a warning in the report, and never
   falls back to `--static-only`. The Termux runner and its built-in qualifications are unchanged.
   Local receipts must be renewed, because shared gate sources changed.
+- The macOS runner refuses an unusable checkout, Python or Git location before any
+  billed call, and stops a run whose local qualification no longer applies. It reports as
+  unavailable, instead of as a test result, a Jest name that differs in case, a scratch
+  file over 64 MiB, a Python library the sandbox blocks, a damaged or out-of-checkout
+  `package.json`, and a version manager's Node shim.
 - An Antigravity qualification no longer depends on the model. The qualifier runs on
   the cheapest model measured to pass (`GATE_MODEL`), and consensus runs use the model
   selected in agy unless `CONSENSUS_AGY_MODEL` is set.

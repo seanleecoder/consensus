@@ -545,6 +545,8 @@ def cmd_new(args):
                        new=True, mode=args.mode, discover=args.discover)
     if agy_headless:
         agy_qualifications.check_grants((repo, *(args.read if agy_counterpart else ())))
+        if 'antigravity_runner' in counterpart_state:
+            antigravity.check_probe_setup(counterpart_state['antigravity_runner'], repo)
     parent = load_parent(args.previous, repo) if args.previous else None
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
                                else ([], None))

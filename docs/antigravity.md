@@ -153,7 +153,8 @@ of review records outside the checkout.
 Each probe is one process under a fixed Seatbelt profile that denies by default:
 
 - Reads cover the checkout, its Git directories, the Python, Git and Node
-  installations (with Homebrew's `openssl.cnf`), Apple's base profile and private scratch. Writes reach scratch only,
+  installations, Apple's base profile and private scratch. A Homebrew Node may also
+  read Homebrew's own `openssl.cnf`, without which it does not start. Writes reach scratch only,
   and nothing for Git history. The run archive, the qualification records and
   `~/.ssh`, `~/.config` and `~/.gemini` are denied explicitly. Names and sizes of other
   files stay visible.
@@ -161,13 +162,26 @@ Each probe is one process under a fixed Seatbelt profile that denies by default:
 - Before each probe a launcher inside the sandbox confirms that a protected read, a
   checkout write and a connection are refused. Without that receipt the run aborts.
 
+`new` and every later turn refuse, before any billed call, a setup that no probe could
+use: a checkout or its Git directory under `~/.config` or another protected location,
+or a Python or Git whose installation contains one, such as `~/.local/bin/git`. A run
+that started with a local qualification also stops if that qualification no longer
+applies. A run that started with the warning continues with it.
+
+A unittest probe may write files up to 64 MiB in scratch. A larger file, or a Python
+library that the sandbox blocks, is reported as an unavailable prerequisite, whatever
+the test's result. A Python built from source against Homebrew libraries is affected,
+because only its own directory is readable: even `import tempfile` tries to load some
+of them. Run `consult.py` with Homebrew's Python there.
+
 `sandbox-exec` is deprecated by Apple but present. If it is missing, or the shell
 running `consult.py` is itself sandboxed so that profiles cannot nest, `--verify`
 is refused.
 
 `js_test` runs a Jest test, or a Vitest test on Vite 8 or later, through the
 project's own installation. The request names a test file and either one test's exact
-full name or nothing for the whole file. It cannot supply flags or commands. The
+full name or nothing for the whole file. For Jest, which ignores case when it matches
+names, a named request counts only if exactly one test ran and its name is identical. It cannot supply flags or commands. The
 nearest package that declares or configures exactly one of the two runners is used.
 These cases are reported as an unresolved prerequisite and earn no credit:
 
@@ -176,12 +190,20 @@ These cases are reported as an unresolved prerequisite and earn no credit:
 - The configuration needs variables that a package script sets.
 - The test needs the network, a child process or a checkout write. A test that
   swallows the denial leaves nothing to classify.
+- A `package.json` that selects the runner is unreadable, damaged or links outside the
+  checkout.
+- `node` on `PATH` is a version manager's shim (asdf, mise, Volta, nodenv) or a wrapper
+  script. A shim picks a version from the directory it runs in, so Consensus does not
+  run it. Put the `bin` directory of the project's Node first on `PATH`; nvm and
+  Homebrew already do. Consensus does not compare that version with the project's
+  `.nvmrc` or similar files, and cannot recognize every custom native launcher.
 - Vitest runs on Vite 7 or earlier, whose transformer is a child process, or the
   project uses Yarn Plug'n'Play.
 
 A result counts only when a per-run token is written after the test runner returns,
 so an early exit or a report written by a test earns nothing. JS probes get 60
-seconds, the others 18, within the turn's probe budget. Node's version and digest are
+seconds, the others 18, within the turn's probe budget. A probe with less than half a
+second left is not started. Node's version and digest are
 recorded in the run and must not change during it. A Node update does not void the
 qualification.
 

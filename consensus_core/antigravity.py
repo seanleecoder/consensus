@@ -365,6 +365,22 @@ def verification_runner(state=None):
     raise Failed(platform_policy.provider_policy('antigravity', 'review', verify=True)['blocked_reason'])
 
 
+def check_probe_setup(runner, repo, protected=(), scratch=None):
+    """Refuse what macOS probes could not use while that costs nothing. Termux checks when it runs a probe."""
+    if agy_qualifications.is_darwin_runner(runner):
+        darwin_probes.check_setup(repo, runner, protected, scratch)
+
+
+def check_admission(state, runtime, runner):
+    """Termux refuses an unqualified workflow on every turn. macOS admits one with a warning fixed when the run
+    was created, so a run that recorded a receipt may not continue once that receipt no longer applies."""
+    current = agy_qualifications.admit(runtime, runner, agy_probes.workflow(state['mode'], state.get('discover')))
+    recorded = state.get('antigravity_verify_qualification') or {}
+    if (agy_qualifications.is_darwin_runner(runner) and recorded.get('source') == 'local'
+            and any(current.get(key) != recorded.get(key) for key in ('source', 'contract_sha256'))):
+        raise Failed('the Antigravity verification qualification this run recorded no longer applies; start a new run')
+
+
 def unsupported(state, session, prompt, capture, side='counterpart'):
     """Why this turn is outside what Antigravity supports, or None."""
     if side not in SIDES or state.get('mode') not in AGY_MODES or state.get('driver') not in DRIVERS:
@@ -607,7 +623,9 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
         runner = probes.identity()
         if runner != state['antigravity_runner']:
             raise Failed('Antigravity verification runner changed; start a new run')
-        agy_qualifications.admit(runtime, runner, agy_probes.workflow(state['mode'], state.get('discover')))
+        check_admission(state, runtime, runner)
+        protected = (run.parent, STATE_ROOT.resolve(), *agy_qualifications.protected_directory())
+        check_probe_setup(runner, repo, protected, capture and Path(capture['scratch']).resolve())
     if capture is not None:
         grants.extend(exact_evidence(capture['reads']))
     agy_qualifications.check_grants(grants)
@@ -664,7 +682,6 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
         trace_row(capture, 'probe-request', session=thread, probes=batch)
         commands = []
         scratch = Path(capture['scratch']).resolve()
-        protected = (run.parent, STATE_ROOT.resolve(), *agy_qualifications.protected_directory())
         for number, request in enumerate(batch, 1):
             id_ = f'{capture["raw"].parent.name}-{number}'
             remaining = probe_deadline - time.monotonic()
