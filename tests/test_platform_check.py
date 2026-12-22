@@ -17,6 +17,7 @@ from unittest import mock
 from consensus_core import agy_probes, agy_qualifications, antigravity, config, grok, platform_policy, providers
 from consensus_core.errors import Failed
 from tests import procfs
+from tests.hostfs import link_or_skip
 from tools import platform_check
 
 
@@ -580,15 +581,15 @@ class PlatformPolicyTests(unittest.TestCase):
             link_b = d1 / 'Beta.txt'
             link_c = d2 / 'Gamma.txt'
             link_a.write_text('shared\n')
-            os.link(link_a, link_b)
-            os.link(link_a, link_c)
-            self.assertEqual(platform_policy.canonical_path(link_a).name, 'Alpha.txt')
-            self.assertEqual(platform_policy.canonical_path(link_b).name, 'Beta.txt')
-            self.assertEqual(platform_policy.canonical_path(link_c).name, 'Gamma.txt')
-            self.assertEqual(platform_policy.canonical_path(link_c).parent.name, 'DirTwo')
-            if platform_policy.volume_case_insensitive(d1) is True:
-                self.assertEqual(platform_policy.canonical_path(d1 / 'alpha.txt').name, 'Alpha.txt')
-                self.assertEqual(platform_policy.canonical_path(d1 / 'beta.txt').name, 'Beta.txt')
+            with self.subTest('hard links'):
+                link_or_skip(self, (link_a, link_b), (link_a, link_c))
+                self.assertEqual(platform_policy.canonical_path(link_a).name, 'Alpha.txt')
+                self.assertEqual(platform_policy.canonical_path(link_b).name, 'Beta.txt')
+                self.assertEqual(platform_policy.canonical_path(link_c).name, 'Gamma.txt')
+                self.assertEqual(platform_policy.canonical_path(link_c).parent.name, 'DirTwo')
+                if platform_policy.volume_case_insensitive(d1) is True:
+                    self.assertEqual(platform_policy.canonical_path(d1 / 'alpha.txt').name, 'Alpha.txt')
+                    self.assertEqual(platform_policy.canonical_path(d1 / 'beta.txt').name, 'Beta.txt')
 
     def test_path_identity_handles_symlinks_private_aliases_and_missing_descendants(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1163,7 +1164,9 @@ class PlatformCheckToolTests(unittest.TestCase):
         self.assertEqual(json_res.returncode, 0, json_res.stderr)
         self.assertEqual(json_res.stderr, '')
         data = json.loads(json_res.stdout)
-        self.assertFalse(data['host']['locale']['utf8_ready'])
+        # Android's C locale is UTF-8 even with UTF-8 mode off, so ASCII cannot be forced there.
+        ready = platform_policy.is_android()
+        self.assertIs(data['host']['locale']['utf8_ready'], ready)
         self.assertEqual(data['clis']['claude']['advertised_flags'],
                          ['--permission-mode', '--settings', '--tools', '--json-schema'])
         self.assertIn('grok 2.0.21', data['clis']['grok']['version'] or '')
@@ -1172,8 +1175,17 @@ class PlatformCheckToolTests(unittest.TestCase):
                                      encoding='utf-8', errors='replace', timeout=30)
         self.assertEqual(summary_res.returncode, 0, summary_res.stderr)
         self.assertEqual(summary_res.stderr, '')
-        self.assertIn('UTF-8 locale ready: False', summary_res.stdout)
+        self.assertIn(f'UTF-8 locale ready: {ready}', summary_res.stdout)
         self.assertIn('grok 2.0.21', summary_res.stdout)
+
+    def test_utf8_readiness_needs_both_encodings(self):
+        env = {'PATH': str(self.bin)}
+        for fs, preferred, ready in (('utf-8', 'UTF-8', True), ('ascii', 'utf-8', False),
+                                     ('utf-8', 'ANSI_X3.4-1968', False)):
+            with (self.subTest(fs=fs, preferred=preferred),
+                  mock.patch.object(platform_check.sys, 'getfilesystemencoding', return_value=fs),
+                  mock.patch.object(platform_check.locale, 'getpreferredencoding', return_value=preferred)):
+                self.assertIs(platform_check.inspect_host(env)['locale']['utf8_ready'], ready)
 
     def test_special_provider_launchers_are_rejected_without_blocking(self):
         if not hasattr(os, 'mkfifo'):
@@ -1188,9 +1200,20 @@ class PlatformCheckToolTests(unittest.TestCase):
 
         env = {'HOME': str(self.home), 'PATH': str(fifo_bin),
                'XDG_STATE_HOME': str(self.root / 'state'), 'TMPDIR': str(self.root)}
+        real_which = shutil.which
+
+        def which(name, *args, **kwargs):
+            # Android denies execute access on a FIFO, so which() cannot select one there.
+            found = real_which(name, *args, **kwargs)
+            fifo = fifo_bin / name
+            if found is None and platform_policy.is_android() and fifo.exists():
+                return str(fifo)
+            return found
+
         for plat, probe_cli in (('darwin', True), ('darwin', False), ('android', True), ('android', False)):
             with self.subTest(plat=plat, probe_cli=probe_cli):
-                with (mock.patch.object(platform_check, '_is_elf', wraps=platform_check._is_elf) as elf_spy,
+                with (mock.patch.object(platform_check.shutil, 'which', side_effect=which),
+                      mock.patch.object(platform_check, '_is_elf', wraps=platform_check._is_elf) as elf_spy,
                       mock.patch.object(platform_check, '_file_sha256', wraps=platform_check._file_sha256) as sha_spy,
                       mock.patch.object(platform_check, '_run_readonly',
                                         side_effect=AssertionError('FIFO launcher must never spawn')) as run_spy):

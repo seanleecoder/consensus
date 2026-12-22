@@ -33,6 +33,7 @@ consult = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(consult)
 consult = consult.engine
 # The entry point adds the repository to sys.path for direct test script runs.
+from tests.hostfs import link_or_skip  # noqa: E402
 from tests.procfs import direct_children, process_info  # noqa: E402,F401 (verification gates)
 
 QUIET = {**os.environ, **consult.config.QUIET_GIT}  # What consult.py gives every git it starts.
@@ -4125,8 +4126,6 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         unrelated.write_text('other\n')
         same_parent_hl = d1 / 'hardlink.txt'
         diff_parent_hl = d2 / 'Extra.txt'
-        os.link(granted, same_parent_hl)
-        os.link(granted, diff_parent_hl)
         symlink_to_granted = d2 / 'sym.txt'
         symlink_to_granted.symlink_to(granted)
 
@@ -4136,21 +4135,28 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         if platform_policy.volume_case_insensitive(d1) is True:
             self.assertTrue(agy_mod.granted_read_target(str(d1 / 'extra.txt'), [granted]))
         self.assertFalse(agy_mod.granted_read_target(str(unrelated), [granted]))
-        self.assertFalse(agy_mod.granted_read_target(str(same_parent_hl), [granted]))
-        self.assertFalse(agy_mod.granted_read_target(str(diff_parent_hl), [granted]))
-
-        # Reported read through an ungranted hard link triggers Aborted in boundary_violation.
-        stream = json.dumps({'event': 'step_update', 'step_update': {
-            'tool_name': 'read_file', 'tool_info': {'parameters': {'Path': str(diff_parent_hl)}},
-        }})
-        violation = agy_mod.boundary_violation(stream, '', [granted])
-        self.assertIsInstance(violation, consult.Aborted)
-
-        # Directory grant control admits files in d1 and rejects d2.
+        # Directory grant control admits files in d1.
         dir_grant = platform_policy.canonical_path(d1)
         self.assertTrue(agy_mod.granted_read_target(str(granted), [dir_grant]))
         self.assertTrue(agy_mod.granted_read_target(str(unrelated), [dir_grant]))
-        self.assertFalse(agy_mod.granted_read_target(str(diff_parent_hl), [dir_grant]))
+
+        with self.subTest('hard links'):
+            link_or_skip(self, (granted, same_parent_hl), (granted, diff_parent_hl))
+            # A multiply-linked grant still admits its own path; only the other names are refused.
+            self.assertTrue(agy_mod.granted_read_target(str(granted), [granted]))
+            self.assertTrue(agy_mod.granted_read_target(str(symlink_to_granted), [granted]))
+            if platform_policy.volume_case_insensitive(d1) is True:
+                self.assertTrue(agy_mod.granted_read_target(str(d1 / 'extra.txt'), [granted]))
+            self.assertTrue(agy_mod.granted_read_target(str(granted), [dir_grant]))
+            self.assertFalse(agy_mod.granted_read_target(str(same_parent_hl), [granted]))
+            self.assertFalse(agy_mod.granted_read_target(str(diff_parent_hl), [granted]))
+            self.assertFalse(agy_mod.granted_read_target(str(diff_parent_hl), [dir_grant]))
+            # Reported read through an ungranted hard link triggers Aborted in boundary_violation.
+            stream = json.dumps({'event': 'step_update', 'step_update': {
+                'tool_name': 'read_file', 'tool_info': {'parameters': {'Path': str(diff_parent_hl)}},
+            }})
+            violation = agy_mod.boundary_violation(stream, '', [granted])
+            self.assertIsInstance(violation, consult.Aborted)
 
         # Replacing the saved file grant with a symlink must not authorize its new target.
         outside = d2 / 'outside.txt'
@@ -4209,8 +4215,10 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
             self.assertTrue(agy_mod.granted_read_target(str(a_file), [a_file]))
             self.assertFalse(agy_mod.granted_read_target(str(upper), [a_file]))
             upper.unlink()
-            os.link(a_file, upper)
-            self.assertFalse(agy_mod.granted_read_target(str(upper), [a_file]))
+            with self.subTest('hard link'):
+                link_or_skip(self, (a_file, upper))
+                self.assertTrue(agy_mod.granted_read_target(str(a_file), [a_file]))
+                self.assertFalse(agy_mod.granted_read_target(str(upper), [a_file]))
 
     def test_grants_reject_symlinked_parent_replacement_and_self_referencing_symlink(self):
         from consensus_core import antigravity as agy_mod, platform_policy
