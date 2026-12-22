@@ -153,7 +153,7 @@ of review records outside the checkout.
 Each probe is one process under a fixed Seatbelt profile that denies by default:
 
 - Reads cover the checkout, its Git directories, the Python, Git and Node
-  installations, Apple's base profile and private scratch. Writes reach scratch only,
+  installations (with Homebrew's `openssl.cnf`), Apple's base profile and private scratch. Writes reach scratch only,
   and nothing for Git history. The run archive, the qualification records and
   `~/.ssh`, `~/.config` and `~/.gemini` are denied explicitly. Names and sizes of other
   files stay visible.

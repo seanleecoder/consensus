@@ -181,7 +181,14 @@ class Profile(Fixture):
         with mock.patch.object(probes.Path, 'is_dir', return_value=True):
             directories, files = probes.toolchain(Path('/opt/homebrew/Cellar/git/1/bin/git'))
         self.assertEqual(directories, [Path('/opt/homebrew') / name for name in ('Cellar', 'opt', 'lib')])
-        self.assertEqual(files, [Path('/opt/homebrew/Cellar/git/1/bin/git')])
+        self.assertEqual(files[0], Path('/opt/homebrew/Cellar/git/1/bin/git'))
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp).resolve()
+            node, conf = shared / 'Cellar/node/1/bin/node', shared / 'etc/openssl@4/openssl.cnf'
+            write(shared, {'Cellar/node/1/bin/node': '', 'etc/openssl@4/openssl.cnf': '', 'etc/service.conf': '',
+                           'etc/openssl@4/private/key.pem': ''})
+            with mock.patch.object(probes, 'SHARED_PREFIXES', (shared,)):
+                self.assertEqual(probes.toolchain(node), ([shared / 'Cellar'], [node, conf]))
         self.assertEqual(probes.toolchain(Path('/x/node/v1/bin/node'))[0], [Path('/x/node/v1')])
         self.assertEqual(probes.toolchain(Path('/x/odd/node'))[0], [])
 

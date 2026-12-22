@@ -774,6 +774,7 @@ class PlatformCheckToolTests(unittest.TestCase):
         def collect(identity):
             runner = mock.Mock(identity=mock.Mock(**identity))
             with (mock.patch.object(antigravity, 'verification_runner', return_value=runner),
+                  mock.patch.object(platform_policy.platform, 'machine', return_value='arm64'),
                   mock.patch.object(agy_qualifications, 'directory', return_value=state_home)):
                 return platform_check.collect_report(
                     env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)

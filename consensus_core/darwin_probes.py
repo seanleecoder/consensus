@@ -161,12 +161,18 @@ def git_executable():
     return path.resolve(strict=True)
 
 
+SHARED_PREFIXES = (Path('/opt/homebrew'), Path('/usr/local'))
+
+
 def toolchain(executable, prefix=None):
-    """(directories, files) one tool needs. Homebrew's var and etc hold service data, so the shared
-    prefixes contribute their package directories only."""
-    for shared in (Path('/opt/homebrew'), Path('/usr/local')):
+    """(directories, files) one tool needs. Homebrew's var and etc hold service data, so the shared prefixes
+    contribute their package directories and the OpenSSL configuration, without which its Node cannot start."""
+    for shared in SHARED_PREFIXES:
         if executable.is_relative_to(shared):
-            return [path for path in (shared / 'Cellar', shared / 'opt', shared / 'lib') if path.is_dir()], [executable]
+            configuration = sorted(path.resolve() for path in (shared / 'etc').glob('openssl*/openssl.cnf')
+                                   if path.is_file())
+            return ([path for path in (shared / 'Cellar', shared / 'opt', shared / 'lib') if path.is_dir()],
+                    [executable, *configuration])
     if prefix is None and executable.parent.name == 'bin':
         prefix = executable.parent.parent
     return ([prefix] if prefix else []), [executable]
