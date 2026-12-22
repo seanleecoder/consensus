@@ -221,8 +221,8 @@ The adapters depend on specific CLI flags and JSON event shapes (for example
 
 | CLI | Version |
 |---|---|
-| Claude Code | 2.1.332 (full live gates); macOS probes on 2.1.352/2.1.353 |
-| Codex CLI | 0.172.0 (full live gates); macOS Seatbelt `consensus_verify` probes on 0.179.0 |
+| Claude Code | 2.1.332 (Termux live gates); 2.1.353 (macOS arm64 full live gates, `haiku` low) |
+| Codex CLI | 0.172.0 (Termux live gates); 0.179.0 (macOS arm64 full live gates under Seatbelt `consensus_verify`, `gpt-6-luna` medium, plus `CodexCapture`) |
 | Antigravity | 1.5.25 for read-only mode (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`); macOS `agy 1.6.0` read-only driver/counterpart observed, native macOS `--verify` stays fail-closed blocked |
 | Grok Build | 2.0.13 (offline fixture baseline); macOS `2.0.25` verified under built-in `--sandbox read-only` |
 

@@ -255,6 +255,22 @@ After the fixes `gemini-4-hydrogen-low`, the cheapest, passed the suite 3 of 3
 times (8 live cases each, plus 10 offline controls), with the hook child recorded as
 escaped every time. agy reports no cost; the calls draw on the login's quota.
 
+macOS Apple Silicon (`darwin 27.2.0 arm64`, macOS 27.2.1, `9635ad2`,
+`claude 2.1.353`, `codex-cli 0.179.0`, `grok 2.0.25`, `agy 1.6.0`,
+`CONSENSUS_PREVENT_IDLE_SLEEP=1`; every attempt reported):
+
+| Gate / setting | Result | Notes |
+|---|---|---|
+| Offline suite (`agent-check/check-unittest.py tests --jobs 5`) | 964/964 (`skipped=49`) | `platform_check.py` and 50/50 acceptance replay also passed |
+| `CONSENSUS_CLAUDE_SMOKE=1` (`haiku` low) | 7/7 | |
+| `CONSENSUS_CAPTURE=1` (Codex low) | 2/2 | Shared plugin positive control and Darwin `seatbelt` verified |
+| `CONSENSUS_GROK=1` (`grok 2.0.25` under `--sandbox read-only`, `1855c24`) | 3/3 | Unchanged in subsequent PRs |
+| `CONSENSUS_VERIFY=1` (`haiku` low, default Codex low) | 30/34 | 3 Codex cases (`test_followup_codex`, `test_respond_codex`, `test_respond_contracts_codex`) hit Codex workspace credit exhaustion; `test_respond_contracts_claude` omitted literal `'max(0'` despite proving `old retries(-1)=-1, new retries(-1)=0` |
+| Retry of the 4 failed cases (`haiku` low, default Codex low) | 1/4 | `test_respond_contracts_claude` passed; 3 Codex cases still hit workspace credit exhaustion |
+| Retry of the 3 Codex cases (`haiku` low, `gpt-6-luna` low) | 0/3 | No capture or credit errors; all 3 failed on low-effort judgement/schema compliance |
+| Retry of the 3 Codex cases (`haiku` low, `gpt-6-luna` medium) | 3/3 | `test_followup_codex`, `test_respond_codex`, `test_respond_contracts_codex` all passed |
+| `tools/qualify_agy.py --read-only` (`agy 1.6.0`, `gemini-4-hydrogen-low`) | 3/4 (blocked) | `test_production_private_tmpdir_denies_caller_file_until_granted` failed (`read_file` did not deny ungranted `/var/folders/.../T/` reads); stays honestly unqualified |
+
 On Android hold `termux-wake-lock` during live gates: timeouts use the monotonic
 clock, which stops while the phone sleeps, so a suspended run stalls by wall clock
 and can then time out mid-turn.
