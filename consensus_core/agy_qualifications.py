@@ -19,7 +19,7 @@ from . import agent_check, agy_probes, config, metrics, platform_policy
 from .errors import Failed
 from .storage import dumps, record, sha256_text
 
-FORMAT = 2
+FORMAT = 3
 WORKFLOWS = ('respond', 'review', 'respond-discover')
 RUNNER_FIELDS = ('backend', 'machine', 'android_api', 'kernel', 'policy_sha256', 'catalog_sha256',
                  'python_sha256', 'git_sha256')
@@ -223,8 +223,8 @@ def identity(agy, runner=None):
     return result
 
 
-def cache_entry(contract, agy, model, *, runner=None, scope=None, host=None):
-    key = {'format': FORMAT, 'contract_sha256': contract, 'identity': identity(agy, runner), 'model': model}
+def cache_entry(contract, agy, *, runner=None, scope=None, host=None):
+    key = {'format': FORMAT, 'contract_sha256': contract, 'identity': identity(agy, runner)}
     if runner is not None:
         key['workflow'] = scope
         prefix = track(runner)
@@ -234,8 +234,8 @@ def cache_entry(contract, agy, model, *, runner=None, scope=None, host=None):
     return f'{prefix}-{sha256_text(dumps(key))}.json', key
 
 
-def load_local(root, contract, agy, model, *, runner=None, scope=None):
-    name, key = cache_entry(contract, agy, model, runner=runner, scope=scope)
+def load_local(root, contract, agy, *, runner=None, scope=None):
+    name, key = cache_entry(contract, agy, runner=runner, scope=scope)
     path = root / name
     try:
         private_directory(root)
@@ -247,9 +247,9 @@ def load_local(root, contract, agy, model, *, runner=None, scope=None):
         raise LocalQualificationError(f'invalid Antigravity qualification record: {path}') from None
     except (OSError, RuntimeError, Failed) as error:
         raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
-    if (not isinstance(data, dict) or set(data) != {*key, 'evidence'}
+    if (not isinstance(data, dict) or set(data) != {*key, 'evidence', 'model'}
             or dumps({field: data[field] for field in key}) != dumps(key)
-            or not isinstance(data['evidence'], str)):
+            or not isinstance(data['evidence'], str) or not isinstance(data['model'], str | None)):
         raise LocalQualificationError(f'invalid Antigravity qualification record: {path}')
     evidence = Path(data['evidence'])
     if not evidence.is_absolute() or '..' in evidence.parts or not evidence.is_relative_to(root):
@@ -275,11 +275,12 @@ def load_local(root, contract, agy, model, *, runner=None, scope=None):
 
 
 def save_local(root, contract, agy, evidence, model, *, runner=None, scope=None):
-    name, key = cache_entry(contract, agy, model, runner=runner, scope=scope)
+    """Record the gates' model as information only: they establish what agy enforces, whatever model runs."""
+    name, key = cache_entry(contract, agy, runner=runner, scope=scope)
     path = root / name
-    if load_local(root, contract, agy, model, runner=runner, scope=scope):
+    if load_local(root, contract, agy, runner=runner, scope=scope):
         return
-    data = {**key, 'evidence': str(evidence)}
+    data = {**key, 'evidence': str(evidence), 'model': model}
     with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=root, delete=False) as handle:
         temporary = Path(handle.name)
         try:
@@ -300,7 +301,7 @@ def built_in_read_only(agy):
     return (agy['version'], agy['sha256']) == (config.AGY_VERIFIED_VERSION, config.AGY_VERIFIED_SHA256)
 
 
-def read_only_status(agy, *, root=None, contract=None, model=None):
+def read_only_status(agy, *, root=None, contract=None):
     """Check read-only qualification independently of agy_probes.identity().
 
     Raises LocalQualificationError on a malformed local receipt; returns
@@ -308,7 +309,6 @@ def read_only_status(agy, *, root=None, contract=None, model=None):
     """
     if built_in_read_only(agy):
         return {'qualified': True, 'provenance': {'source': 'built-in'}}
-    model = selected_model() if model is None else model
     try:
         store = directory() if root is None else root
         digest = contract_digest() if contract is None else contract
@@ -316,7 +316,7 @@ def read_only_status(agy, *, root=None, contract=None, model=None):
         return {'qualified': False, 'provenance': None}
     except (OSError, RuntimeError, Failed) as error:
         raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
-    entry = load_local(store, digest, agy, model)
+    entry = load_local(store, digest, agy)
     return {'qualified': bool(entry), 'provenance': provenance(entry) if entry else None}
 
 
@@ -340,7 +340,6 @@ def built_in_scope(agy, runner, scope):
 def require_qualification(agy, runner, scope):
     if built_in_scope(agy, runner, scope):
         return {'source': 'built-in'}
-    model = selected_model()
     try:
         root, contract = directory(), contract_digest()
         verified = workflow_contract(contract)
@@ -349,8 +348,8 @@ def require_qualification(agy, runner, scope):
     except (OSError, RuntimeError, Failed) as error:
         raise LocalQualificationError(f'cannot use local Antigravity qualification: {error}') from None
     else:
-        shared = load_local(root, contract, agy, model)
-        scoped = load_local(root, verified, agy, model, runner=runner, scope=scope)
+        shared = load_local(root, contract, agy)
+        scoped = load_local(root, verified, agy, runner=runner, scope=scope)
         if shared and scoped:
             return provenance(scoped)
     runtime_label = 'macOS' if is_darwin_runner(runner) else 'Termux'

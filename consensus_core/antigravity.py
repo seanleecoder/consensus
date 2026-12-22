@@ -602,11 +602,6 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     runtime = state.get('antigravity_runtime')
     if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
         raise Failed('antigravity runtime is missing or changed; start a new verified run')
-    for key in ('antigravity_read_only_qualification', 'antigravity_verify_qualification'):
-        qualification = state.get(key)
-        if (isinstance(qualification, dict) and qualification.get('source') == 'local'
-                and qualification.get('model') != agy_qualifications.selected_model()):
-            raise Failed('Antigravity model selection changed since local qualification; start a new run')
     if state.get('verify') and side == 'counterpart':
         probes = verification_runner(state)
         runner = probes.identity()

@@ -65,7 +65,7 @@ Code 2.1.332, Codex CLI 0.172.0 and agy 1.5.21:
 ```bash
 export CONSENSUS_CLAUDE_MODEL=haiku CONSENSUS_CLAUDE_EFFORT=low
 export CONSENSUS_CODEX_MODEL=gpt-6-luna CONSENSUS_CODEX_EFFORT=low
-export CONSENSUS_AGY_MODEL=gemini-4-hydrogen-low
+export CONSENSUS_AGY_MODEL=gemini-4-hydrogen-low  # tools/qualify_agy.py uses this by default
 ```
 
 | Setting | Result |

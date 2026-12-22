@@ -99,7 +99,9 @@ side. Static-only follow-up accepts source-settled or blocked decisions and can
 reach `CHECKED SCOPE CLEAR`. Its full-branch discovery uses a chain discovery
 slot. `--read` and `--static-only` apply only when Antigravity is the
 counterpart; use narrow `new --read PATH` grants for required external files or
-directories and keep credentials and history out of the grants. See the
+directories and keep credentials and history out of the grants. Leave
+`CONSENSUS_AGY_MODEL` unset so runs use the model selected in agy; set it for a run
+only when the user names a model. See the
 [Antigravity adapter](docs/antigravity.md#consensus-provider).
 
 Grok supports plan/debug, review (plain or `--verify`) and respond, as

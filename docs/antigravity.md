@@ -11,7 +11,8 @@ verified discussion, without requiring the Antigravity verification backend).
 Letting `agy` itself discover the skill is an
 optional route that needs agent-config's Antigravity plugin
 ([upgrading from agent-config](upgrading-from-agent-config.md)); the public
-install does not set it up. Set `CONSENSUS_AGY_MODEL` to choose the model.
+install does not set it up. Runs use the model selected in agy. Set
+`CONSENSUS_AGY_MODEL` to choose another.
 
 The CLI is `agy`. Set `AGY_CLI_DISABLE_AUTO_UPDATE=true` per process to suppress
 the background updater; the adapter does this for its own processes.
@@ -339,8 +340,10 @@ a different one.
 Matching qualifications return immediately. The first local qualification
 on a new build runs the shared read-only gates and the selected missing
 workflows. Later calls reuse matching stages. Local records bind the exact
-agy version and digest, gate sources and `CONSENSUS_AGY_MODEL` selection,
-including the CLI default when unset. Workflow records also bind the runner
+agy version and digest and gate sources, not the model: the gates establish what
+agy enforces, so a pass covers whichever model your runs use. The qualifier uses
+the cheapest model measured to pass unless `CONSENSUS_AGY_MODEL` is set, and
+records which one it used. Workflow records also bind the runner
 and archive checks. Runner-only changes can reuse the shared result.
 Standalone Grok adapter and unrelated offline fixture edits no longer
 invalidate local records. Shared engine, configuration and grant checks still

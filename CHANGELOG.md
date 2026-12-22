@@ -9,6 +9,9 @@
   `tools/qualify_agy.py` passes on the installed agy, and never falls back to
   `--static-only`. The Termux runner and its built-in qualifications are unchanged.
   Local receipts must be renewed, because shared gate sources changed.
+- An Antigravity qualification no longer depends on the model. The qualifier runs on
+  the cheapest model measured to pass (`GATE_MODEL`), and consensus runs use the model
+  selected in agy unless `CONSENSUS_AGY_MODEL` is set.
 - agy enforces the read grants again on every turn. Since agy 1.5.14 its default Auto
   mode reads outside the workspace without asking, and so does a saved
   `allowNonWorkspaceAccess`. Only verified turns turned Auto mode off, so on other turns

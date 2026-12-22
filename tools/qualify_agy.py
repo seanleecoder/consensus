@@ -12,11 +12,14 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from consensus_core import agent_check, agy_qualifications, antigravity, platform_policy  # noqa: E402
+from consensus_core.config import MODEL_ENV  # noqa: E402
 from consensus_core.errors import Failed  # noqa: E402
 import procgroup  # noqa: E402
 
 GATE_TIMEOUT = 5400
 READ_ONLY = 'read-only'
+# The cheapest model measured to pass (CONTRIBUTING.md, Live gates). Only the gates use it.
+GATE_MODEL = 'gemini-4-hydrogen-low'
 LAUNCH = """\
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -220,7 +223,7 @@ def qualify_read_only(root, pilot):
     agy, host, contract, model = snapshot
     if not pilot and agy_qualifications.built_in_read_only(agy):
         return check_read_only_status(agy)
-    if not pilot and agy_qualifications.load_local(root, contract, agy, model):
+    if not pilot and agy_qualifications.load_local(root, contract, agy):
         return check_read_only_status(agy)
     cases = qualification_cases()
     stage = 'compact-read-only' if pilot == 'compact' else READ_ONLY
@@ -285,9 +288,9 @@ def qualify(root, scopes, pilot):
                     if not agy_qualifications.built_in_scope(agy, runner, scope)]
     if not local_scopes and not pilot:
         return check_status(agy, runner, scopes, {})
-    shared = agy_qualifications.load_local(root, contract, agy, model)
+    shared = agy_qualifications.load_local(root, contract, agy)
     missing = [scope for scope in local_scopes
-               if not agy_qualifications.load_local(root, verified, agy, model, runner=runner, scope=scope)]
+               if not agy_qualifications.load_local(root, verified, agy, runner=runner, scope=scope)]
     if pilot:
         return 0 if run_gates(root, snapshot, False, scopes, pilot) else 1
     if shared and not missing:
@@ -298,6 +301,12 @@ def qualify(root, scopes, pilot):
         check_status(agy, runner, scopes)
         raise
     return check_status(agy, runner, scopes)
+
+
+def use_gate_model():
+    """Run the gates on the cheapest model unless the caller chose one. Consensus runs never do this."""
+    if not os.environ.get(MODEL_ENV['antigravity']):
+        os.environ[MODEL_ENV['antigravity']] = GATE_MODEL
 
 
 def main(argv=None):
@@ -345,4 +354,5 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    use_gate_model()
     raise SystemExit(main())

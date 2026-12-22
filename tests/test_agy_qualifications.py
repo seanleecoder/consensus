@@ -109,9 +109,9 @@ class Qualification(unittest.TestCase):
             'sandbox_exec_sha256': '5' * 64, 'base_profile_sha256': '6' * 64,
             'python_sha256': '2' * 64, 'git_sha256': '3' * 64, 'node': {'sha256': '7' * 64},
         }
-        darwin_name, darwin_key = qualifications.cache_entry('verified', AGY, None, runner=darwin_runner, scope='review')
-        termux_name, _ = qualifications.cache_entry('verified', AGY, None, runner=RUNNER, scope='review')
-        ro_name, _ = qualifications.cache_entry('contract', AGY, None)
+        darwin_name, darwin_key = qualifications.cache_entry('verified', AGY, runner=darwin_runner, scope='review')
+        termux_name, _ = qualifications.cache_entry('verified', AGY, runner=RUNNER, scope='review')
+        ro_name, _ = qualifications.cache_entry('contract', AGY)
         self.assertTrue(darwin_name.startswith('darwin-'))
         self.assertTrue(termux_name.startswith('termux-'))
         self.assertTrue(ro_name.startswith('read-only-'))
@@ -120,7 +120,7 @@ class Qualification(unittest.TestCase):
         self.assertFalse(qualifications.built_in_scope(AGY, darwin_runner, 'review'))
         # Another Node reuses the receipt; another catalog, profile or sandbox-exec does not.
         def name(**change):
-            return qualifications.cache_entry('verified', AGY, None, runner={**darwin_runner, **change},
+            return qualifications.cache_entry('verified', AGY, runner={**darwin_runner, **change},
                                               scope='review')[0]
         self.assertEqual(name(node={'sha256': '8' * 64}), darwin_name)
         for field in ('policy_sha256', 'catalog_sha256', 'sandbox_exec_sha256', 'base_profile_sha256', 'os_release'):
@@ -231,7 +231,7 @@ class Qualification(unittest.TestCase):
             qualifications.require_qualification(AGY, RUNNER, 'respond')
         self.stage.side_effect = self.write_stage
         self.assertEqual(qualify_agy.main([]), 0)
-        name, _ = qualifications.cache_entry('contract', AGY, None)
+        name, _ = qualifications.cache_entry('contract', AGY)
         (qualifications.directory() / name).unlink()
         with self.assertRaisesRegex(Failed, 'unqualified'):
             qualifications.require_qualification(AGY, RUNNER, 'respond')
@@ -369,7 +369,7 @@ class Qualification(unittest.TestCase):
     def test_malformed_record_and_symlink_are_refused_before_any_gates(self):
         with qualifications.job_lock() as root:
             verified = qualifications.workflow_contract('contract')
-            name, _ = qualifications.cache_entry(verified, AGY, None, runner=RUNNER, scope='review')
+            name, _ = qualifications.cache_entry(verified, AGY, runner=RUNNER, scope='review')
             path = root / name
             path.write_text('broken')
             path.chmod(0o600)
@@ -393,24 +393,27 @@ class Qualification(unittest.TestCase):
         self.assertEqual(qualify_agy.main([]), 0)
         self.assertEqual(self.stages(), ['read-only', *qualifications.WORKFLOWS])
 
-    def test_model_selection_keys_both_tracks(self):
+    def test_a_qualification_covers_every_model_and_records_the_one_the_gates_used(self):
         with mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL='model-a'):
             self.assertEqual(qualify_agy.main([]), 0)
             a = qualifications.require_qualification(AGY, RUNNER, 'review')
             self.assertEqual(a['model'], 'model-a')
         for model in ('', 'model-b'):
             with mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL=model), self.subTest(model=model):
-                self.assertIsNone(qualifications.read_only_provenance(AGY))
-                with self.assertRaisesRegex(Failed, 'unqualified'):
-                    qualifications.require_qualification(AGY, RUNNER, 'review')
-        self.stage.reset_mock()
-        self.assertEqual(qualify_agy.main([]), 0)
-        self.assertEqual(self.stages(), ['read-only', *qualifications.WORKFLOWS])
-        default = qualifications.require_qualification(AGY, RUNNER, 'review')
-        self.assertIsNone(default['model'])
-        self.assertNotEqual(a['evidence'], default['evidence'])
-        with mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL='model-a'):
-            self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'review'), a)
+                self.assertEqual(qualifications.require_qualification(AGY, RUNNER, 'review'), a)
+                self.assertEqual(qualifications.read_only_provenance(AGY)['model'], 'model-a')
+                self.stage.reset_mock()
+                self.assertEqual(qualify_agy.main([]), 0)
+                self.stage.assert_not_called()
+
+    def test_only_the_qualifier_defaults_to_the_cheapest_model(self):
+        for chosen, expected in (('', qualify_agy.GATE_MODEL), ('model-b', 'model-b')):
+            with mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL=chosen), self.subTest(chosen=chosen):
+                qualify_agy.use_gate_model()
+                self.assertEqual(qualifications.selected_model(), expected)
+        # A consensus call passes no --model, so agy uses the model selected in agy.
+        with mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL=''):
+            self.assertIsNone(qualifications.selected_model())
 
     def test_pruning_preserves_published_legacy_and_ambiguous_attempts(self):
         with qualifications.job_lock() as root:
@@ -473,23 +476,23 @@ class Qualification(unittest.TestCase):
         with qualifications.job_lock() as root:
             real_evidence = root / 'attempt-v2-1/read-only'
             real_evidence.mkdir(parents=True)
-            name, key = qualifications.cache_entry('contract', AGY, None)
+            name, key = qualifications.cache_entry('contract', AGY)
             receipt = root / name
 
             def write_receipt(evidence_path):
-                receipt.write_text(dumps({**key, 'evidence': str(evidence_path)}))
+                receipt.write_text(dumps({**key, 'evidence': str(evidence_path), 'model': None}))
                 receipt.chmod(0o600)
 
             # Valid control passes.
             write_receipt(real_evidence)
-            self.assertEqual(qualifications.load_local(root, 'contract', AGY, None)['evidence'], str(real_evidence))
+            self.assertEqual(qualifications.load_local(root, 'contract', AGY)['evidence'], str(real_evidence))
 
             # Outside symlink pointing into the store must be rejected lexically.
             outside_link = root.parent / 'outside-link'
             outside_link.symlink_to(root)
             write_receipt(outside_link / 'attempt-v2-1/read-only')
             with self.assertRaises(qualifications.LocalQualificationError):
-                qualifications.load_local(root, 'contract', AGY, None)
+                qualifications.load_local(root, 'contract', AGY)
 
             # Inside symlink pointing out of the store must be rejected after resolution.
             outside_dir = root.parent / 'outside-dir'
@@ -498,12 +501,12 @@ class Qualification(unittest.TestCase):
             inside_link.symlink_to(outside_dir)
             write_receipt(inside_link / 'read-only')
             with self.assertRaises(qualifications.LocalQualificationError):
-                qualifications.load_local(root, 'contract', AGY, None)
+                qualifications.load_local(root, 'contract', AGY)
 
             # Embedded NUL in evidence raises LocalQualificationError, not raw ValueError.
             write_receipt(str(root / 'bad\x00evidence'))
             with self.assertRaises(qualifications.LocalQualificationError):
-                qualifications.load_local(root, 'contract', AGY, None)
+                qualifications.load_local(root, 'contract', AGY)
 
             # Inaccessible path inside root raises LocalQualificationError, not raw PermissionError.
             if not (hasattr(os, 'geteuid') and os.geteuid() == 0):
@@ -513,7 +516,7 @@ class Qualification(unittest.TestCase):
                 try:
                     write_receipt(locked / 'evidence')
                     with self.assertRaises(qualifications.LocalQualificationError):
-                        qualifications.load_local(root, 'contract', AGY, None)
+                        qualifications.load_local(root, 'contract', AGY)
                 finally:
                     locked.chmod(0o700)
 
