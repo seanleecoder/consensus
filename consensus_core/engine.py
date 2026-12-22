@@ -537,7 +537,7 @@ def cmd_new(args):
         if args.verify and agy_counterpart:
             runner = antigravity.verification_runner().identity()
             scope = agy_probes.workflow(args.mode, args.discover)
-            counterpart_state['antigravity_verify_qualification'] = agy_qualifications.require_qualification(
+            counterpart_state['antigravity_verify_qualification'] = agy_qualifications.admit(
                 agy, runner, scope)
             counterpart_state['antigravity_runner'] = runner
     # After Antigravity's own, more specific repository refusals; before anything is created.

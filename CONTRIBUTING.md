@@ -39,7 +39,8 @@ agent-check -- python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/a
 
 Opt-in gates make real, billed model calls against synthetic fixture
 repositories. Run full gates before a release and when investigating
-regressions. After an agy update, qualify the verified workflows on demand.
+regressions. After an agy update, Termux needs its verified workflows
+qualified again; macOS runs them with a warning until then.
 Use the [Antigravity gate instructions](docs/antigravity.md#live-gates) for
 scope selection, the unverified read-only option and the measurement pilot.
 For other providers, run the relevant gates after a CLI update.

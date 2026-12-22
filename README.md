@@ -17,7 +17,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 | Counterpart | Modes | Status |
 |---|---|---|
 | Claude Code ↔ Codex | review, respond, plan, debug | Supported |
-| Antigravity (`agy`) | plan, debug, review, static-only respond, explicit verification on qualified Termux and macOS arm64 runtimes, and explicit `--driver antigravity --with claude\|codex\|grok` across all modes (headless `agy` for discovery only) | Experimental ([docs](docs/antigravity.md)) |
+| Antigravity (`agy`) | plan, debug, review, static-only respond, explicit verification on macOS arm64 and qualified Termux runtimes, and explicit `--driver antigravity --with claude\|codex\|grok` across all modes (headless `agy` for discovery only) | Experimental ([docs](docs/antigravity.md)) |
 | Grok Build (`grok`) | plan, debug, review (plain or `--verify`) and respond, as counterpart or driver; blind reviews are always prompted | Experimental ([live gates](docs/grok.md#live-gates)) |
 
 ## Requirements
@@ -223,11 +223,11 @@ The adapters depend on specific CLI flags and JSON event shapes (for example
 |---|---|
 | Claude Code | 2.1.332 (Termux live gates); 2.1.353 (macOS arm64 full live gates, `haiku` low) |
 | Codex CLI | 0.172.0 (Termux live gates); 0.179.0 (macOS arm64 full live gates under Seatbelt `consensus_verify`, `gpt-6-luna` medium, plus `CodexCapture`) |
-| Antigravity | 1.5.25 for read-only mode (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`); macOS `agy 1.6.0` read-only driver/counterpart observed, macOS `--verify` stays blocked until its live gates pass on the installed build |
+| Antigravity | 1.5.25 for read-only mode (`AGY_VERIFIED_VERSION` in `consensus_core/config.py`); macOS `agy 1.6.0` read-only driver/counterpart observed, macOS `agy 1.6.2` `--verify` gates passed for all three workflows (`gemini-4-hydrogen-low`) |
 | Grok Build | 2.0.13 (offline fixture baseline); macOS `2.0.25` verified under built-in `--sandbox read-only` |
 
-Read-only Antigravity builds without matching gate results run labelled
-unverified. The verification runners have separate workflow qualifications for
+Antigravity builds without matching gate results run labelled unverified,
+except that Termux refuses `--verify`. The verification runners have separate workflow qualifications for
 exact CLI and runner identities: `AGY_PROBE_QUALIFICATIONS` for Termux, local
 receipts only for macOS. Shared
 contract changes require separate Termux re-qualification before claiming
@@ -236,8 +236,8 @@ Grok's built-in `--sandbox read-only` profile are active, while Claude's Darwin
 Seatbelt block (`.git` startup directory creation) remains held back until gated.
 
 A CLI update that changes these surfaces makes a call fail with a `consult:`
-error. After updating agy, [check or qualify the verified workflow you
-need](docs/antigravity.md#live-gates) on demand. For other CLI updates,
+error. On Termux, [qualify the verified workflow you
+need](docs/antigravity.md#live-gates) after updating agy. For other CLI updates,
 run the [live gates](CONTRIBUTING.md) or report the failure with the CLI version.
 
 ## Contributing, security, license

@@ -5,9 +5,9 @@
 - `--with antigravity --verify` has a macOS arm64 runner for respond, respond
   `--discover` and review. agy stays read-only: Consensus runs Git history, Python
   unittest and single Jest or Vitest (Vite 8 or later) probes in its own Seatbelt
-  sandbox without network, child processes or checkout writes. It stays blocked until
-  `tools/qualify_agy.py` passes on the installed agy, and never falls back to
-  `--static-only`. The Termux runner and its built-in qualifications are unchanged.
+  sandbox without network, child processes or checkout writes. An agy build that
+  has not passed `tools/qualify_agy.py` runs with a warning in the report, and never
+  falls back to `--static-only`. The Termux runner and its built-in qualifications are unchanged.
   Local receipts must be renewed, because shared gate sources changed.
 - An Antigravity qualification no longer depends on the model. The qualifier runs on
   the cheapest model measured to pass (`GATE_MODEL`), and consensus runs use the model

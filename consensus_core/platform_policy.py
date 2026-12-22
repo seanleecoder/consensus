@@ -769,12 +769,13 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
         if plat == 'darwin' and machine == 'arm64':
             return {
                 'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-                'supported': True, 'workflow_status': 'blocked',
+                'supported': True, 'workflow_status': 'advertised',
                 'isolation_mechanism': 'darwin-seatbelt-probe-runner',
-                'isolation_enforcement': 'enforced-by-qualified-runner',
-                'blocked_reason': 'Requires matching macOS qualification receipts for this agy build and workflow.',
+                'isolation_enforcement': 'enforced-by-runner',
+                'blocked_reason': None,
                 'notes': ['Consensus runs typed probes under its own Seatbelt profile. agy stays read-only: '
-                          'agy --sandbox does not block external file reads and is not used.'],
+                          'agy --sandbox does not block external file reads and is not used.',
+                          'Builds without matching qualification receipts run with a warning.'],
             }
         return {
             'provider': provider, 'role': role, 'phase': phase, 'platform': plat,

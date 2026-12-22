@@ -31,6 +31,7 @@ TOOL = agent_check.ROOT / 'tools/qualify_agy.py'
 ATTEMPT_NAME = re.compile(r'attempt-v2-([0-9]{1,20})')
 UNPUBLISHED_ATTEMPTS = 5
 PUBLISHED = 'published'
+UNQUALIFIED = 'unqualified'
 
 
 class LocalQualificationError(Failed):
@@ -355,3 +356,17 @@ def require_qualification(agy, runner, scope):
     runtime_label = 'macOS' if is_darwin_runner(runner) else 'Termux'
     raise Failed(f'Antigravity verified workflow {scope} is unqualified on this {runtime_label} runtime. '
                  f'Run {qualify_command((scope,))}')
+
+
+def admit(agy, runner, scope):
+    """The provenance a verified run records. macOS admits an unqualified build and the run says so, as
+    read-only runs do: the runner confirms its own confinement before each probe, whatever agy is installed.
+    Termux still refuses, because an earlier runner there could restart the phone."""
+    try:
+        return require_qualification(agy, runner, scope)
+    except LocalQualificationError:
+        raise
+    except Failed:
+        if not is_darwin_runner(runner):
+            raise
+        return {'source': UNQUALIFIED}

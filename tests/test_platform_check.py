@@ -37,8 +37,8 @@ class PlatformPolicyTests(unittest.TestCase):
         darwin_v = platform_policy.provider_policy('antigravity', 'review', role='counterpart',
                                                    platform_name='darwin', machine='arm64', verify=True)
         self.assertTrue(darwin_v['supported'])
-        self.assertEqual(darwin_v['isolation_enforcement'], 'enforced-by-qualified-runner')
-        self.assertEqual(darwin_v['workflow_status'], 'blocked')  # Blocked until receipts match.
+        self.assertEqual(darwin_v['isolation_enforcement'], 'enforced-by-runner')
+        self.assertEqual(darwin_v['workflow_status'], 'advertised')  # Runs without receipts, with a warning.
         android_v = platform_policy.provider_policy('antigravity', 'review', role='counterpart',
                                                     platform_name='android', verify=True)
         self.assertTrue(android_v['supported'])
@@ -770,7 +770,16 @@ class PlatformCheckToolTests(unittest.TestCase):
             'LANG': 'en_US.UTF-8',
             'CLAUDECODE': '1',
         }
-        report = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)
+
+        def collect(identity):
+            runner = mock.Mock(identity=mock.Mock(**identity))
+            with (mock.patch.object(antigravity, 'verification_runner', return_value=runner),
+                  mock.patch.object(agy_qualifications, 'directory', return_value=state_home)):
+                return platform_check.collect_report(
+                    env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)
+
+        darwin_runner = {field: 'x' for field in agy_qualifications.DARWIN_RUNNER_FIELDS} | {'platform': 'darwin'}
+        report = collect({'return_value': darwin_runner})
         self.assertEqual(report['model_calls'], 0)
         self.assertFalse(report['settings_modified'])
         self.assertFalse(state_home.exists(), 'platform_check must not create state directories')
@@ -814,12 +823,17 @@ class PlatformCheckToolTests(unittest.TestCase):
         self.assertEqual(agy_cp['plan']['status'], 'observed')
         self.assertIn('read-only-isolation-unverified', agy_cp['plan']['observed'])
         self.assertFalse(agy_cp['plan']['qualified'])
-        self.assertEqual(agy_cp['review-verify']['status'], 'blocked')
-        self.assertEqual(agy_cp['respond']['status'], 'blocked')
-        self.assertEqual(agy_cp['respond-discover']['status'], 'blocked')
+        # Without receipts macOS verification runs with a warning; without a usable runner it stays blocked.
+        blocked = collect({'side_effect': RuntimeError('no sandbox-exec')})
+        for name in ('review-verify', 'respond', 'respond-discover'):
+            self.assertEqual(agy_cp[name]['status'], 'observed', name)
+            self.assertIn('verified-workflow-unqualified', agy_cp[name]['observed'], name)
+            self.assertFalse(agy_cp[name]['qualified'], name)
+            entry = blocked['workflows']['counterpart']['antigravity'][name]
+            self.assertEqual((entry['status'], entry['blocked_reasons']), ('blocked', ['no sandbox-exec']), name)
 
         # Human-readable summary renders cleanly.
-        summary = platform_check.format_summary(report)
+        summary = platform_check.format_summary(blocked)
         self.assertIn('antigravity', summary)
         self.assertIn('blocked', summary)
 
@@ -1293,7 +1307,7 @@ class PlatformCheckToolTests(unittest.TestCase):
         # Stable qualified control.
         with (mock.patch.object(agy_qualifications, 'read_only_provenance', return_value=fake_ro) as ro_spy,
               mock.patch.object(antigravity, 'verification_runner', return_value=mock.Mock()),
-              mock.patch.object(agy_qualifications, 'require_qualification', return_value=fake_verified)):
+              mock.patch.object(agy_qualifications, 'admit', return_value=fake_verified)):
             ok = platform_check.collect_report(env=env, home=self.home, repo=self.repo, plat='darwin', probe_cli=True)
         self.assertEqual(ro_spy.call_count, 1)
         self.assertIsNone(ok['clis']['antigravity']['probe_error'])
@@ -1329,7 +1343,7 @@ class PlatformCheckToolTests(unittest.TestCase):
 
                 with (mock.patch.object(platform_check, '_run_readonly', side_effect=mutating_run),
                       mock.patch.object(agy_qualifications, 'read_only_provenance', return_value=fake_ro) as ro_spy,
-                      mock.patch.object(agy_qualifications, 'require_qualification', return_value=fake_verified) as ver_spy):
+                      mock.patch.object(agy_qualifications, 'admit', return_value=fake_verified) as ver_spy):
                     bad = platform_check.collect_report(
                         env=env, home=self.home, repo=self.repo, plat='android', probe_cli=True)
                 self.assertEqual(seen_flags, ['--version'] if mutate_on == '--version' else ['--version', '--help'])

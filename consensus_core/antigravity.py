@@ -607,8 +607,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
         runner = probes.identity()
         if runner != state['antigravity_runner']:
             raise Failed('Antigravity verification runner changed; start a new run')
-        agy_qualifications.require_qualification(runtime, runner,
-                                                  agy_probes.workflow(state['mode'], state.get('discover')))
+        agy_qualifications.admit(runtime, runner, agy_probes.workflow(state['mode'], state.get('discover')))
     if capture is not None:
         grants.extend(exact_evidence(capture['reads']))
     agy_qualifications.check_grants(grants)

@@ -20,11 +20,18 @@ def unverified_note(state):
     else:
         qualified = ((version, digest) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256)
                      or (version, digest) in AGY_PRIOR_VERIFIED_BUILDS)
-    if not isinstance(version, str) or not isinstance(digest, str) or qualified:
-        return ''  # None, malformed (status also reads broken records) or verified.
-    return (f'agy {version} (sha256 {digest[:12]}) has not passed the Antigravity live '
-            f'gates (last passed on {AGY_VERIFIED_VERSION}, sha256 {AGY_VERIFIED_SHA256[:12]}); '
-            'its read-only isolation is unverified.')
+    if not isinstance(version, str) or not isinstance(digest, str):
+        return ''  # None or malformed: status also reads broken records.
+    build, notes = f'agy {version} (sha256 {digest[:12]})', []
+    if not qualified:
+        notes.append(f'{build} has not passed the Antigravity live '
+                     f'gates (last passed on {AGY_VERIFIED_VERSION}, sha256 {AGY_VERIFIED_SHA256[:12]}); '
+                     'its read-only isolation is unverified.')
+    verified = state.get('antigravity_verify_qualification')
+    if isinstance(verified, dict) and verified.get('source') == 'unqualified':
+        notes.append(f'{build} has not passed the live gate for this verified workflow. Its checks still run in '
+                     "Consensus's own sandbox, which is confirmed before each one.")
+    return ' '.join(notes)
 
 
 def side_record(state, side):

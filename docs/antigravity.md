@@ -2,7 +2,7 @@
 
 **Experimental.** Claude Code, Codex and Grok Build can call Antigravity with
 `--with antigravity` for plan, debug, review, and respond (respond requires
-`--static-only` or explicit `--verify` on a qualified Termux or macOS arm64 runtime).
+`--static-only` or explicit `--verify` on macOS arm64 or a qualified Termux runtime).
 Antigravity can also drive with explicit `--driver antigravity --with claude|codex|grok`
 in every mode: `plan`, `debug` and candidate-only `respond` skip headless `agy`,
 while `review` (plain or `--verify`) and `respond --discover` initialize headless
@@ -66,7 +66,7 @@ directly and reported as missing coverage. The review reports any missing
 submodule coverage and a clean agreement with missing coverage yields
 `CHECKED SCOPE CLEAR`.
 
-Verification with `--verify` on a qualified runtime uses the local runner
+Verification with `--verify` on macOS arm64 or a qualified Termux runtime uses the local runner
 described below after the inventories.
 A `--read` grant that is, or contains, the
 consensus state directory is refused in every mode, since it would cover the
@@ -144,9 +144,9 @@ The read-only CLI qualification is maintained separately.
 
 ### Native macOS verification
 
-On macOS arm64 the same `--verify` commands use the `darwin-seatbelt-v1` runner once
-its [live gates](#live-gates) pass on the installed agy. The exchange is the one
-described above: agy stays read-only and requests up to three named probes, and
+On macOS arm64 the same `--verify` commands use the `darwin-seatbelt-v1` runner.
+An agy build that has not passed its [live gates](#live-gates) still runs, and the
+transcript, outcome and report carry a warning. The exchange is the one described above: agy stays read-only and requests up to three named probes, and
 Consensus runs them. `agy --sandbox` is not used, because it does not block reads
 of review records outside the checkout.
 
@@ -301,21 +301,22 @@ or malicious binaries.
 
 ### Live gates
 
-Run `agy update` on its own. Plan, debug, ordinary review and
-`respond --static-only` work on new builds with an unverified-isolation
+Run `agy update` on its own. Plan, debug, ordinary review,
+`respond --static-only` and, on macOS, `--verify` work on new builds with an unverified-isolation
 warning. Skipping live gates accepts the risk that a change to native
 permissions, hooks, MCP startup, session resume or stream reporting first
 shows up during real work. The adapter can audit only the reads agy reports.
 For sensitive checkouts use a qualified installation or another suitable
 provider.
 
-For captured verification on AArch64 Termux or macOS arm64, check the workflow you
-need. This command makes zero model calls. Exit 0 means the selected workflow
+Verified work on AArch64 Termux needs a matching qualification. On macOS it is
+optional: run the gates before a release or when a new build misbehaves. Check the
+workflow you need. This command makes zero model calls. Exit 0 means the selected workflow
 is ready. On a miss the diagnostic prints the scoped qualification command.
 On macOS or Linux, pass `--read-only` to check or qualify the shared read-only
 gates without requiring a verification runner; read-only receipts bind the host
-platform/architecture (`platform`, `machine`), `agy` version/SHA-256, model
-selection and shared contract digest. macOS workflow receipts also bind the
+platform/architecture (`platform`, `machine`), `agy` version/SHA-256 and shared
+contract digest. macOS workflow receipts also bind the
 kernel release, `sandbox-exec`, Apple's base profile, both macOS runner modules,
 Python and Git.
 

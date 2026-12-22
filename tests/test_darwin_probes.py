@@ -326,13 +326,30 @@ class Dispatch(unittest.TestCase):
                 with mock.patch.object(platform_policy, 'platform_kind', return_value=kind):
                     self.assertIs(antigravity.verification_runner({'antigravity_runner': runner}), module)
 
-    def test_an_unqualified_macos_runtime_never_becomes_static_only(self):
+    def test_an_unqualified_macos_runtime_runs_with_a_warning_and_never_becomes_static_only(self):
         runner = {field: 'x' for field in agy_qualifications.DARWIN_RUNNER_FIELDS} | {
             'backend': probes.BACKEND, 'platform': 'darwin'}
+        termux = {field: 'x' for field in agy_qualifications.RUNNER_FIELDS} | {'backend': agy_probes.BACKEND}
+        agy = {'version': '9', 'sha256': 'a' * 64}
         with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, XDG_STATE_HOME=state):
             for scope in agy_qualifications.WORKFLOWS:
                 with self.assertRaisesRegex(Failed, f'{scope} is unqualified on this macOS runtime.*--workflow {scope}'):
-                    agy_qualifications.require_qualification({'version': '9', 'sha256': 'a' * 64}, runner, scope)
+                    agy_qualifications.require_qualification(agy, runner, scope)
+                self.assertEqual(agy_qualifications.admit(agy, runner, scope), {'source': 'unqualified'})
+                with self.assertRaisesRegex(Failed, 'unqualified on this Termux runtime'):
+                    agy_qualifications.admit(agy, termux, scope)
+            # A broken record is a fault to report, not a missing qualification.
+            broken = agy_qualifications.LocalQualificationError('invalid record')
+            with (mock.patch.object(agy_qualifications, 'load_local', side_effect=broken),
+                  self.assertRaisesRegex(Failed, 'invalid record')):
+                agy_qualifications.admit(agy, runner, 'review')
+        warning = 'has not passed the live gate for this verified workflow'
+        state = {'antigravity_runtime': agy, 'antigravity_runner': runner,
+                 'antigravity_read_only_qualification': {'source': 'local'}}
+        for source, warned in (('unqualified', True), ('local', False), ('built-in', False)):
+            state['antigravity_verify_qualification'] = {'source': source}
+            self.assertEqual(warning in rendering.unverified_note(state), warned, source)
+            self.assertEqual(any(warning in note for note in rendering.run_notes(state)), warned, source)
         self.assertEqual(engine.config.static_respond({'mode': 'respond', 'format': 12}), False)
 
     def test_reports_name_the_macos_runner_and_js_requests(self):

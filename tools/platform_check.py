@@ -660,8 +660,10 @@ def _agy_qualification_status(cli, plat):
             return result
         for scope in agy_qualifications.WORKFLOWS:
             try:
-                prov = agy_qualifications.require_qualification(agy, runner, scope)
-                result['verified'][scope] = {'qualified': True, 'provenance': prov}
+                prov = agy_qualifications.admit(agy, runner, scope)
+                qualified = prov['source'] != agy_qualifications.UNQUALIFIED
+                result['verified'][scope] = {'qualified': qualified, 'admitted': True,
+                                             'provenance': prov if qualified else None}
             except Exception as error:
                 result['verified'][scope] = {'qualified': False, 'reason': str(error)}
     return result
@@ -804,6 +806,8 @@ def inspect_workflows(clis, skills, *, plat=None):
                         if entry and entry.get('qualified'):
                             qualified = True
                             qualification = entry['provenance']
+                        elif entry and entry.get('admitted'):
+                            observed.append('verified-workflow-unqualified')
                         else:
                             blocked.append((entry or {}).get('reason') or agy_qual.get('runner_error')
                                            or policy['blocked_reason'])
