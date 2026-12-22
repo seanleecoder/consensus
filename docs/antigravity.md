@@ -278,7 +278,9 @@ inherited customizations, MCP and default components. Each turn uses a fresh
 relative `--app_data_dir` reuses the login in place. The checkout stays
 unattached to prevent a same-name agent from taking precedence. Session-only
 `--settings` grants access by absolute path, and a private `TMPDIR` limits
-agy's native temporary-directory exemption to files created for that turn.
+agy's native temporary-directory exemption to files created for that turn. The same
+settings turn off Auto mode, agy's default, and `allowNonWorkspaceAccess`, even when
+your own agy settings enable them: either one lets agy read outside the grants.
 Native `manage_task` remains available for the conversation's background
 tasks. The agent has no command tool to start one.
 

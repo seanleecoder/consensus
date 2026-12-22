@@ -9,6 +9,11 @@
   `tools/qualify_agy.py` passes on the installed agy, and never falls back to
   `--static-only`. The Termux runner and its built-in qualifications are unchanged.
   Local receipts must be renewed, because shared gate sources changed.
+- agy enforces the read grants again on every turn. Since agy 1.5.14 its default Auto
+  mode reads outside the workspace without asking, and so does a saved
+  `allowNonWorkspaceAccess`. Only verified turns turned Auto mode off, so on other turns
+  an out-of-grant read was refused only afterwards, from the reported path. Consensus
+  now turns both off for its own calls.
 
 ## v0.1.0 — 2026-12-22
 

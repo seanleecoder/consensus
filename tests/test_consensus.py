@@ -2434,9 +2434,10 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         self.assertEqual(inventory, sorted(str(self.repo / name) for name in [*tracked, 'untracked.txt']))
         self.assertNotIn(str(self.repo / 'ignored.txt'), inventory)
         self.assertIn(str(run / 'context/files.txt'), self.prompt(call))
-        # Session-only read grants for exactly the repository and the generated context.
+        # Session-only read grants for exactly the repository and the generated context. Auto mode and a saved
+        # allowNonWorkspaceAccess would each let agy read past them.
         settings = self.settings(call)
-        self.assertEqual(settings, {'permissions': {'allow': [
+        self.assertEqual(settings, {'agentMode': '', 'allowNonWorkspaceAccess': False, 'permissions': {'allow': [
             f'read_file({self.repo.resolve()})', f'read_file({(run / "context").resolve()})']}})
         self.assertEqual(Path(call['cwd']), run / 'antigravity/workspace')
         self.assertEqual((Path(call['cwd']) / '.agents/agents' / f'{consult.config.AGY_AGENT_NAME}.md').read_text(), consult.config.AGY_AGENT)

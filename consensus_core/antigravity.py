@@ -40,11 +40,11 @@ def antigravity_config(gemini):
     return ['--gemini_dir', str(base), '--app_data_dir', os.path.relpath(target, base)]
 
 
-def antigravity_permissions(*roots, default_mode=False):
-    """Format canonical read grants without resolving their targets again."""
-    settings = {'permissions': {'allow': [f'read_file({root})' for root in roots]}}
-    if default_mode:
-        settings['agentMode'] = ''
+def antigravity_permissions(*roots):
+    """Format canonical read grants without resolving their targets again. Auto mode, agy's default, and
+    the user's own allowNonWorkspaceAccess each admit reads outside the grants, so turn both off."""
+    settings = {'agentMode': '', 'allowNonWorkspaceAccess': False,
+                'permissions': {'allow': [f'read_file({root})' for root in roots]}}
     return ['--settings', json.dumps(settings)]
 
 
@@ -455,7 +455,7 @@ def antigravity_exchange(run, workspace, runtime, session, prompt, schema, grant
         argv = [runtime['path'], *antigravity_config(gemini), '--agent', AGY_AGENT_NAME,
                 '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
                 '--print-timeout=0', *model_flags('antigravity'), '--json-schema', json.dumps(schema or AGY_TEXT),
-                *antigravity_permissions(*grants, default_mode=capture is not None)]
+                *antigravity_permissions(*grants)]
         if session:
             argv += ['--conversation', session]
         env = antigravity_env(TMPDIR=str(private_tmp),
