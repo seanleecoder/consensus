@@ -1,4 +1,4 @@
-"""Verify an installed Antigravity build with Consensus's native Termux gates."""
+"""Verify an installed Antigravity build with Consensus's native verification gates."""
 import argparse
 import json
 import os
@@ -11,12 +11,15 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from consensus_core import agent_check, agy_probes, agy_qualifications, antigravity, platform_policy  # noqa: E402
+from consensus_core import agent_check, agy_qualifications, antigravity, platform_policy  # noqa: E402
+from consensus_core.config import MODEL_ENV  # noqa: E402
 from consensus_core.errors import Failed  # noqa: E402
 import procgroup  # noqa: E402
 
 GATE_TIMEOUT = 5400
 READ_ONLY = 'read-only'
+# The cheapest model measured to pass (CONTRIBUTING.md, Live gates). Only the gates use it.
+GATE_MODEL = 'gemini-4-hydrogen-low'
 LAUNCH = """\
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -36,7 +39,7 @@ def unqualified_workflows(agy, runner, scopes):
 
 
 def check_read_only_status(agy):
-    """Model-free read-only qualification check, decoupled from agy_probes.identity()."""
+    """Model-free read-only qualification check, decoupled from the verification runner."""
     host = agy_qualifications.host_identity()
     version = f'agy {agy["version"]} ({agy["sha256"][:12]})'
     try:
@@ -54,13 +57,17 @@ def check_read_only_status(agy):
     return 1
 
 
+def runner_label(runner):
+    return 'macOS' if agy_qualifications.is_darwin_runner(runner) else 'Termux'
+
+
 def check_status(agy, runner, scopes, missing=None):
     if missing is None:
         missing = unqualified_workflows(agy, runner, scopes)
     version = f'agy {agy["version"]} ({agy["sha256"][:12]})'
     ready = [scope for scope in scopes if scope not in missing]
     if len(ready) == len(agy_qualifications.WORKFLOWS):
-        print(f'{version} is qualified for all three native Termux verification workflows.')
+        print(f'{version} is qualified for all three native {runner_label(runner)} verification workflows.')
     elif ready:
         print(f'{version} is qualified for: {", ".join(ready)}.')
     if not missing:
@@ -151,11 +158,11 @@ def qualify_scope(root, attempt, stage, required, snapshot, timeout, *, publish)
         if stage in (READ_ONLY, 'compact-read-only'):
             record, key = evidence / 'summary.json', {}
         else:
-            record = evidence / f'termux-{stage}.json'
+            record = evidence / f'{agy_qualifications.track(runner)}-{stage}.json'
             data = read_evidence(record)
             if (not isinstance(data, dict) or data.get('agy') != agy or data.get('runner') != runner
                     or 'model' not in data or data['model'] != model or data.get('workflow') != stage):
-                raise Failed('Termux gate tested a different runtime, model selection or workflow')
+                raise Failed('Verification gate tested a different runtime, model selection or workflow')
             key = {'runner': runner, 'scope': stage}
             contract = verified
         require_unchanged(snapshot)
@@ -184,7 +191,7 @@ class ReadOnlyIdentity(NamedTuple):
 
 def current_identity():
     contract = agy_qualifications.contract_digest()
-    return GateIdentity(antigravity.antigravity_runtime(), agy_probes.identity(), contract,
+    return GateIdentity(antigravity.antigravity_runtime(), antigravity.verification_runner().identity(), contract,
                         agy_qualifications.workflow_contract(contract), agy_qualifications.selected_model())
 
 
@@ -199,8 +206,8 @@ def current_read_only_identity():
 
 def require_unchanged(expected):
     if current_identity() != expected:
-        raise Failed('Antigravity, the Termux runner, the gate sources or the model selection changed during qualification. '
-                     'Rerun the qualifier.')
+        raise Failed('Antigravity, the verification runner, the gate sources or the model selection changed during '
+                     'qualification. Rerun the qualifier.')
 
 
 def require_read_only_unchanged(expected):
@@ -216,7 +223,7 @@ def qualify_read_only(root, pilot):
     agy, host, contract, model = snapshot
     if not pilot and agy_qualifications.built_in_read_only(agy):
         return check_read_only_status(agy)
-    if not pilot and agy_qualifications.load_local(root, contract, agy, model):
+    if not pilot and agy_qualifications.load_local(root, contract, agy):
         return check_read_only_status(agy)
     cases = qualification_cases()
     stage = 'compact-read-only' if pilot == 'compact' else READ_ONLY
@@ -267,7 +274,7 @@ def run_gates(root, snapshot, shared, missing, pilot):
         for scope in missing:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise Failed(f'Antigravity Termux time budget exhausted before the {scope} gate')
+                raise Failed(f'Antigravity verification time budget exhausted before the {scope} gate')
             if not qualify_scope(root, attempt, scope, cases[scope], snapshot, remaining, publish=not pilot):
                 passed = False
         return passed
@@ -281,9 +288,9 @@ def qualify(root, scopes, pilot):
                     if not agy_qualifications.built_in_scope(agy, runner, scope)]
     if not local_scopes and not pilot:
         return check_status(agy, runner, scopes, {})
-    shared = agy_qualifications.load_local(root, contract, agy, model)
+    shared = agy_qualifications.load_local(root, contract, agy)
     missing = [scope for scope in local_scopes
-               if not agy_qualifications.load_local(root, verified, agy, model, runner=runner, scope=scope)]
+               if not agy_qualifications.load_local(root, verified, agy, runner=runner, scope=scope)]
     if pilot:
         return 0 if run_gates(root, snapshot, False, scopes, pilot) else 1
     if shared and not missing:
@@ -296,6 +303,12 @@ def qualify(root, scopes, pilot):
     return check_status(agy, runner, scopes)
 
 
+def use_gate_model():
+    """Run the gates on the cheapest model unless the caller chose one. Consensus runs never do this."""
+    if not os.environ.get(MODEL_ENV['antigravity']):
+        os.environ[MODEL_ENV['antigravity']] = GATE_MODEL
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -305,7 +318,7 @@ def main(argv=None):
     parser.add_argument('--workflow', action='append', choices=agy_qualifications.WORKFLOWS,
                         help='check or qualify only this workflow (repeatable, default: all)')
     parser.add_argument('--read-only', action='store_true',
-                        help='check or qualify only the shared read-only gates (decoupled from Termux runner)')
+                        help='check or qualify only the shared read-only gates (needs no verification runner)')
     args = parser.parse_args(argv)
     if args.read_only and args.workflow:
         parser.error('--read-only cannot be combined with --workflow')
@@ -320,12 +333,11 @@ def main(argv=None):
             with agy_qualifications.job_lock() as root:
                 return qualify_read_only(root, args.pilot)
         try:
-            runner = agy_probes.identity()
+            runner = antigravity.verification_runner().identity()
         except Failed as error:
             if args.check and not platform_policy.is_android():
                 check_read_only_status(agy)
-                policy = platform_policy.provider_policy('antigravity', 'review', role='counterpart', verify=True)
-                print(policy['blocked_reason'] or str(error), file=sys.stderr)
+                print(str(error), file=sys.stderr)
                 return 1
             raise
         missing = unqualified_workflows(agy, runner, scopes)
@@ -342,4 +354,5 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    use_gate_model()
     raise SystemExit(main())

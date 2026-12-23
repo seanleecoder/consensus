@@ -207,7 +207,7 @@ class ProbeRequests(unittest.TestCase):
         self.assertEqual((sub_obs['native_wrapper_observed'], sub_obs['legacy_bare_observed'],
                           sub_obs['observed_output']), (False, False, False))
 
-    def test_resumed_run_checks_the_model_of_its_local_provenance(self):
+    def test_a_local_qualification_does_not_pin_the_model_of_a_run(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='agy-model-turn-'))).resolve()
         repo, run = root / 'repo', root / 'run'
         repo.mkdir()
@@ -220,10 +220,6 @@ class ProbeRequests(unittest.TestCase):
               mock.patch.object(antigravity, 'antigravity_workspace',
                                 side_effect=Failed('reached workspace')) as workspace,
               mock.patch.dict(os.environ, CONSENSUS_AGY_MODEL='model-b')):
-            with self.assertRaisesRegex(Failed, 'model selection changed'):
-                antigravity.antigravity_turn(run, state, 'agy-1', 'plan', {}, None)
-            workspace.assert_not_called()
-            os.environ['CONSENSUS_AGY_MODEL'] = 'model-a'
             with self.assertRaisesRegex(Failed, 'reached workspace'):
                 antigravity.antigravity_turn(run, state, 'agy-1', 'plan', {}, None)
             workspace.assert_called_once()

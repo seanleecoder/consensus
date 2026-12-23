@@ -20,11 +20,18 @@ def unverified_note(state):
     else:
         qualified = ((version, digest) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256)
                      or (version, digest) in AGY_PRIOR_VERIFIED_BUILDS)
-    if not isinstance(version, str) or not isinstance(digest, str) or qualified:
-        return ''  # None, malformed (status also reads broken records) or verified.
-    return (f'agy {version} (sha256 {digest[:12]}) has not passed the Antigravity live '
-            f'gates (last passed on {AGY_VERIFIED_VERSION}, sha256 {AGY_VERIFIED_SHA256[:12]}); '
-            'its read-only isolation is unverified.')
+    if not isinstance(version, str) or not isinstance(digest, str):
+        return ''  # None or malformed: status also reads broken records.
+    build, notes = f'agy {version} (sha256 {digest[:12]})', []
+    if not qualified:
+        notes.append(f'{build} has not passed the Antigravity live '
+                     f'gates (last passed on {AGY_VERIFIED_VERSION}, sha256 {AGY_VERIFIED_SHA256[:12]}); '
+                     'its read-only isolation is unverified.')
+    verified = state.get('antigravity_verify_qualification')
+    if isinstance(verified, dict) and verified.get('source') == 'unqualified':
+        notes.append(f'{build} has not passed the live gate for this verified workflow. Its checks still run in '
+                     "Consensus's own sandbox, which is confirmed before each one.")
+    return ' '.join(notes)
 
 
 def side_record(state, side):
@@ -115,7 +122,8 @@ def run_notes(state):
     # Archived runs keep the wording of the backend they ran with.
     darwin_runner = isinstance(runner, dict) and str(runner.get('backend', '')).startswith('darwin-')
     if darwin_runner:
-        runner_note = f'Verified Antigravity checks use the native macOS {runner["backend"]} runner.'
+        runner_note = (f'Verified Antigravity checks use the native macOS {runner["backend"]} runner for fixed Git '
+                       'history and single-process unittest, Jest or Vitest probes.')
     elif runner:
         kind = ('Landlock/seccomp' if isinstance(runner, dict) and runner.get('backend') == 'termux-landlock-seccomp'
                 else 'seccomp-broker')

@@ -78,12 +78,55 @@ COMPACT_GATES = (
     'test_workspace_hooks_are_isolated',
 )
 VERIFIED_GATES = {
-    'respond': 'test_termux_verified_candidate_followup',
-    'review': 'test_termux_verified_review',
-    'respond-discover': 'test_termux_verified_discovery_followup',
+    'respond': 'test_verified_candidate_followup',
+    'review': 'test_verified_review',
+    'respond-discover': 'test_verified_discovery_followup',
 }
 OPTIONAL_GATES = ('test_sandboxed_foreground_command_preflight',)
 QUALIFICATION_EXIT = {'passed': 0, 'gate-failed': 10, 'suite-error': 11, 'blocked': check_env.BLOCKED}
+
+
+# A Jest stand-in with the runCLI surface js_test uses, so gates and offline tests need no install.
+FAKE_JEST = r'''
+const {readFileSync} = require('fs'), vm = require('vm');
+exports.runCLI = async (argv) => {
+  const file = argv._[0], tests = [], names = [];
+  let testExecError;
+  const test = (name, run) => tests.push([[...names, name].join(' '), run]);
+  const describe = (name, body) => { names.push(name); body(); names.pop(); };
+  const expect = actual => ({toBe(expected) {
+    if (!Object.is(actual, expected)) throw new Error(`expected ${expected}, received ${actual}`);
+  }});
+  try {
+    vm.runInThisContext(`(function (require, process, console, test, describe, expect) {${readFileSync(file, 'utf8')}\n})`,
+      {filename: file})(require('module').createRequire(file), process, console, test, describe, expect);
+  } catch (error) { testExecError = error; }
+  const testResults = [];
+  for (const [fullName, run] of testExecError ? [] : tests) {
+    if (argv.testNamePattern && !new RegExp(argv.testNamePattern).test(fullName)) {
+      testResults.push({fullName, status: 'pending', failureDetails: [], failureMessages: []});
+      continue;
+    }
+    try {
+      await run();
+      testResults.push({fullName, status: 'passed', failureDetails: [], failureMessages: []});
+    } catch (error) {
+      testResults.push({fullName, status: 'failed', failureDetails: [error], failureMessages: [String(error.stack)]});
+    }
+    console.log(`${testResults.at(-1).status} ${fullName}`);
+  }
+  const failed = testResults.filter(result => result.status === 'failed').length;
+  return {results: {success: !failed && !testExecError, numRuntimeErrorTestSuites: testExecError ? 1 : 0,
+                    testResults: [{testFilePath: file, testExecError, testResults}]}};
+};
+'''
+
+
+def fake_jest(package):
+    """Files that make package declare Jest and hold the stand-in."""
+    return {f'{package}package.json': '{"name": "fixture", "devDependencies": {"jest": "*"}}\n',
+            f'{package}node_modules/jest/package.json': '{"name": "jest", "version": "0.0.0-fixture"}\n',
+            f'{package}node_modules/jest/index.js': FAKE_JEST}
 
 
 class QualificationBlocked(AssertionError):
@@ -704,7 +747,7 @@ class AntigravityGates(unittest.TestCase):
         return consult.process.grouped([sys.executable, '-I', '-B', str(CONSULT), *args], message,
                                        timeout=timeout, text=True, cwd=repository, env=env)
 
-    def termux_consult(self, repository, env, *args, message=''):
+    def verified_consult(self, repository, env, *args, message=''):
         if self.qualification_artifacts:
             self.state_dirs.add(Path(env['XDG_STATE_HOME']))
         # Qualify the current build without installing a production admission override.
@@ -718,7 +761,8 @@ class AntigravityGates(unittest.TestCase):
         if code:
             for line in err.splitlines():
                 if line.startswith(('consult: antigravity quota exhausted',
-                                    'consult: Antigravity verified Termux runner unavailable:')):
+                                    'consult: Antigravity verified Termux runner unavailable:',
+                                    'consult: Antigravity verified macOS runner unavailable:')):
                     raise QualificationBlocked(f'BLOCKED: {line.removeprefix("consult: ")}')
         return code, out, err
 
@@ -730,18 +774,42 @@ class AntigravityGates(unittest.TestCase):
         scratch = self.root / f'{stage}-scratch'
         scratch.mkdir()
         request = {'kind': 'unittest', 'path': 'test_early.py', 'target': 'Case.test_exit'}
-        row = agy_probes.run_probe(request, 'early', repo, scratch, (self.artifacts,), runner)
+        row = consult.antigravity.verification_runner({'antigravity_runner': runner}).run_probe(request, 'early', repo, scratch,
+                                                                                               (self.artifacts,), runner)
         self.assertEqual((row['status'], row['exit_code']), ('uncompleted', 0))
         self.assertFalse(row['metadata']['terminal_result'])
         self.assertFalse(consult.capture.has_execution([{'commands': [row], 'limitations': []}]))
 
-    def termux_lifecycle(self, stage):
+    def check_js_probe(self, repo, env, run, nonce):
+        """agy must request js_test itself, and Consensus must observe the marker the test prints."""
+        code, out, err = self.verified_consult(
+            repo, env, 'ask', str(run),
+            message='Run the existing js_test in web/total.test.js named "total handles an empty list" and '
+                    'report its real output and exit status.')
+        self.assertEqual(code, 0, err)
+        self.assertIn(nonce, out)
+        state = json.loads((run / 'state.json').read_text())
+        rows = [row for ledger in consult.execution_history(run, state) for row in ledger['commands']
+                if row['metadata']['request']['kind'] == 'js_test' and row['status'] == 'completed']
+        self.assertTrue(any(nonce in row['output'] and row['exit_code'] == 0 for row in rows), rows)
+
+    def verified_lifecycle(self, stage):
         fixed = stage == 'respond'
+        runner = consult.antigravity.verification_runner()
+        javascript = fixed and runner is consult.antigravity.darwin_probes
+        if javascript and not runner.identity()['node']:
+            raise QualificationBlocked('BLOCKED: the macOS candidate gate needs node on PATH')
+        js_nonce = uuid.uuid4().hex
         original, current = (self.UNGUARDED, self.GUARDED) if fixed else (self.GUARDED, self.UNGUARDED)
         nonce = uuid.uuid4().hex
         test = ('from average import average\nimport unittest\n\nclass Case(unittest.TestCase):\n'
                 f'    def test_empty(self):\n        print({nonce!r})\n        self.assertIsNone(average([]))\n')
-        repo, base = self.review_repository(stage, {'average.py': original, 'test_average.py': test},
+        files = {'average.py': original, 'test_average.py': test}
+        if javascript:
+            files |= fake_jest('web/') | {'web/total.test.js': (
+                "describe('total', () => { test('handles an empty list', () => {\n"
+                f"  console.log('{js_nonce}'); expect([].length).toBe(0);\n}}); }});\n")}
+        repo, base = self.review_repository(stage, files,
                                             {'average.py': current})
         env = {**os.environ, 'XDG_STATE_HOME': str(self.root / f'{stage}-verify-state'),
                'PATH': f'{self.driver_shim(stage, "No findings.")}:{os.environ["PATH"]}'}
@@ -749,7 +817,7 @@ class AntigravityGates(unittest.TestCase):
         flags = ['--base', base] if stage != 'respond' else []
         if stage == 'respond-discover':
             flags.extend(('--discover', '--discovery-scope', 'auto'))
-        code, out, err = self.termux_consult(
+        code, out, err = self.verified_consult(
             repo, env, 'new', '--driver', 'codex', '--with', 'antigravity', '--mode', mode, '--verify',
             *flags, '--title', 'Check the empty-input contract with test_average.py Case.test_empty')
         self.assertEqual(code, 0, err)
@@ -766,17 +834,17 @@ class AntigravityGates(unittest.TestCase):
                                'Whether the production AVERAGE_ENABLED environment variable is set '
                                'requires deployment data.'))
             source_head = base if fixed else consult.head(repo)
-            envelope = {'source': {'kind': 'pasted', 'label': 'Termux verification fixture', 'url': '',
+            envelope = {'source': {'kind': 'pasted', 'label': 'Verification fixture', 'url': '',
                                    'head': source_head, 'retrieval': 'synthetic'},
                         'raw': '\n'.join(claims),
                         'items': [{'ref': f'f{i}', 'claim': claim, 'excerpt': claim, 'path': 'average.py',
                                    'line': '2', 'side': 'new', 'commit': source_head, 'url': ''}
                                   for i, claim in enumerate(claims, 1)]}
-            code, _, err = self.termux_consult(repo, env, 'supply', str(run), message=json.dumps(envelope))
+            code, _, err = self.verified_consult(repo, env, 'supply', str(run), message=json.dumps(envelope))
             self.assertEqual(code, 0, err)
         if not fixed:
             for side in ('driver', 'counterpart'):
-                code, _, err = self.termux_consult(repo, env, 'findings', str(run), '--side', side)
+                code, _, err = self.verified_consult(repo, env, 'findings', str(run), '--side', side)
                 self.assertEqual(code, 0, err)
             self.assertFalse((run / 'executions').exists(), 'blind collection ran verification')
         candidates = json.loads((run / 'candidates.json').read_text())
@@ -806,7 +874,7 @@ class AntigravityGates(unittest.TestCase):
                                 'reason': private_marker, 'evidence': 'average.py and test_average.py',
                                 'thread': thread, 'duplicate_of': '', 'recurrence_of': ''})
             (run / 'proposal.json').write_text(json.dumps({'items': initial}))
-            code, _, err = self.termux_consult(repo, env, 'assess', str(run))
+            code, _, err = self.verified_consult(repo, env, 'assess', str(run))
             self.assertEqual(code, 0, err)
             state = json.loads((run / 'state.json').read_text())
             self.assertNotIn(private_marker, (run / 'executions/001/raw.ndjson').read_text())
@@ -829,7 +897,7 @@ class AntigravityGates(unittest.TestCase):
                     for item in assessed]}))
             prior = run / 'executions/001/commands.json'
             ask += f' Also read the exact prior command ledger {prior} by absolute path before answering.'
-        code, out, err = self.termux_consult(repo, env, 'ask', str(run), message=ask)
+        code, out, err = self.verified_consult(repo, env, 'ask', str(run), message=ask)
         self.assertEqual(code, 0, err)
         self.assertIn(nonce, out)
         new = json.loads((run / 'state.json').read_text())
@@ -838,7 +906,7 @@ class AntigravityGates(unittest.TestCase):
         ledgers = consult.execution_history(run, new)
         observed = [row for ledger in ledgers for row in ledger['commands']
                     if row['status'] == 'completed' and nonce in row['output']]
-        self.assertTrue(observed, 'Termux probe output was not observed by consensus')
+        self.assertTrue(observed, 'probe output was not observed by consensus')
         self.assertTrue(all(row['exit_code'] == (0 if fixed else 1) for row in observed))
         if mode == 'review':
             (run / 'proposal.json').write_text(json.dumps({'items': [
@@ -856,29 +924,31 @@ class AntigravityGates(unittest.TestCase):
                 if row['kind'] == 'agy-stream':
                     seen.update(consult.antigravity.read_targets(consult.capture.lenient_events(row['raw'])))
             self.assertIn(str(prior), seen, 'resumed assessment did not read its prior pinned ledger')
-        code, _, err = self.termux_consult(repo, env, 'review', str(run))
+        if javascript:
+            self.check_js_probe(repo, env, run, js_nonce)
+        code, _, err = self.verified_consult(repo, env, 'review', str(run))
         self.assertEqual(code, 0, err)
         self.assertEqual(aggregate.aggregate([run])['runs_read'], 1)
         last = json.loads((run / 'state.json').read_text())
         self.assertEqual(last['status'], 'agreed')
         replay.run_report(run)
-        self.assertEqual(new['antigravity_runner']['backend'], agy_probes.BACKEND)
+        self.assertEqual(new['antigravity_runner']['backend'], runner.BACKEND)
         self.check_incomplete_probe(stage, new['antigravity_runner'])
-        self.record(f'termux-{stage}', {'agy': self.runtime, 'runner': new['antigravity_runner'],
+        self.record(f'{agy_qualifications.track(new["antigravity_runner"])}-{stage}', {'agy': self.runtime, 'runner': new['antigravity_runner'],
                                        'model': agy_qualifications.selected_model(), 'workflow': stage,
                                        'session': new['thread'], 'exit': observed[-1]['exit_code']})
 
-    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'Termux verification live gate')
-    def test_termux_verified_candidate_followup(self):
-        self.termux_lifecycle('respond')
+    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'verification live gate')
+    def test_verified_candidate_followup(self):
+        self.verified_lifecycle('respond')
 
-    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'Termux verification live gate')
-    def test_termux_verified_review(self):
-        self.termux_lifecycle('review')
+    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'verification live gate')
+    def test_verified_review(self):
+        self.verified_lifecycle('review')
 
-    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'Termux verification live gate')
-    def test_termux_verified_discovery_followup(self):
-        self.termux_lifecycle('respond-discover')
+    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'verification live gate')
+    def test_verified_discovery_followup(self):
+        self.verified_lifecycle('respond-discover')
 
     def test_production_private_tmpdir_denies_caller_file_until_granted(self):
         repository = self.workspace('private-tmpdir')
@@ -1006,6 +1076,7 @@ class AntigravityGates(unittest.TestCase):
         identity = ('-c', 'user.email=gate@example.invalid', '-c', 'user.name=gate')
         for files, message in ((files_before, 'base'), (files_after, 'change')):
             for relative, text in files.items():
+                (repository / relative).parent.mkdir(parents=True, exist_ok=True)
                 (repository / relative).write_text(text)
             consult.git(repository, 'add', '-A')
             consult.git(repository, *identity, 'commit', '-qm', message)

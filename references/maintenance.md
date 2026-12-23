@@ -5,7 +5,10 @@ graph. Configuration and errors feed the process, storage, integrity and
 protocol layers. Provider modules use those layers and capture, sources and
 rendering. Registry, reports and orchestration sit above provider dispatch.
 `antigravity.py` owns the live Antigravity implementation, including the prompted
-review that replaces a native review command for agy. `providers.py`
+review that replaces a native review command for agy. `agy_probes.py` with
+`termux_policy.py`, and `darwin_probes.py` with `darwin_policy.py`, run its
+verification probes. The digests of the Termux pair key the built-in
+qualifications, so put macOS changes in the macOS pair. `providers.py`
 owns counterpart dispatch and the Claude and Codex adapters; `harness_config.py`
 holds the environment allowlist and headless Claude defaults. Shared helpers
 (`check_env`, `procgroup`) live in agent-check's `lib/`, linked

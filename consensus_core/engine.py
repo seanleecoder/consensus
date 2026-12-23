@@ -305,7 +305,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         if harness == 'antigravity':
             canonical_run = platform_policy.canonical_path(run)
             capture['reads'] = [canonical_run / 'executions' / f'{turn["turn"]:03}' / 'commands.json' for turn in history]
-            prompt += agy_probes.VERIFY_GUIDANCE + ledger_note
+            prompt += antigravity.verification_runner(state).VERIFY_GUIDANCE + ledger_note
         else:
             prompt += VERIFY[state['mode']].format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
                                           ledger=ledger_note, check_guidance=check_env.guidance().strip())
@@ -535,9 +535,9 @@ def cmd_new(args):
         agy = counterpart_state['antigravity_runtime']
         counterpart_state['antigravity_read_only_qualification'] = agy_qualifications.read_only_provenance(agy)
         if args.verify and agy_counterpart:
-            runner = agy_probes.identity()
+            runner = antigravity.verification_runner().identity()
             scope = agy_probes.workflow(args.mode, args.discover)
-            counterpart_state['antigravity_verify_qualification'] = agy_qualifications.require_qualification(
+            counterpart_state['antigravity_verify_qualification'] = agy_qualifications.admit(
                 agy, runner, scope)
             counterpart_state['antigravity_runner'] = runner
     # After Antigravity's own, more specific repository refusals; before anything is created.
@@ -545,6 +545,8 @@ def cmd_new(args):
                        new=True, mode=args.mode, discover=args.discover)
     if agy_headless:
         agy_qualifications.check_grants((repo, *(args.read if agy_counterpart else ())))
+        if 'antigravity_runner' in counterpart_state:
+            antigravity.check_probe_setup(counterpart_state['antigravity_runner'], repo)
     parent = load_parent(args.previous, repo) if args.previous else None
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
                                else ([], None))

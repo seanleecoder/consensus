@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+- `--with antigravity --verify` has a macOS arm64 runner for respond, respond
+  `--discover` and review. agy stays read-only: Consensus runs Git history, Python
+  unittest and single Jest or Vitest (Vite 8 or later) probes in its own Seatbelt
+  sandbox without network, child processes or checkout writes. An agy build that
+  has not passed `tools/qualify_agy.py` runs with a warning in the report, and never
+  falls back to `--static-only`. The Termux runner and its built-in qualifications are unchanged.
+  Local receipts must be renewed, because shared gate sources changed.
+- The macOS runner refuses an unusable checkout, Python or Git location before any
+  billed call, and stops a run whose local qualification no longer applies. It reports as
+  unavailable, instead of as a test result, a Jest name that differs in case, a scratch
+  file over 64 MiB, a native library the sandbox blocks, a damaged or out-of-checkout
+  `package.json`, and a version manager's Node shim.
+- The macOS runner starts Python once in its sandbox before any billed call, and refuses one
+  that cannot start or a Consensus installation in a protected location. A Node that cannot
+  start no longer ends runs that do not need it, and a probe that runs out of time before its
+  launcher answers no longer ends the run. `js_test` is unavailable when a package script gives
+  Jest or Vitest its own configuration, variables or launcher, and when several Vitest tests
+  share the requested name. Nested test names work on Vitest 5. The request prompt states which
+  test file names are accepted. Restart open verified macOS runs.
+- `js_test` starts Jest or Vitest where the project does, so a configuration in another
+  package, or a `vite.config.*`, is no longer dropped, and it is unavailable when that place
+  is unclear. A named Vitest test must have exactly the requested name, not one that prints
+  alike, and only the requested file is loaded. Script commands after the runner, and
+  variables for other commands, no longer make it unavailable.
+- The macOS runner refuses a Git shim, wrapper or Git that cannot start in the sandbox before
+  any billed call, asks Node for its version inside the sandbox, and reads only the package
+  directories of a MacPorts prefix. Python and Node installed in their own directory inside a
+  Homebrew or MacPorts prefix work. A test path that cannot be looked up no longer ends the
+  batch, and the result token is no longer in the probe's arguments. Restart open verified
+  macOS runs and renew their local receipts.
+- On macOS, a Node or Git outside Homebrew and MacPorts makes only its own file and the `lib`
+  directory beside its `bin` readable, no longer everything around that `bin`. A Vitest test
+  that calls `process.chdir()` or another function that worker threads lack is unavailable
+  instead of failed. Restart open verified macOS runs and renew their local receipts.
+- An Antigravity qualification no longer depends on the model. The qualifier runs on
+  the cheapest model measured to pass (`GATE_MODEL`), and consensus runs use the model
+  selected in agy unless `CONSENSUS_AGY_MODEL` is set.
+- agy enforces the read grants again on every turn. Since agy 1.5.14 its default Auto
+  mode reads outside the workspace without asking, and so does a saved
+  `allowNonWorkspaceAccess`. Only verified turns turned Auto mode off, so on other turns
+  an out-of-grant read was refused only afterwards, from the reported path. Consensus
+  now turns both off for its own calls.
+
 ## v0.1.0 — 2026-12-22
 
 First tagged release (`agent-check` `v0.2.0` / `8f019f9899b66f61c3bb628bd7ebb70ca0c77e83`).

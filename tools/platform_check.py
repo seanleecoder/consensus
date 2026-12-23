@@ -44,7 +44,7 @@ def _agent_check_probe(link=AGENT_CHECK_LINK):
 AGENT_CHECK_AVAILABLE, _AGENT_CHECK_RESOLVED = _agent_check_probe()
 if AGENT_CHECK_AVAILABLE:
     from consensus_core import (  # noqa: E402
-        agent_check, agy_probes, agy_qualifications, antigravity, config, engine, platform_policy,
+        agent_check, agy_qualifications, antigravity, config, engine, platform_policy,
     )
     import check_env  # noqa: E402
 
@@ -652,16 +652,18 @@ def _agy_qualification_status(cli, plat):
         return result
     agy = {'path': cli['resolved'] or cli['path'], 'version': cli['version'], 'sha256': cli['sha256']}
     result['read_only'] = agy_qualifications.read_only_provenance(agy)
-    if plat == 'android':
+    if plat in ('android', 'darwin'):
         try:
-            runner = agy_probes.identity()
+            runner = antigravity.verification_runner().identity()
         except Exception as error:
             result['runner_error'] = str(error)
             return result
         for scope in agy_qualifications.WORKFLOWS:
             try:
-                prov = agy_qualifications.require_qualification(agy, runner, scope)
-                result['verified'][scope] = {'qualified': True, 'provenance': prov}
+                prov = agy_qualifications.admit(agy, runner, scope)
+                qualified = prov['source'] != agy_qualifications.UNQUALIFIED
+                result['verified'][scope] = {'qualified': qualified, 'admitted': True,
+                                             'provenance': prov if qualified else None}
             except Exception as error:
                 result['verified'][scope] = {'qualified': False, 'reason': str(error)}
     return result
@@ -800,12 +802,15 @@ def inspect_workflows(clis, skills, *, plat=None):
                 if verify:
                     scope = 'review' if name == 'review-verify' else name
                     entry = agy_qual['verified'].get(scope)
-                    if plat == 'android':
+                    if plat in ('android', 'darwin') and policy['supported']:
                         if entry and entry.get('qualified'):
                             qualified = True
                             qualification = entry['provenance']
+                        elif entry and entry.get('admitted'):
+                            observed.append('verified-workflow-unqualified')
                         else:
-                            blocked.append((entry or {}).get('reason') or policy['blocked_reason'])
+                            blocked.append((entry or {}).get('reason') or agy_qual.get('runner_error')
+                                           or policy['blocked_reason'])
                 else:
                     if agy_qual['read_only']:
                         qualified = True

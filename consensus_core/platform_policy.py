@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import stat
 import sys
@@ -614,7 +615,8 @@ def grok_sandbox_profile(platform_name=None):
     return 'read-only' if platform_kind(platform_name) == 'darwin' else 'off'
 
 
-def provider_policy(provider, phase, *, role='counterpart', platform_name=None, verify=False, static_only=False):
+def provider_policy(provider, phase, *, role='counterpart', platform_name=None, verify=False, static_only=False,
+                    machine=None):
     """Explicit policy descriptor for one (provider, role, phase, platform) combination.
 
     Never equates Darwin, an advertised flag or a permission mode with effective isolation.
@@ -763,20 +765,26 @@ def provider_policy(provider, phase, *, role='counterpart', platform_name=None, 
                 'blocked_reason': 'Requires matching Termux qualification receipt for this agy build and workflow.',
                 'notes': ['Only qualified Android/AArch64 Termux runtimes admit verified Antigravity workflows.'],
             }
+        machine = platform.machine() if machine is None else machine
+        if plat == 'darwin' and machine == 'arm64':
+            return {
+                'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
+                'supported': True, 'workflow_status': 'advertised',
+                'isolation_mechanism': 'darwin-seatbelt-probe-runner',
+                'isolation_enforcement': 'enforced-by-runner',
+                'blocked_reason': None,
+                'notes': ['Consensus runs typed probes under its own Seatbelt profile. agy stays read-only: '
+                          'agy --sandbox does not block external file reads and is not used.',
+                          'Builds without matching qualification receipts run with a warning.'],
+            }
         return {
             'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
             'supported': False, 'workflow_status': 'blocked',
             'isolation_mechanism': 'unqualified-native-verification',
             'isolation_enforcement': 'none',
-            'blocked_reason': (
-                f'Antigravity verified workflows have no qualified backend on {plat}; '
-                'native macOS verification stays blocked (agy --conversation does not switch '
-                'from read-only to run_command and agy --sandbox does not block external file reads).'
-                if plat == 'darwin' else
-                f'Antigravity verified workflows have no qualified backend on {plat}; '
-                'native verification requires separate containment and capture gates.'
-            ),
-            'notes': ['Do not use the Android seccomp broker on Darwin or downgrade silently to static-only.'],
+            'blocked_reason': (f'Antigravity verified workflows have no qualified backend on {plat}/{machine}; '
+                               'native verification requires separate containment and capture gates.'),
+            'notes': ['Do not use another platform\'s runner or downgrade silently to static-only.'],
         }
     if phase == 'respond' and not static_only:
         return {

@@ -1,4 +1,4 @@
-"""Antigravity's read-only counterpart and its Termux verification transport."""
+"""Antigravity's read-only counterpart and its local verification transport."""
 from pathlib import Path
 import json
 import os
@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from . import agy_probes, agy_qualifications, metrics, platform_policy
+from . import agy_probes, agy_qualifications, darwin_probes, metrics, platform_policy
 from .capture import lenient_events, stream_events
 from .config import (
     AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DRIVERS, INVENTORY,
@@ -40,11 +40,11 @@ def antigravity_config(gemini):
     return ['--gemini_dir', str(base), '--app_data_dir', os.path.relpath(target, base)]
 
 
-def antigravity_permissions(*roots, default_mode=False):
-    """Format canonical read grants without resolving their targets again."""
-    settings = {'permissions': {'allow': [f'read_file({root})' for root in roots]}}
-    if default_mode:
-        settings['agentMode'] = ''
+def antigravity_permissions(*roots):
+    """Format canonical read grants without resolving their targets again. Auto mode, agy's default, and
+    the user's own allowNonWorkspaceAccess each admit reads outside the grants, so turn both off."""
+    settings = {'agentMode': '', 'allowNonWorkspaceAccess': False,
+                'permissions': {'allow': [f'read_file({root})' for root in roots]}}
     return ['--settings', json.dumps(settings)]
 
 
@@ -352,11 +352,40 @@ def quota_exhausted(stderr):
     return None
 
 
+def verification_runner(state=None):
+    """The module that runs this platform's probes. An existing run keeps the backend it recorded, so
+    resuming it on another platform fails that backend's own identity check."""
+    if state is not None:
+        return darwin_probes if agy_qualifications.is_darwin_runner(state['antigravity_runner']) else agy_probes
+    kind = platform_policy.platform_kind()
+    if kind == 'android':
+        return agy_probes
+    if kind == 'darwin':
+        return darwin_probes
+    raise Failed(platform_policy.provider_policy('antigravity', 'review', verify=True)['blocked_reason'])
+
+
+def check_probe_setup(runner, repo, protected=(), scratch=None):
+    """Refuse what macOS probes could not use while that costs nothing. Termux checks when it runs a probe."""
+    if agy_qualifications.is_darwin_runner(runner):
+        darwin_probes.check_setup(repo, runner, protected, scratch)
+
+
+def check_admission(state, runtime, runner):
+    """Termux refuses an unqualified workflow on every turn. macOS admits one with a warning fixed when the run
+    was created, so a run that recorded a receipt may not continue once that receipt no longer applies."""
+    current = agy_qualifications.admit(runtime, runner, agy_probes.workflow(state['mode'], state.get('discover')))
+    recorded = state.get('antigravity_verify_qualification') or {}
+    if (agy_qualifications.is_darwin_runner(runner) and recorded.get('source') == 'local'
+            and any(current.get(key) != recorded.get(key) for key in ('source', 'contract_sha256'))):
+        raise Failed('the Antigravity verification qualification this run recorded no longer applies; start a new run')
+
+
 def unsupported(state, session, prompt, capture, side='counterpart'):
     """Why this turn is outside what Antigravity supports, or None."""
     if side not in SIDES or state.get('mode') not in AGY_MODES or state.get('driver') not in DRIVERS:
         return ('antigravity requires a Claude, Codex or Grok driver in plan, debug, review, '
-                'static-only respond or respond with --verify on a qualified Termux runtime')
+                'static-only respond or respond with --verify on a qualified runtime')
     if side == 'driver':
         if state.get('driver') != 'antigravity' or state.get('with') == 'antigravity':
             return 'antigravity driver turns require an Antigravity driver with another counterpart'
@@ -371,12 +400,12 @@ def unsupported(state, session, prompt, capture, side='counterpart'):
         return None
     if state.get('driver') == 'antigravity':
         return ('antigravity requires a Claude, Codex or Grok driver in plan, debug, review, '
-                'static-only respond or respond with --verify on a qualified Termux runtime')
+                'static-only respond or respond with --verify on a qualified runtime')
     verified = state.get('verify') and isinstance(state.get('antigravity_runner'), dict)
     if state['mode'] == 'respond' and not (static_respond(state) or verified):
-        return 'antigravity requires static-only respond or respond with --verify on a qualified Termux runtime'
+        return 'antigravity requires static-only respond or respond with --verify on a qualified runtime'
     if (state.get('verify') or capture is not None) and not verified:
-        return 'antigravity cannot verify without a qualified Termux runner'
+        return 'antigravity cannot verify without a qualified local runner'
     if prompt is None and (session or not ran_discovery(state)):
         return 'antigravity runs its prompted review only as the first turn of a review thread'
     return None
@@ -442,7 +471,7 @@ def antigravity_exchange(run, workspace, runtime, session, prompt, schema, grant
         argv = [runtime['path'], *antigravity_config(gemini), '--agent', AGY_AGENT_NAME,
                 '--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
                 '--print-timeout=0', *model_flags('antigravity'), '--json-schema', json.dumps(schema or AGY_TEXT),
-                *antigravity_permissions(*grants, default_mode=capture is not None)]
+                *antigravity_permissions(*grants)]
         if session:
             argv += ['--conversation', session]
         env = antigravity_env(TMPDIR=str(private_tmp),
@@ -589,17 +618,14 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     runtime = state.get('antigravity_runtime')
     if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
         raise Failed('antigravity runtime is missing or changed; start a new verified run')
-    for key in ('antigravity_read_only_qualification', 'antigravity_verify_qualification'):
-        qualification = state.get(key)
-        if (isinstance(qualification, dict) and qualification.get('source') == 'local'
-                and qualification.get('model') != agy_qualifications.selected_model()):
-            raise Failed('Antigravity model selection changed since local qualification; start a new run')
     if state.get('verify') and side == 'counterpart':
-        runner = agy_probes.identity()
+        probes = verification_runner(state)
+        runner = probes.identity()
         if runner != state['antigravity_runner']:
-            raise Failed('Antigravity Termux runner changed; start a new run')
-        agy_qualifications.require_qualification(runtime, runner,
-                                                  agy_probes.workflow(state['mode'], state.get('discover')))
+            raise Failed('Antigravity verification runner changed; start a new run')
+        check_admission(state, runtime, runner)
+        protected = (run.parent, STATE_ROOT.resolve(), *agy_qualifications.protected_directory())
+        check_probe_setup(runner, repo, protected, capture and Path(capture['scratch']).resolve())
     if capture is not None:
         grants.extend(exact_evidence(capture['reads']))
     agy_qualifications.check_grants(grants)
@@ -645,24 +671,23 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     else:
         started = time.monotonic()
         deadline = started + TIMEOUT
-        probe_budget = min(agy_probes.MAX_PROBES * agy_probes.PROBE_TIMEOUT, TIMEOUT / 5)
+        probe_budget = min(probes.MAX_PROBES * probes.PROBE_TIMEOUT, TIMEOUT / 5)
         request_deadline = started + (TIMEOUT - probe_budget) / 2
-        requested = prompt + '\n\n' + agy_probes.REQUEST_GUIDANCE + ', '.join(capture['commits'])
+        requested = prompt + '\n\n' + probes.REQUEST_GUIDANCE + ', '.join(capture['commits'])
         thread, text, request_notes = antigravity_exchange(run, workspace, runtime, session, requested,
-                                                           agy_probes.REQUEST, grants, capture, request_deadline,
+                                                           probes.REQUEST, grants, capture, request_deadline,
                                                            section='probe-request')
         probe_deadline = min(time.monotonic() + probe_budget, deadline)
-        batch = agy_probes.requests(json.loads(text), capture['commits'])
+        batch = probes.requests(json.loads(text), capture['commits'])
         trace_row(capture, 'probe-request', session=thread, probes=batch)
         commands = []
         scratch = Path(capture['scratch']).resolve()
-        protected = (run.parent, STATE_ROOT.resolve(), *agy_qualifications.protected_directory())
         for number, request in enumerate(batch, 1):
             id_ = f'{capture["raw"].parent.name}-{number}'
             remaining = probe_deadline - time.monotonic()
             if remaining > 0:
                 trace_row(capture, 'probe-start', id=id_, request=request)
-            result = agy_probes.run_probe(request, id_, repo, scratch, protected, runner, timeout=remaining)
+            result = probes.run_probe(request, id_, repo, scratch, protected, runner, timeout=remaining)
             trace_row(capture, 'probe-result', result=result)
             commands.append(result)
         reported = [{key: result[key] for key in ('id', 'command', 'cwd', 'status', 'exit_code')}
@@ -674,8 +699,8 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
                  + json.dumps(reported))
         thread, text, notes = antigravity_exchange(run, workspace, runtime, thread, final, schema, grants, capture,
                                                    deadline, section='final-answer')
-        if agy_probes.identity() != runner:
-            raise Failed('Antigravity Termux runner changed during verification; answer refused')
+        if probes.identity() != runner:
+            raise Failed('Antigravity verification runner changed during verification; answer refused')
         # Both exchanges' denials reach the answer; identical notes appear once.
         answer = (thread, text, ''.join(dict.fromkeys(note for note in (request_notes, notes) if note)))
         capture.update(commands=commands, limitations=[])
