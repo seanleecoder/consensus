@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import unittest
@@ -16,7 +17,7 @@ from consensus_core import (
     agy_probes, agy_qualifications, antigravity, capture, config, darwin_policy as policy, darwin_probes as probes,
     engine, platform_policy, rendering,
 )
-from consensus_core.errors import Aborted, BudgetExhausted, Failed
+from consensus_core.errors import Aborted, BudgetExhausted, Cancelled, Failed, in_call
 from consensus_core.integrity import git, head, snapshot
 from consensus_core.storage import sha256
 
@@ -94,6 +95,23 @@ class Requests(unittest.TestCase):
                       {'probes': [valid[2]]}, {}, []):
             with self.subTest(batch=batch), self.assertRaises(Failed):
                 probes.requests(batch, [])
+
+    def test_the_guidance_names_the_js_files_the_validator_accepts(self):
+        def accepted(path):
+            try:
+                return bool(probes.requests({'probes': [dict(kind='js_test', path=path, target='')]}, []))
+            except Failed:
+                return False
+        for prefix in ('', 'c', 'm'):
+            for extension in ('js', 'jsx', 'ts', 'tsx'):
+                for path in ('a/total.test.', 'total.spec.', '__tests__/total.', 'a/__tests__/b/total.'):
+                    self.assertTrue(accepted(path + prefix + extension), path + prefix + extension)
+        for path in ('test/total.js', 'total_test.js', 'test/total.test.json', '.test.js', 'a//x.test.js', './x.test.js',
+                     'node_modules/__tests__/x.js', '/a/x.test.js'):
+            self.assertFalse(accepted(path), path)
+        for rule in ('NAME.test.EXT', 'NAME.spec.EXT', 'below a __tests__ directory', 'js, jsx, ts or tsx',
+                     'c or m\nin front', 'node_modules segment', 'one invalid request rejects all of them'):
+            self.assertIn(rule, probes.REQUEST_GUIDANCE)
 
     def test_the_termux_catalog_is_unchanged_and_refuses_js(self):
         with self.assertRaises(Failed):
@@ -177,6 +195,24 @@ class Profile(Fixture):
                 scratch.mkdir()
                 with self.assertRaisesRegex(Failed, message):
                     probes.grants(self.repo, scratch, (self.run_,), runtime, tool)
+
+    def test_a_node_that_cannot_start_has_a_stable_reason(self):
+        node = self.root / 'bin/node'
+        node.parent.mkdir()
+        node.write_bytes(probes.MACH_O[0])
+        node.chmod(0o755)
+
+        def identity(code, out='', err=''):
+            done = subprocess.CompletedProcess([], code, out, err)
+            with (mock.patch.object(probes.shutil, 'which', return_value=str(node)),
+                  mock.patch.object(probes.subprocess, 'run', return_value=done)):
+                return probes.node_identity()
+        failed = identity(-6, err='dyld[42]: Library not loaded')
+        self.assertEqual(failed, identity(-6, err='dyld[43]: Library not loaded'))
+        self.assertIsNone(failed[0])
+        self.assertIn(f'{node} fails to start (exit -6)', failed[1])
+        self.assertNotEqual(failed, identity(1, err='dyld[42]: Library not loaded'))
+        self.assertEqual(identity(0, json.dumps([str(node), '24.0.0']))[0]['version'], '24.0.0')
 
     def test_shared_prefixes_grant_packages_not_service_data(self):
         self.assertEqual(probes.SHARED_PREFIXES, (Path('/opt/homebrew'), Path('/usr/local')))
@@ -271,6 +307,51 @@ class RunnerChoice(Fixture):
                                              self.scratch, (), {'node': None, 'node_unavailable': 'node is not on PATH'}),
                             'node is not on PATH')
 
+    def test_a_script_that_configures_the_runner_is_refused(self):
+        class Launched(Exception):
+            pass
+        runtime = {'node': {'path': '/none'}, 'node_unavailable': ''}
+        jest = {'package.json': '{"devDependencies": {"jest": "*"}}', 'node_modules/jest/package.json': '{"version": "30.0.0"}'}
+        for runner, files, scripts, problem in (
+                ('jest', jest, {'test': 'jest --config unit.js'}, 'with "--config"'),
+                ('jest', jest, {'test': 'jest', 'test:e2e': 'jest --config=e2e.js'}, 'with "--config"'),
+                ('jest', jest, {'test': 'npx jest --ci -c unit.js'}, 'with "-c"'),
+                ('vitest', fake_vitest(), {'test': 'vitest run --environment jsdom'}, 'with "--environment"'),
+                ('jest', jest, {'test': 'node --experimental-vm-modules node_modules/jest/bin/jest.js'}, 'another command'),
+                ('jest', jest, {'test': 'dotenv -- jest'}, 'another command'),
+                ('jest', jest, {'test': 'concurrently "jest --config x" "tsc -w"'}, 'another command'),
+                ('jest', jest, {'test': 'SECRET=hunter2 jest'}, 'with the variable SECRET'),
+                ('jest', jest, {'test': 'cross-env TZ=UTC jest'}, 'with the variable TZ'),
+                ('jest', jest, {'test': 'cd web && jest'}, 'changes the shell'),
+                ('jest', jest, {'test': 'jest $ARGS'}, 'shell expansion'),
+                ('jest', jest, {'test': '$(npm bin)/jest -c x'}, 'shell expansion'),
+                ('jest', jest, {'test': 'serve & jest'}, 'background command'),
+                ('jest', jest, {'test': 'jest "x'}, 'quoting'),
+                ('jest', jest, {}, ''), ('jest', jest, None, ''), ('jest', jest, {'test': 7}, ''),
+                ('jest', jest, {'test': 'tsc --noEmit && npx jest --ci src', 'watch': 'jest --watch'}, ''),
+                ('jest', jest, {'test': 'cross-env NODE_ENV=test node_modules/.bin/jest -i --maxWorkers=2'}, ''),
+                ('jest', jest, {'lint': 'eslint $FILES jest.config.js', 'clean': 'rm -rf .cache/jest', 'dev': 'cd a && b "'}, ''),
+                ('jest', jest, {'other': 'vitest --config x'}, ''),
+                ('vitest', fake_vitest(), {'test': 'vitest run --coverage'}, '')):
+            for place in ('package.json', 'packages/a/package.json'):  # Beside the runner, or nearer to the test.
+                with self.subTest(scripts=scripts, place=place):
+                    shutil.rmtree(self.repo)
+                    write(self.repo, {**files, 'packages/a/x.test.js': ''})
+                    data = json.loads(files['package.json']) if place == 'package.json' else {}
+                    write(self.repo, {place: json.dumps({**data, 'scripts': scripts})})
+                    with mock.patch.object(probes, 'execute', side_effect=Launched) as launch:
+                        run = (dict(kind='js_test', path='packages/a/x.test.js', target=''), 'x', self.repo, self.scratch,
+                               (), runtime)
+                        if problem:
+                            result = probes.run_probe(*run)
+                            self.assertNoCredit(result, problem)
+                            self.assertIn(f'starts {runner} ', result['output'])
+                            self.assertNotIn('hunter2', json.dumps(result))
+                        else:
+                            self.assertRaises(Launched, probes.run_probe, *run)
+                    self.assertEqual(launch.called, not problem)
+                    self.assertEqual(list(self.scratch.iterdir()), [])
+
 
 @unittest.skipUnless(NODE, 'needs node')
 class JsBootstrap(Fixture):
@@ -350,6 +431,29 @@ test('twice', () => {});
                 self.assertNoCredit(self.probe(target), 'not the exact full name of one test')
         self.assertCredit(self.probe(), 1)  # A whole file still counts all of its tests.
 
+    def test_a_named_vitest_test_must_be_the_only_one_that_ran(self):
+        joined = "[...names, name].join(' ')"
+        self.assertEqual(FAKE_JEST.count(joined), 1)
+        for separator in (' ', ' > '):  # Vitest 4 and 5 build the name they match differently.
+            write(self.repo, {**fake_vitest(), 'x.test.js': '''
+describe('outer', () => { describe('inner', () => {
+  test('adds', () => {});
+  test('fails', () => { throw new Error('assertion'); });
+}); });
+test('twice', () => {});
+test('twice', () => {});
+test('mixed', () => {});
+test('mixed', () => { throw new Error('assertion'); });
+''', 'node_modules/vitest/jest.js': FAKE_JEST.replace(joined, joined.replace("' '", repr(separator)))})
+            with self.subTest(separator=separator):
+                self.assertCredit(self.probe('outer inner adds'), 0)
+                self.assertCredit(self.probe('outer inner fails'), 1)
+                for target in ('twice', 'mixed'):
+                    self.assertNoCredit(self.probe(target), 'not the exact full name of one test')
+                for target in ('absent', 'Twice', 'inner adds'):  # Every test is skipped.
+                    self.assertNoCredit(self.probe(target), 'matched no test that ran')
+                self.assertCredit(self.probe(), 1)  # A whole file still counts all of its tests.
+
     def test_vitest_falls_back_to_the_runner_config_loader(self):
         write(self.repo, {**fake_vitest(), 'vitest.config.ts': '', 'x.test.js': 'test("one", () => {});'})
         result = self.probe('one')
@@ -370,7 +474,6 @@ test('twice', () => {});
 
 class Budget(Fixture):
     def test_a_probe_is_not_launched_without_time_to_start(self):
-        """A timeout before the receipt aborts the run, so too little time must not reach the launch."""
         class Launched(Exception):
             pass
         write(self.repo, {'test_a.py': ''})
@@ -391,6 +494,34 @@ class Budget(Fixture):
                         probes.execute('unittest', [sys.executable], self.repo, self.repo, self.scratch, (), runtime,
                                        timeout=budget)
                 self.assertEqual(launch.called, launched)
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_only_a_silent_timeout_before_the_receipt_is_a_slow_start(self):
+        write(self.repo, {'test_a.py': ''})
+        request, runtime = dict(kind='unittest', path='test_a.py', target='A.test_b'), {'python': sys.executable}
+        receipt = policy.RECEIPT
+        for name, sent, code, fault, message in (
+                ('slow start', b'', None, '', 'before its launcher was ready'),
+                ('slow test', receipt, None, '', 'timed out after 18s'),
+                ('partial receipt', receipt[:4], None, '', Aborted), ('refusal', b'launcher: x', None, '', Aborted),
+                ('exit without receipt', b'', 1, '', Aborted), ('cleanup', b'', None, 'cleanup', Aborted),
+                ('capture', b'', None, 'capture', Aborted)):
+            def grouped(argv, *, timeout, stdout_file, stderr_file, pass_fds, on_cleanup_error, **options):
+                os.write(pass_fds[0], sent)
+                if fault == 'cleanup':
+                    on_cleanup_error('still running')
+                if fault == 'capture':  # Something still holds the pipe, so the output is incomplete.
+                    self.addCleanup(os.close, os.dup(stdout_file))
+                if code is None:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return code, '', ''
+            with (self.subTest(name=name), mock.patch.object(probes, 'grants', return_value=([self.repo], [], ())),
+                  mock.patch.object(probes.process, 'grouped', side_effect=grouped)):
+                run = (request, 'x', self.repo, self.scratch, (), runtime)
+                if message is Aborted:
+                    self.assertRaises(Aborted, probes.run_probe, *run)
+                else:
+                    self.assertNoCredit(probes.run_probe(*run), message)
                 self.assertEqual(list(self.scratch.iterdir()), [])
 
 
@@ -415,6 +546,8 @@ class BeforeBilling(Fixture):
                        'backend': probes.BACKEND, 'platform': 'darwin', 'node': None,
                        'python': str(self.home / 'tools/bin/python3'), 'git': str(self.home / 'tools/bin/git')}
         self.runtime = {'version': 'fixture', 'sha256': 'a' * 64}
+        # These tools are empty files. DarwinSandbox starts a real Python.
+        self.enterContext(mock.patch.object(probes, 'check_launcher'))
 
     def checkout(self, path):
         path.mkdir(parents=True, exist_ok=True)
@@ -464,6 +597,12 @@ class BeforeBilling(Fixture):
             with (self.subTest(start=start.__name__, name='python'), self.assertRaisesRegex(Failed, 'too broad'),
                   mock.patch.object(probes.sys, 'base_prefix', str(self.home))):
                 start(good, self.runner)
+            for name, worker in (('protected launcher', '.config/skills/darwin_policy.py'), ('launcher', 'skills/x.py')):
+                write(self.home, {worker: ''})
+                with (self.subTest(start=start.__name__, name=name), mock.patch.object(probes, 'WORKER', self.home / worker),
+                      self.assertRaisesRegex(Failed, r'protected location: .*darwin_policy\.py$') if '.config' in worker
+                      else self.assertRaises(self.Reached)):
+                    start(good, self.runner)
             with self.subTest(start=start.__name__, name='permitted'), self.assertRaises(self.Reached):
                 start(good, self.runner)
         # Callers without a repository, such as the qualifier, learn about the tools from identity().
@@ -472,6 +611,15 @@ class BeforeBilling(Fixture):
               mock.patch.object(probes, 'git_executable', return_value=Path(local['git'])),
               self.assertRaisesRegex(Failed, 'Git at .* cannot run macOS probes')):
             probes.identity()
+        with (mock.patch.object(policy, 'native'),
+              mock.patch.object(probes, 'WORKER', self.home / '.config/skills/darwin_policy.py'),
+              self.assertRaisesRegex(Failed, 'this Consensus installation cannot run macOS probes')):
+            probes.identity()
+        # A tool outside a bin directory grants no installation, only itself.
+        write(self.home, {'.config/node/node': '', 'node/node': ''})
+        with self.assertRaisesRegex(Failed, 'overlaps a protected location'):
+            probes.check_tool(self.home / '.config/node/node')
+        probes.check_tool(self.home / 'node/node')
 
     def test_a_lost_receipt_ends_the_run_before_the_next_call(self):
         repo = self.checkout(self.home / 'work/repo')
@@ -572,6 +720,31 @@ class DarwinSandbox(Fixture):
         git(self.repo, 'add', '-A')
         git(self.repo, *IDENTITY, 'commit', '-qm', 'Fixture')
         return head(self.repo)
+
+    exchanges = 0
+
+    def turn(self, identities, requested=()):
+        """Fake agy exchanges around the real runner. Returns (answer, exchange mock, capture)."""
+        run = self.run_ / 'one'  # Its parent, the archive, is what the turn protects.
+        run.mkdir(exist_ok=True)
+        runtime = {'version': 'fixture'}
+        state = {'mode': 'review', 'driver': 'claude', 'with': 'antigravity', 'verify': True, 'repo': str(self.repo),
+                 'antigravity_runner': self.runtime, 'antigravity_runtime': runtime}
+        cap = {'raw': run / 'raw.ndjson', 'scratch': str(self.scratch), 'reads': [], 'commits': []}
+        answers = [('agy-1', json.dumps({'probes': list(requested)}), ''), ('agy-1', 'final', '')]
+        with (mock.patch.object(antigravity, 'antigravity_runtime', return_value=runtime),
+              mock.patch.object(antigravity, 'antigravity_workspace', return_value=self.root),
+              mock.patch.object(antigravity, 'write_context', return_value=''),
+              mock.patch.object(agy_qualifications, 'require_qualification') as qualified,
+              mock.patch.object(probes, 'identity', side_effect=identities),
+              mock.patch.object(agy_probes, 'run_probe', side_effect=AssertionError('Termux runner used')),
+              mock.patch.object(antigravity, 'antigravity_exchange', side_effect=answers) as exchange):
+            try:
+                answer = antigravity.antigravity_turn(run, state, 'agy-1', 'verify', {}, None, capture=cap)
+            finally:
+                self.exchanges += exchange.call_count
+        self.assertEqual(qualified.call_args.args[1], self.runtime)
+        return answer, exchange, cap
 
     def test_history_unittests_and_a_linked_worktree(self):
         write(self.repo, {'test_average.py': 'import unittest\nclass Case(unittest.TestCase):\n'
@@ -761,6 +934,15 @@ class Case(unittest.TestCase):
         self.assertNoCredit(self.probe('unittest', 'test_limit.py', 'Case.test_large_file'), 'prerequisite unavailable: OSError')
         self.assertNoCredit(self.probe('unittest', 'test_limit.py', 'Case.test_exact', timeout=0), 'budget exhausted')
 
+    def denying(self, path):
+        real = policy.profile
+
+        def denied(*args, **kwargs):
+            text, parameters = real(*args, **kwargs)
+            return (text + '(deny file-read-data (subpath (param "LIBRARY")))\n',
+                    {**parameters, 'LIBRARY': str(Path(path).resolve())})
+        return mock.patch.object(policy, 'profile', side_effect=denied)
+
     def test_a_library_the_sandbox_denies_is_a_prerequisite(self):
         """Deny _ssl as a source-built Python's Homebrew libraries are denied. http.client swallows the ImportError."""
         import _ssl
@@ -770,18 +952,87 @@ class Case(unittest.TestCase):
 ''', 'test_plain.py': 'import unittest\nclass Case(unittest.TestCase):\n def test_fails(self): self.assertEqual(1, 2)\n'
                  ' def test_import(self):\n  try: import _absent\n  except ImportError: pass\n  self.fail()\n'})
         self.assertCredit(self.probe('unittest', 'test_tls.py', 'Case.test_https'), 0)
-        real = policy.profile
-
-        def denied(*args, **kwargs):
-            text, parameters = real(*args, **kwargs)
-            return (text + '(deny file-read-data (literal (param "LIBRARY")))\n',
-                    {**parameters, 'LIBRARY': str(Path(_ssl.__file__).resolve())})
-        with mock.patch.object(policy, 'profile', side_effect=denied):
+        shared = repr(tuple(f'{prefix}/' for prefix in probes.SHARED_PREFIXES))
+        self.assertEqual(probes.UNITTEST.count(shared), 2)
+        library = Path(_ssl.__file__)
+        elsewhere = probes.UNITTEST.replace(shared, repr((f'{library.parent}/', f'{library.resolve().parent}/')))
+        hint = "Start a new run with Homebrew's Python"
+        with self.denying(library):
             result = self.probe('unittest', 'test_tls.py', 'Case.test_https')
             self.assertIn('HTTPSConnection', result['output'])  # The test saw only an AttributeError.
             self.assertNoCredit(result, 'the sandbox blocked a library')
+            self.assertIn(library.name, result['output'])
+            self.assertNotIn(hint, result['output'])  # Its library is in its own directory.
+            with mock.patch.object(probes, 'UNITTEST', elsewhere):
+                self.assertNoCredit(self.probe('unittest', 'test_tls.py', 'Case.test_https'), hint)
+                write(self.repo, {'test_top.py': 'import ssl, unittest\nclass Case(unittest.TestCase):\n def test_a(self): pass\n'})
+                self.assertNoCredit(self.probe('unittest', 'test_top.py', 'Case.test_a'), hint)
             for name in ('test_fails', 'test_import'):
                 self.assertCredit(self.probe('unittest', 'test_plain.py', 'Case.' + name), 1)
+
+    def test_a_native_load_the_sandbox_denies_is_a_prerequisite(self):
+        import _ctypes  # Any library that dyld can load.
+        denied, allowed = self.root / 'outside/lib.node', self.repo / 'lib.node'
+        denied.parent.mkdir()
+        for path in (denied, allowed):
+            shutil.copyfile(_ctypes.__file__, path)
+        write(self.repo, {**fake_jest(''), 'test_load.py': f'''import ctypes, unittest
+class Case(unittest.TestCase):
+    def test_denied(self): ctypes.CDLL({str(denied)!r})
+    def test_swallowed(self):
+        try: ctypes.CDLL({str(denied)!r})
+        except OSError: pass
+        self.fail()
+    def test_allowed(self): ctypes.CDLL({str(allowed)!r})
+    def test_absent(self): ctypes.CDLL({str(self.repo / 'absent.node')!r})
+''', 'x.test.js': ''.join(f'''
+test('{name}', () => {{
+  try {{ process.dlopen({{exports: {{}}}}, {json.dumps(str(path))}); }}
+  catch (error) {{ console.log(error.code); throw error; }}
+}});''' for name, path in (('denied', denied), ('allowed', allowed), ('absent', self.repo / 'absent.node')))})
+        for name, code in (('denied', None), ('swallowed', None), ('allowed', 0), ('absent', 1)):
+            with self.subTest(language='python', name=name):
+                result = self.probe('unittest', 'test_load.py', f'Case.test_{name}')
+                self.assertNoCredit(result, str(denied)) if code is None else self.assertCredit(result, code)
+        # The library is no Node addon, so without a denial loading it is an ordinary failure.
+        for name, code in (('denied', None), ('allowed', 1), ('absent', 1)) if NODE else ():
+            with self.subTest(language='js', name=name):
+                result = self.probe('js_test', 'x.test.js', name)
+                self.assertIn('ERR_DLOPEN_FAILED', result['output'])
+                self.assertNoCredit(result, 'prerequisite unavailable') if code is None else self.assertCredit(result, code)
+
+    def test_a_python_that_cannot_start_is_refused_before_billing(self):
+        base, framework = Path(sys.base_prefix).resolve(), sysconfig.get_config_var('PYTHONFRAMEWORK')
+        library = base / framework if framework else base / 'lib' / sysconfig.get_config_var('LDLIBRARY')
+        linked = library.is_file() and library.suffix != '.a'  # Else deny the standard library.
+        write(self.repo, {'a': ''})
+        self.commit()
+        made, scratch = [], probes.verification_scratch
+        self.enterContext(mock.patch.object(probes, 'verification_scratch', side_effect=lambda repo: made.append(
+            scratch(repo)) or made[-1]))
+        checks = (lambda: self.turn([self.runtime] * 2), lambda: probes.check_setup(self.repo, self.runtime))
+        for check in checks:
+            with (self.denying(library if linked else Path(os.__file__).parent),
+                  self.assertRaisesRegex(Failed, 'Library not loaded' if linked else 'cannot run in the macOS') as caught):
+                check()
+            self.assertNotIsInstance(caught.exception, Aborted)  # Which would retire the run.
+            self.assertEqual(self.exchanges, 0)
+            with mock.patch.object(probes.process, 'grouped', side_effect=Cancelled('SIGTERM')), \
+                    self.assertRaises(Cancelled) as caught:
+                check()
+            self.assertFalse(in_call(caught.exception))
+            self.assertEqual(self.exchanges, 0)
+        with mock.patch.object(probes.process, 'grouped', side_effect=Cancelled('SIGTERM')), \
+                self.assertRaises(Cancelled) as caught:  # Control: a real probe still retires the run.
+            probes.execute('unittest', [self.runtime['python']], self.repo, self.repo, self.scratch, (), self.runtime)
+        self.assertTrue(in_call(caught.exception))
+        for check in checks:
+            check()
+        self.assertEqual(self.exchanges, 2)
+        self.assertEqual(len(made), 3)
+        self.assertFalse([item.name for item in made if os.path.exists(item.name)])
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertEqual(list(self.root.glob('consensus-guard-*')), [])
 
     @unittest.skipUnless(NODE, 'needs node')
     def test_a_node_shim_is_never_run(self):
@@ -829,27 +1080,9 @@ class Case(unittest.TestCase):
                           'test_a.py': 'import unittest\nclass A(unittest.TestCase):\n'
                                        ' def test_b(self): print("py-marker")\n'})
         self.commit()
-        run = self.run_ / 'one'  # Its parent, the archive, is what the turn protects.
-        run.mkdir()
-        runtime, probes_ = {'version': 'fixture'}, [dict(kind='js_test', path='a.test.js', target='one'),
-                                                    dict(kind='unittest', path='test_a.py', target='A.test_b')]
-        state = {'mode': 'review', 'driver': 'claude', 'with': 'antigravity', 'verify': True, 'repo': str(self.repo),
-                 'antigravity_runner': self.runtime, 'antigravity_runtime': runtime}
-
-        def turn(identities):
-            cap = {'raw': run / 'raw.ndjson', 'scratch': str(self.scratch), 'reads': [], 'commits': []}
-            answers = [('agy-1', json.dumps({'probes': probes_}), ''), ('agy-1', 'final', '')]
-            with (mock.patch.object(antigravity, 'antigravity_runtime', return_value=runtime),
-                  mock.patch.object(antigravity, 'antigravity_workspace', return_value=self.root),
-                  mock.patch.object(antigravity, 'write_context', return_value=''),
-                  mock.patch.object(agy_qualifications, 'require_qualification') as qualified,
-                  mock.patch.object(probes, 'identity', side_effect=identities),
-                  mock.patch.object(agy_probes, 'run_probe', side_effect=AssertionError('Termux runner used')),
-                  mock.patch.object(antigravity, 'antigravity_exchange', side_effect=answers) as exchange):
-                answer = antigravity.antigravity_turn(run, state, 'agy-1', 'verify', {}, None, capture=cap)
-            self.assertEqual(qualified.call_args.args[1], self.runtime)
-            return answer, exchange, cap
-        answer, exchange, cap = turn([self.runtime, self.runtime])
+        requested = [dict(kind='js_test', path='a.test.js', target='one'),
+                     dict(kind='unittest', path='test_a.py', target='A.test_b')]
+        answer, exchange, cap = self.turn([self.runtime, self.runtime], requested)
         self.assertEqual(answer, ('agy-1', 'final', ''))
         self.assertEqual([row['status'] for row in cap['commands']], ['completed', 'completed'])
         self.assertTrue(capture.has_execution([cap]))
@@ -860,9 +1093,9 @@ class Case(unittest.TestCase):
         self.assertNotIn('fixture secret', final)
         changed = {**self.runtime, 'node': {**self.runtime['node'], 'version': '0'}}
         with self.assertRaisesRegex(Failed, 'runner changed; start a new run'):
-            turn([changed])
+            self.turn([changed], requested)
         with self.assertRaisesRegex(Failed, 'changed during verification; answer refused'):
-            turn([self.runtime, changed])
+            self.turn([self.runtime, changed], requested)
 
     def test_identity_is_stable_json(self):
         again = probes.identity()

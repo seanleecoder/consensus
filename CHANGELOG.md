@@ -12,8 +12,15 @@
 - The macOS runner refuses an unusable checkout, Python or Git location before any
   billed call, and stops a run whose local qualification no longer applies. It reports as
   unavailable, instead of as a test result, a Jest name that differs in case, a scratch
-  file over 64 MiB, a Python library the sandbox blocks, a damaged or out-of-checkout
+  file over 64 MiB, a native library the sandbox blocks, a damaged or out-of-checkout
   `package.json`, and a version manager's Node shim.
+- The macOS runner starts Python once in its sandbox before any billed call, and refuses one
+  that cannot start or a Consensus installation in a protected location. A Node that cannot
+  start no longer ends runs that do not need it, and a probe that runs out of time before its
+  launcher answers no longer ends the run. `js_test` is unavailable when a package script gives
+  Jest or Vitest its own configuration, variables or launcher, and when several Vitest tests
+  share the requested name. Nested test names work on Vitest 5. The request prompt states which
+  test file names are accepted. Restart open verified macOS runs.
 - An Antigravity qualification no longer depends on the model. The qualifier runs on
   the cheapest model measured to pass (`GATE_MODEL`), and consensus runs use the model
   selected in agy unless `CONSENSUS_AGY_MODEL` is set.

@@ -3,6 +3,7 @@
 The macOS counterpart of agy_probes, whose digest keys the built-in Termux qualifications: import
 its helpers, and make macOS changes here.
 """
+from contextlib import nullcontext
 from pathlib import Path
 import json
 import os
@@ -19,6 +20,7 @@ import tempfile
 import time
 
 from . import agy_probes, agy_qualifications, darwin_policy as policy, platform_policy, process
+from .capture import verification_scratch
 from .config import LOCAL_OBJECTS, QUIET_GIT, STATE_ROOT
 from .errors import Aborted, BudgetExhausted, Cancelled, Failed
 from .integrity import git_directories
@@ -29,7 +31,7 @@ BACKEND = 'darwin-seatbelt-v1'
 WORKER = Path(policy.__file__).resolve()
 MAX_PROBES = agy_probes.MAX_PROBES
 PROBE_TIMEOUT = 60  # The longest probe; the caller sizes the turn's probe budget from it.
-STARTUP = 0.5  # Do not launch with less left: a timeout before the receipt aborts the run.
+STARTUP = 0.5  # Do not launch with less left: the launcher would only time out.
 JS = 'js_test'
 LIMITS = {  # kind: (seconds, resource limits). RLIMIT_CPU ends a spin that ignores the wall clock.
     JS: (PROBE_TIMEOUT, {'RLIMIT_CPU': 60, 'RLIMIT_FSIZE': 64 << 20, 'RLIMIT_NOFILE': 1024, 'RLIMIT_CORE': 0}),
@@ -45,9 +47,13 @@ REQUEST['properties']['probes']['items']['properties']['kind']['enum'] = [
 REQUEST_GUIDANCE = '''For this response, call finish with a probes array only. An empty array is valid.
 Use git_history with a repo-relative file and an exact allowed commit as target.
 Use unittest with an existing repo-relative test_*.py file and a Class.test_method target.
-Use js_test with an existing repo-relative Jest or Vitest test file. Its target is one test's exact full name,
-with the describe names and the test name joined by single spaces, or empty to run the whole file.
-Use unsupported with an empty path and name the required prerequisite in target.
+Use js_test with an existing repo-relative Jest or Vitest test file. The file must be named NAME.test.EXT or
+NAME.spec.EXT, or be NAME.EXT anywhere below a __tests__ directory. EXT is js, jsx, ts or tsx, optionally with a c or m
+in front, as in mjs or cts. The path must not start with a slash or contain an empty, ., .., .git or node_modules segment.
+Its target is one test's exact full name, with the describe names and the test name joined by single spaces,
+or empty to run the whole file.
+Use unsupported with an empty path and name the required prerequisite in target, which must not be blank.
+Also use unsupported for a test file with any other name: one invalid request rejects all of them.
 Consensus runs at most three probes. Select a unittest or js_test for runtime behavior when a matching test exists.
 Git history supplies source evidence for check=static. Test targets must work in one process,
 without networking, child processes or checkout writes, and with dependencies already installed in the checkout.
@@ -67,6 +73,10 @@ VITE_MAJOR = 8  # Earlier versions transform through an esbuild child process, w
 PYTHON_PREREQUISITE = re.compile(r'^socket\.gaierror: ', re.MULTILINE)
 
 
+SHARED_PREFIXES = (Path('/opt/homebrew'), Path('/usr/local'))
+SANDBOX_BLOCKED = 'file system sandbox blocked'  # dyld's own words, never its generic load error.
+
+
 def adapted(source, *changes):
     for old, new in changes:
         if source.count(old) != 1:
@@ -76,31 +86,49 @@ def adapted(source, *changes):
 
 
 # The shared bootstrap plus two sandbox effects. A file over RLIMIT_FSIZE raises EFBIG, because Python
-# ignores SIGXFSZ. An extension module whose library is not granted fails to load, and callers such as
-# http.client swallow that ImportError and fail later, so the loader itself has to remember it.
+# ignores SIGXFSZ. A native library that is not granted fails to load, and callers such as http.client
+# swallow that error and fail later, so both loaders have to remember it. That is conservative: a test that
+# recovers from a blocked library is unavailable too. _ctypes is optional and is imported before the extension
+# loader is watched, so a Python whose own _ctypes is blocked still runs the tests that do not need it.
 UNITTEST = adapted(
     agy_probes.UNITTEST,
     ('import importlib\n', 'import errno\nimport importlib\nimport importlib.machinery\n'),
     ('        if isinstance(current, (ModuleNotFoundError, PermissionError)):\n',
-     '        if isinstance(current, (ModuleNotFoundError, PermissionError)) or (\n'
-     '                isinstance(current, OSError) and current.errno == errno.EFBIG):\n'),
+     '        if isinstance(current, (ModuleNotFoundError, PermissionError)) or (isinstance(current, OSError) and (\n'
+     f'                current.errno == errno.EFBIG or {SANDBOX_BLOCKED!r} in str(current))):\n'),
     ('sys.pycache_prefix = cache\n', '''sys.pycache_prefix = cache
 blocked = []
 
-def watch(name):
-    load = getattr(importlib.machinery.ExtensionFileLoader, name)
-    def watched(self, *args):
-        try:
-            return load(self, *args)
-        except ImportError as error:
-            if 'file system sandbox blocked' in str(error):
-                blocked.append(str(error))
-            raise
-    setattr(importlib.machinery.ExtensionFileLoader, name, watched)
+def remember(error, stderr=sys.stderr):
+    text = str(error)
+    if 'DENIED' not in text or blocked:
+        return
+    library = text.split("' (DENIED")[0].rpartition("'")[2][:300] or text[:300]
+    blocked.append(library)
+    print(f'the sandbox blocked a library: {library}', file=stderr)
+    if library.startswith(SHARED) and not sys.base_prefix.startswith(SHARED):
+        print(f'This Python ({sys.base_prefix[:300]}) uses a library outside its own directory, which probes cannot '
+              "read. Start a new run with Homebrew's Python to test this.", file=stderr)
 
-watch('create_module')
-watch('exec_module')
-'''),
+def watch(owner, name):
+    load = getattr(owner, name)
+    def watched(*args):
+        try:
+            return load(*args)
+        except (ImportError, OSError) as error:
+            remember(error)
+            raise
+    setattr(owner, name, watched)
+
+try:
+    import _ctypes
+except ImportError:
+    pass
+else:
+    watch(_ctypes, 'dlopen')
+watch(importlib.machinery.ExtensionFileLoader, 'create_module')
+watch(importlib.machinery.ExtensionFileLoader, 'exec_module')
+'''.replace('DENIED', SANDBOX_BLOCKED).replace('SHARED', repr(tuple(f'{prefix}/' for prefix in SHARED_PREFIXES)))),
     ('if result.errors or result.failures or result.unexpectedSuccesses:\n', '''if blocked:
     print(f'unittest prerequisite unavailable: the sandbox blocked a library: {blocked[0]}', file=sys.stderr)
     raise SystemExit(125)
@@ -119,7 +147,7 @@ const [runner, directory, file, target, scratch, marker, token] = process.argv.s
 process.argv.length = 1;
 const pattern = target && '^' + target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
 const missing = new RegExp('\\b(?:EPERM|EACCES|EFBIG|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)\\b|\\bgetaddrinfo E[A-Z_]+'
-                           + '|Cannot find (?:module|package)\\b');
+                           + '|Cannot find (?:module|package)\\b|file system sandbox blocked');
 function prerequisite(value, depth = 0, seen = new Set()) {
   if (typeof value === 'string') return missing.test(value) ? value.slice(0, 500) : '';
   if (!value || typeof value !== 'object' || depth > 6 || seen.has(value)) return '';
@@ -163,9 +191,11 @@ async function jest() {
 async function vitest() {
   const entry = createRequire(path.join(directory, 'package.json')).resolve('vitest/node');
   const {startVitest} = await import(pathToFileURL(entry));
+  // Vitest 5 joins nested names with ' > ' before it matches them, earlier versions with a space.
+  const testNamePattern = pattern.replace(/ /g, '(?: > | )');
   const start = configLoader => startVitest('test', [file], {
     run: true, watch: false, pool: 'threads', fileParallelism: false, configLoader, coverage: {enabled: false},
-    reporters: ['verbose'], ui: false, update: false, passWithNoTests: true, ...(pattern && {testNamePattern: pattern}),
+    reporters: ['verbose'], ui: false, update: false, passWithNoTests: true, ...(pattern && {testNamePattern}),
   }, {cacheDir: path.join(scratch, 'vite')});
   // The default loader writes its bundle beside the config. native cannot load every config.
   let context;
@@ -178,8 +208,10 @@ async function vitest() {
   const count = state => results.filter(result => result.state === state).length;
   const errors = [...modules.flatMap(module => module.errors()), ...context.state.getUnhandledErrors()];
   const suites = modules.flatMap(module => [...module.children.allSuites()].flatMap(suite => suite.errors()));
+  // Several tests can share a name.
   decide(count('passed'), count('failed'), errors.length + suites.length,
-         [errors, suites, results.map(result => result.errors)]);
+         [errors, suites, results.map(result => result.errors)],
+         target && count('passed') + count('failed') !== 1);
 }
 (runner === 'jest' ? jest() : vitest()).catch(
   error => finish(125, `js_test runner failed: ${String((error && error.stack) || error).slice(0, 2000)}`));
@@ -212,7 +244,6 @@ def git_executable():
     return path.resolve(strict=True)
 
 
-SHARED_PREFIXES = (Path('/opt/homebrew'), Path('/usr/local'))
 OPENSSL = re.compile(r'openssl(?:@[0-9][0-9.]*)?')
 
 
@@ -253,8 +284,9 @@ def check_grant(path, protected):
 
 
 def check_tool(executable, prefix=None):
-    for root in toolchain(executable, prefix)[0]:
-        check_grant(platform_policy.canonical_path(root), protected_paths())
+    directories, files = toolchain(executable, prefix)
+    for path in (*directories, *files):
+        check_grant(platform_policy.canonical_path(path), protected_paths())
 
 
 MACH_O = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')  # 64-bit, and both universal headers.
@@ -285,7 +317,8 @@ def node_identity():
                               env={'PATH': '/usr/bin:/bin'}, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=20)
         if done.returncode:
-            raise OSError(f'exit {done.returncode}: {done.stderr.strip()}')
+            # The run compares this reason on every turn, and stderr can name a process id.
+            raise OSError(f'{path} fails to start (exit {done.returncode}); run it in a terminal to see why')
         name, version = json.loads(done.stdout)
         if platform_policy.canonical_path(name, strict=True) != path:
             raise OSError(f'{path} started another executable, {name}')
@@ -298,6 +331,10 @@ def node_identity():
 def identity():
     try:
         policy.native()
+        try:
+            check_grant(WORKER, protected_paths())
+        except Failed as error:
+            raise Failed(f'this Consensus installation cannot run macOS probes: {error}. Install it elsewhere') from None
         python, git = python_executable(), git_executable()
         for name, tool, prefix in (('Python', python, Path(sys.base_prefix)), ('Git', git, None)):
             try:
@@ -416,6 +453,82 @@ def installed(name, start, repo):
     raise Unavailable(f'{name} is not installed in this checkout')
 
 
+# js_test runs with the project's default configuration. These settings of a package script leave that alone;
+# any other flag, variable or launcher could turn a passing test into a failure.
+SCRIPT_FLAGS = frozenset("""bail cache changed ci clearcache collectcoverage collectcoveragefrom color colors coverage
+coveragedirectory coveragereporters detectopenhandles fileparallelism findrelatedtests forceexit json logheapusage
+maxworkers onlychanged open outputfile passwithnotests reporter reporters run runinband shard silent testnamepattern
+testpathpattern testpathpatterns ui update updatesnapshot verbose watch watchall watchman i o t u w""".split())
+SCRIPT_VARIABLES = {'CI': ('1', 'true'), 'NODE_ENV': ('test',), 'NO_COLOR': ('1',), 'FORCE_COLOR': ('0', '1')}
+SCRIPT_LAUNCHERS = tuple(tuple(words.split()) for words in (  # Longest first.
+    'npm exec --', 'npm exec', 'npm run', 'npx --no-install', 'npx', 'pnpm exec', 'pnpm run', 'pnpm', 'yarn exec',
+    'yarn run', 'yarn', 'node'))
+SHELL_STATE = frozenset("""cd pushd popd export set unset source . eval exec alias declare typeset readonly local ulimit
+umask trap shopt setopt if then else elif for while until do case function {""".split())
+ASSIGNMENT = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=(.*)', re.DOTALL)
+
+
+def script_problem(name, script):
+    """Why a package script starts the runner name in a way js_test does not reproduce, or ''. It reads the text and
+    never runs it. A wrapper that does not name the runner goes unnoticed."""
+    word = re.compile(rf'(?<![\w.-]){name}(?![\w.-])')
+    command = re.compile(rf'{name}|(?:(?:.*/)?\.?bin)?/{name}(?:\.js|\.cmd)?|(?:.*/)?{name}/{name}\.mjs')
+
+    def names(token):  # Including one inside a quoted command or behind an expansion.
+        return (command.fullmatch(token) or token.startswith(f'{name}@')
+                or (word.search(token) and re.search(r'[\s$`]', token)))
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ''
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return 'with quoting it cannot read' if word.search(script) else ''
+    if not any(map(names, tokens)):
+        return ''
+    if re.search(r'[$`\n\r]', script):
+        return 'with a shell expansion or on several lines'
+    segments = [[]]
+    for token in tokens:
+        if token in ('&&', '||', ';'):
+            segments.append([])
+        elif token.strip('();<>|&'):
+            segments[-1].append(token)
+        else:
+            return 'with a redirection, a pipe, a subshell or a background command'
+    for words in segments:
+        if not any(map(names, words)):
+            if words and (words[0] in SHELL_STATE or ASSIGNMENT.fullmatch(words[0])):
+                return 'after a command that changes the shell'
+            continue
+        while words and (words[0] in ('env', 'cross-env') or ASSIGNMENT.fullmatch(words[0])):
+            if (match := ASSIGNMENT.fullmatch(words.pop(0))) and match[2] not in SCRIPT_VARIABLES.get(match[1], ()):
+                return f'with the variable {match[1][:60]}'
+        launcher = next((prefix for prefix in SCRIPT_LAUNCHERS if tuple(words[:len(prefix)]) == prefix), ())
+        words = words[len(launcher):]
+        if not words or not command.fullmatch(words[0]):
+            return 'through another command or version'
+        for argument in words[1:]:
+            flag = argument.split('=')[0]
+            option = flag.lstrip('-').split('.')[0].removeprefix('no-').replace('-', '').lower()
+            if flag.startswith('-') and option not in SCRIPT_FLAGS:
+                return f'with {json.dumps(flag[:60])}'
+    return ''
+
+
+def check_scripts(name, repo, test):
+    """Refuse a runner that a package script at or above the test configures. Any of these scripts could be the one
+    this test belongs to, so one that js_test cannot reproduce is enough."""
+    for package in test.parents:
+        if os.path.lexists(package / 'package.json'):
+            scripts = manifest(package, repo).get('scripts')
+            for key, script in (scripts.items() if isinstance(scripts, dict) else ()):
+                if isinstance(script, str) and (problem := script_problem(name, script)):
+                    raise Unavailable(f'script {json.dumps(key[:60])} in {package / "package.json"} starts {name} {problem}; '
+                                      'js_test runs the default configuration only')
+        if package == repo:
+            break
+
+
 def js_runner(repo, test):
     """(runner, its directory, package directory) for one test file: the nearest package that names one."""
     for package in test.parents:
@@ -426,6 +539,7 @@ def js_runner(repo, test):
     if len(names) > 1:
         raise Unavailable(f'{package / "package.json"} names both Jest and Vitest')
     name = names.pop()
+    check_scripts(name, repo, test)
     directory = installed(name, package, repo)
     if name == 'vitest':
         version = installed_version(installed('vite', directory, repo), repo)
@@ -445,7 +559,9 @@ def grants(repo, scratch, protected, runtime, executable):
         directories, names = toolchain(tool, Path(sys.base_prefix) if tool == python else None)
         roots.extend(directories)
         files.extend(names)
-    roots = sorted({canonical(path) for path in roots})
+    roots, files = sorted({canonical(path) for path in roots}), [canonical(path) for path in files]
+    for path in files:  # A denial wins over a grant, so a protected launcher or tool could not even start.
+        check_grant(path, private)
     for path in roots:
         check_grant(path, private)
         if scratch and platform_policy.paths_overlap(path, scratch):
@@ -456,11 +572,30 @@ def grants(repo, scratch, protected, runtime, executable):
 
 
 def check_setup(repo, runtime, protected=(), scratch=None):
-    """Refuse, before a run exists or a call is billed, a location every probe would refuse."""
+    """Refuse, before a run exists or a call is billed, what every probe would refuse."""
     repo = platform_policy.canonical_path(repo)
     scratch = scratch and platform_policy.canonical_path(scratch)
     for tool in (runtime['python'], runtime['git']):
         grants(repo, scratch, protected, runtime, Path(tool))
+    check_launcher(repo, runtime, protected, scratch)
+
+
+def check_launcher(repo, runtime, protected, scratch):
+    """Start Python once under the real profile: a library outside its grants shows up only there. Nothing from
+    the checkout runs, and no provider has been called, so a failure or cancellation here does not retire a run."""
+    with nullcontext(scratch) if scratch else verification_scratch(repo) as directory:
+        try:
+            code, _, err, capped = execute('unittest', [runtime['python'], '-I', '-B', '-c', 'pass'], repo, repo,
+                                           platform_policy.canonical_path(directory), protected, runtime)
+            if code != 0 or capped:
+                raise Aborted(f'exit {code}: {err.strip()[:2048]}')
+        except (OSError, Aborted, BudgetExhausted) as error:
+            raise Failed(f"Python at {runtime['python']} cannot run in the macOS probe sandbox: {error}\n"
+                         'If a library is blocked, run consult.py with a Python that has its libraries in its own '
+                         "directory, or with Homebrew's") from None
+        except (Cancelled, KeyboardInterrupt) as error:
+            error.in_call = False
+            raise
 
 
 def environment(scratch, kind):
@@ -520,13 +655,16 @@ def execute(kind, argv, cwd, repo, scratch, protected, runtime, *, timeout=None)
         os.close(write)
         os.close(read)
         shutil.rmtree(guard, ignore_errors=True)
+    over = [len(stream.data) > policy.OUTPUT_LIMIT for stream in (stdout, stderr)]
+    broken = [stream.issue for stream, cut in zip((stdout, stderr), over, strict=True) if stream.issue and not cut]
+    if code is None and not receipt and not broken and not any(over):
+        # The launcher sends its receipt before it starts the target, so nothing from the checkout ran.
+        raise BudgetExhausted('Antigravity macOS probe timed out before its launcher was ready')
     if receipt != policy.RECEIPT:
         detail = (receipt or bytes(stderr.prefix()[:2048])).decode(errors='replace').strip()
         if code is None:
             raise Aborted(f'macOS probe timed out before confirming confinement: {detail}')
         raise Aborted(f'macOS probe sandbox or exec did not initialize (exit {code}): {detail}')
-    over = [len(stream.data) > policy.OUTPUT_LIMIT for stream in (stdout, stderr)]
-    broken = [stream.issue for stream, cut in zip((stdout, stderr), over, strict=True) if stream.issue and not cut]
     if broken:
         raise Aborted(f'Antigravity macOS probe output capture failed: {broken[0]}')
     out, err = (bytes(stream.prefix()).decode(errors='replace') for stream in (stdout, stderr))

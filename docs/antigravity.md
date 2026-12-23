@@ -161,18 +161,30 @@ Each probe is one process under a fixed Seatbelt profile that denies by default:
 - Network, child processes and other executables are denied.
 - Before each probe a launcher inside the sandbox confirms that a protected read, a
   checkout write and a connection are refused. Without that receipt the run aborts.
+  A probe whose time runs out before the launcher answers at all ran nothing and is
+  reported as uncompleted.
 
 `new` and every later turn refuse, before any billed call, a setup that no probe could
 use: a checkout or its Git directory under `~/.config` or another protected location,
-or a Python or Git whose installation contains one, such as `~/.local/bin/git`. A run
+Consensus itself, Python or Git installed in one, or a Python or Git whose installation
+contains one, such as `~/.local/bin/git`. They also start Python once in the sandbox,
+without running anything from the checkout, and refuse one that cannot start there. A run
 that started with a local qualification also stops if that qualification no longer
 applies. A run that started with the warning continues with it.
 
-A unittest probe may write files up to 64 MiB in scratch. A larger file, or a Python
+A unittest probe may write files up to 64 MiB in scratch. A larger file, or a native
 library that the sandbox blocks, is reported as an unavailable prerequisite, whatever
-the test's result. A Python built from source against Homebrew libraries is affected,
-because only its own directory is readable: even `import tempfile` tries to load some
-of them. Run `consult.py` with Homebrew's Python there.
+the test's result. That includes a library loaded with `ctypes`, and a test that recovers
+from the blocked load. A JS test that fails because a native addon is blocked is
+unavailable too, but one that swallows that error leaves nothing to classify. A library
+that is absent or damaged is an ordinary test failure.
+
+A Python built from source, for example by pyenv, against Homebrew libraries is
+affected, because only its own directory is readable: even `import tempfile` tries to
+load some of them. The probe output names the first blocked library. If Python itself
+needs such a library to start, `new` refuses the run instead. Either way, start a new run
+with Homebrew's Python, for example
+`/opt/homebrew/bin/python3 -I -B .../consult.py new ...`, and use it for the whole run.
 
 `sandbox-exec` is deprecated by Apple but present. If it is missing, or the shell
 running `consult.py` is itself sandboxed so that profiles cannot nest, `--verify`
@@ -180,14 +192,26 @@ is refused.
 
 `js_test` runs a Jest test, or a Vitest test on Vite 8 or later, through the
 project's own installation. The request names a test file and either one test's exact
-full name or nothing for the whole file. For Jest, which ignores case when it matches
-names, a named request counts only if exactly one test ran and its name is identical. It cannot supply flags or commands. The
+full name or nothing for the whole file. The file must be named `*.test.*` or `*.spec.*`
+or lie below a `__tests__` directory. A named request counts only if exactly one test
+ran. Tests that share a full name, including one that Vitest runs in several projects,
+can be checked only as a whole file. Jest ignores case when it matches names, so there
+the name must also be identical. It cannot supply flags or commands. The
 nearest package that declares or configures exactly one of the two runners is used.
 These cases are reported as an unresolved prerequisite and earn no credit:
 
 - Dependencies are missing or installed outside the checkout. Consensus never
   installs anything, so run the package manager in the checkout before `new`.
-- The configuration needs variables that a package script sets.
+- A package script at or above the test starts the runner in a way the default
+  configuration does not cover: with flags such as `--config` or `--environment`, with
+  variables other than `CI`, `NODE_ENV=test` and color settings, through an unknown
+  launcher such as `dotenv`, after `cd` or `export`, or with shell expansion, a pipe or
+  a redirection. Flags that only select, report or watch, such as `--coverage` or `--ci`,
+  are fine. Consensus reads the scripts and never runs them. It cannot tell which script
+  a test belongs to, so one such script, for example `test:e2e`, is enough. Moving the
+  options into the runner's configuration file makes the tests available. A script that
+  does not name the runner goes unnoticed: Nx, Makefiles, `react-scripts`, or
+  `npm test -- --config x`.
 - The test needs the network, a child process or a checkout write. A test that
   swallows the denial leaves nothing to classify.
 - A `package.json` that selects the runner is unreadable, damaged or links outside the
