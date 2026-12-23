@@ -74,6 +74,11 @@ def mutate_source(sources, anchor, replacement, count=1):
     return {name: text.replace(anchor, replacement) for name, text in sources.items()}
 
 
+FULL_SUITE = os.environ.get('CONSENSUS_FULL_SUITE') == '1'
+# The slowest classes: mutation gates, and suites repeated for a second provider. CI always runs them.
+full_suite = unittest.skipUnless(FULL_SUITE, 'full suite only: set CONSENSUS_FULL_SUITE=1 (CI sets it)')
+
+
 def mutation_gates(gate, target, cases):
     """Add one control test per distinct target test and one test per mutation case to `gate`.
 
@@ -2346,6 +2351,7 @@ class VerificationClaudeGuards(VerificationGuards):
     counterpart = fake = 'claude'
 
 
+@full_suite
 class VerificationMutationGates(unittest.TestCase):
     def test_the_new_tests_detect_missing_gates(self):
         source = read_consult_sources()

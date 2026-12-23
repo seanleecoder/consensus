@@ -51,6 +51,8 @@ jobs:
           python3 -B consensus/tools/install.py
       - name: Offline suite
         working-directory: consensus
+        env:
+          CONSENSUS_FULL_SUITE: '1' # Local runs skip the mutation gates and second-provider repeats.
         run: |
           git config --global user.name ci
           git config --global user.email ci@example.invalid
