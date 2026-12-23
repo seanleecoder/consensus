@@ -1272,20 +1272,11 @@ test('{name}', () => {{
                 self.assertIn('started another executable', probes.node_identity()[1])
 
     @unittest.skipUnless(NODE, 'needs node')
-    def test_node_reports_its_version_without_reaching_the_checkout(self):
-        node = self.repo / 'bin/node'  # A checkout may put its own Node first on PATH.
-        node.parent.mkdir()
-        shutil.copy(self.runtime['node']['path'], node)
-        write(self.repo, {'lib/x': '', 'secret': 'checkout secret'})
-        write(self.root, {'outside': 'outside secret'})
-        with (mock.patch.dict(os.environ, PATH=str(node.parent)), mock.patch.object(policy, 'profile', wraps=policy.profile) as built,
-              mock.patch.object(probes, 'git_directories', side_effect=AssertionError('no checkout is involved'))):
-            identity, reason = probes.node_identity()
-        self.assertEqual((identity['path'], identity['version'], reason), (str(node), self.runtime['node']['version'], ''))
-        reads = built.call_args.args[0]
-        self.assertIn(self.repo / 'lib', reads)
-        self.assertNotIn(self.repo, reads)
+    def test_node_is_confined_when_it_reports_its_version(self):
         import socket
+        node = self.runtime['node']['path']
+        write(self.repo, {'secret': 'checkout secret'})
+        write(self.root, {'outside': 'outside secret'})
         server = socket.create_server(('127.0.0.1', 0))
         self.addCleanup(server.close)
         script = f'''
@@ -1301,15 +1292,37 @@ const show = connect => console.log(JSON.stringify({{...result, connect}}));'''
         free = subprocess.run([node, '-e', script], capture_output=True, text=True, check=True).stdout
         self.assertEqual(set(json.loads(free).values()), {'allowed'})
         (self.root / 'written').unlink()
-        confined = probes.execute(probes.NODE, [str(node), '-e', script], self.scratch, None, self.scratch, (), self.runtime)
+        confined = probes.execute(probes.NODE, [node, '-e', script], self.scratch, None, self.scratch, (), self.runtime)
         self.assertEqual((confined[0], set(json.loads(confined[1]).values())), (0, {'EPERM'}), confined)
         self.assertFalse((self.root / 'written').exists())
         self.assertEqual([*self.root.glob('.consensus-canary-*'), *self.root.glob('consensus-guard-*')], [])
+        # An image the kernel cannot execute is an unusable Node, not lost confinement.
+        broken = self.root / 'bin/node'
+        broken.parent.mkdir()
+        broken.write_bytes(probes.MACH_O[0] + b'x' * 64)
+        broken.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=str(broken.parent)):
+            self.assertIn('cannot be executed', probes.node_identity()[1])
+
+    @unittest.skipUnless(NODE, 'needs node')
+    def test_a_node_in_the_checkout_or_a_shared_prefix_reads_only_its_libraries(self):
+        node, shared = self.repo / 'bin/node', self.root / 'shared'  # A checkout may put its own Node first on PATH.
+        for path in (node, shared / 'bin/node'):
+            path.parent.mkdir(parents=True)
+            shutil.copy(self.runtime['node']['path'], path)
+        if subprocess.run([node, '-p', '1'], capture_output=True).returncode:
+            self.skipTest('a copy of this Node cannot run without the libraries beside the original, as with Homebrew')
+        write(self.repo, {'lib/x': ''})
+        with (mock.patch.dict(os.environ, PATH=str(node.parent)), mock.patch.object(policy, 'profile', wraps=policy.profile) as built,
+              mock.patch.object(probes, 'git_directories', side_effect=AssertionError('no checkout is involved'))):
+            identity, reason = probes.node_identity()
+        self.assertEqual(reason, '')
+        self.assertEqual((identity['path'], identity['version']), (str(node), self.runtime['node']['version']))
+        reads = built.call_args.args[0]
+        self.assertIn(self.repo / 'lib', reads)
+        self.assertNotIn(self.repo, reads)
         # In a prefix shared with services, a tool reads the packages and nothing else.
-        shared = self.root / 'shared'
         write(shared, {'lib/x': '', 'etc/x': '', 'var/x': ''})
-        (shared / 'bin').mkdir()
-        shutil.copy(node, shared / 'bin/node')
         script = f'''for (const name of ['lib', 'etc', 'var']) {{
   try {{ require('fs').readFileSync({json.dumps(str(shared))} + `/${{name}}/x`); console.log(name, 'read'); }}
   catch (error) {{ console.log(name, error.code); }} }}'''
@@ -1317,10 +1330,6 @@ const show = connect => console.log(JSON.stringify({{...result, connect}}));'''
             result = probes.execute(probes.NODE, [str(shared / 'bin/node'), '-e', script], self.scratch, None, self.scratch, (),
                                     self.runtime)
         self.assertEqual(result[1].split(), ['lib', 'read', 'etc', 'EPERM', 'var', 'EPERM'], result)
-        # An image the kernel cannot execute is an unusable Node, not lost confinement.
-        node.write_bytes(probes.MACH_O[0] + b'x' * 64)
-        with mock.patch.dict(os.environ, PATH=str(node.parent)):
-            self.assertIn('cannot be executed', probes.node_identity()[1])
 
     def test_a_git_that_cannot_run_is_refused_before_billing(self):
         write(self.repo, {'a': 'committed text'})
