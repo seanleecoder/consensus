@@ -10,8 +10,7 @@ while `review` (plain or `--verify`) and `respond --discover` initialize headles
 verified discussion, without requiring the Antigravity verification backend).
 Letting `agy` itself discover the skill is an
 optional route that needs agent-config's Antigravity plugin
-([upgrading from agent-config](upgrading-from-agent-config.md)); the public
-install does not set it up. Runs use the model selected in agy. Set
+(`~/.gemini/config/plugins/agent-config`); the public install does not set it up. Runs use the model selected in agy. Set
 `CONSENSUS_AGY_MODEL` to choose another.
 
 The CLI is `agy`. Set `AGY_CLI_DISABLE_AUTO_UPDATE=true` per process to suppress
