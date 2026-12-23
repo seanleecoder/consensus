@@ -33,11 +33,13 @@ MAX_PROBES = agy_probes.MAX_PROBES
 PROBE_TIMEOUT = 60  # The longest probe; the caller sizes the turn's probe budget from it.
 STARTUP = 0.5  # Do not launch with less left: the launcher would only time out.
 JS = 'js_test'
+NODE = 'node_identity'  # Not a request kind: how this module asks Node for its version.
 LIMITS = {  # kind: (seconds, resource limits). RLIMIT_CPU ends a spin that ignores the wall clock.
     JS: (PROBE_TIMEOUT, {'RLIMIT_CPU': 60, 'RLIMIT_FSIZE': 64 << 20, 'RLIMIT_NOFILE': 1024, 'RLIMIT_CORE': 0}),
     # Output has its own cap, so a test's files get the same room as a js_test's.
     'unittest': (agy_probes.PROBE_TIMEOUT, {'RLIMIT_CPU': 12, 'RLIMIT_FSIZE': 64 << 20,
                                             'RLIMIT_NOFILE': 256, 'RLIMIT_CORE': 0}),
+    NODE: (20, {'RLIMIT_CPU': 20, 'RLIMIT_FSIZE': policy.OUTPUT_LIMIT + 1, 'RLIMIT_NOFILE': 1024, 'RLIMIT_CORE': 0}),
     None: (agy_probes.PROBE_TIMEOUT, {'RLIMIT_CPU': 12, 'RLIMIT_FSIZE': policy.OUTPUT_LIMIT + 1,
                                       'RLIMIT_NOFILE': 256, 'RLIMIT_CORE': 0}),
 }
@@ -65,7 +67,7 @@ if VERIFY_GUIDANCE == agy_probes.VERIFY_GUIDANCE:
 JS_FILE = re.compile(r'.+\.(?:test|spec)\.[cm]?[jt]sx?')
 JS_SOURCE = re.compile(r'.+\.[cm]?[jt]sx?')
 RUNNERS = ('jest', 'vitest')
-CONFIG = re.compile(r'(jest|vitest)\.config\.(?:[cm]?[jt]s|json)')
+CONFIG = re.compile(r'(jest|vitest)\.config\.(?:[cm]?[jt]s|json)|(vite)\.config\.[cm]?[jt]s')
 VERSION = re.compile(r'[0-9]{1,6}\.[0-9A-Za-z.+-]{1,100}')
 VITE_MAJOR = 8  # Earlier versions transform through an esbuild child process, which the sandbox denies.
 # A name lookup never reaches the resolver from the sandbox, so Python reports it as gaierror
@@ -73,7 +75,10 @@ VITE_MAJOR = 8  # Earlier versions transform through an esbuild child process, w
 PYTHON_PREREQUISITE = re.compile(r'^socket\.gaierror: ', re.MULTILINE)
 
 
-SHARED_PREFIXES = (Path('/opt/homebrew'), Path('/usr/local'))
+# Prefixes that package managers share with service data (etc, var): (manager, the package trees probes may read).
+SHARED_PREFIXES = {Path('/opt/homebrew'): ('Homebrew', ('Cellar', 'opt', 'lib')),
+                   Path('/usr/local'): ('Homebrew', ('Cellar', 'opt', 'lib')),
+                   Path('/opt/local'): ('MacPorts', ('lib', 'libexec'))}
 SANDBOX_BLOCKED = 'file system sandbox blocked'  # dyld's own words, never its generic load error.
 
 
@@ -93,6 +98,14 @@ def adapted(source, *changes):
 UNITTEST = adapted(
     agy_probes.UNITTEST,
     ('import importlib\n', 'import errno\nimport importlib\nimport importlib.machinery\n'),
+    # The result token arrives on stdin: arguments stay readable in this process (sys.orig_argv) and in the archive.
+    ('cache, marker, token = sys.argv[1:]\n', '''cache, marker = sys.argv[1:]
+with open(0, 'rb', closefd=False) as stream:
+    token = stream.read(33).decode('latin-1')
+if len(token) != 32 or not set(token) <= set('0123456789abcdef'):
+    print('unittest bootstrap received no result token', file=sys.stderr)
+    raise SystemExit(125)
+'''),
     ('        if isinstance(current, (ModuleNotFoundError, PermissionError)):\n',
      '        if isinstance(current, (ModuleNotFoundError, PermissionError)) or (isinstance(current, OSError) and (\n'
      f'                current.errno == errno.EFBIG or {SANDBOX_BLOCKED!r} in str(current))):\n'),
@@ -106,9 +119,10 @@ def remember(error, stderr=sys.stderr):
     library = text.split("' (DENIED")[0].rpartition("'")[2][:300] or text[:300]
     blocked.append(library)
     print(f'the sandbox blocked a library: {library}', file=stderr)
-    if library.startswith(SHARED) and not sys.base_prefix.startswith(SHARED):
-        print(f'This Python ({sys.base_prefix[:300]}) uses a library outside its own directory, which probes cannot '
-              "read. Start a new run with Homebrew's Python to test this.", file=stderr)
+    for prefix, manager in SHARED:
+        if library.startswith(prefix) and not sys.base_prefix.startswith(prefix):
+            print(f'This Python ({sys.base_prefix[:300]}) uses a {manager} library outside its own directory, which its '
+                  f"probes cannot read. Start a new run with {manager}'s Python to test this.", file=stderr)
 
 def watch(owner, name):
     load = getattr(owner, name)
@@ -128,23 +142,30 @@ else:
     watch(_ctypes, 'dlopen')
 watch(importlib.machinery.ExtensionFileLoader, 'create_module')
 watch(importlib.machinery.ExtensionFileLoader, 'exec_module')
-'''.replace('DENIED', SANDBOX_BLOCKED).replace('SHARED', repr(tuple(f'{prefix}/' for prefix in SHARED_PREFIXES)))),
+'''.replace('DENIED', SANDBOX_BLOCKED).replace('SHARED', repr(tuple(
+        (f'{prefix}/', manager) for prefix, (manager, _) in SHARED_PREFIXES.items())))),
     ('if result.errors or result.failures or result.unexpectedSuccesses:\n', '''if blocked:
     print(f'unittest prerequisite unavailable: the sandbox blocked a library: {blocked[0]}', file=sys.stderr)
     raise SystemExit(125)
 if result.errors or result.failures or result.unexpectedSuccesses:
 '''))
 
-# Runs the project's own Jest or Vitest through its API, in this process. The token is written only after
-# the runner returns, and argv is cleared first, so a test that exits early or writes its own report earns
-# nothing. References are taken before any test can replace a method on a shared core module.
+# Runs the project's own Jest or Vitest through its API, in this process. The token arrives on stdin, because
+# process.report repeats the arguments, and is written only after the runner returns, so a test that exits early or
+# writes its own report earns nothing. The function keeps it out of the global scope. References are taken before any
+# test can replace a method on a shared core module. Code that sets out to deceive its own process is not contained.
 # A failure caused by the sandbox or a missing package is an unavailable prerequisite (125), not a failure.
-JS_BOOTSTRAP = r'''
+JS_BOOTSTRAP = r'''(() => {
 const fs = require('fs'), path = require('path'), {createRequire} = require('module'), {pathToFileURL} = require('url');
 const {writeFileSync} = fs, exit = process.exit.bind(process), out = process.stdout, err = process.stderr;
 const outWrite = out.write.bind(out), errWrite = err.write.bind(err);
-const [runner, directory, file, target, scratch, marker, token] = process.argv.slice(1);
+const [runner, directory, file, target, scratch, marker] = process.argv.slice(1);
 process.argv.length = 1;
+const input = Buffer.alloc(33);
+let size = 0;
+for (let read; size < 33 && (read = fs.readSync(0, input, size, 33 - size)) > 0;) size += read;
+const token = input.toString('latin1', 0, size);
+if (!/^[0-9a-f]{32}$/.test(token)) { errWrite('js_test bootstrap received no result token\n'); exit(125); }
 const pattern = target && '^' + target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
 const missing = new RegExp('\\b(?:EPERM|EACCES|EFBIG|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)\\b|\\bgetaddrinfo E[A-Z_]+'
                            + '|Cannot find (?:module|package)\\b|file system sandbox blocked');
@@ -190,31 +211,53 @@ async function jest() {
 }
 async function vitest() {
   const entry = createRequire(path.join(directory, 'package.json')).resolve('vitest/node');
-  const {startVitest} = await import(pathToFileURL(entry));
+  const {createVitest} = await import(pathToFileURL(entry));
   // Vitest 5 joins nested names with ' > ' before it matches them, earlier versions with a space.
   const testNamePattern = pattern.replace(/ /g, '(?: > | )');
-  const start = configLoader => startVitest('test', [file], {
+  process.env.TEST = process.env.VITEST = 'true';  // As Vitest's own command does before it loads the configuration.
+  const create = configLoader => createVitest('test', {
     run: true, watch: false, pool: 'threads', fileParallelism: false, configLoader, coverage: {enabled: false},
     reporters: ['verbose'], ui: false, update: false, passWithNoTests: true, ...(pattern && {testNamePattern}),
   }, {cacheDir: path.join(scratch, 'vite')});
-  // The default loader writes its bundle beside the config. native cannot load every config.
+  // The default loader writes its bundle beside the config. native cannot load every config. No test has run yet.
   let context;
-  try { context = await start('native'); } catch (error) {
+  try { context = await create('native'); } catch (error) {
     errWrite(`native config loader failed, trying runner: ${String(error && error.message).slice(0, 300)}\n`);
-    context = await start('runner');
+    context = await create('runner');
   }
-  const modules = context.state.getTestModules().filter(module => module.moduleId === file);
-  const results = modules.flatMap(module => [...module.children.allTests()].map(test => test.result()));
+  let unavailable = '', results = [], ran = [], errors = [], suites = [];
+  try {
+    const needed = ['standalone', 'globTestSpecifications', 'runTestSpecifications'];
+    if (needed.some(method => typeof context[method] !== 'function')) {
+      unavailable = 'js_test cannot select a single file in this Vitest version';
+    } else {
+      await context.standalone();  // Starts the reporters and runs nothing.
+      // A filter matches any path that contains it, so x.test.ts also finds x.test.tsx.
+      const selected = (await context.globTestSpecifications([file])).filter(item => item.moduleId === file);
+      if (!selected.length) unavailable = "js_test file is not one of this Vitest configuration's tests";
+      else await context.runTestSpecifications(selected);
+      const modules = context.state.getTestModules().filter(module => module.moduleId === file);
+      const tests = modules.flatMap(module => [...module.children.allTests()]);
+      results = tests.map(test => test.result());
+      ran = tests.filter((test, index) => ['passed', 'failed'].includes(results[index].state));
+      errors = [...modules.flatMap(module => module.errors()), ...context.state.getUnhandledErrors()];
+      suites = modules.flatMap(module => [...module.children.allSuites()].flatMap(suite => suite.errors()));
+    }
+  } finally { await context.close(); }
+  if (unavailable) return finish(125, unavailable);
+  // The pattern cannot tell a test named 'a > b' from b inside a, and fullName prints both alike.
+  const name = test => {
+    const names = [test.name];
+    for (let suite = test.parent; suite && suite.type !== 'module'; suite = suite.parent) names.unshift(suite.name);
+    return names.join(' ');
+  };
   const count = state => results.filter(result => result.state === state).length;
-  const errors = [...modules.flatMap(module => module.errors()), ...context.state.getUnhandledErrors()];
-  const suites = modules.flatMap(module => [...module.children.allSuites()].flatMap(suite => suite.errors()));
-  // Several tests can share a name.
   decide(count('passed'), count('failed'), errors.length + suites.length,
-         [errors, suites, results.map(result => result.errors)],
-         target && count('passed') + count('failed') !== 1);
+         [errors, suites, results.map(result => result.errors)], target && (ran.length !== 1 || name(ran[0]) !== target));
 }
 (runner === 'jest' ? jest() : vitest()).catch(
   error => finish(125, `js_test runner failed: ${String((error && error.stack) || error).slice(0, 2000)}`));
+})();
 '''
 
 
@@ -235,13 +278,13 @@ def git_executable():
         raise OSError('git is not on PATH')
     path = Path(found).resolve(strict=True)
     if path.parent != Path('/usr/bin'):
-        return path
+        return native_image(found, 'git')
     done = subprocess.run(['/usr/bin/xcrun', '--find', 'git'], stdin=subprocess.DEVNULL, capture_output=True,
                           text=True, timeout=60)
     path = Path(done.stdout.strip() or '/')
     if done.returncode or not path.is_file():
         raise OSError(f'xcrun cannot find git: {done.stderr.strip()[:300]}')
-    return path.resolve(strict=True)
+    return native_image(path, 'git')
 
 
 OPENSSL = re.compile(r'openssl(?:@[0-9][0-9.]*)?')
@@ -256,16 +299,34 @@ def openssl_configuration(shared):
             and not any(platform_policy.paths_overlap(path, location) for location in private)]
 
 
-def toolchain(executable, prefix=None):
-    """(directories, files) one tool needs. Homebrew's var and etc hold service data, so the shared prefixes
-    contribute their package directories. Node also exits at startup if it may not read its OpenSSL
-    configuration; Python and Git do not need it."""
-    for shared in SHARED_PREFIXES:
-        if executable.is_relative_to(shared):
-            return ([path for path in (shared / 'Cellar', shared / 'opt', shared / 'lib') if path.is_dir()],
-                    [executable, *(openssl_configuration(shared) if executable.name == 'node' else ())])
+def installation(shared, trees, root, marker):
+    """[root] if it is one runtime's own directory inside a shared prefix but outside its package trees, such as
+    Caskroom/miniconda/base. A file only that runtime installs has to be there, so no other directory qualifies."""
+    root = platform_policy.canonical_path(root)
+    if root == shared or not root.is_relative_to(shared) or root.relative_to(shared).parts[0] in (*trees, 'etc', 'var'):
+        return []
+    return [root] if any(platform_policy.canonical_path(path) == path and path.is_file()
+                         for path in root.glob(marker)) else []
+
+
+def toolchain(executable, prefix=None, *, narrow=False):
+    """(directories, files) one tool needs. The shared prefixes also hold service data, so they contribute their
+    package trees and the tool's own verified directory. Homebrew's Node also exits at startup if it may not read its
+    OpenSSL configuration; Python and Git do not need it. narrow reads no more of a private installation than lib."""
+    for shared, (manager, trees) in SHARED_PREFIXES.items():
+        if executable.is_relative_to(shared) or (prefix and platform_policy.canonical_path(prefix).is_relative_to(shared)):
+            node = executable.name == 'node'
+            root, marker = (executable.parent.parent, 'include/node/node_version.h') if node else (
+                prefix, 'lib/python3*/os.py')
+            return ([*(path for name in trees if (path := shared / name).is_dir()),
+                     *(installation(shared, trees, root, marker) if root else ())],
+                    [executable, *(openssl_configuration(shared) if node and manager == 'Homebrew' else ())])
     if prefix is None and executable.parent.name == 'bin':
         prefix = executable.parent.parent
+    if prefix and narrow:
+        prefix = prefix / 'lib'
+        if not prefix.is_dir() or platform_policy.canonical_path(prefix) != prefix:
+            prefix = None
     return ([prefix] if prefix else []), [executable]
 
 
@@ -283,6 +344,14 @@ def check_grant(path, protected):
         raise Failed(f'macOS probe grant overlaps a protected location: {path}')
 
 
+OTHER_PYTHON = ('Run consult.py with a Python that has its libraries in its own directory, or with the Python of the '
+                'package manager that owns the library')
+
+
+class NotStarted(Aborted):
+    """Confinement was confirmed, but the kernel refused to execute the target."""
+
+
 def check_tool(executable, prefix=None):
     directories, files = toolchain(executable, prefix)
     for path in (*directories, *files):
@@ -292,18 +361,53 @@ def check_tool(executable, prefix=None):
 MACH_O = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')  # 64-bit, and both universal headers.
 
 
-def concrete_node(found):
-    """The Node image behind a PATH entry. A version manager's shim (asdf, mise, Volta, nodenv) chooses a version
-    from the directory it runs in, so running one here could name another Node than the project's: refuse it unrun."""
+def native_image(found, name):
+    """The image behind a PATH entry. A version manager's shim (asdf, mise, Volta, nodenv) chooses a version from the
+    directory it runs in, so running one here could name another tool than the project's, and the sandbox lets neither
+    a shim nor a wrapper script start another program: refuse it unrun."""
     entry = Path(found).absolute()
     path = platform_policy.canonical_path(entry, strict=True)
     shim = any('shims' in item.parts or item.parts[-3:-1] == ('.volta', 'bin') for item in (entry, path))
-    if not shim and path.name == 'node' and path.is_file():
+    if not shim and path.name == name and path.is_file():
         with path.open('rb') as image:
             if image.read(4) in MACH_O:
                 return path
-    raise OSError(f'{entry} is a version manager shim or a wrapper, not Node itself; put the bin directory of the '
-                  'Node this project uses first on PATH')
+    title = name.capitalize()
+    raise OSError(f'{entry} is a version manager shim or a wrapper, not {title} itself; put the bin directory of the '
+                  f'{title} this project uses first on PATH')
+
+
+def blocked_library(text):
+    match = re.search(rf"'([^'\n]{{1,300}})' \({SANDBOX_BLOCKED}", str(text))
+    return match and match[1]
+
+
+def node_report(path):
+    """[execPath, version] from the Node image at path, or OSError if it is unusable. It runs in the sandbox with no
+    checkout. The caller compares the reason on every turn, so it names no process id, temporary path or raw output."""
+    python = str(python_executable())
+    try:
+        with verification_scratch(None) as directory:
+            scratch = platform_policy.canonical_path(directory)
+            code, out, err, capped = execute(
+                NODE, [str(path), '-p', 'JSON.stringify([process.execPath, process.versions.node])'], scratch, None,
+                scratch, (), {'python': python})
+    except NotStarted:
+        raise OSError(f'{path} cannot be executed') from None
+    except (OSError, Aborted, BudgetExhausted) as error:  # Before any provider call, so it must not retire a run.
+        library = blocked_library(error)
+        raise Failed(f'the macOS probe sandbox did not start with Python at {python}'
+                     + (f': it blocked {library}. {OTHER_PYTHON}' if library else '')) from None
+    except (Cancelled, KeyboardInterrupt) as error:
+        error.in_call = False
+        raise
+    if code is None:
+        raise OSError(f'{path} did not answer in {LIMITS[NODE][0]} seconds')
+    if code or capped:
+        if library := blocked_library(err):
+            raise OSError(f'{path} needs {library}, which probes cannot read')
+        raise OSError(f'{path} fails to start (exit {code}); run it in a terminal to see why')
+    return json.loads(out)
 
 
 def node_identity():
@@ -312,19 +416,16 @@ def node_identity():
     if not found:
         return None, 'node is not on PATH'
     try:
-        path = concrete_node(found)
-        done = subprocess.run([str(path), '-p', 'JSON.stringify([process.execPath, process.versions.node])'], cwd='/',
-                              env={'PATH': '/usr/bin:/bin'}, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=20)
-        if done.returncode:
-            # The run compares this reason on every turn, and stderr can name a process id.
-            raise OSError(f'{path} fails to start (exit {done.returncode}); run it in a terminal to see why')
-        name, version = json.loads(done.stdout)
+        path = native_image(found, 'node')
+        try:
+            check_tool(path)
+        except Failed as error:
+            raise OSError(error) from None
+        name, version = node_report(path)
         if platform_policy.canonical_path(name, strict=True) != path:
             raise OSError(f'{path} started another executable, {name}')
-        check_tool(path)
         return {'path': str(path), 'version': version, 'sha256': sha256(path)}, ''
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError, Failed) as error:
+    except (OSError, ValueError, TypeError) as error:
         return None, f'node is unusable: {str(error)[:300]}'
 
 
@@ -428,16 +529,18 @@ def installed_version(directory, repo):
     return version
 
 
-def named_runners(directory, repo):
-    """The runners a package declares as a dependency or configures."""
-    data = manifest(directory, repo)
-    declared = {name for key in ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies')
-                if isinstance(data.get(key), dict) for name in data[key]}
+def configurations(directory):
+    """Which of jest, vitest and vite have a configuration file in this directory."""
     try:
-        entries = os.listdir(directory)
+        return {match[1] or match[2] for entry in os.listdir(directory) if (match := CONFIG.fullmatch(entry))}
     except OSError as error:
         raise Unavailable(f'cannot list {directory}: {error}') from None
-    configured = {match[1] for entry in entries if (match := CONFIG.fullmatch(entry))}
+
+
+def named_runners(data, configured):
+    """The runners a package declares as a dependency or configures."""
+    declared = {name for key in ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies')
+                if isinstance(data.get(key), dict) for name in data[key]}
     return {name for name in RUNNERS if name in declared or name in configured or name in data}
 
 
@@ -464,13 +567,14 @@ SCRIPT_LAUNCHERS = tuple(tuple(words.split()) for words in (  # Longest first.
     'npm exec --', 'npm exec', 'npm run', 'npx --no-install', 'npx', 'pnpm exec', 'pnpm run', 'pnpm', 'yarn exec',
     'yarn run', 'yarn', 'node'))
 SHELL_STATE = frozenset("""cd pushd popd export set unset source . eval exec alias declare typeset readonly local ulimit
-umask trap shopt setopt if then else elif for while until do case function {""".split())
+umask trap shopt setopt if then else elif for while until do case function { : builtin command exit return shift
+enable""".split())
 ASSIGNMENT = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=(.*)', re.DOTALL)
 
 
-def script_problem(name, script):
-    """Why a package script starts the runner name in a way js_test does not reproduce, or ''. It reads the text and
-    never runs it. A wrapper that does not name the runner goes unnoticed."""
+def script_use(name, script):
+    """How a package script starts the runner name: None if it does not, '' if js_test reproduces it, or why it does
+    not. It reads the text and never runs it. A wrapper that does not name the runner goes unnoticed."""
     word = re.compile(rf'(?<![\w.-]){name}(?![\w.-])')
     command = re.compile(rf'{name}|(?:(?:.*/)?\.?bin)?/{name}(?:\.js|\.cmd)?|(?:.*/)?{name}/{name}\.mjs')
 
@@ -482,9 +586,9 @@ def script_problem(name, script):
     try:
         tokens = list(lexer)
     except ValueError:
-        return 'with quoting it cannot read' if word.search(script) else ''
+        return 'with quoting it cannot read' if word.search(script) else None
     if not any(map(names, tokens)):
-        return ''
+        return None
     if re.search(r'[$`\n\r]', script):
         return 'with a shell expansion or on several lines'
     segments = [[]]
@@ -495,9 +599,15 @@ def script_problem(name, script):
             segments[-1].append(token)
         else:
             return 'with a redirection, a pipe, a subshell or a background command'
+    while not any(map(names, segments[-1])):  # What follows the last start cannot affect it.
+        segments.pop()
     for words in segments:
         if not any(map(names, words)):
-            if words and (words[0] in SHELL_STATE or ASSIGNMENT.fullmatch(words[0])):
+            # A variable in front of an ordinary command is for that command only.
+            command_words = [*words]
+            while command_words and ASSIGNMENT.fullmatch(command_words[0]):
+                command_words.pop(0)
+            if words and (not command_words or command_words[0] in SHELL_STATE):
                 return 'after a command that changes the shell'
             continue
         while words and (words[0] in ('env', 'cross-env') or ASSIGNMENT.fullmatch(words[0])):
@@ -515,48 +625,71 @@ def script_problem(name, script):
     return ''
 
 
-def check_scripts(name, repo, test):
-    """Refuse a runner that a package script at or above the test configures. Any of these scripts could be the one
-    this test belongs to, so one that js_test cannot reproduce is enough."""
-    for package in test.parents:
-        if os.path.lexists(package / 'package.json'):
-            scripts = manifest(package, repo).get('scripts')
-            for key, script in (scripts.items() if isinstance(scripts, dict) else ()):
-                if isinstance(script, str) and (problem := script_problem(name, script)):
-                    raise Unavailable(f'script {json.dumps(key[:60])} in {package / "package.json"} starts {name} {problem}; '
-                                      'js_test runs the default configuration only')
-        if package == repo:
-            break
+def plain_script(name, directory, data):
+    """Whether a package script starts the runner as js_test does. Refuse the runner if one configures it: any script
+    at or above the test could be the one the test belongs to, so one that js_test cannot reproduce is enough."""
+    scripts, plain = data.get('scripts'), False
+    for key, script in (scripts.items() if isinstance(scripts, dict) else ()):
+        if isinstance(script, str) and (use := script_use(name, script)) is not None:
+            if use:
+                raise Unavailable(f'script {json.dumps(key[:60])} in {directory / "package.json"} starts {name} {use}; '
+                                  'js_test runs the default configuration only')
+            plain = True
+    return plain
+
+
+def start_directory(name, configured, scripted, naming):
+    """Where the project starts the runner. Vitest reads only the configuration of that directory, and Jest stops at
+    the nearest package, so a wrong choice silently drops the project's settings. Both lists have the nearest first."""
+    if scripted:
+        certain = not configured or configured[0] == scripted[0]
+    else:
+        certain = len(configured) < 2
+    if certain:
+        return (scripted or configured or [naming])[0]
+    places = [f'configured in {path}' for path in configured] + [f'started by a script in {path}' for path in scripted]
+    raise Unavailable(f'cannot tell which directory {name} starts in: {", ".join(places)}')
 
 
 def js_runner(repo, test):
-    """(runner, its directory, package directory) for one test file: the nearest package that names one."""
-    for package in test.parents:
-        if os.path.lexists(package / 'package.json') and (names := named_runners(package, repo)):
+    """(runner, its directory, start directory) for one test file. The nearest directory that names one chooses it."""
+    levels = []
+    for directory in test.parents:
+        data = manifest(directory, repo) if os.path.lexists(directory / 'package.json') else {}
+        levels.append((directory, data, configurations(directory)))
+        if directory == repo:
             break
-        if package == repo:
-            raise Unavailable('no package.json at or above the test names Jest or Vitest')
+    for naming, data, found in levels:
+        if names := named_runners(data, found):
+            break
+    else:
+        raise Unavailable('no package.json or configuration at or above the test names Jest or Vitest')
     if len(names) > 1:
-        raise Unavailable(f'{package / "package.json"} names both Jest and Vitest')
+        raise Unavailable(f'{naming} names both Jest and Vitest')
     name = names.pop()
-    check_scripts(name, repo, test)
-    directory = installed(name, package, repo)
+    # vite.config also configures Vitest, but does not by itself make a Vite project use it.
+    kinds = {'vitest', 'vite'} if name == 'vitest' else {'jest'}
+    configured = [directory for directory, data, found in levels
+                  if kinds & found or (name == 'jest' and 'jest' in data)]
+    scripted = [directory for directory, data, _ in levels if plain_script(name, directory, data)]
+    start = start_directory(name, configured, scripted, naming)
+    directory = installed(name, start, repo)
     if name == 'vitest':
         version = installed_version(installed('vite', directory, repo), repo)
         if int(version.split('.')[0]) < VITE_MAJOR:
             raise Unavailable(f'Vitest probes need Vite {VITE_MAJOR} or later, not {version}')
-    return name, directory, package
+    return name, directory, start
 
 
 def grants(repo, scratch, protected, runtime, executable):
-    """(read directories, single files, protected locations), all canonical and checked. scratch may be None
-    before a run has one."""
+    """(read directories, single files, protected locations), all canonical and checked. scratch may be None before a
+    run has one. Without a repo, only the tools are readable, and as little of them as they need."""
     canonical = platform_policy.canonical_path
     private = protected_paths(protected)
     python = Path(runtime['python'])
-    roots, files = [repo, *git_directories(repo)], [WORKER]
+    roots, files = [repo, *git_directories(repo)] if repo else [], [WORKER]
     for tool in dict.fromkeys((python, executable)):
-        directories, names = toolchain(tool, Path(sys.base_prefix) if tool == python else None)
+        directories, names = toolchain(tool, Path(sys.base_prefix)) if tool == python else toolchain(tool, narrow=not repo)
         roots.extend(directories)
         files.extend(names)
     roots, files = sorted({canonical(path) for path in roots}), [canonical(path) for path in files]
@@ -581,21 +714,24 @@ def check_setup(repo, runtime, protected=(), scratch=None):
 
 
 def check_launcher(repo, runtime, protected, scratch):
-    """Start Python once under the real profile: a library outside its grants shows up only there. Nothing from
-    the checkout runs, and no provider has been called, so a failure or cancellation here does not retire a run."""
+    """Start Python and Git once under their real profiles: a library outside the grants shows up only there. Nothing
+    from the checkout runs, and no provider has been called, so a failure or cancellation here does not retire a run."""
     with nullcontext(scratch) if scratch else verification_scratch(repo) as directory:
-        try:
-            code, _, err, capped = execute('unittest', [runtime['python'], '-I', '-B', '-c', 'pass'], repo, repo,
-                                           platform_policy.canonical_path(directory), protected, runtime)
-            if code != 0 or capped:
-                raise Aborted(f'exit {code}: {err.strip()[:2048]}')
-        except (OSError, Aborted, BudgetExhausted) as error:
-            raise Failed(f"Python at {runtime['python']} cannot run in the macOS probe sandbox: {error}\n"
-                         'If a library is blocked, run consult.py with a Python that has its libraries in its own '
-                         "directory, or with Homebrew's") from None
-        except (Cancelled, KeyboardInterrupt) as error:
-            error.in_call = False
-            raise
+        for name, kind, argv, answer, advice in (
+                ('Python', 'unittest', [runtime['python'], '-I', '-B', '-c', 'pass'], '',
+                 f'If a library is blocked: {OTHER_PYTHON}'),
+                ('Git', 'git_history', [runtime['git'], '--version'], 'git version ',
+                 'Put the bin directory of another Git first on PATH')):
+            try:
+                code, out, err, capped = execute(kind, argv, repo, repo, platform_policy.canonical_path(directory),
+                                                 protected, runtime)
+                if code != 0 or capped or not out.startswith(answer):
+                    raise Aborted(f'exit {code}: {(err or out).strip()[:2048]}')
+            except (OSError, Aborted, BudgetExhausted) as error:
+                raise Failed(f'{name} at {argv[0]} cannot run in the macOS probe sandbox: {error}\n{advice}') from None
+            except (Cancelled, KeyboardInterrupt) as error:
+                error.in_call = False
+                raise
 
 
 def environment(scratch, kind):
@@ -607,9 +743,10 @@ def environment(scratch, kind):
     return env
 
 
-def execute(kind, argv, cwd, repo, scratch, protected, runtime, *, timeout=None):
+def execute(kind, argv, cwd, repo, scratch, protected, runtime, *, timeout=None, stdin=None):
     """Run one fixed argv in the sandbox. Returns (exit code or None on timeout, stdout, stderr, capped).
-    timeout, the turn's remaining budget, can only shorten the kind's own limit."""
+    timeout, the turn's remaining budget, can only shorten the kind's own limit. The target reads stdin, if given,
+    to its end. repo is None for a tool that needs no checkout."""
     seconds, limits = LIMITS.get(kind, LIMITS[None])
     limit = seconds if timeout is None else min(seconds, timeout)
     if limit < STARTUP:
@@ -626,7 +763,7 @@ def execute(kind, argv, cwd, repo, scratch, protected, runtime, *, timeout=None)
         text, parameters = policy.profile(roots, (*private, guard), files=files, writable=kind != 'git_history')
         parameters.update(LAUNCHER=runtime['python'], TARGET=argv[0], SCRATCH=str(scratch))
         spec = {'argv': argv, 'limits': limits, 'sentinel': str(sentinel),
-                'canary': str(repo / f'.consensus-canary-{secrets.token_hex(8)}')}
+                'canary': str((repo or scratch.parent) / f'.consensus-canary-{secrets.token_hex(8)}')}
         launcher = [runtime['python'], '-I', '-B', str(WORKER), str(write), json.dumps(spec)]
         stdout, stderr = process.CappedStream(policy.OUTPUT_LIMIT), process.CappedStream(policy.OUTPUT_LIMIT)
         remaining = deadline - time.monotonic()
@@ -634,7 +771,7 @@ def execute(kind, argv, cwd, repo, scratch, protected, runtime, *, timeout=None)
             raise BudgetExhausted('Antigravity verification budget exhausted before a probe')
         try:
             with stdout as out, stderr as err:
-                code, _, _ = process.grouped(policy.command(text, parameters, launcher), timeout=remaining,
+                code, _, _ = process.grouped(policy.command(text, parameters, launcher), stdin, timeout=remaining,
                                              stdout_file=out, stderr_file=err, cwd=cwd, env=environment(scratch, kind),
                                              pass_fds=(write,), on_cleanup_error=cleanup_errors.append)
         except subprocess.TimeoutExpired:
@@ -664,7 +801,8 @@ def execute(kind, argv, cwd, repo, scratch, protected, runtime, *, timeout=None)
         detail = (receipt or bytes(stderr.prefix()[:2048])).decode(errors='replace').strip()
         if code is None:
             raise Aborted(f'macOS probe timed out before confirming confinement: {detail}')
-        raise Aborted(f'macOS probe sandbox or exec did not initialize (exit {code}): {detail}')
+        failure = NotStarted if receipt.startswith(policy.RECEIPT) else Aborted
+        raise failure(f'macOS probe sandbox or exec did not initialize (exit {code}): {detail}')
     if broken:
         raise Aborted(f'Antigravity macOS probe output capture failed: {broken[0]}')
     out, err = (bytes(stream.prefix()).decode(errors='replace') for stream in (stdout, stderr))
@@ -687,7 +825,11 @@ def run_probe(request, id_, repo, scratch, protected, runtime, *, timeout=None):
                 '-c', 'core.hooksPath=/dev/null', 'cat-file', 'blob', f'{target}:{path}']
     else:
         absolute = repo / path
-        if platform_policy.canonical_path(absolute) != absolute or not absolute.is_file():
+        try:
+            found = platform_policy.canonical_path(absolute) == absolute and absolute.is_file()
+        except (OSError, RuntimeError, ValueError) as error:  # Such as a name too long, or a directory it may not enter.
+            return {**record, 'command': f'(unavailable {kind})', 'output': f'Test file cannot be looked up: {error}'}
+        if not found:
             return {**record, 'command': f'(unavailable {kind})', 'output': 'Test file is absent or not canonical'}
         if kind == JS:
             try:
@@ -706,13 +848,14 @@ def run_probe(request, id_, repo, scratch, protected, runtime, *, timeout=None):
                 record['cwd'] = str(cwd)
                 record['metadata']['runner'] = {'name': runner, 'version': version}
                 argv = [runtime['node']['path'], '--input-type=commonjs', '-e', JS_BOOTSTRAP, runner, str(installation),
-                        str(absolute), target, str(directory), marker, token]
+                        str(absolute), target, str(directory), marker]
             else:
                 argv = [runtime['python'], '-I', '-B', '-c', UNITTEST, path, *target.split('.'),
-                        str(directory / 'pycache'), marker, token]
+                        str(directory / 'pycache'), marker]
         record['command'] = shlex.join(argv)
         record['metadata']['argv'] = argv
-        code, out, err, capped = execute(kind, argv, cwd, repo, scratch, protected, runtime, timeout=timeout)
+        code, out, err, capped = execute(kind, argv, cwd, repo, scratch, protected, runtime, timeout=timeout,
+                                         stdin=token.encode() if directory else None)
         terminal = directory is None or agy_probes.terminal_result(directory, token, code)
     except BudgetExhausted as error:
         return {**record, 'output': str(error)}

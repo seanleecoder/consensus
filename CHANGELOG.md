@@ -21,6 +21,17 @@
   Jest or Vitest its own configuration, variables or launcher, and when several Vitest tests
   share the requested name. Nested test names work on Vitest 5. The request prompt states which
   test file names are accepted. Restart open verified macOS runs.
+- `js_test` starts Jest or Vitest where the project does, so a configuration in another
+  package, or a `vite.config.*`, is no longer dropped, and it is unavailable when that place
+  is unclear. A named Vitest test must have exactly the requested name, not one that prints
+  alike, and only the requested file is loaded. Script commands after the runner, and
+  variables for other commands, no longer make it unavailable.
+- The macOS runner refuses a Git shim, wrapper or Git that cannot start in the sandbox before
+  any billed call, asks Node for its version inside the sandbox, and reads only the package
+  directories of a MacPorts prefix. Python and Node installed in their own directory inside a
+  Homebrew or MacPorts prefix work. A test path that cannot be looked up no longer ends the
+  batch, and the result token is no longer in the probe's arguments. Restart open verified
+  macOS runs and renew their local receipts.
 - An Antigravity qualification no longer depends on the model. The qualifier runs on
   the cheapest model measured to pass (`GATE_MODEL`), and consensus runs use the model
   selected in agy unless `CONSENSUS_AGY_MODEL` is set.

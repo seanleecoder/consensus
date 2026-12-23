@@ -153,7 +153,11 @@ of review records outside the checkout.
 Each probe is one process under a fixed Seatbelt profile that denies by default:
 
 - Reads cover the checkout, its Git directories, the Python, Git and Node
-  installations, Apple's base profile and private scratch. A Homebrew Node may also
+  installations, Apple's base profile and private scratch. Homebrew and MacPorts keep
+  service data in the same prefix, so a tool installed there reads only the package
+  directories (`Cellar`, `opt` and `lib`, or `lib` and `libexec`), never `etc` or `var`.
+  A Python or Node with its own directory inside such a prefix, for example a Miniconda
+  under `Caskroom`, also reads that directory. A Homebrew Node may also
   read Homebrew's own `openssl.cnf`, without which it does not start. Writes reach scratch only,
   and nothing for Git history. The run archive, the qualification records and
   `~/.ssh`, `~/.config` and `~/.gemini` are denied explicitly. Names and sizes of other
@@ -167,8 +171,10 @@ Each probe is one process under a fixed Seatbelt profile that denies by default:
 `new` and every later turn refuse, before any billed call, a setup that no probe could
 use: a checkout or its Git directory under `~/.config` or another protected location,
 Consensus itself, Python or Git installed in one, or a Python or Git whose installation
-contains one, such as `~/.local/bin/git`. They also start Python once in the sandbox,
-without running anything from the checkout, and refuse one that cannot start there. A run
+contains one, such as `~/.local/bin/git`. A `git` on `PATH` that is a version manager's
+shim or a wrapper script is refused without running it, because the sandbox would not let
+it start the real Git. They also start Python and Git once in the sandbox, without running
+anything from the checkout, and refuse one that cannot start there. A run
 that started with a local qualification also stops if that qualification no longer
 applies. A run that started with the warning continues with it.
 
@@ -183,7 +189,7 @@ A Python built from source, for example by pyenv, against Homebrew libraries is
 affected, because only its own directory is readable: even `import tempfile` tries to
 load some of them. The probe output names the first blocked library. If Python itself
 needs such a library to start, `new` refuses the run instead. Either way, start a new run
-with Homebrew's Python, for example
+with the Python of the package manager that owns the library. For Homebrew, that is
 `/opt/homebrew/bin/python3 -I -B .../consult.py new ...`, and use it for the whole run.
 
 `sandbox-exec` is deprecated by Apple but present. If it is missing, or the shell
@@ -195,18 +201,29 @@ project's own installation. The request names a test file and either one test's 
 full name or nothing for the whole file. The file must be named `*.test.*` or `*.spec.*`
 or lie below a `__tests__` directory. A named request counts only if exactly one test
 ran. Tests that share a full name, including one that Vitest runs in several projects,
-can be checked only as a whole file. Jest ignores case when it matches names, so there
-the name must also be identical. It cannot supply flags or commands. The
-nearest package that declares or configures exactly one of the two runners is used.
+can be checked only as a whole file. The test's name must also be identical: Jest
+ignores case when it matches names, and Vitest prints a test named `a > b` like `b`
+inside `a`. Only the requested file is loaded. A request cannot supply flags or commands.
+
+The nearest directory that declares or configures exactly one of the two runners chooses
+it. The runner starts where the project starts it: in the nearest package with a plain
+script for it, such as `vitest run`, otherwise in the only directory at or above the test
+with a configuration for it, otherwise in the package that names it. `vite.config.*`
+counts as a Vitest configuration once Vitest is in use.
+
 These cases are reported as an unresolved prerequisite and earn no credit:
 
 - Dependencies are missing or installed outside the checkout. Consensus never
   installs anything, so run the package manager in the checkout before `new`.
+- It is unclear where the runner starts: a script's package has no configuration but
+  another directory at or above the test does, the test has a configuration nearer than
+  the script, or several directories have one and no script decides. A script beside the
+  nearest configuration settles it.
 - A package script at or above the test starts the runner in a way the default
   configuration does not cover: with flags such as `--config` or `--environment`, with
   variables other than `CI`, `NODE_ENV=test` and color settings, through an unknown
-  launcher such as `dotenv`, after `cd` or `export`, or with shell expansion, a pipe or
-  a redirection. Flags that only select, report or watch, such as `--coverage` or `--ci`,
+  launcher such as `dotenv`, after `cd` or `export`, or in a script with shell expansion,
+  a pipe or a redirection. Flags that only select, report or watch, such as `--coverage` or `--ci`,
   are fine. Consensus reads the scripts and never runs them. It cannot tell which script
   a test belongs to, so one such script, for example `test:e2e`, is enough. Moving the
   options into the runner's configuration file makes the tests available. A script that
@@ -220,12 +237,16 @@ These cases are reported as an unresolved prerequisite and earn no credit:
   script. A shim picks a version from the directory it runs in, so Consensus does not
   run it. Put the `bin` directory of the project's Node first on `PATH`; nvm and
   Homebrew already do. Consensus does not compare that version with the project's
-  `.nvmrc` or similar files, and cannot recognize every custom native launcher.
+  `.nvmrc` or similar files, and cannot recognize every custom native launcher. Node is
+  asked for its version in the same sandbox, which then grants it no checkout.
 - Vitest runs on Vite 7 or earlier, whose transformer is a child process, or the
   project uses Yarn Plug'n'Play.
 
 A result counts only when a per-run token is written after the test runner returns,
-so an early exit or a report written by a test earns nothing. JS probes get 60
+so an early exit or a report written by a test earns nothing. The token is passed on
+standard input and appears in no argument, environment variable or record. This guards
+against accidents: a test runs in the runner's own process, so code written to deceive it
+could still find the token. Use verification in trusted checkouts. JS probes get 60
 seconds, the others 18, within the turn's probe budget. A probe with less than half a
 second left is not started. Node's version and digest are
 recorded in the run and must not change during it. A Node update does not void the

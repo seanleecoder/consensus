@@ -23,22 +23,64 @@ from consensus_core.storage import sha256
 
 NODE = shutil.which('node')
 IDENTITY = ('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false')
-# A Vitest stand-in: the 'vitest/node' surface js_test uses. Its native loader refuses a marked config.
+# A Vitest stand-in: the 'vitest/node' surface js_test uses. A file filter matches substrings, a nested name is matched
+# with the separator of its major version, and the native loader refuses a marked config.
 FAKE_VITEST = r'''
-import {existsSync, writeFileSync} from 'node:fs';
+import {existsSync, readFileSync, readdirSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import path from 'node:path';
-const {runCLI} = createRequire(import.meta.url)('./jest.js');
-export async function startVitest(mode, [file], options, vite) {
-  if (options.pool !== 'threads' || !vite.cacheDir) throw new Error('unexpected options');
+import vm from 'node:vm';
+const {version} = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+const separator = parseInt(version) < 5 ? ' ' : ' > ';
+const failed = error => ({state: 'failed', errors: [error]});
+async function load(moduleId, pattern) {
+  const module = {type: 'module', moduleId, name: path.basename(moduleId)}, tests = [], broken = [];
+  let parent = module;
+  const add = (name, run, skip) => {
+    const names = [name];
+    for (let suite = parent; suite !== module; suite = suite.parent) names.unshift(suite.name);
+    const runs = !skip && (!pattern || new RegExp(pattern).test(names.join(separator)));
+    tests.push({type: 'test', name, parent, runs, run, outcome: {state: 'skipped'}, result() { return this.outcome; }});
+  };
+  const test = Object.assign((name, run) => add(name, run), {skip: (name, run) => add(name, run, true)});
+  const describe = (name, body) => {
+    const outer = parent;
+    parent = {type: 'suite', name, parent: outer};
+    try { body(); } finally { parent = outer; }
+  };
+  const expect = actual => ({toBe(expected) {
+    if (!Object.is(actual, expected)) throw new Error(`expected ${expected}, received ${actual}`);
+  }});
+  try {
+    vm.runInThisContext(`(function (require, process, console, test, describe, expect) {${readFileSync(moduleId, 'utf8')}\n})`,
+      {filename: moduleId})(createRequire(moduleId), process, console, test, describe, expect);
+  } catch (error) { broken.push(error); }
+  for (const item of tests) if (item.runs && !broken.length) {
+    try { await item.run(); item.outcome = {state: 'passed'}; } catch (error) { item.outcome = failed(error); }
+  }
+  return Object.assign(module, {errors: () => broken, children: {allTests: () => tests, allSuites: () => []}});
+}
+export async function createVitest(mode, options, vite) {
+  if (process.env.TEST !== 'true' || process.env.VITEST !== 'true') throw new Error('the configuration would not see VITEST');
+  if (mode !== 'test' || options.pool !== 'threads' || !vite.cacheDir) throw new Error('unexpected options');
   if (options.configLoader === 'native' && existsSync('vitest.config.ts')) throw new Error('cannot load config');
-  const {results} = await runCLI({_: [file], testNamePattern: options.testNamePattern});
-  const [suite] = results.testResults;
-  const tests = suite.testResults.map(test => ({result: () => ({
-    state: test.status === 'pending' ? 'skipped' : test.status, errors: test.failureDetails})}));
-  return {state: {getUnhandledErrors: () => [], getTestModules: () => [{
-    moduleId: file, errors: () => suite.testExecError ? [suite.testExecError] : [],
-    children: {allTests: () => tests, allSuites: () => []}}]}};
+  const modules = [];
+  let ready = false;
+  const context = {
+    state: {getUnhandledErrors: () => [], getTestModules: () => modules},
+    async standalone() { ready = true; },
+    async globTestSpecifications(filters) {
+      return readdirSync('.', {recursive: true}).filter(name => /\.test\.[jt]sx?$/.test(name) && !/node_modules/.test(name))
+        .map(name => ({moduleId: path.resolve(name)})).filter(({moduleId}) => filters.some(part => moduleId.includes(part)));
+    },
+    async runTestSpecifications(selected) {
+      if (!ready) throw new Error('the reporters never started');
+      for (const {moduleId} of selected) modules.push(await load(moduleId, options.testNamePattern));
+    },
+    async close() { console.log('vitest closed'); },
+  };
+  if (existsSync('no-api')) delete context.globTestSpecifications;
+  return context;
 }
 '''
 
@@ -49,11 +91,11 @@ def write(root, files):
         (root / name).write_text(text)
 
 
-def fake_vitest(vite='8.1.0'):
+def fake_vitest(vite='8.1.0', version='5.0.0'):
     return {'package.json': '{"devDependencies": {"vitest": "*"}}',
-            'node_modules/vitest/package.json': '{"name": "vitest", "version": "5.0.0", "exports": '
-                                                '{"./node": {"types": "./node.d.ts", "default": "./node.mjs"}}}',
-            'node_modules/vitest/node.mjs': FAKE_VITEST, 'node_modules/vitest/jest.js': FAKE_JEST,
+            'node_modules/vitest/package.json': json.dumps({'name': 'vitest', 'version': version, 'exports': {
+                './node': {'types': './node.d.ts', 'default': './node.mjs'}}}),
+            'node_modules/vitest/node.mjs': FAKE_VITEST,
             'node_modules/vite/package.json': json.dumps({'name': 'vite', 'version': vite})}
 
 
@@ -202,20 +244,39 @@ class Profile(Fixture):
         node.write_bytes(probes.MACH_O[0])
         node.chmod(0o755)
 
-        def identity(code, out='', err=''):
-            done = subprocess.CompletedProcess([], code, out, err)
+        def identity(*result, **error):
             with (mock.patch.object(probes.shutil, 'which', return_value=str(node)),
-                  mock.patch.object(probes.subprocess, 'run', return_value=done)):
-                return probes.node_identity()
-        failed = identity(-6, err='dyld[42]: Library not loaded')
-        self.assertEqual(failed, identity(-6, err='dyld[43]: Library not loaded'))
+                  mock.patch.object(probes, 'execute', return_value=result, **error) as launch):
+                found = probes.node_identity()
+            # In the sandbox, without a checkout, and in a scratch directory that is gone afterwards.
+            kind, argv, cwd, repo, scratch = launch.call_args.args[:5]
+            self.assertEqual((kind, argv[0], cwd, repo), (probes.NODE, str(node), scratch, None))
+            self.assertFalse(scratch.exists())
+            return found
+        failed = identity(-6, '', 'dyld[42]: Library not loaded', False)
+        self.assertEqual(failed, identity(-6, '', 'dyld[43]: Library not loaded', False))
         self.assertIsNone(failed[0])
         self.assertIn(f'{node} fails to start (exit -6)', failed[1])
-        self.assertNotEqual(failed, identity(1, err='dyld[42]: Library not loaded'))
-        self.assertEqual(identity(0, json.dumps([str(node), '24.0.0']))[0]['version'], '24.0.0')
+        self.assertNotEqual(failed, identity(1, '', 'dyld[42]: Library not loaded', False))
+        self.assertEqual(identity(0, json.dumps([str(node), '24.0.0']), '', False)[0]['version'], '24.0.0')
+        self.assertIn('did not answer in 20 seconds', identity(None, '', '', False)[1])
+        blocked = "dyld[42]: tried: '/x/libz.dylib' (no such file), '/y/libz.dylib' (file system sandbox blocked open())"
+        self.assertIn('needs /y/libz.dylib, which probes cannot read', identity(-6, '', blocked, False)[1])
+        self.assertIn('cannot be executed', identity(side_effect=probes.NotStarted('exec: /tmp/x'))[1])
+        # Lost confinement is no property of Node: refuse the setup, without retiring a run or a volatile detail.
+        for error, message in ((Aborted(f'exit 71: {blocked}'), 'blocked /y/libz.dylib'), (Aborted('dyld[42]'), 'did not start'),
+                               (BudgetExhausted('slow'), 'did not start')):
+            with self.assertRaisesRegex(Failed, message) as caught:
+                identity(side_effect=error)
+            self.assertNotIsInstance(caught.exception, Aborted)
+            self.assertNotIn('dyld[', str(caught.exception))
+        with self.assertRaises(Cancelled) as caught:
+            identity(side_effect=Cancelled('SIGTERM'))
+        self.assertFalse(in_call(caught.exception))
 
     def test_shared_prefixes_grant_packages_not_service_data(self):
-        self.assertEqual(probes.SHARED_PREFIXES, (Path('/opt/homebrew'), Path('/usr/local')))
+        self.assertEqual({str(path): trees for path, (_, trees) in probes.SHARED_PREFIXES.items()}, {
+            '/opt/homebrew': ('Cellar', 'opt', 'lib'), '/usr/local': ('Cellar', 'opt', 'lib'), '/opt/local': ('lib', 'libexec')})
         with tempfile.TemporaryDirectory() as tmp:
             shared = Path(tmp).resolve()
             node, conf = shared / 'Cellar/node/1/bin/node', shared / 'etc/openssl@4/openssl.cnf'
@@ -225,7 +286,7 @@ class Profile(Fixture):
                            'etc/openssl@5/openssl.cnf/x': '', 'etc/openssl@3/other': '', 'secret/openssl.cnf': ''})
             (shared / 'etc/openssl@3/openssl.cnf').symlink_to(shared / 'secret/openssl.cnf')
             (shared / 'etc/openssl@2').symlink_to(shared / 'secret')
-            with mock.patch.object(probes, 'SHARED_PREFIXES', (shared,)):
+            with mock.patch.object(probes, 'SHARED_PREFIXES', {shared: ('Homebrew', ('Cellar', 'opt', 'lib'))}):
                 packages = [shared / name for name in ('Cellar', 'opt', 'lib')]
                 self.assertEqual(probes.toolchain(node), (packages, [node, shared / 'etc/openssl/openssl.cnf', conf]))
                 for name in ('python3', 'git'):  # Only Node needs it.
@@ -237,6 +298,40 @@ class Profile(Fixture):
         self.assertEqual(probes.toolchain(Path('/x/node/v1/bin/node'))[0], [Path('/x/node/v1')])
         self.assertEqual(probes.toolchain(Path('/x/odd/node'))[0], [])
 
+    def test_a_runtime_inside_a_shared_prefix_adds_only_its_own_directory(self):
+        shared = self.root / 'shared'
+        header, library = 'include/node/node_version.h', 'lib/python3.15/os.py'
+        conda, source, python = 'Caskroom/miniconda/base', 'n/versions/24', 'Library/Frameworks/Python.framework/Versions/3.15'
+        write(shared, {f'{conda}/{library}': '', f'{conda}/{header}': '', f'{source}/{header}': '', f'{python}/{library}': '',
+                       'lib/x': '', 'libexec/x': '', 'opt/x': '', 'bin/node': '', header: '', library: '', 'etc/openssl/openssl.cnf': '',
+                       f'etc/node/{header}': '', f'var/db/{library}': '', 'tools/bin/node': '', f'secret/{header}': ''})
+        (shared / 'link').symlink_to(shared / 'secret')
+        outside = self.root / 'outside'
+        write(outside, {header: ''})
+        (shared / 'escape').symlink_to(outside)
+        for manager, trees in (('Homebrew', ('opt', 'lib')), ('MacPorts', ('lib', 'libexec'))):
+            packages = [shared / name for name in trees]
+            with self.subTest(manager=manager), mock.patch.object(probes, 'SHARED_PREFIXES', {shared: (manager, trees)}):
+                for name in (conda, source):
+                    directories, files = probes.toolchain(shared / name / 'bin/node')
+                    self.assertEqual(directories, [*packages, shared / name])
+                    # The exception for Homebrew's OpenSSL configuration is Homebrew's.
+                    self.assertEqual(len(files), 2 if manager == 'Homebrew' else 1)
+                for name in (conda, python):
+                    self.assertEqual(probes.toolchain(shared / name / 'bin/python3', shared / name)[0], [*packages, shared / name])
+                # The prefix itself, service data, an unverified parent of bin and a way out add nothing.
+                for name in ('', 'etc/node/', 'tools/', 'escape/'):
+                    self.assertEqual(probes.toolchain(shared / f'{name}bin/node')[0], packages, name)
+                for prefix in (shared, shared / 'var/db', shared / 'tools'):
+                    self.assertEqual(probes.toolchain(shared / 'bin/python3', prefix)[0], packages, prefix)
+        # Asking a private Node for its version needs no more than its libraries.
+        write(self.root, {'local/bin/node': '', 'local/lib/x': '', 'bare/bin/node': '', 'linked/bin/node': ''})
+        (self.root / 'linked/lib').symlink_to(outside)
+        for name, wide, narrow in (('local', ['local'], ['local/lib']), ('bare', ['bare'], []), ('linked', ['linked'], [])):
+            node = self.root / name / 'bin/node'
+            self.assertEqual(probes.toolchain(node)[0], [self.root / path for path in wide])
+            self.assertEqual(probes.toolchain(node, narrow=True)[0], [self.root / path for path in narrow])
+
 
 class RunnerChoice(Fixture):
     def choose(self, name):
@@ -244,6 +339,7 @@ class RunnerChoice(Fixture):
 
     def test_the_nearest_package_naming_a_runner_is_used(self):
         write(self.repo, {'package.json': '{"devDependencies": {"jest": "*"}}', 'packages/a/package.json': '{}',
+                          'packages/a/src/x.test.ts': '', 'packages/b/src/x.test.ts': '',
                           'packages/b/package.json': '{"name": "b"}', 'packages/b/vitest.config.mts': '',
                           'node_modules/jest/package.json': '{"version": "30.0.0"}',
                           'node_modules/vitest/package.json': '{"version": "5.0.0"}',
@@ -253,9 +349,54 @@ class RunnerChoice(Fixture):
         self.assertEqual(self.choose('packages/b/src/x.test.ts'),
                          ('vitest', self.repo / 'node_modules/vitest', self.repo / 'packages/b'))
 
+    def test_the_runner_starts_where_the_project_configures_it(self):
+        dependency = {'devDependencies': {'vitest': '*'}}
+        jest, plain, jest_plain = {'devDependencies': {'jest': '*'}}, {'scripts': {'test': 'vitest run'}}, {'scripts': {'test': 'jest'}}
+        root, sub, deep = '', 'sub', 'sub/deep'
+        for name, manifests, configs, start in (
+                ('root config, nested dependency', {root: {}, sub: dependency}, ['vitest.config.mjs'], root),
+                ('nested vite config, root dependency', {root: dependency, sub: {}}, ['sub/vite.config.js'], sub),
+                ('config without a package', {root: dependency}, ['sub/vitest.config.ts'], sub),
+                ('config names the runner', {root: {}}, ['sub/vitest.config.ts'], sub),
+                ('hoisted', {root: dependency, sub: {}}, [], root), ('nested dependency only', {root: {}, sub: dependency}, [], sub),
+                ('both configs in one directory', {root: dependency}, ['vite.config.ts', 'vitest.config.ts'], root),
+                ('nested script with its config', {root: {**dependency, **plain}, sub: plain},
+                 ['vitest.config.ts', 'sub/vite.config.ts'], sub),
+                ('root script', {root: {**dependency, **plain}, sub: dependency}, ['vitest.config.ts'], root),
+                ('nested script, no config', {root: dependency, sub: plain}, [], sub),
+                ('nested script would lose the config', {root: dependency, sub: plain}, ['vitest.config.ts'], None),
+                ('root script would lose the config', {root: {**dependency, **plain}, sub: {}}, ['sub/vitest.config.ts'], None),
+                ('two configs, no script', {root: dependency}, ['vitest.config.ts', 'sub/vite.config.ts'], None),
+                ('Jest app built with Vite', {root: jest, sub: jest}, ['vite.config.ts', 'sub/vite.config.ts', 'jest.config.js'], root),
+                ('Jest key', {root: {**jest, 'jest': {}}, sub: jest}, [], root),
+                ('Jest key and nested script', {root: {**jest, 'jest': {}}, sub: jest_plain}, [], None)):
+            with self.subTest(name=name):
+                shutil.rmtree(self.repo)
+                write(self.repo, {**{f'node_modules/{tool}/package.json': '{"version": "8.0.0"}' for tool in ('jest', 'vitest', 'vite')},
+                                  'sub/deep/x.test.js': '', **dict.fromkeys(configs, ''),
+                                  **{f'{path or "."}/package.json': json.dumps(data) for path, data in manifests.items()}})
+                if start is None:
+                    with self.assertRaisesRegex(probes.Unavailable, 'cannot tell which directory') as caught:
+                        self.choose(f'{deep}/x.test.js')
+                    self.assertIn(str(self.repo / 'sub'), str(caught.exception))
+                else:
+                    self.assertEqual(self.choose(f'{deep}/x.test.js')[2], self.repo / start)
+
+    def test_script_state_counts_only_for_a_later_start(self):
+        for script, expected in (
+                ('jest && cd e2e && playwright test', ''), ('jest; export A=1', ''), ('NODE_ENV=production tsc && jest', ''),
+                ('A=1 B=2 tsc && jest --ci', ''), ('cd e2e && playwright test', None), ('A=1', None), ('npm run build', None),
+                ('cd web && jest', 'changes the shell'), ('A=1 && jest', 'changes the shell'), ('A=1; tsc; jest', 'changes the shell'),
+                ('X=1 export Y=2 && jest', 'changes the shell'), ('X=1 : && jest', 'changes the shell'),
+                ('jest && cd web && jest', 'changes the shell'), ('jest && jest --config y', '"--config"'),
+                ('jest && cd $X', 'expansion'), ('jest\ncd web', 'several lines')):
+            with self.subTest(script=script):
+                use = probes.script_use('jest', script)
+                self.assertIn(expected, use) if expected else self.assertEqual(use, expected)
+
     def test_pnpm_layout_finds_vite_beside_the_real_vitest(self):
         store = 'node_modules/.pnpm/vitest@5/node_modules'
-        write(self.repo, {'package.json': '{"devDependencies": {"vitest": "*"}}',
+        write(self.repo, {'package.json': '{"devDependencies": {"vitest": "*"}}', 'x.test.ts': '',
                           f'{store}/vitest/package.json': '{}', f'{store}/vite/package.json': '{"version": "8.2.0"}'})
         (self.repo / 'node_modules/vitest').symlink_to('.pnpm/vitest@5/node_modules/vitest')
         self.assertEqual(self.choose('x.test.ts')[1], self.repo / store / 'vitest')
@@ -360,11 +501,34 @@ class JsBootstrap(Fixture):
     def setUp(self):
         super().setUp()
 
-        def execute(kind, argv, cwd, repo, scratch, protected, runtime, *, timeout=None):
-            done = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=120, stdin=subprocess.DEVNULL,
-                                  env={'PATH': os.environ['PATH'], 'HOME': str(scratch)})
+        def execute(kind, argv, cwd, repo, scratch, protected, runtime, *, timeout=None, stdin=None):
+            self.token = stdin.decode()
+            done = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=120, input=self.sent(stdin),
+                                  env={'PATH': '/usr/bin:/bin', 'HOME': str(scratch)})
             return done.returncode, done.stdout.decode(), done.stderr.decode(), False
         self.enterContext(mock.patch.object(probes, 'execute', side_effect=execute))
+
+    @staticmethod
+    def sent(stdin):
+        return stdin
+
+    def test_the_result_token_reaches_no_argument(self):
+        write(self.repo, {**fake_jest(''), 'x.test.js': '''
+test('looks', () => {
+  const report = JSON.stringify([process.report.getReport(), process.argv, process.execArgv, process.env]);
+  const input = require('fs').readFileSync(0, 'utf8');
+  console.log('report', report.length > 1000, 'candidates', (report.match(/\\b[0-9a-f]{32}\\b/g) || []).join(), typeof token, input.length);
+});
+'''})
+        result = self.probe('looks')
+        self.assertCredit(result, 0)
+        self.assertIn('report true candidates  undefined 0', result['output'])
+        self.assertRegex(self.token, '^[0-9a-f]{32}$')
+        self.assertNotIn(self.token, json.dumps(result))
+        for sent in (b'', b'short', b'f' * 33, b'G' * 32):
+            with self.subTest(sent=sent), mock.patch.object(self, 'sent', return_value=sent):
+                self.assertNoCredit(self.probe('looks'), 'received no result token')
+        self.assertEqual(list(self.scratch.iterdir()), [])
 
     TESTS = '''
 describe('math (a+b)', () => {
@@ -432,10 +596,8 @@ test('twice', () => {});
         self.assertCredit(self.probe(), 1)  # A whole file still counts all of its tests.
 
     def test_a_named_vitest_test_must_be_the_only_one_that_ran(self):
-        joined = "[...names, name].join(' ')"
-        self.assertEqual(FAKE_JEST.count(joined), 1)
-        for separator in (' ', ' > '):  # Vitest 4 and 5 build the name they match differently.
-            write(self.repo, {**fake_vitest(), 'x.test.js': '''
+        for version in ('4.1.0', '5.1.0'):  # They build the name they match differently.
+            write(self.repo, {**fake_vitest(version=version), 'x.test.js': '''
 describe('outer', () => { describe('inner', () => {
   test('adds', () => {});
   test('fails', () => { throw new Error('assertion'); });
@@ -444,15 +606,37 @@ test('twice', () => {});
 test('twice', () => {});
 test('mixed', () => {});
 test('mixed', () => { throw new Error('assertion'); });
-''', 'node_modules/vitest/jest.js': FAKE_JEST.replace(joined, joined.replace("' '", repr(separator)))})
-            with self.subTest(separator=separator):
-                self.assertCredit(self.probe('outer inner adds'), 0)
+test('a > b', () => {});
+describe('a', () => { test.skip('b', () => {}); });
+test('balance > limit', () => {});
+describe('x > y', () => { test('z', () => {}); });
+'''})
+            with self.subTest(version=version):
+                for target in ('outer inner adds', 'a > b', 'balance > limit', 'x > y z'):
+                    self.assertCredit(self.probe(target), 0)
                 self.assertCredit(self.probe('outer inner fails'), 1)
-                for target in ('twice', 'mixed'):
+                # No test has these names, though Vitest prints 'a > b' for b inside a.
+                for target in ('twice', 'mixed', *(('a b', 'balance limit', 'x y z') if version > '5' else ())):
                     self.assertNoCredit(self.probe(target), 'not the exact full name of one test')
                 for target in ('absent', 'Twice', 'inner adds'):  # Every test is skipped.
                     self.assertNoCredit(self.probe(target), 'matched no test that ran')
                 self.assertCredit(self.probe(), 1)  # A whole file still counts all of its tests.
+
+    def test_vitest_loads_only_the_requested_file(self):
+        write(self.repo, {**fake_vitest(), 'x.test.ts': 'test("one", () => {});',
+                          'x.test.tsx': 'console.log("sibling loaded"); test("one", () => { throw new Error("sibling"); });'})
+        for target in ('', 'one'):
+            result = self.probe(target, 'x.test.ts')
+            self.assertCredit(result, 0)
+            self.assertNotIn('sibling', result['output'])
+            self.assertIn('vitest closed', result['output'])
+            result = self.probe(target, 'x.test.tsx')  # Control: it fails when it is the one requested.
+            self.assertCredit(result, 1)
+            self.assertIn('sibling loaded', result['output'])
+        write(self.repo, {'x.spec.ts': 'test("one", () => {});'})
+        self.assertNoCredit(self.probe('', 'x.spec.ts'), "not one of this Vitest configuration's tests")
+        write(self.repo, {'no-api': ''})
+        self.assertNoCredit(self.probe('', 'x.test.ts'), 'cannot select a single file')
 
     def test_vitest_falls_back_to_the_runner_config_loader(self):
         write(self.repo, {**fake_vitest(), 'vitest.config.ts': '', 'x.test.js': 'test("one", () => {});'})
@@ -506,7 +690,7 @@ class Budget(Fixture):
                 ('partial receipt', receipt[:4], None, '', Aborted), ('refusal', b'launcher: x', None, '', Aborted),
                 ('exit without receipt', b'', 1, '', Aborted), ('cleanup', b'', None, 'cleanup', Aborted),
                 ('capture', b'', None, 'capture', Aborted)):
-            def grouped(argv, *, timeout, stdout_file, stderr_file, pass_fds, on_cleanup_error, **options):
+            def grouped(argv, stdin, *, timeout, stdout_file, stderr_file, pass_fds, on_cleanup_error, **options):
                 os.write(pass_fds[0], sent)
                 if fault == 'cleanup':
                     on_cleanup_error('still running')
@@ -523,6 +707,25 @@ class Budget(Fixture):
                 else:
                     self.assertNoCredit(probes.run_probe(*run), message)
                 self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_a_path_that_cannot_be_looked_up_costs_only_its_own_probe(self):
+        write(self.repo, {'test_a.py': ''})
+        real, runtime = platform_policy.canonical_path, {'python': sys.executable, 'node': None, 'node_unavailable': 'no node'}
+        long = 'a' * 300
+        (self.repo / 'loop').symlink_to('loop')
+        for path, error in ((f'{long}.test.js', None), ('loop/x.test.js', None), ('denied.test.js', PermissionError(13, 'denied')),
+                            ('loop.test.js', RuntimeError('Symlink loop')), ('odd.test.js', ValueError('embedded null byte'))):
+            def lookup(value, **options):
+                if error and Path(value).name == path:
+                    raise error
+                return real(value, **options)
+            with (self.subTest(path=path[:20]), mock.patch.object(platform_policy, 'canonical_path', side_effect=lookup),
+                  mock.patch.object(probes, 'execute', return_value=(1, '', '', False)) as launch):
+                result = probes.run_probe(dict(kind='js_test', path=path, target=''), 'x', self.repo, self.scratch, (), runtime)
+                self.assertNoCredit(result, 'cannot be looked up' if error else 'Test file')
+                launch.assert_not_called()
+                probes.run_probe(dict(kind='unittest', path='test_a.py', target='A.test_b'), 'y', self.repo, self.scratch, (), runtime)
+                launch.assert_called_once()
 
 
 class BeforeBilling(Fixture):
@@ -952,17 +1155,19 @@ class Case(unittest.TestCase):
 ''', 'test_plain.py': 'import unittest\nclass Case(unittest.TestCase):\n def test_fails(self): self.assertEqual(1, 2)\n'
                  ' def test_import(self):\n  try: import _absent\n  except ImportError: pass\n  self.fail()\n'})
         self.assertCredit(self.probe('unittest', 'test_tls.py', 'Case.test_https'), 0)
-        shared = repr(tuple(f'{prefix}/' for prefix in probes.SHARED_PREFIXES))
-        self.assertEqual(probes.UNITTEST.count(shared), 2)
+        shared = repr(tuple((f'{prefix}/', manager) for prefix, (manager, _) in probes.SHARED_PREFIXES.items()))
+        self.assertEqual(probes.UNITTEST.count(shared), 1)
         library = Path(_ssl.__file__)
-        elsewhere = probes.UNITTEST.replace(shared, repr((f'{library.parent}/', f'{library.resolve().parent}/')))
-        hint = "Start a new run with Homebrew's Python"
+        # As if the library belonged to MacPorts and this Python did not.
+        elsewhere = probes.UNITTEST.replace(shared, repr(tuple((f'{path}/', 'MacPorts') for path in dict.fromkeys(
+            (library.parent, library.resolve().parent)))))
+        hint = "Start a new run with MacPorts's Python"
         with self.denying(library):
             result = self.probe('unittest', 'test_tls.py', 'Case.test_https')
             self.assertIn('HTTPSConnection', result['output'])  # The test saw only an AttributeError.
             self.assertNoCredit(result, 'the sandbox blocked a library')
             self.assertIn(library.name, result['output'])
-            self.assertNotIn(hint, result['output'])  # Its library is in its own directory.
+            self.assertNotIn('Start a new run', result['output'])  # Its library is in its own directory.
             with mock.patch.object(probes, 'UNITTEST', elsewhere):
                 self.assertNoCredit(self.probe('unittest', 'test_tls.py', 'Case.test_https'), hint)
                 write(self.repo, {'test_top.py': 'import ssl, unittest\nclass Case(unittest.TestCase):\n def test_a(self): pass\n'})
@@ -1062,9 +1267,114 @@ test('{name}', () => {{
         with mock.patch.dict(os.environ, PATH=str(self.root / 'bin')):
             self.assertEqual(probes.node_identity(), (self.runtime['node'], ''))
             # An image that starts a different executable is not the Node it claims to be.
-            other = subprocess.CompletedProcess([], 0, json.dumps([str(self.root / 'tools/mise'), '1']), '')
-            with mock.patch.object(probes.subprocess, 'run', return_value=other):
+            other = [str(self.root / 'tools/mise'), '1']
+            with mock.patch.object(probes, 'node_report', return_value=other):
                 self.assertIn('started another executable', probes.node_identity()[1])
+
+    @unittest.skipUnless(NODE, 'needs node')
+    def test_node_reports_its_version_without_reaching_the_checkout(self):
+        node = self.repo / 'bin/node'  # A checkout may put its own Node first on PATH.
+        node.parent.mkdir()
+        shutil.copy(self.runtime['node']['path'], node)
+        write(self.repo, {'lib/x': '', 'secret': 'checkout secret'})
+        write(self.root, {'outside': 'outside secret'})
+        with (mock.patch.dict(os.environ, PATH=str(node.parent)), mock.patch.object(policy, 'profile', wraps=policy.profile) as built,
+              mock.patch.object(probes, 'git_directories', side_effect=AssertionError('no checkout is involved'))):
+            identity, reason = probes.node_identity()
+        self.assertEqual((identity['path'], identity['version'], reason), (str(node), self.runtime['node']['version'], ''))
+        reads = built.call_args.args[0]
+        self.assertIn(self.repo / 'lib', reads)
+        self.assertNotIn(self.repo, reads)
+        import socket
+        server = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(server.close)
+        script = f'''
+const fs = require('fs'), code = action => {{ try {{ action(); return 'allowed'; }} catch (error) {{ return error.code; }} }};
+const result = {{read: code(() => fs.readFileSync({json.dumps(str(self.root / 'outside'))})),
+  checkout: code(() => fs.readFileSync({json.dumps(str(self.repo / 'secret'))})),
+  write: code(() => fs.writeFileSync({json.dumps(str(self.root / 'written'))}, 'x')),
+  spawn: require('child_process').spawnSync('/bin/ls').error?.code || 'allowed'}};
+require('net').connect({server.getsockname()[1]}, '127.0.0.1').on('connect', function () {{ this.destroy(); show('allowed'); }})
+  .on('error', error => show(error.code));
+const show = connect => console.log(JSON.stringify({{...result, connect}}));'''
+        # Control: outside the sandbox everything it tries works.
+        free = subprocess.run([node, '-e', script], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(set(json.loads(free).values()), {'allowed'})
+        (self.root / 'written').unlink()
+        confined = probes.execute(probes.NODE, [str(node), '-e', script], self.scratch, None, self.scratch, (), self.runtime)
+        self.assertEqual((confined[0], set(json.loads(confined[1]).values())), (0, {'EPERM'}), confined)
+        self.assertFalse((self.root / 'written').exists())
+        self.assertEqual([*self.root.glob('.consensus-canary-*'), *self.root.glob('consensus-guard-*')], [])
+        # In a prefix shared with services, a tool reads the packages and nothing else.
+        shared = self.root / 'shared'
+        write(shared, {'lib/x': '', 'etc/x': '', 'var/x': ''})
+        (shared / 'bin').mkdir()
+        shutil.copy(node, shared / 'bin/node')
+        script = f'''for (const name of ['lib', 'etc', 'var']) {{
+  try {{ require('fs').readFileSync({json.dumps(str(shared))} + `/${{name}}/x`); console.log(name, 'read'); }}
+  catch (error) {{ console.log(name, error.code); }} }}'''
+        with mock.patch.object(probes, 'SHARED_PREFIXES', {shared: ('MacPorts', ('lib', 'libexec'))}):
+            result = probes.execute(probes.NODE, [str(shared / 'bin/node'), '-e', script], self.scratch, None, self.scratch, (),
+                                    self.runtime)
+        self.assertEqual(result[1].split(), ['lib', 'read', 'etc', 'EPERM', 'var', 'EPERM'], result)
+        # An image the kernel cannot execute is an unusable Node, not lost confinement.
+        node.write_bytes(probes.MACH_O[0] + b'x' * 64)
+        with mock.patch.dict(os.environ, PATH=str(node.parent)):
+            self.assertIn('cannot be executed', probes.node_identity()[1])
+
+    def test_a_git_that_cannot_run_is_refused_before_billing(self):
+        write(self.repo, {'a': 'committed text'})
+        commit, called, native = self.commit(), self.root / 'called', self.runtime['git']
+        script = f'#!/bin/sh\necho x >> {called}\nexec {native} "$@"\n'
+        write(self.root, {'wrapper/git': script, 'tools/mise': script, 'other/git': ''})
+        for path in ('wrapper/git', 'tools/mise'):
+            (self.root / path).chmod(0o755)
+        (self.root / 'shims').mkdir()
+        (self.root / 'shims/git').symlink_to(self.root / 'tools/mise')
+        for name in ('wrapper', 'shims'):
+            for found, developer in ((self.root / name / 'git', False), ('/usr/bin/git', True)):  # On PATH, or from xcrun.
+                answer = subprocess.CompletedProcess([], 0, f'{self.root / name / "git"}\n', '')
+                with (self.subTest(name=name, developer=developer), mock.patch.object(probes.shutil, 'which', return_value=str(found)),
+                      mock.patch.object(probes.subprocess, 'run', return_value=answer),
+                      self.assertRaisesRegex(OSError, 'shim or a wrapper, not Git itself')):
+                    probes.git_executable()
+        # Whatever the image check misses, the sandbox trial refuses, before any exchange.
+        for runtime, message in (({**self.runtime, 'git': str(self.root / 'wrapper/git')}, 'Git at .* cannot run in the macOS'),
+                                 ({**self.runtime, 'git': self.runtime['python']}, 'Git at .* cannot run .*exit 0: Python 3')):
+            with mock.patch.object(self, 'runtime', runtime), self.assertRaisesRegex(Failed, message) as caught:
+                self.turn([runtime] * 2)
+            self.assertNotIsInstance(caught.exception, Aborted)
+            self.assertEqual(self.exchanges, 0)
+        self.assertFalse(called.exists())
+        subprocess.run([self.root / 'wrapper/git', '--version'], check=True, capture_output=True)
+        self.assertTrue(called.exists())  # Control: running one leaves the marker.
+        self.turn([self.runtime] * 2)
+        self.assertEqual(self.exchanges, 2)
+        self.assertEqual(self.probe('git_history', 'a', commit)['status'], 'source')
+
+    def test_a_python_test_cannot_find_the_result_token_in_its_arguments(self):
+        write(self.repo, {'test_a.py': '''import os, sys, unittest
+class A(unittest.TestCase):
+    def test_looks(self):
+        print('input', os.read(0, 10), len(sys.orig_argv))
+        for value in (*sys.orig_argv, *os.environ.values()): self.assertNotRegex(value, r'\\b[0-9a-f]{32}\\b')
+    def test_fails(self): self.fail()
+    def test_exits(self): os._exit(0)
+'''})
+        token = 'a1' * 16
+        with mock.patch.object(probes.secrets, 'token_hex', return_value=token):
+            result = self.probe('unittest', 'test_a.py', 'A.test_looks')
+        self.assertCredit(result, 0)
+        self.assertIn("input b''", result['output'])
+        self.assertNotIn(token, json.dumps(result))
+        self.assertCredit(self.probe('unittest', 'test_a.py', 'A.test_fails'), 1)
+        self.assertNoCredit(self.probe('unittest', 'test_a.py', 'A.test_exits'), 'terminal result')
+        real = probes.execute
+        for sent in (None, b'', b'short', b'f' * 33, b'G' * 32):
+            def execute(*args, stdin, **options):
+                return real(*args, stdin=sent, **options)
+            with self.subTest(sent=sent), mock.patch.object(probes, 'execute', side_effect=execute):
+                self.assertNoCredit(self.probe('unittest', 'test_a.py', 'A.test_looks'), 'received no result token')
 
     def test_a_missing_receipt_aborts(self):
         write(self.repo, {'test_a.py': 'import unittest\nclass A(unittest.TestCase):\n def test_b(self): pass\n'})
