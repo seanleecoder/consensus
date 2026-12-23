@@ -1,0 +1,27 @@
+name: macos
+
+# GitHub often has no macOS runner free, which turned every push and pull request red.
+# It runs for Mac-only code. Otherwise start it by hand before a release, or run the suite
+# on a real Apple Silicon Mac (macos-latest is arm64).
+on:
+  workflow_dispatch:
+  pull_request:
+    # Code that only a Mac can test. Everything else runs on Linux.
+    paths:
+      - .github/workflows/macos.yml
+      - consensus_core/darwin_*.py
+      - consensus_core/disposable.py
+      - consensus_core/platform_policy.py
+      - consensus_core/sleep_guard.py
+      - tools/disposable_copy.py
+      - tests/test_darwin_probes.py
+      - tests/test_mac_workflows.py
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+    with:
+      os: macos-latest
