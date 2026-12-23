@@ -27,6 +27,11 @@ cancellation controls in `tests/test_antigravity_gates.py` use `tests/procfs.py`
 (`/proc/PID/stat` on Linux/Termux and `libproc`/`sysctl` on macOS) and run on
 macOS, Linux and Termux.
 
+CI runs the suite on Linux. The `macos` workflow runs it on Apple Silicon for pull
+requests that change Mac-only code (its `paths` list). GitHub often has no macOS
+runner free, so other changes do not wait for one: before a release, start the
+workflow by hand or run the suite on a Mac.
+
 Before running live gates or qualifying a new host, check readiness and replay
 the sanitized acceptance corpus without model calls:
 
