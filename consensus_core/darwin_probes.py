@@ -168,7 +168,9 @@ const token = input.toString('latin1', 0, size);
 if (!/^[0-9a-f]{32}$/.test(token)) { errWrite('js_test bootstrap received no result token\n'); exit(125); }
 const pattern = target && '^' + target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
 const missing = new RegExp('\\b(?:EPERM|EACCES|EFBIG|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)\\b|\\bgetaddrinfo E[A-Z_]+'
-                           + '|Cannot find (?:module|package)\\b|file system sandbox blocked');
+                           + '|Cannot find (?:module|package)\\b|file system sandbox blocked'
+                           // Vitest's default pool is a child process, where these work. The sandbox leaves only threads.
+                           + '|\\bprocess\\.\\w+\\(\\) is not supported in workers\\b');
 function prerequisite(value, depth = 0, seen = new Set()) {
   if (typeof value === 'string') return missing.test(value) ? value.slice(0, 500) : '';
   if (!value || typeof value !== 'object' || depth > 6 || seen.has(value)) return '';
@@ -309,10 +311,11 @@ def installation(shared, trees, root, marker):
                          for path in root.glob(marker)) else []
 
 
-def toolchain(executable, prefix=None, *, narrow=False):
+def toolchain(executable, prefix=None):
     """(directories, files) one tool needs. The shared prefixes also hold service data, so they contribute their
     package trees and the tool's own verified directory. Homebrew's Node also exits at startup if it may not read its
-    OpenSSL configuration; Python and Git do not need it. narrow reads no more of a private installation than lib."""
+    OpenSSL configuration; Python and Git do not need it. Elsewhere only Python names its installation (prefix). The
+    directory around another tool's bin may hold anything, even a Node header beside service data, so only its lib counts."""
     for shared, (manager, trees) in SHARED_PREFIXES.items():
         if executable.is_relative_to(shared) or (prefix and platform_policy.canonical_path(prefix).is_relative_to(shared)):
             node = executable.name == 'node'
@@ -322,9 +325,7 @@ def toolchain(executable, prefix=None, *, narrow=False):
                      *(installation(shared, trees, root, marker) if root else ())],
                     [executable, *(openssl_configuration(shared) if node and manager == 'Homebrew' else ())])
     if prefix is None and executable.parent.name == 'bin':
-        prefix = executable.parent.parent
-    if prefix and narrow:
-        prefix = prefix / 'lib'
+        prefix = executable.parent.parent / 'lib'
         if not prefix.is_dir() or platform_policy.canonical_path(prefix) != prefix:
             prefix = None
     return ([prefix] if prefix else []), [executable]
@@ -683,13 +684,13 @@ def js_runner(repo, test):
 
 def grants(repo, scratch, protected, runtime, executable):
     """(read directories, single files, protected locations), all canonical and checked. scratch may be None before a
-    run has one. Without a repo, only the tools are readable, and as little of them as they need."""
+    run has one. Without a repo, only the tools are readable."""
     canonical = platform_policy.canonical_path
     private = protected_paths(protected)
     python = Path(runtime['python'])
     roots, files = [repo, *git_directories(repo)] if repo else [], [WORKER]
     for tool in dict.fromkeys((python, executable)):
-        directories, names = toolchain(tool, Path(sys.base_prefix)) if tool == python else toolchain(tool, narrow=not repo)
+        directories, names = toolchain(tool, Path(sys.base_prefix)) if tool == python else toolchain(tool)
         roots.extend(directories)
         files.extend(names)
     roots, files = sorted({canonical(path) for path in roots}), [canonical(path) for path in files]

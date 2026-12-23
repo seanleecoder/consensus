@@ -152,8 +152,8 @@ of review records outside the checkout.
 
 Each probe is one process under a fixed Seatbelt profile that denies by default:
 
-- Reads cover the checkout, its Git directories, the Python, Git and Node
-  installations, Apple's base profile and private scratch. Homebrew and MacPorts keep
+- Reads cover the checkout, its Git directories, the Python installation, Git and Node
+  with the `lib` directory beside their `bin`, Apple's base profile and private scratch. Homebrew and MacPorts keep
   service data in the same prefix, so a tool installed there reads only the package
   directories (`Cellar`, `opt` and `lib`, or `lib` and `libexec`), never `etc` or `var`.
   A Python or Node with its own directory inside such a prefix, for example a Miniconda
@@ -170,8 +170,8 @@ Each probe is one process under a fixed Seatbelt profile that denies by default:
 
 `new` and every later turn refuse, before any billed call, a setup that no probe could
 use: a checkout or its Git directory under `~/.config` or another protected location,
-Consensus itself, Python or Git installed in one, or a Python or Git whose installation
-contains one, such as `~/.local/bin/git`. A `git` on `PATH` that is a version manager's
+Consensus itself, Python or Git installed in one, or a Python whose installation
+contains one. A `git` on `PATH` that is a version manager's
 shim or a wrapper script is refused without running it, because the sandbox would not let
 it start the real Git. They also start Python and Git once in the sandbox, without running
 anything from the checkout, and refuse one that cannot start there. A run
@@ -231,6 +231,9 @@ These cases are reported as an unresolved prerequisite and earn no credit:
   `npm test -- --config x`.
 - The test needs the network, a child process or a checkout write. A test that
   swallows the denial leaves nothing to classify.
+- A Vitest test needs its own process, for example for `process.chdir()`. Vitest's default
+  `forks` pool gives it one, but the sandbox denies child processes, so probes always use
+  the `threads` pool, whatever the project configures.
 - A `package.json` that selects the runner is unreadable, damaged or links outside the
   checkout.
 - `node` on `PATH` is a version manager's shim (asdf, mise, Volta, nodenv) or a wrapper

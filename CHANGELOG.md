@@ -32,6 +32,10 @@
   Homebrew or MacPorts prefix work. A test path that cannot be looked up no longer ends the
   batch, and the result token is no longer in the probe's arguments. Restart open verified
   macOS runs and renew their local receipts.
+- On macOS, a Node or Git outside Homebrew and MacPorts makes only its own file and the `lib`
+  directory beside its `bin` readable, no longer everything around that `bin`. A Vitest test
+  that calls `process.chdir()` or another function that worker threads lack is unavailable
+  instead of failed. Restart open verified macOS runs and renew their local receipts.
 - An Antigravity qualification no longer depends on the model. The qualifier runs on
   the cheapest model measured to pass (`GATE_MODEL`), and consensus runs use the model
   selected in agy unless `CONSENSUS_AGY_MODEL` is set.

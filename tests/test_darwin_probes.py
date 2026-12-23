@@ -295,8 +295,6 @@ class Profile(Fixture):
                     self.assertNotIn(conf, probes.toolchain(node)[1])
                 shutil.rmtree(shared / 'etc')
                 self.assertEqual(probes.toolchain(node)[1], [node])  # No configuration, or no etc at all.
-        self.assertEqual(probes.toolchain(Path('/x/node/v1/bin/node'))[0], [Path('/x/node/v1')])
-        self.assertEqual(probes.toolchain(Path('/x/odd/node'))[0], [])
 
     def test_a_runtime_inside_a_shared_prefix_adds_only_its_own_directory(self):
         shared = self.root / 'shared'
@@ -324,13 +322,17 @@ class Profile(Fixture):
                     self.assertEqual(probes.toolchain(shared / f'{name}bin/node')[0], packages, name)
                 for prefix in (shared, shared / 'var/db', shared / 'tools'):
                     self.assertEqual(probes.toolchain(shared / 'bin/python3', prefix)[0], packages, prefix)
-        # Asking a private Node for its version needs no more than its libraries.
-        write(self.root, {'local/bin/node': '', 'local/lib/x': '', 'bare/bin/node': '', 'linked/bin/node': ''})
-        (self.root / 'linked/lib').symlink_to(outside)
-        for name, wide, narrow in (('local', ['local'], ['local/lib']), ('bare', ['bare'], []), ('linked', ['linked'], [])):
-            node = self.root / name / 'bin/node'
-            self.assertEqual(probes.toolchain(node)[0], [self.root / path for path in wide])
-            self.assertEqual(probes.toolchain(node, narrow=True)[0], [self.root / path for path in narrow])
+
+    def test_a_tool_elsewhere_reads_only_the_libraries_beside_its_bin(self):
+        # pkgsrc also installs the Node header into a prefix that holds service data.
+        write(self.root, {'pkg/lib/x': '', 'pkg/include/node/node_version.h': '', 'pkg/etc/x': '', 'outside/x': '',
+                          'linked/bin/x': ''})
+        (self.root / 'linked/lib').symlink_to(self.root / 'outside')
+        for name, granted in (('pkg/bin', ['pkg/lib']), ('bare/bin', []), ('linked/bin', []), ('odd', [])):
+            for tool in ('node', 'git'):
+                with self.subTest(name=name, tool=tool):
+                    path = self.root / name / tool
+                    self.assertEqual(probes.toolchain(path), ([self.root / item for item in granted], [path]))
 
 
 class RunnerChoice(Fixture):
@@ -537,6 +539,7 @@ describe('math (a+b)', () => {
   test('is denied', () => { throw Object.assign(new Error('spawn'), {cause: {code: 'EPERM'}}); });
   test('resolves', () => { throw new TypeError('fetch failed', {cause: new Error('getaddrinfo ENOTFOUND host')}); });
   test('imports', () => { require('absent-package'); });
+  test('needs its own process', () => { throw new TypeError('process.chdir() is not supported in workers'); });
   test('exits', () => { process.exit(0); });
   test('forges', () => {
     const fs = require('fs');
@@ -565,7 +568,7 @@ describe('math (a+b)', () => {
                 self.assertCredit(self.probe('math (a+b) adds more'), 1)
                 self.assertCredit(self.probe('math (a+b) leaves fs mocked'), 0)
                 self.assertCredit(self.probe(path='pass.test.js'), 0)
-                for target in ('is denied', 'resolves', 'imports'):
+                for target in ('is denied', 'resolves', 'imports', 'needs its own process'):
                     self.assertNoCredit(self.probe(f'math (a+b) {target}'), 'prerequisite unavailable')
                 for target in ('exits', 'forges'):
                     result = self.probe(f'math (a+b) {target}')
@@ -738,7 +741,8 @@ class BeforeBilling(Fixture):
         super().setUp()
         self.home = self.root / 'home'
         self.archive = self.home / '.local/state/agent-config/consensus'
-        write(self.home, {'tools/bin/python3': '', 'tools/bin/git': '', '.local/bin/git': '', '.config/x': ''})
+        write(self.home, {'tools/bin/python3': '', 'tools/bin/git': '', '.local/bin/git': '',
+                          '.config/tools/bin/git': ''})
         self.archive.mkdir(parents=True)
         self.enterContext(mock.patch.object(Path, 'home', return_value=self.home))
         self.enterContext(mock.patch.dict(os.environ, XDG_STATE_HOME=str(self.home / '.local/state')))
@@ -789,10 +793,10 @@ class BeforeBilling(Fixture):
         config_ = self.checkout(self.home / '.config/nvim')
         linked = self.home / 'work/linked'  # Its Git metadata stays under ~/.config.
         git(config_, 'worktree', 'add', '-q', '--detach', str(linked))
-        local = {**self.runner, 'git': str(self.home / '.local/bin/git')}
+        private = {**self.runner, 'git': str(self.home / '.config/tools/bin/git')}
         for start in (self.create, self.turn):
             for name, repo, runner, message in (
-                    ('git', good, local, r'overlaps a protected location: .*\.local$'),
+                    ('git', good, private, r'overlaps a protected location: .*\.config/tools/bin/git$'),
                     ('checkout', config_, self.runner, 'overlaps a protected location'),
                     ('worktree', linked, self.runner, r'overlaps a protected location: .*\.config/nvim/\.git')):
                 with self.subTest(start=start.__name__, name=name), self.assertRaisesRegex(Failed, message):
@@ -806,12 +810,13 @@ class BeforeBilling(Fixture):
                       self.assertRaisesRegex(Failed, r'protected location: .*darwin_policy\.py$') if '.config' in worker
                       else self.assertRaises(self.Reached)):
                     start(good, self.runner)
-            with self.subTest(start=start.__name__, name='permitted'), self.assertRaises(self.Reached):
-                start(good, self.runner)
+            for place in ('tools', '.local'):  # The archive below ~/.local is not beside its bin.
+                with self.subTest(start=start.__name__, permitted=place), self.assertRaises(self.Reached):
+                    start(good, {**self.runner, 'git': str(self.home / place / 'bin/git')})
         # Callers without a repository, such as the qualifier, learn about the tools from identity().
         with (mock.patch.object(policy, 'native'), mock.patch.object(probes, 'node_identity', return_value=(None, '')),
               mock.patch.object(probes, 'python_executable', return_value=Path(self.runner['python'])),
-              mock.patch.object(probes, 'git_executable', return_value=Path(local['git'])),
+              mock.patch.object(probes, 'git_executable', return_value=Path(private['git'])),
               self.assertRaisesRegex(Failed, 'Git at .* cannot run macOS probes')):
             probes.identity()
         with (mock.patch.object(policy, 'native'),
@@ -1321,15 +1326,16 @@ const show = connect => console.log(JSON.stringify({{...result, connect}}));'''
         reads = built.call_args.args[0]
         self.assertIn(self.repo / 'lib', reads)
         self.assertNotIn(self.repo, reads)
-        # In a prefix shared with services, a tool reads the packages and nothing else.
-        write(shared, {'lib/x': '', 'etc/x': '', 'var/x': ''})
+        # In a prefix shared with services, known or not, a tool reads the packages and nothing else.
+        write(shared, {'lib/x': '', 'etc/x': '', 'var/x': '', 'include/node/node_version.h': ''})
         script = f'''for (const name of ['lib', 'etc', 'var']) {{
   try {{ require('fs').readFileSync({json.dumps(str(shared))} + `/${{name}}/x`); console.log(name, 'read'); }}
   catch (error) {{ console.log(name, error.code); }} }}'''
-        with mock.patch.object(probes, 'SHARED_PREFIXES', {shared: ('MacPorts', ('lib', 'libexec'))}):
-            result = probes.execute(probes.NODE, [str(shared / 'bin/node'), '-e', script], self.scratch, None, self.scratch, (),
-                                    self.runtime)
-        self.assertEqual(result[1].split(), ['lib', 'read', 'etc', 'EPERM', 'var', 'EPERM'], result)
+        for known in ({shared: ('MacPorts', ('lib', 'libexec'))}, {}):
+            with self.subTest(known=bool(known)), mock.patch.object(probes, 'SHARED_PREFIXES', known):
+                result = probes.execute(probes.JS, [str(shared / 'bin/node'), '-e', script], self.repo, self.repo, self.scratch,
+                                        (), self.runtime)
+                self.assertEqual(result[1].split(), ['lib', 'read', 'etc', 'EPERM', 'var', 'EPERM'], result)
 
     def test_a_git_that_cannot_run_is_refused_before_billing(self):
         write(self.repo, {'a': 'committed text'})
