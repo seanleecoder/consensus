@@ -10,12 +10,9 @@ on:
     paths:
       - .github/workflows/macos.yml
       - consensus_core/darwin_*.py
-      - consensus_core/disposable.py
       - consensus_core/platform_policy.py
-      - consensus_core/sleep_guard.py
-      - tools/disposable_copy.py
       - tests/test_darwin_probes.py
-      - tests/test_mac_workflows.py
+      - tests/test_platform_policy.py
 
 permissions:
   contents: read

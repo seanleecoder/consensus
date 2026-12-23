@@ -1,11 +1,9 @@
 """Explicit platform policy and filesystem-identity path helpers.
 
-Policies describe what each provider adapter configures per role, phase and platform
-without equating Darwin, an available CLI flag or a permission mode with effective
-isolation. Path helpers combine normalized paths with filesystem identity (st_dev,
-st_ino) and ancestor comparisons so case-insensitive APFS volumes, /private aliases
-and symlinked roots stay consistent without global case folding on case-sensitive
-volumes.
+Sandbox helpers build what each provider adapter configures on this platform. Path
+helpers combine normalized paths with filesystem identity (st_dev, st_ino) and ancestor
+comparisons so case-insensitive APFS volumes, /private aliases and symlinked roots stay
+consistent without global case folding on case-sensitive volumes.
 """
 import ctypes
 import errno
@@ -13,7 +11,6 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import platform
 import shutil
 import stat
 import sys
@@ -21,27 +18,11 @@ import unicodedata
 
 import check_env
 
-from .config import AGY_DRIVER_MODES, AGY_MODES, DRIVERS, PROVIDERS
 from .errors import Failed
 
-WORKFLOW_STATES = ('advertised', 'observed', 'qualified', 'blocked')
 _DARWIN_F_GETPATH_SIZE = 1024  # macOS MAXPATHLEN and CPython 3.11-3.13 fcntl bytes buffer cap.
 _DARWIN_PC_CASE_SENSITIVE = 11  # _PC_CASE_SENSITIVE in Darwin <sys/unistd.h>
 _LIBC = None
-
-
-AGY_DRIVER_DISCOVERY_PHASES = ('review', 'respond-discover')
-
-
-def agy_driver_phases():
-    """Map config.AGY_DRIVER_MODES to workflow phase names so CLI and policy share one source."""
-    phases = []
-    for mode in AGY_DRIVER_MODES:
-        if mode == 'respond':
-            phases.extend(('respond-candidate-only', 'respond-discover'))
-        else:
-            phases.append(mode)
-    return tuple(phases)
 
 
 def is_android(platform_name=None, *, has_android_api=None):
@@ -67,11 +48,6 @@ def platform_kind(platform_name=None, *, has_android_api=None):
     if name.startswith('linux'):
         return 'linux'
     return name
-
-
-def android_guidance_applicable(platform_name=None, *, has_android_api=None):
-    """Android/Termux-specific runtime guidance applies only on Android."""
-    return is_android(platform_name, has_android_api=has_android_api)
 
 
 def _libc():
@@ -613,193 +589,3 @@ def grok_sandbox_profile(platform_name=None):
     (Android requires the guarded text wrapper and refuses the ELF binary).
     """
     return 'read-only' if platform_kind(platform_name) == 'darwin' else 'off'
-
-
-def provider_policy(provider, phase, *, role='counterpart', platform_name=None, verify=False, static_only=False,
-                    machine=None):
-    """Explicit policy descriptor for one (provider, role, phase, platform) combination.
-
-    Never equates Darwin, an advertised flag or a permission mode with effective isolation.
-    """
-    plat = platform_kind(platform_name)
-    if provider not in PROVIDERS:
-        raise ValueError(f'unknown provider: {provider!r}')
-    if role not in ('driver', 'counterpart'):
-        raise ValueError(f'unknown role: {role!r}')
-    notes = []
-    if role == 'driver':
-        if provider not in DRIVERS:
-            return {
-                'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-                'supported': False, 'workflow_status': 'blocked',
-                'isolation_mechanism': 'none', 'isolation_enforcement': 'none',
-                'blocked_reason': f'{provider} is not registered as a driver', 'notes': notes,
-            }
-        if provider == 'antigravity':
-            if phase in AGY_DRIVER_DISCOVERY_PHASES:
-                return {
-                    'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-                    'supported': True, 'workflow_status': 'advertised',
-                    'isolation_mechanism': 'agy-read-only-agent-explicit-read-grants-backstop',
-                    'isolation_enforcement': 'unverified-cli-sandbox',
-                    'blocked_reason': None,
-                    'notes': [
-                        'Driver-side discovery runs headless agy blind review and listing with explicit '
-                        'read grants and CONSENSUS_COUNTERPART recursion refusal; read-only isolation is '
-                        'only qualified on builds that passed the read-only live gates.',
-                    ],
-                }
-            if phase in agy_driver_phases():
-                return {
-                    'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-                    'supported': True, 'workflow_status': 'advertised',
-                    'isolation_mechanism': 'outer-driver-no-headless-agy',
-                    'isolation_enforcement': 'detection-tripwire-only',
-                    'blocked_reason': None,
-                    'notes': ['Explicit --driver antigravity --with claude|codex|grok skips headless agy; '
-                              'interactive orchestration still requires live qualification per peer.'],
-                }
-            return {
-                'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-                'supported': False, 'workflow_status': 'blocked',
-                'isolation_mechanism': 'none',
-                'isolation_enforcement': 'none',
-                'blocked_reason': f'unsupported Antigravity driver phase: {phase}',
-                'notes': notes,
-            }
-        if provider == 'grok':
-            if plat == 'android':
-                notes.append('Android requires the guarded Grok text wrapper; direct ELF agent-host is refused.')
-            return {
-                'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-                'supported': True, 'workflow_status': 'advertised',
-                'isolation_mechanism': 'prompted-read-only-no-shell' if phase in ('native-review', 'inventory')
-                                       else 'outer-driver',
-                'isolation_enforcement': 'read-only-tools-only' if phase in ('native-review', 'inventory')
-                                         else 'detection-tripwire-only',
-                'blocked_reason': None, 'notes': notes,
-            }
-        return {
-            'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-            'supported': True, 'workflow_status': 'advertised',
-            'isolation_mechanism': 'native-review-cli' if phase == 'native-review' else 'outer-driver',
-            'isolation_enforcement': 'detection-tripwire-only',
-            'blocked_reason': None, 'notes': notes,
-        }
-
-    # Counterpart role policies.
-    if provider == 'codex':
-        if plat == 'darwin' and verify and phase in ('assess', 'ask', 'review', 'respond'):
-            notes.append('Darwin verified Codex turns use the inline consensus_verify Seatbelt profile '
-                         '(:minimal + read-only repo/runtime + writable scratch, network disabled, never-approve); '
-                         'native-review and non-verified turns stay read-only.')
-            return {
-                'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-                'supported': True, 'workflow_status': 'advertised',
-                'isolation_mechanism': 'codex-darwin-seatbelt-consensus-verify',
-                'isolation_enforcement': 'unverified-cli-sandbox',
-                'blocked_reason': None, 'notes': notes,
-            }
-        enforced = 'not-enforced-on-platform' if plat == 'android' else 'unverified-cli-sandbox'
-        if plat == 'android':
-            notes.append('Codex sandbox_mode="read-only" is not enforced on Termux; tripwire detects changes only.')
-        elif plat == 'darwin':
-            notes.append('Darwin Codex read-only turns use sandbox_mode="read-only" and approval_policy="never".')
-        return {
-            'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-            'supported': True, 'workflow_status': 'advertised',
-            'isolation_mechanism': 'codex-read-only-never-approve',
-            'isolation_enforcement': enforced,
-            'blocked_reason': None, 'notes': notes,
-        }
-    if provider == 'claude':
-        if verify and phase in ('assess', 'ask', 'review'):
-            mech, enf = 'claude-dontAsk-bash-allowlisted-env', 'detection-tripwire-only'
-            if plat == 'darwin':
-                notes.append('Claude Darwin Seatbelt sandboxing is held back because Claude Code sandbox '
-                             'startup creates .git directories (branches, glab-cli, remotes, worktrees, '
-                             'objects/info/commit-graphs) in fresh repositories, tripping the integrity '
-                             'snapshot; file-tool permissions.deny rules remain active.')
-        elif phase == 'native-review':
-            mech, enf = 'claude-code-review-git-read-allowlist', 'unverified-cli-sandbox'
-            if plat == 'darwin':
-                notes.append('Claude Darwin Seatbelt sandboxing is held back because Claude Code sandbox '
-                             'startup creates .git directories in fresh repositories; file-tool '
-                             'permissions.deny on state_root/** remains active.')
-        else:
-            mech, enf = 'claude-dontAsk-read-only-tools-allowlisted-env', 'read-only-tools-only'
-        return {
-            'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-            'supported': True, 'workflow_status': 'advertised',
-            'isolation_mechanism': mech, 'isolation_enforcement': enf,
-            'blocked_reason': None, 'notes': notes,
-        }
-    if provider == 'grok':
-        if plat == 'android':
-            notes.append('Android requires the guarded Grok text wrapper (GROK_SANDBOX=off); ELF is refused.')
-        elif plat == 'darwin':
-            notes.append('Darwin Grok turns run under built-in --sandbox read-only (GROK_SANDBOX=read-only, '
-                         'writable scratch via TMPDIR, denied repo/.git writes, no network) with --deny rules '
-                         'and read-only staging.')
-        if verify and phase in ('assess', 'ask', 'review'):
-            if plat == 'darwin':
-                mech, enf = 'grok-darwin-seatbelt-read-only-deny-rules-staging', 'unverified-cli-sandbox'
-            else:
-                mech, enf = 'grok-shell-always-approve-deny-rules-staging', 'detection-tripwire-only'
-        else:
-            mech, enf = 'grok-read-only-no-shell-deny-rules-staging', 'read-only-tools-only'
-        return {
-            'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-            'supported': True, 'workflow_status': 'advertised',
-            'isolation_mechanism': mech, 'isolation_enforcement': enf,
-            'blocked_reason': None, 'notes': notes,
-        }
-    # Antigravity counterpart.
-    if verify:
-        if plat == 'android':
-            return {
-                'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-                'supported': True, 'workflow_status': 'blocked',
-                'isolation_mechanism': 'termux-seccomp-notif-broker',
-                'isolation_enforcement': 'enforced-by-qualified-broker',
-                'blocked_reason': 'Requires matching Termux qualification receipt for this agy build and workflow.',
-                'notes': ['Only qualified Android/AArch64 Termux runtimes admit verified Antigravity workflows.'],
-            }
-        machine = platform.machine() if machine is None else machine
-        if plat == 'darwin' and machine == 'arm64':
-            return {
-                'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-                'supported': True, 'workflow_status': 'advertised',
-                'isolation_mechanism': 'darwin-seatbelt-probe-runner',
-                'isolation_enforcement': 'enforced-by-runner',
-                'blocked_reason': None,
-                'notes': ['Consensus runs typed probes under its own Seatbelt profile. agy stays read-only: '
-                          'agy --sandbox does not block external file reads and is not used.',
-                          'Builds without matching qualification receipts run with a warning.'],
-            }
-        return {
-            'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-            'supported': False, 'workflow_status': 'blocked',
-            'isolation_mechanism': 'unqualified-native-verification',
-            'isolation_enforcement': 'none',
-            'blocked_reason': (f'Antigravity verified workflows have no qualified backend on {plat}/{machine}; '
-                               'native verification requires separate containment and capture gates.'),
-            'notes': ['Do not use another platform\'s runner or downgrade silently to static-only.'],
-        }
-    if phase == 'respond' and not static_only:
-        return {
-            'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-            'supported': False, 'workflow_status': 'blocked',
-            'isolation_mechanism': 'none', 'isolation_enforcement': 'none',
-            'blocked_reason': 'Antigravity respond requires --static-only or a qualified --verify backend.',
-            'notes': notes,
-        }
-    return {
-        'provider': provider, 'role': role, 'phase': phase, 'platform': plat,
-        'supported': phase in (*AGY_MODES, 'native-review', 'inventory', 'assess', 'ask'),
-        'workflow_status': 'advertised',
-        'isolation_mechanism': 'agy-read-only-agent-explicit-read-grants-backstop',
-        'isolation_enforcement': 'unverified-cli-sandbox',
-        'blocked_reason': None,
-        'notes': ['Read-only isolation is only qualified on builds that passed the read-only live gates.'],
-    }

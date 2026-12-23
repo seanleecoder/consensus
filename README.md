@@ -133,7 +133,6 @@ its command.
 | `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT`, `CONSENSUS_GROK_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude and Grok `--effort`, Codex `model_reasoning_effort`. Antigravity encodes effort in its model names. |
 | `XDG_STATE_HOME` | Parent of the run archive (default `~/.local/state`). |
 | `AGENT_CHECK_ROOT` | agent-check checkout for `tools/install.py` (default `../agent-check`). |
-| `CONSENSUS_PREVENT_IDLE_SLEEP` | Set to `1` on macOS to opt in to process-lifetime idle-sleep prevention (`caffeinate -i -w`) during long gates or `tools/disposable_copy.py`, with cleanup on exit. |
 
 ## Runs and the archive
 
@@ -143,25 +142,14 @@ historical name kept so existing archives stay in place; nothing else from
 agent-config is needed. Completed runs are never rewritten and stay readable;
 `consult.py list` summarises them. Delete a run directory to discard it.
 
-These read-only tools make no model calls. By default, `platform_check.py`
-probes local provider CLIs with `--version` and `--help`. Pass
-`--no-cli-probe` to skip those probes.
+These read-only tools make no model calls.
 
 ```bash
-python3 -B tools/platform_check.py --repo .             # host, CLI, scratch and policy readiness
 python3 -I -B consult.py status RUN --chain            # archived review chain and current applicability
 python3 -I -B consult.py status RUN --timing           # provider attempts and timeouts without message text
 python3 -I -B tools/replay.py --run RUN                 # pins, ledgers, telemetry
 python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
 python3 -I -B tools/aggregate.py --root ~/.local/state/agent-config/consensus
-```
-
-Opt-in disposable copy for write-requiring tests (APFS copy-on-write on macOS
-where available, bounded ordinary copy otherwise; bound to `scope_digest`,
-cleaned up on exit):
-
-```bash
-python3 -B tools/disposable_copy.py --repo . -- COMMAND ARGUMENTS
 ```
 
 For a local baseline, explicitly select a personal archive cohort:

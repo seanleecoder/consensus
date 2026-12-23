@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -362,7 +363,8 @@ def verification_runner(state=None):
         return agy_probes
     if kind == 'darwin':
         return darwin_probes
-    raise Failed(platform_policy.provider_policy('antigravity', 'review', verify=True)['blocked_reason'])
+    raise Failed(f'Antigravity verified workflows have no qualified backend on {kind}/{platform.machine()}; '
+                 'native verification requires separate containment and capture gates.')
 
 
 def check_probe_setup(runner, repo, protected=(), scratch=None):
