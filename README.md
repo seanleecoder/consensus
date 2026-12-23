@@ -65,17 +65,13 @@ lists past runs without calling a model.
 ### Uninstall
 
 ```bash
-python3 -B consensus/tools/install.py --rollback
+python3 -B consensus/tools/install.py --uninstall
 ```
 
-Run it from the checkout that installed. It removes the links that install
-created (or restores what they replaced) while they still point at this
-checkout, and leaves anything else alone. Then delete the checkouts and, if you
+Run it from the checkout that installed. It removes the links that still point
+at this checkout and leaves anything else alone. Then delete the checkouts and, if you
 want, the run archive (below). agent-check's README explains how to uninstall
 its command.
-
-Upgrading from an older layout in which the skill lived inside agent-config:
-see [docs/upgrading-from-agent-config.md](docs/upgrading-from-agent-config.md).
 
 ## What a run sends, keeps and costs
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `tools/install.py --uninstall` replaces `--rollback`: it removes the skill links that
+  point at this checkout and restores nothing. The installer no longer replaces links to
+  agent-config's old `toolkit/skills/consensus`; remove such a link by hand and install
+  again. `~/.local/state/consensus/install-backup-v2.json` is no longer used and can be
+  deleted.
 - `--with antigravity --verify` has a macOS arm64 runner for respond, respond
   `--discover` and review. agy stays read-only: Consensus runs Git history, Python
   unittest and single Jest or Vitest (Vite 8 or later) probes in its own Seatbelt
