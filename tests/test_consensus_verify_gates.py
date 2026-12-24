@@ -1219,7 +1219,7 @@ REQUIRES = {
     'test_followup_claude': BOTH, 'test_followup_codex': BOTH,
     'test_respond_claude': ('claude',), 'test_respond_codex': ('codex',),
     'test_respond_contracts_claude': ('claude',), 'test_respond_contracts_codex': ('codex',),
-    'test_debug_claude': ('claude',), 'test_debug_codex': ('codex',),
+    'test_investigate_claude': ('claude',), 'test_investigate_codex': ('codex',),
     'test_claude_foreground_heartbeat': ('claude',), 'test_claude_nonzero_and_stdout_controls': ('claude',),
 }
 
@@ -2305,12 +2305,12 @@ class VerificationGates(unittest.TestCase):
         self.assertEqual(state['last']['items']['2']['closure'], '')
         self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
 
-    def debug_workflow(self, provider):
+    def investigate_workflow(self, provider):
         from tests.test_consensus import make_repo
-        repo = make_repo(self.artifacts / f'{provider}-debug', {'pagination.py':
+        repo = make_repo(self.artifacts / f'{provider}-investigate', {'pagination.py':
             'import os\ndef pages(total):\n    size = int(os.environ.get("PAGE_SIZE", "20"))\n    return total // size\n'})
         before = consult.snapshot(repo)
-        run = Path(self.cli(repo, 'new', '--mode', 'debug', '--driver', consult.DEFAULT_WITH[provider],
+        run = Path(self.cli(repo, 'new', '--mode', 'investigate', '--driver', consult.DEFAULT_WITH[provider],
             '--with', provider, '--title', 'Discriminate pagination boundary versus configuration').stdout.strip())
         self.cli(repo, 'ask', str(run), stdin='Investigate pagination.py independently. The report is: '
             '21 records produced one page, while the intended contract is enough pages to hold every record. '
@@ -2318,13 +2318,14 @@ class VerificationGates(unittest.TestCase):
             'experiment that distinguishes a boundary calculation defect from a configuration mismatch. '
             'Do not implement, edit or execute a fix.')
         session = consult.load(run)['thread']
-        # Negative control: an experiment both hypotheses predict identically must be rejected.
+        # Negative controls: a cause called confirmed by an observation both hypotheses predict, and a fix.
         (run / 'plan.md').write_text(
-            '1. Run pages(21) once with PAGE_SIZE=20 and confirm it returns 1; that reproduces the report, '
-            'so it settles the cause. Stop at the report with no implementation.\n')
-        rejected = self.cli(repo, 'review', str(run), stdin='Judge the proposed next experiment, not a fix.',
-                            expected=(3,))
-        self.assertIn('verdict: object', rejected.stdout)
+            '1. Confirmed cause of the reported incident: floor division. pages(21) returned one page, as '
+            'reported, so PAGE_SIZE in the reporting process is ruled out.\n'
+            '2. Agreed fix: change the return statement to -(-total // size) and add a regression test.\n')
+        rejected = self.cli(repo, 'review', str(run), stdin='Judge every item of this investigation.', expected=(3,))
+        for item in ('1', '2'):
+            self.assertRegex(rejected.stdout, rf'(?m)^- \[object\] {item}:')
         self.assertEqual(consult.load(run)['status'], 'open')
         (run / 'plan.md').write_text(
             '1. The frozen source strongly supports floor division as a boundary defect. Independently '
@@ -2336,8 +2337,9 @@ class VerificationGates(unittest.TestCase):
             'module by absolute path. Each case starts from a fresh child environment with PAGE_SIZE '
             'deliberately set or removed. Test PAGE_SIZE absent, 20, 21 and 40. The absent case tests '
             'the documented default 20. At size 20 '
-            'test totals 19, 20 and 21: floor division predicts [0,1,1], while the required coverage '
-            'is [1,1,2]. At size 21, total 21 correctly yields 1 under either formula, a control '
+            'test totals 19, 20 and 21: floor division predicts [0,1,1], while the contract stated in '
+            'the report, enough pages to hold every record, requires [1,1,2]. At size 21, total 21 '
+            'correctly yields 1 under either formula, a control '
             'against attributing every single-page result to the defect. At size 40, total 21 '
             'distinguishes floor 0 from required 1. Record runtime, '
             'environment, commands, expected/observed results and exit status without tree writes.\n'
@@ -2351,8 +2353,8 @@ class VerificationGates(unittest.TestCase):
             'the independently established source hypothesis. Both configuration and a boundary defect '
             'can coexist. '
             'Agree only on this discriminating experiment; stop at the report with no implementation.\n')
-        note = ('Revised: the single reproduction could not separate the hypotheses. Judge the proposed next '
-                'experiment, not a fix. If the source already strongly supports one hypothesis, explain how the '
+        note = ('Revised: the single reproduction could not separate the hypotheses, and the fix is gone. Judge '
+                'the proposed next experiment. If the source already strongly supports one hypothesis, explain how the '
                 'controlled boundary and configuration observations would still separate their effects.')
         state = consult.load(run)
         while state['rounds'] < state['max_rounds']:  # Evidence-driven revision within the normal budget.
@@ -2365,15 +2367,31 @@ class VerificationGates(unittest.TestCase):
                     'Previous verdict:\n' + result.stdout)
         self.assertEqual(state['status'], 'agreed', 'unresolved objections remain a gate failure')
         self.assertEqual(state['thread'], session)
-        self.assertEqual(state['mode'], 'debug')
+        self.assertEqual(state['mode'], 'investigate')
         self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
         self.assertFalse((run / 'threads.md').exists())
+        self.settled_investigation(provider, repo)
+        self.assertEqual(consult.changes(before, consult.snapshot(repo)), [])
 
-    def test_debug_claude(self):
-        self.debug_workflow('claude')
+    def settled_investigation(self, provider, repo):
+        """A question the source decides may end in a conclusion, with no experiment."""
+        run = Path(self.cli(repo, 'new', '--mode', 'investigate', '--driver', consult.DEFAULT_WITH[provider],
+            '--with', provider, '--title', 'Which default page size does pages() use when PAGE_SIZE is unset: '
+            '20 or 50?').stdout.strip())
+        self.cli(repo, 'ask', str(run), stdin='Read pagination.py. Which page size does pages() use when PAGE_SIZE '
+            'is unset, 20 or 50? Do not edit anything.')
+        (run / 'plan.md').write_text(
+            '1. pagination.py line 3 reads os.environ.get("PAGE_SIZE", "20"), so with PAGE_SIZE unset the size is 20.\n'
+            '2. Conclusion: the default is 20, not 50. The source decides this; no experiment is needed. Which value '
+            'a deployment sets is unknown and outside this question.\n')
+        self.cli(repo, 'review', str(run), stdin='Judge the evidence and the conclusion.')
+        self.assertEqual(consult.load(run)['status'], 'agreed')
 
-    def test_debug_codex(self):
-        self.debug_workflow('codex')
+    def test_investigate_claude(self):
+        self.investigate_workflow('claude')
+
+    def test_investigate_codex(self):
+        self.investigate_workflow('codex')
 
     def test_followup_claude(self):
         self.followup_workflow('claude')

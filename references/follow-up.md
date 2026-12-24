@@ -291,7 +291,7 @@ identities and discovery scope. Accepted risk, duplication or out-of-scope is no
 findings are validation results; only new findings produce approved new-thread
 blocks. No replies or remote resolutions are drafted by this change.
 
-Respond runs use format 12, ordinary reviews format 11 and plan/debug format 5. Runs in
+Respond runs use format 12, ordinary reviews format 11 and plan/investigate format 5. Runs in
 any other format cannot be continued or used as a parent; supply their findings as an
 explicit source instead. Direct import closes a `won't fix` finding only when the agreed
 proposal cites a pinned user decision. Unproven tags stay active. Accepted risk

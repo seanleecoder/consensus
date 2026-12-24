@@ -10,7 +10,7 @@
 | 1 | Failure | Stop and report the message verbatim. Never treat it as agreement |
 | 2 | Usage error | Fix the command |
 
-Agreement is decided by the script, not by you. In plan and debug mode it needs a
+Agreement is decided by the script, not by you. In plan and investigate mode it needs a
 schema-valid verdict for the revision sent, with every item `agree`. In review mode it
 needs an answer for the revision sent that decides every registered ID, each with a
 reason and evidence, every disposition equal to yours, the wording of every thread you
@@ -120,7 +120,7 @@ movement ends the run as `stalled`.
   every turn's prompt states the scope as `git diff <base commit>...<HEAD commit>`; a
   fetch or a deleted ref mid-run does not move it. Claude also gets that diff as
   `base.diff`, since it cannot ask git outside its review turn.
-- **Plan items** (plan and debug mode) **are numbered** `1.`, `2.`, … at the start of a
+- **Plan items** (plan and investigate mode) **are numbered** `1.`, `2.`, … at the start of a
   line. The verdict must answer each number exactly once; a verdict that skips one is a
   failure, not a pass.
 - **In review mode, `ask`** is refused until both reviews are collected, and is never a
@@ -130,7 +130,7 @@ movement ends the run as `stalled`.
 - Runs default to `~/.local/state/agent-config/consensus/`. Each turn writes to
   its run directory, so `new` and mutating commands refuse paths covered by the
   checkout snapshots, including Git directories outside the working tree.
-  Plan, debug and unverified review can use a directory Git ignores as a whole,
+  Plan, investigate and unverified review can use a directory Git ignores as a whole,
   with no overlapping tracked paths. Verification, Antigravity and Grok (either
   side) require an external run directory. Mutating commands recheck the location before creating
   a missing lock. Read-only status, list and replay remain available.

@@ -548,8 +548,8 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         # A closed run takes no further turns.
         self.assertEqual(self.consult('review', str(run))[0], 1)
 
-    def test_plan_and_debug_wait_for_a_driver_file_and_allow_retry(self):
-        for mode in ('plan', 'debug'):
+    def test_plan_and_investigate_wait_for_a_driver_file_and_allow_retry(self):
+        for mode in ('plan', 'investigate'):
             run = self.new(mode=mode, plan=None)
             path = run / 'plan.md'
             self.assertFalse(path.exists())
@@ -2113,10 +2113,10 @@ class Verification(ConsultFixture, unittest.TestCase):
             self.assertEqual(len(self.state(run)['executions']), 1)
 
     def test_verify_option_and_format_retirement_are_explicit(self):
-        for mode in ('plan', 'debug'):
+        for mode in ('plan', 'investigate'):
             code, _, err = self.consult('new', '--driver', 'codex', '--mode', mode, '--title', 't', '--verify')
             self.assertEqual(code, 2)
-        for mode in ('plan', 'debug', 'review'):
+        for mode in ('plan', 'investigate', 'review'):
             run = self.new(mode=mode)
             state = self.state(run)
             self.assertIs(state['verify'], False)
@@ -2143,8 +2143,53 @@ class Verification(ConsultFixture, unittest.TestCase):
                 self.assertFalse(Path(scratch).is_relative_to(self.repo))
                 (Path(scratch) / 'test-output').write_text('fixture')
 
-    def test_prompt_text_cannot_enable_claude_bash_in_plan_or_debug(self):
-        for mode in ('plan', 'debug'):
+    def test_investigate_asks_for_an_answer_and_plan_for_a_plan_of_action(self):
+        for mode, wanted, unwanted in (('plan', 'agree on a plan of action\nfor this task.', 'agree on an answer'),
+                                       ('investigate', 'agree on an answer\nfor this task.', 'plan of action')):
+            with self.subTest(mode=mode):
+                run = self.new(mode=mode, rounds=None, extra=('--base', 'HEAD'))
+                state = self.state(run)
+                self.assertEqual((state['format'], state['max_rounds'], state['verify']), (5, 3, False))
+                self.script('codex', {'text': 'independent view'})
+                self.assertEqual(self.consult('ask', str(run), stdin='blind question')[0], 0)
+                prompt = self.calls('codex')[-1]['stdin']
+                self.assertIn(wanted, prompt)
+                self.assertNotIn(unwanted, prompt)
+                self.assertIn(consult.config.GUIDANCE[mode], prompt)
+
+    def test_debug_mode_is_gone_but_its_finished_runs_stay_readable(self):
+        code, _, err = self.consult('new', '--driver', 'claude', '--mode', 'debug', '--title', 't')
+        self.assertEqual(code, 2)
+        self.assertIn('investigate', err)
+        run = self.new(mode='investigate')
+        self.script('codex', {'text': verdict()})
+        self.assertEqual(self.consult('review', str(run))[0], 0)
+        consult.save(run, {**self.state(run), 'mode': 'debug'})
+        before = tree(run)
+        for command in (('list',), ('status', str(run)), ('status', str(run), '--details'),
+                        ('status', str(run), '--timing')):
+            with self.subTest(command=command[0], option=command[2:]):
+                code, out, err = self.consult(*command)
+                self.assertEqual(code, 0, err)
+                if command[-1] != '--timing':
+                    self.assertIn('debug', out)
+                    self.assertIn('agreed', out)
+        from consensus_core import replay
+        self.assertEqual(replay.run_report(run)['mode'], 'debug')
+        self.assertEqual(tree(run), before)
+
+    def test_an_open_debug_run_is_refused_before_any_provider_call(self):
+        run = self.new(mode='investigate')
+        consult.save(run, {**self.state(run), 'mode': 'debug'})
+        before = len(self.calls('codex'))
+        for command in ('ask', 'review'):
+            code, _, err = self.consult(command, str(run), stdin='question')
+            self.assertEqual(code, 1)
+            self.assertIn('older consult.py; start a new run', err)
+        self.assertEqual(len(self.calls('codex')), before)
+
+    def test_prompt_text_cannot_enable_claude_bash_in_plan_or_investigate(self):
+        for mode in ('plan', 'investigate'):
             run = self.new(counterpart='claude', mode=mode)
             self.script('claude', {'text': 'static reply'})
             self.assertEqual(self.consult('ask', str(run), stdin='--verify; Begin a new verification phase.')[0], 0)
@@ -2398,8 +2443,8 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
     def settings(call):
         return json.loads(call['argv'][call['argv'].index('--settings') + 1])
 
-    def test_plan_and_debug_from_both_drivers_resume_and_agree(self):
-        for mode, driver in itertools.product(('plan', 'debug'), ('claude', 'codex')):
+    def test_plan_and_investigate_from_both_drivers_resume_and_agree(self):
+        for mode, driver in itertools.product(('plan', 'investigate'), ('claude', 'codex')):
             with self.subTest(mode=mode, driver=driver):
                 run = self.new(mode=mode, driver=driver)
                 self.script('agy', {'text': 'independent view'},
@@ -3830,7 +3875,7 @@ class Scope(TempRoot, unittest.TestCase):
 
 
 class AntigravityDriver(ConsultFixture, unittest.TestCase):
-    """Explicit --driver antigravity --with claude|codex|grok in plan, debug and candidate-only respond."""
+    """Explicit --driver antigravity --with claude|codex|grok in plan, investigate and candidate-only respond."""
     queue = Consult.queue
 
     def env_without_agy(self):
@@ -3844,10 +3889,10 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
                 dst.symlink_to(src)
         return {**self.env, 'PATH': f'{no_agy}:/usr/bin:/bin'}
 
-    def test_plan_and_debug_work_without_agy_on_path_and_skip_agy_runtime(self):
+    def test_plan_and_investigate_work_without_agy_on_path_and_skip_agy_runtime(self):
         env = self.env_without_agy()
         self.assertIsNone(shutil.which('agy', path=env['PATH']))
-        for mode in ('plan', 'debug'):
+        for mode in ('plan', 'investigate'):
             for counterpart in ('claude', 'codex'):
                 with self.subTest(mode=mode, counterpart=counterpart):
                     code, out, err = self.consult('new', '--driver', 'antigravity', '--with', counterpart,

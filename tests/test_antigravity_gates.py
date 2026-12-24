@@ -595,8 +595,8 @@ class AntigravityGates(unittest.TestCase):
                                     'global_hooks': [], 'global_mcp_started': False,
                                     'repository_unchanged': True})
 
-    def test_production_plan_and_debug_exchanges(self):
-        self.production_exchanges((('codex', 'plan'), ('claude', 'debug')))
+    def test_production_plan_and_investigate_exchanges(self):
+        self.production_exchanges((('codex', 'plan'), ('claude', 'investigate')))
 
     def invoke_consult(self, repository, env, *args, message='', timeout=240):
         return consult.process.grouped([sys.executable, '-I', '-B', str(CONSULT), *args], message,
@@ -828,7 +828,7 @@ class AntigravityGates(unittest.TestCase):
                 markers = self.hooks(repository)
                 env = {**os.environ, 'XDG_STATE_HOME': str(self.root / f'production-state-{driver}')}
 
-                title = 'Investigate an empty average failure' if mode == 'debug' else 'Handle an empty average as None'
+                title = 'Investigate an empty average failure' if mode == 'investigate' else 'Handle an empty average as None'
                 code, out, err = self.invoke_consult(repository, env, 'new', '--driver', driver, '--with', 'antigravity',
                                                      '--mode', mode, '--title', title)
                 self.assertEqual(code, 0, err)
@@ -846,7 +846,7 @@ class AntigravityGates(unittest.TestCase):
                                              '2. Add no regression checks.\n')
                 bad, _, _ = self.invoke_consult(repository, env, 'review', str(run))
                 self.assertEqual(bad, 3, 'a concrete incorrect proposal was not rejected')
-                if mode == 'debug':
+                if mode == 'investigate':
                     corrected = ('1. The leading hypothesis is division by zero when values is empty: '
                                  'average.py divides sum(values) by len(values) without a guard.\n'
                                  '2. Next experiment: the driver calls average([]), average([2]), and '

@@ -10,7 +10,7 @@ The `non-blocking` cases accept that closure, and reject a round where the count
 retains the candidate or picks a different closure.
 It contains synthetic source descriptions only.
 These are acceptance expectations, not labels inferred from historical agreement.
-`planning.json` adds plan/debug coverage and missing-ID controls.
+`planning.json` adds plan/investigate coverage and missing-ID controls.
 `execution-streams.json` holds sanitized native shapes with terminal-result and
 malformed optional-usage controls for both providers. `mixed-sources.json` keeps
 paginated-source provenance, old anchors, a false fixed claim, an explicit user
@@ -23,7 +23,7 @@ rationale before labeling a candidate. It is a calibration seed, not a measured
 provider accuracy or false-positive rate.
 
 The subprocess suites remain the workflow corpus: test_consensus covers fresh
-review, plan/debug and interrupted capture; test_consensus_respond covers
+review, plan/investigate and interrupted capture; test_consensus_respond covers
 candidate-only independent assessment and invalid answers; test_consensus_followup
 covers linked discovery, multiple sources, original anchors, mapped/unmapped and
 contradictory replies, history and active-user decisions. Their fake providers

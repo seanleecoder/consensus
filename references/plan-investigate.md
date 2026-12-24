@@ -1,4 +1,4 @@
-## Protocol: plan and debug mode
+## Protocol: plan and investigate mode
 
 1. **Investigate first, alone.** Read the code and gather evidence until you hold a
    view of your own. Create `RUN/plan.md` for your draft. The `new` command
@@ -11,8 +11,10 @@
    point of the exercise.
 3. **Merge** into `plan.md` as numbered items (`1.`, `2.`, …), with evidence:
    - **plan** — steps, files touched, risks, and how the result will be verified.
-   - **debug** — hypotheses ranked by evidence, and the **next experiment**, chosen
-     to tell the leading hypotheses apart. Agree on what to test, not on a fix.
+   - **investigate** — findings, each with evidence (`file:line`, output), and what is
+     still unknown. End with a conclusion, ranked options, or the **next experiment**
+     and what each result would mean. Call a cause confirmed only if an observation
+     rules out the competing explanations. No fix and no implementation steps.
 4. **Review loop.** `review`, with a note answering the previous round's objections
    item by item: correct → change `plan.md`; wrong → rebut it with evidence. The
    counterpart objects or adds only for something material and names the requirement,
