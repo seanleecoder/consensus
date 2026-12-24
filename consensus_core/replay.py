@@ -129,7 +129,7 @@ def corpus_report(path):
     for case in corpus:
         started = time.monotonic()
         try:
-            if case['state']['mode'] in ('plan', 'debug'):
+            if case['state']['mode'] in ('plan', 'investigate'):
                 validate(case['answer'], case['state']['revision'], plan_ids(case['plan']), case['state']['with'])
                 accepted = agreed(case['answer'])
             else:

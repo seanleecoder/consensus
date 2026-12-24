@@ -50,9 +50,9 @@
     "accepted": false
   },
   {
-    "name": "debug-complete",
+    "name": "investigate-complete",
     "state": {
-      "mode": "debug",
+      "mode": "investigate",
       "with": "claude",
       "revision": 1
     },
@@ -78,9 +78,9 @@
     "accepted": true
   },
   {
-    "name": "debug-missing-id",
+    "name": "investigate-missing-id",
     "state": {
-      "mode": "debug",
+      "mode": "investigate",
       "with": "claude",
       "revision": 1
     },

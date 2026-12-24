@@ -2,15 +2,18 @@
 
 ## Unreleased
 
+- New mode `investigate` replaces `debug`. It covers debugging, audits, decisions and
+  comparisons, and ends in a conclusion, ranked options or the next experiment, never in a
+  fix. Finished `debug` runs stay readable; an open one needs a new run.
 - Antigravity verification runs only on macOS arm64, and without any qualification: the
   Termux runner, the local receipts and `tools/qualify_agy.py` are gone, and so are the
   unverified-build warnings. `respond --with antigravity` now always verifies; elsewhere
-  `new` refuses it and names the other counterparts. Plan, debug and plain review with
+  `new` refuses it and names the other counterparts. Plan, investigate and plain review with
   Antigravity still work everywhere. `~/.local/state/consensus/agy-qualification` is no
   longer used and can be deleted.
 - Removed `respond --static-only`.
 - Consensus reads only its current run formats: 11 (review), 12 (respond) and 5 (plan and
-  debug). Reviews and responds in formats 5 to 10, and static-only responds (13), can no longer
+  investigate). Reviews and responds in formats 5 to 10, and static-only responds (13), can no longer
   be a `--previous` parent, or be opened by `roots`, `status --chain` or `tools/replay.py`.
   `status` shows only their result. Their files stay as they are; to follow up on one, supply
   its findings as a source.

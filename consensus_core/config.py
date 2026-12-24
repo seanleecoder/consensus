@@ -83,7 +83,7 @@ MAX_DISCOVERY_RUNS = 2
 # reviewed diff, and grew by at least GROWTH_FLOOR lines.
 GROWTH_FACTOR, GROWTH_FLOOR = 2, 100
 
-ROUNDS = {'review': 6, 'respond': 6, 'plan': 3, 'debug': 3}  # Default --rounds.
+ROUNDS = {'review': 6, 'respond': 6, 'plan': 3, 'investigate': 3}  # Default --rounds.
 
 DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}  # Grok and Antigravity drive only with an explicit --with.
 
@@ -93,9 +93,9 @@ PROVIDERS = ('claude', 'codex', 'antigravity', 'grok')
 
 PROMPTED_PROVIDERS = ('antigravity', 'grok')  # No native review command: blind reviews are prompted.
 
-AGY_MODES = ('plan', 'debug', 'review', 'respond')
+AGY_MODES = ('plan', 'investigate', 'review', 'respond')
 
-# Modes supported when Antigravity drives (plan/debug/candidate-only respond skip headless agy;
+# Modes supported when Antigravity drives (plan/investigate/candidate-only respond skip headless agy;
 # review and respond --discover run headless agy blind review and candidate listing).
 AGY_DRIVER_MODES = AGY_MODES
 
@@ -306,7 +306,7 @@ AGY_TEXT = {'type': 'object', 'additionalProperties': False, 'required': ['answe
             'properties': {'answer': {'type': 'string'}}}
 
 ROLE = """You are the counterpart in a consensus protocol with another AI coding agent, the
-driver. Before anything is implemented, the two of you must agree on a plan of action
+driver. Before anything is implemented, the two of you must agree on {result}
 for this task. The human sees the outcome, not each round.
 
 Rules:
@@ -390,7 +390,7 @@ AS_OF = 'The base is fixed for this run; HEAD and uncommitted changes are as of 
 FIXED = {'review': 'The base, HEAD and the uncommitted changes are fixed for this run: it stops if any '
                    'of them changes.',
          'respond': 'Local HEAD and working tree were frozen when findings were supplied.',
-         'plan': AS_OF, 'debug': AS_OF}
+         'plan': AS_OF, 'investigate': AS_OF}
 
 REVIEW_GUIDANCE = ("Every candidate finding from either review is in a registry under a numbered ID, and "
                    "the driver's proposal decides each one: retain it as a merge request review thread, with "
@@ -414,8 +414,14 @@ GUIDANCE = {
     'plan': "The plan lists implementation steps, files touched, risks and how the result will "
             "be verified. Check that it solves the task, fits the codebase, and that the "
             "verification would actually catch a failure.",
-    'debug': "The plan ranks hypotheses by evidence and names the next experiment. Agree on what "
-             "to test next, not on a fix: the experiment must tell the leading hypotheses apart.",
+    'investigate': "The document answers what is true, why, or which option is better. Each item is a "
+                   "finding with its evidence, or names what is still unknown. Check every claim "
+                   "yourself. A cause is confirmed only if an observation rules out the competing "
+                   "explanations; until then it is a hypothesis. The document ends in one of three "
+                   "ways: a conclusion, ranked options with their trade-offs, or the next experiment, "
+                   "which must tell the leading hypotheses apart. Object to an ending the evidence does "
+                   "not support, and to any agreed fix or implementation steps: those need a separate "
+                   "plan run.",
 }
 
 REVIEW = """Plan revision {revision}:

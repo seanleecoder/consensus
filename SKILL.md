@@ -1,13 +1,13 @@
 ---
 name: consensus
-description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or a debugging step, then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart (with verification on macOS) and an explicit outer driver in every mode; Grok Build is an optional counterpart or driver.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or an investigation (debugging, audit, decision, comparison), then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart (with verification on macOS) and an explicit outer driver in every mode; Grok Build is an optional counterpart or driver.
 ---
 
 # Consensus
 
 You are the driver: Claude Code, Codex, Grok Build or Antigravity. The counterpart
 defaults to the other of Claude Code and Codex; Antigravity is an optional
-plan/debug/review/respond counterpart and an explicit outer driver (`--driver
+plan/investigate/review/respond counterpart and an explicit outer driver (`--driver
 antigravity --with claude|codex|grok`) in every mode; Grok is an optional
 counterpart or driver in every mode. Exchange through `consult.py`; the user is
 not a relay.
@@ -25,7 +25,11 @@ needs a new agreement or the user's direction.
 | Existing threads/replies plus new regressions, even without a local parent | `respond --discover --base REF`; [respond](references/respond.md), [follow-up](references/follow-up.md) |
 | Supplied findings/fixes only | Candidate-only `respond`; [respond](references/respond.md) |
 | Follow up a completed local review | `respond --previous RUN`; add `--discover --base REF` to re-review the full branch (the chain's second and last discovery run); [follow-up](references/follow-up.md) |
-| Implementation plan or next debugging experiment | `plan` or `debug`; [plan/debug](references/plan-debug.md) |
+| Implementation steps for something already decided | `plan`; [plan/investigate](references/plan-investigate.md) |
+| Debugging, audit, decision or comparison: what is true, why, or which option | `investigate`; [plan/investigate](references/plan-investigate.md) |
+
+If the cause or the direction is not settled, use `investigate` first, even when the
+user also asks for the fix; then the user decides on a `plan` run.
 
 Do not register external threads into an ordinary fresh review: respond preserves
 raw source, provider refs, original anchors and mapped replies. Acquire all
@@ -73,25 +77,25 @@ paths. Omit it for full output. Read both raw reports and reconcile them with
 the registry even when the summary lists no new IDs. Read the saved evidence
 before acting on objections, changes or blocked checks.
 
-For plan/debug, create `RUN/plan.md` with numbered items before review. Review/respond
+For plan/investigate, create `RUN/plan.md` with numbered items before review. Review/respond
 use `RUN/proposal.json`; the script renders plan.md. Registry, sources, answers,
 transcript and final outcome remain saved. Agreed reviews add `threads.md`.
 `--rounds` defaults to six for review/respond, three otherwise.
 Ordinary reviews use format 11 with explicit closure/relationship fields;
 read [ordinary closures](references/ordinary-closures.md). Verified respond uses
-format 12, and plan/debug stays at 5.
+format 12, and plan/investigate stays at 5.
 Runs in any other format, open or completed, require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID/GROK_SESSION_ID. Pass
 `--driver claude|codex|grok|antigravity` when several or none are set (Antigravity
 is never inferred automatically). A Grok driver always passes
 `--with claude|codex|antigravity`; an Antigravity driver always passes
-`--with claude|codex|grok`. In `plan`, `debug` and candidate-only `respond`
+`--with claude|codex|grok`. In `plan`, `investigate` and candidate-only `respond`
 (without `--discover`), driving with Antigravity starts no headless `agy`; in
 `review` (plain or `--verify`) and `respond --discover`, the driver side runs a
 headless `agy` prompted blind review and listing while the counterpart collects
 any verification credit. `--with` overrides the other-harness default; driver and counterpart
-must differ. As counterpart, Antigravity supports plan/debug and review
+must differ. As counterpart, Antigravity supports plan/investigate and review
 everywhere; respond, and review with `--verify`, need macOS on arm64. Antigravity has
 no native review command, so `findings` uses the consensus-owned blind prompt on either
 side. `--read` applies only when Antigravity is the counterpart; use narrow `new --read PATH` grants for required external files or
@@ -100,7 +104,7 @@ directories and keep credentials and history out of the grants. Leave
 only when the user names a model. See the
 [Antigravity adapter](docs/antigravity.md#consensus-provider).
 
-Grok supports plan/debug, review (plain or `--verify`) and respond, as
+Grok supports plan/investigate, review (plain or `--verify`) and respond, as
 counterpart or driver. It has no trustworthy native review, so its `findings`
 turn, on either side, is always the consensus-owned blind prompt, read-only with
 read_file/grep and no shell. Its answers are prompted and validated, not
@@ -141,7 +145,7 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
 
 - Form independent views. Review collects both headless native reviews before
   discussion; audit both raw reports against the inventories, weak claims included.
-  Plan/debug first sends a blind task, without the driver's conclusions.
+  Plan/investigate first sends a blind task, without the driver's conclusions.
 - Respond supplies frozen sources, then the driver investigates and pins an initial
   draft. Independent `assess` does not see that draft. Discovery, when selected,
   must complete both independent reviews and inventories before assessment.
@@ -184,14 +188,14 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
 | 2 | Usage error: correct the invocation |
 
 Invalid answers use no round; raw output and valid additions are retained. Three
-consecutive invalid answers fail the run, in plan/debug as in review/respond. Review progress requires counterpart
+consecutive invalid answers fail the run, in plan/investigate as in review/respond. Review progress requires counterpart
 movement, a changed unresolved set or registry growth; argument rewording alone
 does not reset stalling. Assess and review have distinct acceptance gates.
 
 Read [report](references/report.md) when the run ends. Report outcome, revision,
 rounds, counterpart, artifact paths, every candidate's decisions and unresolved
-limits; plan reports steps, debug reports the discriminating experiment and what
-each outcome means. Supplied findings remain validation results, never reposts.
+limits; plan reports steps, investigate reports the findings, what is unknown and the
+conclusion, ranked options or next experiment. Supplied findings remain validation results, never reposts.
 For failure semantics, provider constraints, snapshot scope and update gates, read
 [troubleshooting](references/troubleshooting.md). Do not interpret a clean or empty
 report as a completeness guarantee beyond its stated source/discovery scope.

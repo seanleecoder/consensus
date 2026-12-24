@@ -1,7 +1,7 @@
 # Grok Build as a consensus provider
 
 **Experimental.** Grok Build (`grok`) can be the counterpart in
-plan, debug, review (plain or `--verify`) and respond, and it can drive a run. The
+plan, investigate, review (plain or `--verify`) and respond, and it can drive a run. The
 offline suite covers the adapter against probe-shaped streams from grok 2.0.13
 (daemon route, Cursor team login). Use the [live gates](#live-gates) to check
 the installed version and login.

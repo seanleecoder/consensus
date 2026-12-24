@@ -2,8 +2,8 @@
 
 A skill that lets Claude Code and Codex agree **before** anything is implemented
 or posted: review findings, follow-up reviews after fixes and replies, supplied
-findings, an implementation plan, or the next debugging experiment. Start it from
-either CLI in words ("get consensus with Codex on …"). Your harness drives; the
+findings, an implementation plan, or an investigation of a cause or a decision.
+Start it from either CLI in words ("get consensus with Codex on …"). Your harness drives; the
 other one is called headless through `consult.py`, resumes the same thread each
 round, and answers every item with agree, object or add. A run ends in a
 **report**, never an implementation. Protocol, guarantees and limits:
@@ -16,9 +16,9 @@ This repository is the skill directory itself: the harnesses link to its root.
 
 | Counterpart | Modes | Status |
 |---|---|---|
-| Claude Code ↔ Codex | review, respond, plan, debug | Supported |
-| Antigravity (`agy`) | plan, debug and review; respond and `--verify` on macOS arm64; and explicit `--driver antigravity --with claude\|codex\|grok` across all modes (headless `agy` for discovery only) | Experimental ([docs](docs/antigravity.md)) |
-| Grok Build (`grok`) | plan, debug, review (plain or `--verify`) and respond, as counterpart or driver; blind reviews are always prompted | Experimental ([live gates](docs/grok.md#live-gates)) |
+| Claude Code ↔ Codex | review, respond, plan, investigate | Supported |
+| Antigravity (`agy`) | plan, investigate and review; respond and `--verify` on macOS arm64; and explicit `--driver antigravity --with claude\|codex\|grok` across all modes (headless `agy` for discovery only) | Experimental ([docs](docs/antigravity.md)) |
+| Grok Build (`grok`) | plan, investigate, review (plain or `--verify`) and respond, as counterpart or driver; blind reviews are always prompted | Experimental ([live gates](docs/grok.md#live-gates)) |
 
 ## Requirements
 
@@ -76,7 +76,7 @@ its command.
 ## What a run sends, keeps and costs
 
 - **Every exchange is a real model call** on the account each CLI is logged in
-  to, billed or counted against that account's quota. A plan/debug run is a
+  to, billed or counted against that account's quota. A plan/investigate run is a
   blind round plus up to 3 review rounds. Review and discovery-enabled follow-up
   run two independent reviews and inventories. Review/respond allow up to 6
   rounds and retries of invalid answers.

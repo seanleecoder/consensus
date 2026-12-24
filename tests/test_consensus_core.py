@@ -427,7 +427,7 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
         self.replay_refused(self.home / 'missing-run', 'no consensus run')
 
     def test_new_run_can_be_replayed_before_any_other_command(self):
-        for mode in ('plan', 'debug', 'review', 'respond'):
+        for mode in ('plan', 'investigate', 'review', 'respond'):
             with self.subTest(mode=mode):
                 run = self.new(mode=mode, plan=None)
                 self.assertTrue((run / 'lock').is_file())

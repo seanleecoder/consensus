@@ -318,7 +318,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                     else respond_guidance(state) if state['mode'] == 'respond' else GUIDANCE[state['mode']])
         reviewed = reviewed_note(state)
         prompt = ROLE.format(mode=state['mode'], guidance=guidance, title=state['title'],
-                             goal=goal_note(state)) \
+                             goal=goal_note(state),
+                             result='an answer' if state['mode'] == 'investigate' else 'a plan of action') \
             + (reviewed if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
     try:
         before = snapshot(repo)

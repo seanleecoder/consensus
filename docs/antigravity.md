@@ -1,11 +1,11 @@
 # Antigravity (Gemini) as a consensus counterpart
 
 **Experimental.** Claude Code, Codex and Grok Build can call Antigravity with
-`--with antigravity` for plan, debug, review and respond. Respond, and review with
+`--with antigravity` for plan, investigate, review and respond. Respond, and review with
 `--verify`, need macOS on arm64.
 
 Antigravity can also drive, in every mode, with an explicit
-`--driver antigravity --with claude|codex|grok`. Plan, debug and candidate-only respond
+`--driver antigravity --with claude|codex|grok`. Plan, investigate and candidate-only respond
 then start no headless `agy`; review and `respond --discover` use it only for the
 driver's blind review and listing. The counterpart runs any verified discussion, so
 driving does not need macOS.
@@ -206,7 +206,7 @@ CONSENSUS_AGY=1 agent-check -- python3 -B -m unittest tests.test_antigravity_gat
 
 These tests make real model calls with the existing login and save sanitized observations
 in the printed artifact directory. They cover reads outside the grants, hook and MCP
-isolation, cancellation, session resume, and a full plan, debug and review exchange.
+isolation, cancellation, session resume, and a full plan, investigate and review exchange.
 
 An exhausted account quota (`AGY_ERROR` with `RESOURCE_EXHAUSTED` and "quota reached")
 fails the affected cases as `BLOCKED … rerun after the reset`, never as a pass; a live suite

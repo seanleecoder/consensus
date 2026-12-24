@@ -1026,7 +1026,7 @@ registry.append = append
         state['format'] = 5
         consult.save(run, state)
         self.assertIn('older consult.py', self.consult('assess', str(run))[2])
-        for mode in ('review', 'plan', 'debug'):
+        for mode in ('review', 'plan', 'investigate'):
             old = self.new(mode=mode, plan=None)
             self.assertEqual(self.state(old)['format'], consult.REVIEW_FORMAT if mode == 'review' else 5)
             self.assertIsNone(consult.unusable(self.state(old)))

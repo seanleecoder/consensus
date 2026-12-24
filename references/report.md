@@ -20,7 +20,8 @@ the user, concisely:
     parent provenance limits, discovery scope (delta or full, the fallback reason and the
     earlier runs covering the rest), replies considered/unmapped and unchecked
     history. Supplied/inherited findings are validation results, not new-thread drafts.
-  - **debug** — the experiment and what each result would mean.
+  - **investigate** — the findings with evidence, what is still unknown, and the
+    conclusion, ranked options, or next experiment and what each result would mean.
 - **Not agreed** (4 only): each disputed item with both sides' decision, reason and
   evidence, plus any pending final-round addition with the details recorded for it.
 - **Next — the user chooses**, led by the verdict:
@@ -30,7 +31,8 @@ the user, concisely:
   3. **CHECKED SCOPE CLEAR** reports agreement within the checked scope.
   4. **Implement** the agreed revision: the plan, or the review's blocking `fix`
      threads only, each with at most one regression test (FIX BLOCKERS). Non-blockers
-     only when the user names them.
+     only when the user names them. An investigation has nothing to implement: offer a
+     `plan` run, or the agreed experiment.
   5. **MR review threads** (an agreed review): give the path of `RUN/threads.md`.
   6. Nothing: the run stays on disk.
 

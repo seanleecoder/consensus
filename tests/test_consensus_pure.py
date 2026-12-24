@@ -467,7 +467,7 @@ class Corpus(unittest.TestCase):
                     path.write_text(json.dumps([case]))
                     self.assertEqual(replay.corpus_report(path)[0]['accepted'], expected)
 
-    def test_plan_and_debug_replay_retains_coverage_controls(self):
+    def test_plan_and_investigate_replay_retains_coverage_controls(self):
         result = replay.corpus_report(self.root / 'planning.json')
         self.assertEqual(len(result), 4)
         self.assertEqual(sum(row['accepted'] for row in result), 2)

@@ -355,11 +355,11 @@ def quota_exhausted(stderr):
 def require_verification():
     """Consensus runs an Antigravity turn's checks itself, in a macOS sandbox that no other platform has."""
     if platform_policy.platform_kind() != 'darwin':
-        raise Failed('Antigravity verification needs macOS on arm64. Here Antigravity can take part in plan, debug '
-                     'and review without --verify; use claude, codex or grok as the respond counterpart')
+        raise Failed('Antigravity verification needs macOS on arm64. Here Antigravity can take part in plan, '
+                     'investigate and review without --verify; use claude, codex or grok as the respond counterpart')
 
 
-AGY_SUPPORT = 'antigravity requires a Claude, Codex or Grok driver in plan, debug, review or respond'
+AGY_SUPPORT = 'antigravity requires a Claude, Codex or Grok driver in plan, investigate, review or respond'
 
 
 def unsupported(state, session, prompt, capture, side='counterpart'):
