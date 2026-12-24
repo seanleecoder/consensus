@@ -77,10 +77,10 @@ For plan/debug, create `RUN/plan.md` with numbered items before review. Review/r
 use `RUN/proposal.json`; the script renders plan.md. Registry, sources, answers,
 transcript and final outcome remain saved. Agreed reviews add `threads.md`.
 `--rounds` defaults to six for review/respond, three otherwise.
-New ordinary reviews use format 11 with explicit closure/relationship fields;
+Ordinary reviews use format 11 with explicit closure/relationship fields;
 read [ordinary closures](references/ordinary-closures.md). Verified respond uses
 format 12, and plan/debug stays at 5.
-Older in-flight review/respond runs require a new run.
+Runs in any other format, open or completed, require a new run.
 
 Driver detection uses CLAUDECODE/CODEX_THREAD_ID/GROK_SESSION_ID. Pass
 `--driver claude|codex|grok|antigravity` when several or none are set (Antigravity

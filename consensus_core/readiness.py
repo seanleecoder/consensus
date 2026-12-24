@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from .config import (
-    AGY_MODES, ARCHIVE_FORMATS, DRIVERS, FORMAT, GUIDANCE, PROVIDERS, RESPOND_FORMAT, REVIEW_FORMAT,
+    AGY_MODES, DRIVERS, FORMAT, GUIDANCE, PROVIDERS, RESPOND_FORMAT, REVIEW_FORMAT,
     TERMINAL,
 )
 from .errors import Failed
@@ -38,19 +38,9 @@ def expected_format(state):
 
 
 def completed_archive(state):
-    """A finished review/respond record of any supported format: readable, never writable."""
-    return (candidate_mode(state) and state.get('format') in ARCHIVE_FORMATS
+    """A finished review/respond record: readable, never writable."""
+    return (candidate_mode(state) and state.get('format') == expected_format(state)
             and state.get('status') in TERMINAL)
-
-
-def pre_bundle_archive(state):
-    """A completed format-5 respond record that pinned one supplied envelope, before bundles/history."""
-    return completed_archive(state) and state['format'] == 5 and 'bundle' not in state.get('artifacts', {})
-
-
-def readable(state):
-    """Replay/status may read this record: current format, or a completed archive."""
-    return completed_archive(state) or state.get('format') == expected_format(state)
 
 
 def unusable(state):

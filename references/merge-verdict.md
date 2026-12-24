@@ -57,7 +57,7 @@ is disputed. A blocked check still cannot substantiate a withdrawal.
 
 A standalone `respond` without `--previous` keeps the ordinary bar.
 
-Format 9/10 parents carry agreed `non-blocking` findings and agreed `won't fix`
+Parents carry agreed `non-blocking` findings and agreed `won't fix`
 findings with a valid `risk_acceptance` citation into a child as closed history.
 They appear under "Historical findings not reassessed" and can be reopened by
 `root_id`. On direct import, a `won't fix` tag without that evidence stays active.
@@ -76,8 +76,7 @@ the discovery limit is exhausted, start a new candidate-only run without
 incurs only the depth limit. Only the user can
 authorize another run, with `new … --allow-extra-followup`. The outcome then
 records it as over budget. `consult.py roots PARENT` prints the parent's counters
-and the limits. A record from before budgets (formats 5–8) is counted by walking
-its pinned parent snapshots.
+and the limits, counted from its pinned parent snapshots.
 
 A fresh `review` (or a `respond` without `--previous`) on a branch that already
 has completed runs prints a warning and records it, because it restarts the
@@ -85,7 +84,7 @@ budget. Based runs look for prior reviews of the same named branch and check
 its reflog for earlier unmerged tips after an amend. Base-less runs look for the
 same checkout and exact HEAD. Previous links identify the remaining chain tips.
 Only a unique tip with confirmed branch identity is suggested as a parent.
-Detached or legacy records without branch identity can still produce an overlap
+Detached records without branch identity can still produce an overlap
 warning.
 Never start one, or pass `--allow-extra-followup`, unless the user asked.
 
@@ -155,7 +154,7 @@ newer run. It does not write archives or call providers.
 
 Each entry shows the archived verdict, review scope, provider-call telemetry,
 budget and any recorded override. Blocker changes use stable finding roots,
-since a finding's local ID can change between runs. Unresolved or legacy
+since a finding's local ID can change between runs. Unresolved
 verdicts do not imply that previously listed blockers were fixed. An ancestor
 can still be displayed if its original archive moved; its optional call
 telemetry is unknown unless the original archive still matches the pinned copy.
@@ -182,8 +181,8 @@ If shallow history cuts it off, the snapshot is `unknown`. When the review
 recorded a unique merge base, a different live merge base makes the snapshot
 `historical`, and multiple live merge bases make it `unknown`. Git can identify
 a shallow checkout, but a different merge base beyond its boundary stays hidden
-until more history is available. For runs without a unique pin (including some
-legacy runs, dirty root reviews and ambiguous ranges), status checks only that
+until more history is available. For runs without a unique pin (including dirty
+root reviews and ambiguous ranges), status checks only that
 a merge base is available.
 
 Version 3 snapshots record Git replacement refs and whether Git uses them in

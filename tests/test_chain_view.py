@@ -16,7 +16,7 @@ from consensus_core.storage import dumps, locked, sha256_text
 
 
 class ChainView(ConsultFixture, unittest.TestCase):
-    def archived(self, name, blockers=(), *, parent=None, disputed=False, based=True, legacy=False,
+    def archived(self, name, blockers=(), *, parent=None, disputed=False, based=True,
                  override=False, discovery=None, mode=None, base_ref='HEAD', inherited=False,
                  versioned=False, prompted=False):
         run = self.home / name
@@ -26,7 +26,7 @@ class ChainView(ConsultFixture, unittest.TestCase):
         mode = mode or ('respond' if parent else 'review')
         repo = str(self.repo)
         head = integrity.head(repo)
-        state = {'mode': mode, 'format': 5 if legacy else RESPOND_FORMAT if mode == 'respond' else REVIEW_FORMAT,
+        state = {'mode': mode, 'format': RESPOND_FORMAT if mode == 'respond' else REVIEW_FORMAT,
                  'repo': repo, 'base': base_ref if based else None,
                  'base_sha': integrity.head(repo, base_ref) if based else None,
                  'head': head, 'branch': integrity.current_branch(repo), 'dirty': integrity.dirty(repo),
@@ -47,8 +47,6 @@ class ChainView(ConsultFixture, unittest.TestCase):
             in_scope(state)
         else:
             state['scope'] = integrity.scope_digest(state)
-        if legacy:
-            del state['branch']
 
         def artifact(key, path, text):
             target = run / path
@@ -71,6 +69,7 @@ class ChainView(ConsultFixture, unittest.TestCase):
                         dest = f'sources/parent-files/{digest}.txt'
                         artifact(dest, dest, files[path])
             artifact('bundle', PINNED['bundle'], dumps(bundle).encode())
+            artifact('history', PINNED['history'], dumps({'items': []}).encode())
             if discovery:
                 state['discovery_scope'] = 'auto' if discovery == 'delta' else 'full'
                 base = state['base_sha']
@@ -600,13 +599,17 @@ class ChainView(ConsultFixture, unittest.TestCase):
         (child / 'sources/parent-snapshot.json').unlink()
         self.assertIn('chain unknown:', self.chain(child, status=1))
 
-    def test_unavailable_checkout_legacy_and_damaged_pins_are_not_current(self):
+    def test_unavailable_checkout_old_formats_and_damaged_pins_are_not_current(self):
         clean = self.archived('clean-ready')
         self.assertIn('Owner decision: Merge.', self.chain(clean))
-        old = self.archived('legacy', [('old-root', 'fix')], legacy=True)
-        self.assertIn('Snapshot: unknown (snapshot pins or refs unavailable)', self.chain(old))
-        self.assertIn('UNKNOWN — LEGACY MERGE POLICY', self.chain(old))
-        self.assertNotIn('Owner decision: Merge.', self.chain(old))
+        old = self.archived('old-format')
+        self.assertIn('Owner decision: Merge.', self.chain(old))
+        state = json.loads((old / 'state.json').read_text())
+        for format_ in (5, 7, 9):
+            (old / 'state.json').write_text(json.dumps({**state, 'format': format_}))
+            before = tree(old)
+            self.assertIn('must be a supported completed review/respond', self.chain(old, status=1))
+            self.assertEqual(before, tree(old))
 
         shutil.rmtree(self.repo)
         self.repo.mkdir()

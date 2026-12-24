@@ -3,8 +3,8 @@ from collections import Counter
 
 from .config import (
     ANSWER, ANSWER_KEYS, ASSESS_KEYS, CANDIDATE_MODES, CHECKS, CLOSURES, COMMIT_ID, DISPOSITIONS,
-    FEATURE_FORMATS, ITEM, ITEM_KEYS, LEGACY_CLOSURES, POSITIONS, PREREQUISITE, RELATION_KEYS,
-    RESPOND_VERIFY_KEYS, VERDICT, VERIFY_KEYS, WORDING,
+    ITEM, ITEM_KEYS, POSITIONS, PREREQUISITE, RELATION_KEYS,
+    VERDICT, WORDING,
 )
 from .errors import ClosureDisposition, Failed, PrerequisiteMismatch, Rejected
 
@@ -85,22 +85,6 @@ def fixed_history(item):
     return bool(item and item['closed'] and item['decision'].get('closure') == 'fixed')
 
 
-def since(state, feature):
-    """Whether the record's mode and format have a feature of FEATURE_FORMATS."""
-    first = FEATURE_FORMATS[feature].get(state.get('mode'))
-    return first is not None and state.get('format', 0) >= first
-
-
-def merge_policy(state):
-    """Whether the record uses the merge-verdict closure and accepted-risk policy."""
-    return since(state, 'merge')
-
-
-def prerequisite_required(state):
-    """Whether this record's verified items carry unresolved_prerequisite."""
-    return since(state, 'prerequisite')
-
-
 def checks_required(state):
     return bool(state.get('verify'))
 
@@ -117,15 +101,10 @@ def prerequisite_problems(items):
     return problems
 
 
-def closures_for(state):
-    """Archives before non-blocking keep the legacy set of withdrawal closures."""
-    return CLOSURES if merge_policy(state) else LEGACY_CLOSURES
-
-
 CONTRADICTION = 'ID {}: withdraw needs a closure; retain needs empty closure'
 
 
-def resolution_problems(items, registry, history, closures=CLOSURES):
+def resolution_problems(items, registry, history):
     """Resolution diagnostics paired with their retry codes."""
     problems, links = [], {}
     ids = {c['id'] for c in registry}
@@ -135,9 +114,9 @@ def resolution_problems(items, registry, history, closures=CLOSURES):
             problems.append(('closure', 'closure and relationship targets must be strings'))
             continue
         id_, closure, target, recurrence = (item[k] for k in ('id', *RELATION_KEYS))
-        if (item['disposition'] == 'withdraw' and closure not in closures) \
+        if (item['disposition'] == 'withdraw' and closure not in CLOSURES) \
                 or (item['disposition'] == 'retain' and closure != ''):
-            code = 'closure-disposition' if contradicts(item, closures) else 'closure'
+            code = 'closure-disposition' if contradicts(item) else 'closure'
             problems.append((code, CONTRADICTION.format(id_)))
         if (closure == 'duplicate') != bool(target) or target and (target not in ids or target == id_):
             problems.append(('closure', f'ID {id_}: duplicate closure needs another active duplicate_of ID, '
@@ -156,12 +135,12 @@ def resolution_problems(items, registry, history, closures=CLOSURES):
     return problems
 
 
-def contradicts(item, closures):
+def contradicts(item):
     """A disposition its own closure contradicts: withdrawn without a closure, or retained with a
     supported one. An unsupported value is a bad value, not a contradiction."""
     closure = item.get('closure')
     return (item.get('disposition') == 'withdraw' and closure == '') \
-        or (item.get('disposition') == 'retain' and closure in closures)
+        or (item.get('disposition') == 'retain' and closure in CLOSURES)
 
 
 def resolution_failure(prefix, problems):
@@ -174,10 +153,6 @@ def resolution_failure(prefix, problems):
         codes.remove('closure-disposition')
         codes.add('closure')
     return Rejected(message, *sorted(codes))
-
-
-def structured_decisions(state):
-    return since(state, 'structured')
 
 
 def combined(*errors):
@@ -193,11 +168,8 @@ def combined(*errors):
 def check_review_answer(answer, state, ids, registry, history):
     """Every acceptance check a candidate round makes on the answer itself; the replay corpus shares it."""
     prerequisite = answer_prerequisite(answer, state, ids)
-    resolution = None
-    if structured_decisions(state):
-        problems = resolution_problems(answer['items'], registry, history, closures_for(state))
-        if problems:
-            resolution = resolution_failure('invalid closure/relationships: ', problems)
+    problems = resolution_problems(answer['items'], registry, history)
+    resolution = resolution_failure('invalid closure/relationships: ', problems) if problems else None
     error = combined(prerequisite, resolution)
     if error is not None:
         raise error
@@ -227,25 +199,22 @@ def answer_prerequisite(answer, state, ids):
                   f'{state["revision"]} ({state["plan_sha"][:12]})', 'revision')
     if not isinstance(answer['items'], list) or not isinstance(answer['additions'], list):
         raise bad('items or additions is not a list', 'shape')
-    keys = RESPOND_VERIFY_KEYS if state.get('mode') == 'respond' else \
-        VERIFY_KEYS if state.get('verify') else ANSWER_KEYS
-    if structured_decisions(state) and state.get('mode') != 'respond':
-        keys = (*keys, *RELATION_KEYS)
-    prerequisite = 'check' in keys and prerequisite_required(state)
-    if prerequisite:
-        keys = (*keys, PREREQUISITE)
+    keys = (*ANSWER_KEYS, *RELATION_KEYS)
+    verified = checks_required(state)
+    if verified:
+        keys = (*keys, 'check', PREREQUISITE)
     for item in answer['items']:
         if not isinstance(item, dict) or set(item) != set(keys) \
                 or not all(isinstance(item[k], str) for k in keys):
             raise bad('item keys or types', 'fields')
         if item['disposition'] not in DISPOSITIONS or item['wording'] not in WORDING:
             raise bad(f'item {item["id"]!r}: disposition or wording', 'fields')
-        if state.get('verify') and item['check'] not in CHECKS:
+        if verified and item['check'] not in CHECKS:
             raise bad(f'item {item["id"]!r}: check must be executed, static or blocked', 'fields')
     missing, extra = coverage((i['id'] for i in answer['items']), ids)
     if missing or extra:
         raise bad(f'not every registered ID exactly once: missing {missing}, unknown or repeated {extra}', 'coverage')
-    problems = prerequisite_problems(answer['items']) if prerequisite else []
+    problems = prerequisite_problems(answer['items']) if verified else []
     if problems:
         return PrerequisiteMismatch(f'{counterpart} returned an invalid answer ({"; ".join(problems)})')
     return None
@@ -267,8 +236,7 @@ def judge(proposal, answer, checks=False, observed=False):
             status = 'wording'
         else:
             status = 'agreed'
-        responding = 'closure' in mine
-        if responding and status == 'agreed' and any(mine[k] != other[k] for k in RELATION_KEYS):
+        if status == 'agreed' and any(mine[k] != other[k] for k in RELATION_KEYS):
             status = 'disputed'
         limitation = ''
         if checks:
@@ -288,22 +256,21 @@ def judge(proposal, answer, checks=False, observed=False):
             rows[mine['id']].update(check=other['check'], limitation=limitation)
             if other.get(PREREQUISITE):
                 rows[mine['id']][PREREQUISITE] = other[PREREQUISITE]
-        if responding:
-            rows[mine['id']].update({k: other[k] for k in RELATION_KEYS})
-            rows[mine['id']].update({'driver_' + k: mine[k] for k in RELATION_KEYS})
+        rows[mine['id']].update({k: other[k] for k in RELATION_KEYS})
+        rows[mine['id']].update({'driver_' + k: mine[k] for k in RELATION_KEYS})
     return rows
 
 
-def validate_assessment(answer, ids, prerequisite=True):
-    error = assessment_prerequisite(answer, ids, prerequisite)
+def validate_assessment(answer, ids):
+    error = assessment_prerequisite(answer, ids)
     if error is not None:
         raise error
 
 
-def check_assessment(answer, ids, prerequisite, registry, history, closures, observed):
+def check_assessment(answer, ids, registry, history, observed):
     """Validate shape and coverage before collecting all three kinds of semantic problems."""
-    mismatch = assessment_prerequisite(answer, ids, prerequisite)
-    problems = resolution_problems(answer['items'], registry, history, closures)
+    mismatch = assessment_prerequisite(answer, ids)
+    problems = resolution_problems(answer['items'], registry, history)
     resolution = resolution_failure('invalid assessment: ', problems) if problems else None
     execution = None
     if any(item['check'] == 'executed' for item in answer['items']) and not observed():
@@ -313,13 +280,13 @@ def check_assessment(answer, ids, prerequisite, registry, history, closures, obs
         raise error
 
 
-def assessment_prerequisite(answer, ids, prerequisite=True):
+def assessment_prerequisite(answer, ids):
     """validate_assessment's shape and coverage checks, which raise; then the prerequisite
     mismatch, returned (or None)."""
     if not isinstance(answer, dict) or set(answer) != {'items', 'additions'} \
             or not isinstance(answer['items'], list) or not isinstance(answer['additions'], list):
         raise Rejected('invalid assessment: expected items and additions lists', 'shape')
-    keys = (*ASSESS_KEYS, PREREQUISITE) if prerequisite else ASSESS_KEYS
+    keys = (*ASSESS_KEYS, PREREQUISITE)
     for item in answer['items']:
         try:
             string_fields(item, keys, 'assessment item')
@@ -331,7 +298,7 @@ def assessment_prerequisite(answer, ids, prerequisite=True):
     missing, extra = coverage((i['id'] for i in answer['items']), ids)
     if missing or extra:
         raise Rejected(f'invalid assessment: missing {missing}, unknown or repeated {extra}', 'coverage')
-    problems = prerequisite_problems(answer['items']) if prerequisite else []
+    problems = prerequisite_problems(answer['items'])
     if problems:
         return PrerequisiteMismatch('invalid assessment: ' + '; '.join(problems))
     return None

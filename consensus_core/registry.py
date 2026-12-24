@@ -7,16 +7,15 @@ import os
 from . import discovery, platform_policy
 from .capture import execution_history
 from .config import (
-    ACTIVE_ROOT, ADDITION_KEYS, CANDIDATE_KEYS, DISPOSITIONS, INVENTORY, LINE,
-    PINNED, PROPOSAL_KEYS, RELATION_KEYS, RESPOND_ADDITION_KEYS, SIDES, SUPPLIED_KEYS, TAGS,
+    ACTIVE_ROOT, ADDITION_KEYS, CANDIDATE_KEYS, CLOSURES, DISPOSITIONS, INVENTORY, LINE,
+    PINNED, PROPOSAL_KEYS, RESPOND_ADDITION_KEYS, SIDES, SUPPLIED_KEYS, TAGS,
     THREAD_KEYS,
 )
 from .errors import Failed, FindingLocation, InvalidListing, LookupFailed
 from .integrity import (SCOPE_VERSION, changes, current_branch, dirty, entry, head, plan_digest,
                         scope_digest, scope_fingerprint, snapshot)
 from .protocol import (
-    by_root, closures_for, commit_id, coverage, fixed_history, merge_policy, resolution_problems, string_fields,
-    structured_decisions,
+    by_root, commit_id, coverage, fixed_history, resolution_problems, string_fields,
 )
 from .providers import side_of
 from .readiness import completed_archive
@@ -123,11 +122,8 @@ def ancestry(saved, files):
         manifest = snapshot['files']
         if snapshot['state']['mode'] != 'respond':
             sources = {}
-        elif PINNED['bundle'] in manifest:
+        else:
             sources = source_map(json.loads(blobs[manifest[PINNED['bundle']]]))
-        else:  # Completed respond records before multi-source bundles.
-            supplied = json.loads(blobs[manifest[PINNED['supplied']]])
-            sources = {'s1': {'source': supplied['source']}}
         yield snapshot, sources, blobs
         if 'parent' not in sources:
             return
@@ -142,8 +138,7 @@ def historical_provider_keys(saved, files):
             break
         digest = entry(json.dumps(snapshot, sort_keys=True))
         manifest = snapshot['files']
-        previous = json.loads(blobs[manifest[PINNED['history']]])['items'] \
-            if PINNED['history'] in manifest else []
+        previous = json.loads(blobs[manifest[PINNED['history']]])['items']
         for c in (h['candidate'] for h in previous):
             found.setdefault(legacy_root(c, digest), set()).update(c.get('provider_keys', []))
         # Only registry candidates are bound to this snapshot's source IDs.
@@ -236,7 +231,6 @@ def archive_snapshot(parent, repo=None):
                 raise Failed('previous run belongs to a different repository/checkout; use an explicit source snapshot')
         if not completed_archive(state):
             raise Failed('previous run must be a supported completed review/respond; use an explicit source snapshot')
-        # Verify files from older formats too, without calling their readiness gates.
         registry = candidates(parent, state)
         if [c['id'] for c in registry] != [str(n) for n in range(1, len(registry) + 1)]:
             raise Failed('previous registry IDs are not a complete ordered sequence')
@@ -287,7 +281,6 @@ def parent_snapshot(parent, repo):
         history = by_root(earlier)
         provider_keys = historical_provider_keys(saved, files)
         chain = lineage(saved, files)
-        closures = closures_for(state)
         items = {i['id']: i for i in proposal['items']}
         responses = json.loads(files[PINNED['bundle']]).get('responses', []) if PINNED['bundle'] in files else []
         active = []
@@ -296,10 +289,10 @@ def parent_snapshot(parent, repo):
                  **provenance(c, 'new', state['head'] if not state['dirty'] else '')}
             row = last['items'].get(c['id'], {})
             known_closed = row.get('status') == 'agreed' and row.get('driver') == row.get('counterpart') == 'withdraw' \
-                and row.get('driver_closure') == row.get('closure') and row.get('closure') in closures
+                and row.get('driver_closure') == row.get('closure') and row.get('closure') in CLOSURES
             # Risk the user accepted is not renegotiated in every child; its root can still be reopened.
             item = items.get(c['id'], {})
-            accepted = (merge_policy(state) and row.get('status') == 'agreed'
+            accepted = (row.get('status') == 'agreed'
                         and row.get('driver') == row.get('counterpart') == 'retain'
                         and (item.get('thread') or {}).get('tag') == "won't fix"
                         and risk_response(item, c, responses) is not None)
@@ -620,15 +613,14 @@ def collected(state, assessing=False):
                      + ', '.join(f'findings RUN --side {side}' for side in missing))
 
 
-def proposal_problems(proposal, ids, repo, responding=False):
+def proposal_problems(proposal, ids, repo):
     """Every reason proposal does not decide each registered ID exactly once, completely."""
     if not isinstance(proposal, dict) or set(proposal) != {'items'} or not isinstance(proposal['items'], list):
         return ['it must be {"items": [...]}']
     problems, given = [], []
-    keys = PROPOSAL_KEYS | set(RELATION_KEYS) if responding else PROPOSAL_KEYS
     for n, item in enumerate(proposal['items'], 1):
-        if not isinstance(item, dict) or set(item) - {'risk_acceptance'} != keys or not isinstance(item['id'], str):
-            problems.append(f'item {n}: needs exactly {sorted(keys)}, with a string id')
+        if not isinstance(item, dict) or set(item) - {'risk_acceptance'} != PROPOSAL_KEYS or not isinstance(item['id'], str):
+            problems.append(f'item {n}: needs exactly {sorted(PROPOSAL_KEYS)}, with a string id')
             continue
         given.append(item['id'])
         what = f'ID {item["id"]}'
@@ -675,21 +667,18 @@ def thread_problems(thread, what, repo):
     return problems
 
 
-def proposal_check(proposal, ids, repo, state, registry, history, responses=None):
+def proposal_check(proposal, ids, repo, state, registry, history, responses=()):
     """Every problem read_proposal refuses; replay's corpus uses the same rule."""
-    problems = proposal_problems(proposal, ids, repo, structured_decisions(state))
-    if structured_decisions(state) and not problems:
-        resolution = resolution_problems(proposal['items'], registry, history, closures_for(state))
+    problems = proposal_problems(proposal, ids, repo)
+    if not problems:
+        resolution = resolution_problems(proposal['items'], registry, history)
         problems.extend(message for _, message in resolution)
     if not problems:
         by_id = {c['id']: c for c in registry}
         for item in proposal['items']:
             if (item['thread'] or {}).get('tag') != "won't fix":
                 continue
-            # Historical corpus cases predate pinned risk citations. Live calls always pass a list.
-            if responses is None and 'risk_acceptance' not in item:
-                continue
-            if state['mode'] != 'respond' or risk_response(item, by_id[item['id']], responses or []) is None:
+            if state['mode'] != 'respond' or risk_response(item, by_id[item['id']], responses) is None:
                 problems.append(f"ID {item['id']}: won't fix requires risk_acceptance citing a pinned "
                                 'active-user response for this finding in respond mode')
     return problems

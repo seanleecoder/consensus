@@ -8,8 +8,12 @@
   `new` refuses it and names the other counterparts. Plan, debug and plain review with
   Antigravity still work everywhere. `~/.local/state/consensus/agy-qualification` is no
   longer used and can be deleted.
-- Removed `respond --static-only`. `status` shows only the result of its archived runs (format 13),
-  but the replay tool refuses them. Their files stay as they are.
+- Removed `respond --static-only`.
+- Consensus reads only its current run formats: 11 (review), 12 (respond) and 5 (plan and
+  debug). Reviews and responds in formats 5 to 10, and static-only responds (13), can no longer
+  be a `--previous` parent, or be opened by `roots`, `status --chain` or `tools/replay.py`.
+  `status` shows only their result. Their files stay as they are; to follow up on one, supply
+  its findings as a source.
 - Removed the statistics tools `tools/aggregate.py` (with `--baseline`) and
   `tools/prompt_counts.py`. `status --timing`, `status --chain` and `tools/replay.py` stay,
   and runs keep the same records.

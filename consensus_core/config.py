@@ -66,34 +66,11 @@ OBJECTIONS, NO_CONSENSUS, FAILED, USAGE = 3, 4, 1, 2
 
 FORMAT = 5
 
-# 7 added explicit structured closure decisions in ordinary reviews; 9 added the
-# non-blocking closure, the merge verdict and the chain budget; 11 adds
-# unresolved_prerequisite to verified answers (10 is respond's, so numbers stay unique).
+# Runs in any other format are refused, open or completed; their files stay on disk. Earlier numbers
+# are taken: 2 to 4 (all modes), 5 to 10 (older reviews and responds) and 13 (static-only respond).
 REVIEW_FORMAT = 11
 
-# 6 added the closure/source protocol; 8 pinned the follow-up discovery scope; 10 added the
-# non-blocking closure, the merge verdict and the chain budget; 12 adds
-# unresolved_prerequisite to assessments and verified answers.
-RESPOND_FORMAT = 12  # Older binaries must reject a run whose closures they would misread.
-
-# The first format of each mode with a feature; a mode not listed never has it.
-# structured: decisions carry closures and relationships (respond always did).
-# pinned_scope: supply pins the follow-up discovery scope.
-# merge: non-blocking closures, the merge verdict and accepted-risk citations.
-# prerequisite: verified items carry unresolved_prerequisite, nonblank exactly when blocked.
-FEATURE_FORMATS = {
-    'structured': {'review': 7, 'respond': 0},
-    'pinned_scope': {'respond': 8},
-    'merge': {'review': 9, 'respond': 10},
-    'prerequisite': {'review': REVIEW_FORMAT, 'respond': RESPOND_FORMAT},
-}
-
-# Completed review/respond records stay readable: 5 predates all bumps above; 6 is the
-# respond format before pinned discovery scope, whose discovery was always the full branch;
-# 7 and 8 are review and respond before non-blocking closures; 9 and 10 before
-# unresolved_prerequisite. 13 was static-only Antigravity respond, which is no longer supported;
-# do not reuse the number.
-ARCHIVE_FORMATS = (5, 6, 7, 8, 9, 10, REVIEW_FORMAT, RESPOND_FORMAT)
+RESPOND_FORMAT = 12
 
 # A review -> fix -> follow-up chain: at most this many linked runs, and at most this many
 # of them with fresh native discovery (the first review counts as one). A further run needs
@@ -194,7 +171,6 @@ CHECK_ENUM = {'type': 'string', 'enum': list(CHECKS)}
 VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 
 # The prerequisite that leaves this item's outcome open, or "": nonblank exactly when blocked.
-# Current schemas carry it; validation requires it from FEATURE_FORMATS['prerequisite'] on.
 PREREQUISITE = 'unresolved_prerequisite'
 
 VERIFY_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'], 'items': objects(
@@ -206,10 +182,8 @@ SOURCE_KEYS = ('kind', 'label', 'url', 'head', 'retrieval')
 
 SUPPLIED_KEYS = ('ref', 'claim', 'excerpt', 'path', 'line', 'side', 'commit', 'url')
 
-LEGACY_CLOSURES = ('fixed', 'refuted', 'duplicate', 'out-of-scope')
-
 # non-blocking: the claim is valid, but below the merge-blocking bar (MERGE_BAR).
-CLOSURES = (*LEGACY_CLOSURES, 'non-blocking')
+CLOSURES = ('fixed', 'refuted', 'duplicate', 'out-of-scope', 'non-blocking')
 
 # Retained thread tags that block a merge until fixed or decided; won't fix is accepted risk.
 BLOCKING_TAGS = ('fix', 'discuss')
@@ -226,8 +200,6 @@ RESPOND_ADDITION_KEYS = (*ADDITION_KEYS, *SOURCE_LINK_KEYS, *RELATION_KEYS)
 
 RESPOND_REGISTER_KEYS = (*sorted(REGISTER_KEYS), *SOURCE_LINK_KEYS, *RELATION_KEYS)
 
-RESPOND_VERIFY_KEYS = (*VERIFY_KEYS, *RELATION_KEYS)
-
 ASSESS_KEYS = ('id', 'disposition', 'reason', 'evidence', 'check', *RELATION_KEYS)
 
 ASSESSMENT = {
@@ -238,7 +210,7 @@ ASSESSMENT = {
 
 RESPOND_ANSWER = {**VERIFY_ANSWER, 'properties': {
     **VERIFY_ANSWER['properties'],
-    'items': objects((*RESPOND_VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check=CHECK_ENUM),
+    'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_ENUMS, check=CHECK_ENUM),
     'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 REVIEW_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'],
@@ -258,7 +230,7 @@ PINNED = {'driver': 'sources/driver-review.md', 'counterpart': 'sources/counterp
           'bundle': 'sources/bundle.json', 'history': 'sources/history.json',
           'discovery': 'sources/discovery.json'}
 
-PROPOSAL_KEYS = {'id', 'disposition', 'reason', 'evidence', 'thread'}
+PROPOSAL_KEYS = {'id', 'disposition', 'reason', 'evidence', 'thread', *RELATION_KEYS}
 
 THREAD_KEYS = {'tag', 'path', 'line', 'title', 'body'}
 

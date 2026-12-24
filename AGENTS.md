@@ -13,8 +13,8 @@ tools; `tests/` the offline suite and opt-in live gates.
 2. **The source fingerprint covers `consult.py` and `consensus_core/` only**
    (`metrics.runtime_sources` enumerates exactly those; anything else in the
    checkout, such as `tests/`, `tools/`, `agent-check` or a `.venv`, is not hashed).
-3. **Completed archives are never rewritten.** Tools read the formats in
-   `config.ARCHIVE_FORMATS`; other runs stay as plain files. The archive
+3. **Completed archives are never rewritten.** Tools read only the
+   current formats (`readiness.expected_format`); older runs stay as plain files. The archive
    path `~/.local/state/agent-config/consensus` is kept on purpose.
 4. **Run the suite before committing** (README → Tests) through agent-check.
    Missing prerequisites and empty collections are not passes.

@@ -263,14 +263,14 @@ def prerequisite_for(check, id_, prerequisites=None):
 
 
 def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, checks=None, structured=True, closures=None,
-           relations=None, prerequisites=None, legacy=False, **text):
+           relations=None, prerequisites=None, **text):
     """A review-mode answer: {id: disposition}; the fake fills in the revision it was sent.
-    With checks ({id: check}), a verify-mode answer, with unresolved_prerequisite unless legacy."""
+    With checks ({id: check}), a verify-mode answer, with unresolved_prerequisite."""
     items = [{'id': id_, 'disposition': disposition, 'reason': '' if id_ in blank else f'r{id_}',
               'evidence': ' ' if id_ in blank else f'e{id_}', 'wording': (wording or {}).get(id_, 'approve'),
               'suggestion': (suggestions or {}).get(id_, ''), **({'check': checks[id_]} if checks else {}),
               **({'unresolved_prerequisite': prerequisite_for(checks[id_], id_, prerequisites)}
-                 if checks and not legacy else {})}
+                 if checks else {})}
              for id_, disposition in decisions.items()]
     if structured:
         for item in items:

@@ -6,8 +6,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -64,8 +63,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -110,8 +108,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -168,8 +165,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": true,
-      "format": 7
+      "verify": true
     },
     "ids": [
       "1"
@@ -187,7 +183,7 @@
           "reason": "reachable boundary call",
           "evidence": "boundary.py:2 input zero",
           "thread": null,
-          "closure": "refuted",
+          "closure": "out-of-scope",
           "duplicate_of": "",
           "recurrence_of": ""
         }
@@ -205,9 +201,10 @@
           "wording": "approve",
           "suggestion": "",
           "check": "blocked",
-          "closure": "refuted",
+          "closure": "out-of-scope",
           "duplicate_of": "",
-          "recurrence_of": ""
+          "recurrence_of": "",
+          "unresolved_prerequisite": "the boundary runtime is not installed"
         }
       ],
       "additions": []
@@ -221,8 +218,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -279,8 +275,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -325,8 +320,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -383,8 +377,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": true,
-      "format": 7
+      "verify": true
     },
     "ids": [
       "1"
@@ -402,7 +395,7 @@
           "reason": "reachable boundary call",
           "evidence": "boundary.py:2 input zero",
           "thread": null,
-          "closure": "refuted",
+          "closure": "out-of-scope",
           "duplicate_of": "",
           "recurrence_of": ""
         }
@@ -420,9 +413,10 @@
           "wording": "approve",
           "suggestion": "",
           "check": "blocked",
-          "closure": "refuted",
+          "closure": "out-of-scope",
           "duplicate_of": "",
-          "recurrence_of": ""
+          "recurrence_of": "",
+          "unresolved_prerequisite": "the boundary runtime is not installed"
         }
       ],
       "additions": []
@@ -480,7 +474,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
@@ -583,7 +578,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
@@ -615,7 +611,7 @@
           "reason": "reachable boundary call",
           "evidence": "boundary.py:2 input zero",
           "thread": null,
-          "closure": "refuted",
+          "closure": "out-of-scope",
           "duplicate_of": "",
           "recurrence_of": ""
         }
@@ -632,10 +628,11 @@
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
           "suggestion": "",
-          "closure": "refuted",
+          "closure": "out-of-scope",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "blocked"
+          "check": "blocked",
+          "unresolved_prerequisite": "the boundary runtime is not installed"
         }
       ],
       "additions": []
@@ -693,7 +690,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
@@ -796,7 +794,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
@@ -828,7 +827,7 @@
           "reason": "reachable boundary call",
           "evidence": "boundary.py:2 input zero",
           "thread": null,
-          "closure": "refuted",
+          "closure": "out-of-scope",
           "duplicate_of": "",
           "recurrence_of": ""
         }
@@ -845,10 +844,11 @@
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
           "suggestion": "",
-          "closure": "refuted",
+          "closure": "out-of-scope",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "blocked"
+          "check": "blocked",
+          "unresolved_prerequisite": "the boundary runtime is not installed"
         }
       ],
       "additions": []
@@ -862,8 +862,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -914,8 +913,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -972,8 +970,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1",
@@ -1049,8 +1046,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1101,8 +1097,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1159,8 +1154,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1",
@@ -1236,8 +1230,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1302,8 +1295,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1364,8 +1356,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1422,8 +1413,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1480,8 +1470,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1546,8 +1535,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1608,8 +1596,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1666,8 +1653,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
+      "verify": false
     },
     "ids": [
       "1"
@@ -1768,7 +1754,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": [
@@ -1841,7 +1828,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": [
@@ -1903,7 +1891,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
@@ -1961,7 +1950,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
@@ -2019,7 +2009,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": [
@@ -2092,7 +2083,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": [
@@ -2154,7 +2146,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
@@ -2212,7 +2205,8 @@
           "closure": "",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
@@ -2226,8 +2220,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 9
+      "verify": false
     },
     "ids": [
       "1"
@@ -2272,66 +2265,13 @@
     "accepted": true
   },
   {
-    "name": "review-codex-non-blocking-format-7",
-    "state": {
-      "mode": "review",
-      "with": "codex",
-      "revision": 1,
-      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
-    },
-    "ids": [
-      "1"
-    ],
-    "registry": [
-      {
-        "id": "1"
-      }
-    ],
-    "proposal": {
-      "items": [
-        {
-          "id": "1",
-          "disposition": "withdraw",
-          "reason": "valid, but only a hostile same-user process can reach it",
-          "evidence": "boundary.py:2 caller is local only",
-          "thread": null,
-          "closure": "non-blocking",
-          "duplicate_of": "",
-          "recurrence_of": ""
-        }
-      ]
-    },
-    "answer": {
-      "revision": 1,
-      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "items": [
-        {
-          "id": "1",
-          "disposition": "withdraw",
-          "reason": "agreed: outside the stated threat model",
-          "evidence": "boundary.py:2 only local callers",
-          "wording": "approve",
-          "suggestion": "",
-          "closure": "non-blocking",
-          "duplicate_of": "",
-          "recurrence_of": ""
-        }
-      ],
-      "additions": []
-    },
-    "accepted": false
-  },
-  {
     "name": "review-codex-non-blocking-disputed-retain",
     "state": {
       "mode": "review",
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 9
+      "verify": false
     },
     "ids": [
       "1"
@@ -2382,8 +2322,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 9
+      "verify": false
     },
     "ids": [
       "1"
@@ -2434,8 +2373,7 @@
       "with": "codex",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": true,
-      "format": 10
+      "verify": true
     },
     "ids": [
       "1"
@@ -2473,65 +2411,13 @@
           "closure": "non-blocking",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
     },
     "accepted": true
-  },
-  {
-    "name": "respond-codex-non-blocking-format-8",
-    "state": {
-      "mode": "respond",
-      "with": "codex",
-      "revision": 1,
-      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": true,
-      "format": 8
-    },
-    "ids": [
-      "1"
-    ],
-    "registry": [
-      {
-        "id": "1"
-      }
-    ],
-    "proposal": {
-      "items": [
-        {
-          "id": "1",
-          "disposition": "withdraw",
-          "reason": "valid, but only a hostile same-user process can reach it",
-          "evidence": "boundary.py:2 caller is local only",
-          "thread": null,
-          "closure": "non-blocking",
-          "duplicate_of": "",
-          "recurrence_of": ""
-        }
-      ]
-    },
-    "answer": {
-      "revision": 1,
-      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "items": [
-        {
-          "id": "1",
-          "disposition": "withdraw",
-          "reason": "agreed: outside the stated threat model",
-          "evidence": "boundary.py:2 only local callers",
-          "wording": "approve",
-          "suggestion": "",
-          "closure": "non-blocking",
-          "duplicate_of": "",
-          "recurrence_of": "",
-          "check": "static"
-        }
-      ],
-      "additions": []
-    },
-    "accepted": false
   },
   {
     "name": "review-claude-non-blocking",
@@ -2540,8 +2426,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 9
+      "verify": false
     },
     "ids": [
       "1"
@@ -2586,66 +2471,13 @@
     "accepted": true
   },
   {
-    "name": "review-claude-non-blocking-format-7",
-    "state": {
-      "mode": "review",
-      "with": "claude",
-      "revision": 1,
-      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 7
-    },
-    "ids": [
-      "1"
-    ],
-    "registry": [
-      {
-        "id": "1"
-      }
-    ],
-    "proposal": {
-      "items": [
-        {
-          "id": "1",
-          "disposition": "withdraw",
-          "reason": "valid, but only a hostile same-user process can reach it",
-          "evidence": "boundary.py:2 caller is local only",
-          "thread": null,
-          "closure": "non-blocking",
-          "duplicate_of": "",
-          "recurrence_of": ""
-        }
-      ]
-    },
-    "answer": {
-      "revision": 1,
-      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "items": [
-        {
-          "id": "1",
-          "disposition": "withdraw",
-          "reason": "agreed: outside the stated threat model",
-          "evidence": "boundary.py:2 only local callers",
-          "wording": "approve",
-          "suggestion": "",
-          "closure": "non-blocking",
-          "duplicate_of": "",
-          "recurrence_of": ""
-        }
-      ],
-      "additions": []
-    },
-    "accepted": false
-  },
-  {
     "name": "review-claude-non-blocking-disputed-retain",
     "state": {
       "mode": "review",
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 9
+      "verify": false
     },
     "ids": [
       "1"
@@ -2696,8 +2528,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": false,
-      "format": 9
+      "verify": false
     },
     "ids": [
       "1"
@@ -2748,8 +2579,7 @@
       "with": "claude",
       "revision": 1,
       "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": true,
-      "format": 10
+      "verify": true
     },
     "ids": [
       "1"
@@ -2787,64 +2617,12 @@
           "closure": "non-blocking",
           "duplicate_of": "",
           "recurrence_of": "",
-          "check": "static"
+          "check": "static",
+          "unresolved_prerequisite": ""
         }
       ],
       "additions": []
     },
     "accepted": true
-  },
-  {
-    "name": "respond-claude-non-blocking-format-8",
-    "state": {
-      "mode": "respond",
-      "with": "claude",
-      "revision": 1,
-      "plan_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verify": true,
-      "format": 8
-    },
-    "ids": [
-      "1"
-    ],
-    "registry": [
-      {
-        "id": "1"
-      }
-    ],
-    "proposal": {
-      "items": [
-        {
-          "id": "1",
-          "disposition": "withdraw",
-          "reason": "valid, but only a hostile same-user process can reach it",
-          "evidence": "boundary.py:2 caller is local only",
-          "thread": null,
-          "closure": "non-blocking",
-          "duplicate_of": "",
-          "recurrence_of": ""
-        }
-      ]
-    },
-    "answer": {
-      "revision": 1,
-      "proposal_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "items": [
-        {
-          "id": "1",
-          "disposition": "withdraw",
-          "reason": "agreed: outside the stated threat model",
-          "evidence": "boundary.py:2 only local callers",
-          "wording": "approve",
-          "suggestion": "",
-          "closure": "non-blocking",
-          "duplicate_of": "",
-          "recurrence_of": "",
-          "check": "static"
-        }
-      ],
-      "additions": []
-    },
-    "accepted": false
   }
 ]

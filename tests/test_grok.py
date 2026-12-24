@@ -640,7 +640,7 @@ class GrokCheck(unittest.TestCase):
 
     def spec(self, tmp, schema, kind, ids=('1',), **state):
         spec = {'version': 1, 'schema': schema, 'kind': kind, 'counterpart': 'grok', 'ids': list(ids), 'history': [],
-                'state': {'mode': 'review', 'format': config.REVIEW_FORMAT, 'verify': True, 'revision': 2,
+                'state': {'mode': 'review', 'verify': True, 'revision': 2,
                           'plan_sha': 'abc', **state}}
         path = Path(tmp) / 'answer-spec.json'
         path.write_text(json.dumps(spec))
@@ -678,7 +678,7 @@ class GrokCheck(unittest.TestCase):
         item = {'id': '1', 'disposition': 'withdraw', 'reason': 'r', 'evidence': 'e', 'check': 'static',
                 'closure': '', 'duplicate_of': '', 'recurrence_of': '', 'unresolved_prerequisite': ''}
         with tempfile.TemporaryDirectory() as tmp:
-            spec = self.spec(tmp, config.ASSESSMENT, 'assessment', mode='respond', format=config.RESPOND_FORMAT)
+            spec = self.spec(tmp, config.ASSESSMENT, 'assessment', mode='respond')
             bad = self.run_check(spec, json.dumps({'items': [item], 'additions': []}))
             self.assertEqual(bad.returncode, 1)
             self.assertIn('withdraw needs a closure', bad.stdout)
@@ -1068,7 +1068,7 @@ class GrokReview(GrokFixture, unittest.TestCase):
         self.assertEqual(consult.reviewed_note(state), config.PROMPTED_DRIVER_REVIEWED)
 
     def test_respond_brief_names_branch_discovery_when_a_side_is_prompted(self):
-        base = {'mode': 'respond', 'format': config.RESPOND_FORMAT, 'discover': True}
+        base = {'mode': 'respond', 'discover': True}
         for driver, counterpart in (('claude', 'grok'), ('grok', 'codex')):
             with self.subTest(driver=driver, counterpart=counterpart):
                 guidance = consult.respond_guidance({**base, 'driver': driver, 'with': counterpart})

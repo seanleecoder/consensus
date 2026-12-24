@@ -561,25 +561,31 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
         self.assertEqual(first.read_bytes(), before)
         self.assertEqual(len(self.state(run)['executions']), 2)
 
-    def test_completed_legacy_status_is_read_only_and_does_not_request_restart(self):
+    def test_completed_status_is_read_only_and_old_formats_are_refused(self):
         run = fixtures.Consult.collect(self, theirs=['zero'])
-        for format_ in (5, 6):
-            for status in ('agreed', 'no-consensus', 'stalled'):
+        state = self.state(run)
+        for status in ('agreed', 'no-consensus', 'stalled'):
+            with self.subTest(status=status):
+                fixtures.consult.save(run, {**state, 'status': status})
+                before = fixtures.tree(run)
+                for flags in ((), ('--details',)):
+                    result = self.consult('status', str(run), *flags)
+                    self.assertEqual(result[0], 0, result)
+                    self.assertIn('Registered: 1', result[1])
+                    self.assertIn(str(run / 'outcome.md'), result[1])
+                    self.assertNotIn('start a new', result[1])
+                self.assertEqual(before, fixtures.tree(run))
+        for format_ in (5, 7, 9):
+            for status in ('open', 'agreed'):
                 with self.subTest(format=format_, status=status):
-                    state = self.state(run)
-                    state.update(format=format_, status=status)
-                    fixtures.consult.save(run, state)
+                    fixtures.consult.save(run, {**state, 'format': format_, 'status': status})
                     before = fixtures.tree(run)
-                    for flags in ((), ('--details',)):
-                        result = self.consult('status', str(run), *flags)
-                        self.assertEqual(result[0], 0, result)
-                        self.assertIn('Registered: 1', result[1])
-                        self.assertIn(str(run / 'outcome.md'), result[1])
-                        self.assertNotIn('start a new', result[1])
+                    result = self.consult('status', str(run))
+                    self.assertEqual(result[0], 0, result)
+                    self.assertIn(f'review: {status}', result[1])
+                    self.assertIn('older consult.py', result[1])
+                    self.assertNotIn('Registered', result[1])
                     self.assertEqual(before, fixtures.tree(run))
-        state.update(status='open')
-        fixtures.consult.save(run, state)
-        self.assertIn('older consult.py', self.consult('status', str(run))[1])
 
     def test_zero_exit_native_parse_failure_keeps_verbatim_output(self):
         run = self.new()
