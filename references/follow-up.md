@@ -35,7 +35,7 @@ python3 -I -B consult.py review RUN </dev/null
 
 Without additional responses, `supply RUN </dev/null` imports just the parent.
 Without a local parent, omit `--previous` and supply the earlier findings from
-pasted text or read-only PR/MR snapshots. The legacy envelope in
+pasted text or read-only PR/MR snapshots. The single-source envelope in
 [respond.md](respond.md) remains valid and normalizes to source `s1`.
 
 The local HEAD, staging state, non-ignored file contents and source bundle freeze
@@ -115,9 +115,8 @@ snapshot and cannot supply an inherited agreement claim.
 The importer verifies the registry/source pins and the archived proposal hash,
 including reconstructing the registry before any final-round additions. It checks
 the final round against state, copies the record and pins that child snapshot.
-Pending additions at a round cap remain pending. Format-5 state and counterpart
-answers were not authenticated: these checks establish a consistent recorded
-history, not proof against coordinated edits of old records.
+Pending additions at a round cap remain pending. These checks establish a consistent
+recorded history, not proof against coordinated edits of old records.
 Wrong-type parent decision maps use the normal malformed-snapshot refusal in
 `roots`, `new` and `supply`, without a traceback or changes to the parent archive.
 
@@ -127,7 +126,7 @@ through later generations. Explicit source commit anchors remain intact.
 
 `root_id` survives every generation; numbered IDs belong to the current registry.
 All retained/unresolved/pending/unknown-closure findings become active and require
-fresh decisions. Legacy withdrawal reasons do not prove a structured closure.
+fresh decisions.
 Known closed findings remain in `sources/history.json`, visibly not reassessed.
 To reopen one, register its exact historical claim with its existing `root_id`.
 Supplied items reusing a historical root follow the same exact-claim rule and
@@ -146,7 +145,7 @@ python3 -I -B consult.py roots PRIOR_RUN </dev/null
 
 This read-only command returns JSON with `parent_snapshot` and a `findings` list
 containing `parent_id`, `root_id`, `claim` and `closed`. It includes closed history
-and derives roots for legacy candidates that lack a stored `root_id`, using the
+and derives roots for candidates that lack a stored `root_id`, using the
 same consistency-checked snapshot as supply. Match the finding by claim and
 parent ID, then copy its `root_id` into the reply. If the parent record changes,
 repeat the lookup before supplying the bundle. Busy, incomplete or invalid
@@ -194,12 +193,12 @@ attached to an inherited finding (copy its root from the `roots` lookup above):
 ```
 
 Each source has exactly `id`, `source`, `raw`. Source metadata uses the same
-kind/label/url/head/retrieval strings as the legacy schema; PR/MR sources require
+kind/label/url/head/retrieval strings as the single-source envelope; PR/MR sources require
 URL, retrieval record and `--base`. IDs are unique letters/digits/underscore/hyphen;
 `parent` is reserved. Raw is the verbatim paste or vendor JSON. Several vendors or
 terminal inputs are separate sources, not one invented provider snapshot.
 
-Each item uses the legacy ref/claim/excerpt/path/line/side/commit/url strings plus
+Each item uses its ref/claim/excerpt/path/line/side/commit/url strings plus
 required `source_id` and optional `root_id`. Providing a meaningful root lets a
 response in the same bundle refer to it. Otherwise the importer derives one.
 For anonymous pasted sources (`kind: pasted` with an empty URL), implicit roots
@@ -293,13 +292,9 @@ identities and discovery scope. Accepted risk, duplication or out-of-scope is no
 findings are validation results; only new findings produce approved new-thread
 blocks. No replies or remote resolutions are drafted by this change.
 
-New respond runs use format 12 (`unresolved_prerequisite` in verified answers; 10
-added the non-blocking closure, merge verdict and chain budget, 8 pinned discovery
-scope, 6 added closures). Old binaries refuse them, and
-the new loader refuses old in-flight respond runs before calling a provider.
-Completed format-5 to 12 respond reports can be imported as recorded history; format-5/6
-discovery counts as full, and their chain position is counted from pinned parents.
-Direct import closes a format 9/10 `won't fix` finding only when the agreed
+Respond runs use format 12, ordinary reviews format 11 and plan/debug format 5. Runs in
+any other format cannot be continued or used as a parent; supply their findings as an
+explicit source instead. Direct import closes a `won't fix` finding only when the agreed
 proposal cites a pinned user decision. Unproven tags stay active. Accepted risk
 remains reopenable history.
 
@@ -313,7 +308,6 @@ withdraw the fresh ID as its `duplicate`, and retain the reopened ID as `won't f
 citing `{"source_id": "ancestor-N", "ref": …}`. Both sides judge whether the
 acceptance still applies; a citation on the fresh root is refused, as is any
 reply that is not pinned. Children supplied before this change keep their pins.
-Ordinary reviews use format 11; plan/debug retain format 5.
 
 Example request:
 

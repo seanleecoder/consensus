@@ -74,16 +74,12 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(result[0], 0, result)
         return run
 
-    def test_replay_accepts_completed_format_five_without_rewriting_or_weakening_pins(self):
+    def test_replay_reads_the_current_format_only_without_rewriting_or_weakening_pins(self):
         run = self.ready()
         result = self.review(run)
         self.assertEqual(result[0], 0, result)
         state = self.state(run)
         self.assertEqual(state['status'], 'agreed')
-        # Encode this disposable fixture as the first respond release did.
-        # Original retained archives and their pinned artifacts stay untouched.
-        state['format'] = 5
-        consult.save(run, state)
         before = fixtures.tree(run)
         result = self.replay(run)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -92,52 +88,15 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual((report['status'], report['candidates'], report['ledgers']), ('agreed', 2, 2))
         self.assertEqual(before, fixtures.tree(run))
 
-        for status, format_ in (('open', 5), ('in-progress', 5), ('agreed', 4)):
-            with self.subTest(status=status, format=format_):
-                consult.save(run, {**state, 'status': status, 'format': format_})
+        for format_ in (4, 5, 6, 8, 10, 13):
+            with self.subTest(format=format_):
+                consult.save(run, {**state, 'format': format_})
                 self.replay_refused(run, 'unsupported run format')
 
         consult.save(run, state)
         raw = run / 'executions/001/raw.ndjson'
         raw.write_bytes(raw.read_bytes() + b'\ncorrupted')
         self.replay_refused(run, 'execution ledger 1')
-
-    def test_legacy_status_details_uses_original_source_without_rewriting(self):
-        run = self.create()
-
-        def status(*extra):
-            before = fixtures.tree(run)
-            result = self.consult('status', str(run), *extra)
-            self.assertEqual(before, fixtures.tree(run))
-            return result
-
-        code, text, err = status()
-        self.assertEqual(code, 0, err)
-        self.assertIn(f'{run}/sources/bundle.json', text)
-        state = self.state(run)
-        # Pre-bundle respond archives pinned the original envelope directly.
-        data = self.envelope(label='Legacy source', url='https://example.test/review/1')
-        supplied = run / 'sources/supplied.json'
-        supplied.write_text(json.dumps(data))
-        state['supplied']['sha'] = consult.sha256(supplied)
-        state.update(format=5, status='agreed', artifacts={})
-        (run / 'sources/bundle.json').unlink()
-        (run / 'sources/history.json').unlink()
-        consult.save(run, state)
-
-        code, text, err = status()
-        self.assertEqual(code, 0, err)
-        self.assertIn(f'{run}/sources/supplied.json', text)
-        self.assertNotIn(f'{run}/sources/bundle.json', text)
-
-        code, text, err = status('--details')
-        self.assertEqual(code, 0, err)
-        for wanted in ('Legacy source', 'https://example.test/review/1', 'p1', 'tracked.txt:1',
-                       'Legacy archive: recorded results'):
-            self.assertIn(wanted, text)
-        self.assertNotIn('start a new', text)
-        supplied.write_text(supplied.read_text() + ' ')
-        self.assertIn('does not match its hash', status('--details')[1])
 
     def test_compact_assessment_keeps_blocked_checks_and_evidence_paths(self):
         run = self.create()

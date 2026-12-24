@@ -10,7 +10,7 @@ import time
 from .capture import execution_history, has_execution
 from .errors import Failed
 from .protocol import agreed, candidate_mode, check_review_answer, checks_required, judge, plan_ids, validate
-from .readiness import readable
+from .readiness import expected_format
 from .registry import candidates, proposal_check
 from .storage import locked
 
@@ -77,7 +77,7 @@ def run_report(run):
         state = json.loads(read(run / 'state.json'))
         if not isinstance(state, dict):
             raise ValueError('run state is not an object')
-        if not readable(state):
+        if state.get('format') != expected_format(state):
             raise ValueError('unsupported run format')
         total, count = 0, 0
         for directory, dirs, files in os.walk(run):
@@ -138,7 +138,7 @@ def corpus_report(path):
                 findings_history = case.get('findings_history', []) if case['state']['mode'] == 'respond' else []
                 problems = proposal_check(case['proposal'], case['ids'], str(Path(path).resolve().parent),
                                           case['state'], case['registry'], findings_history,
-                                          responses=case.get('responses'))
+                                          responses=case.get('responses', []))
                 if problems:
                     raise Failed('; '.join(problems))
                 check_review_answer(case['answer'], case['state'], case['ids'], case['registry'], findings_history)

@@ -40,8 +40,10 @@ class Protocol(unittest.TestCase):
     def test_proposal_problems(self):
         ids, repo = ['1', '2'], str(self.repo)
         good = [{'id': '1', 'disposition': 'retain', 'reason': 'r', 'evidence': 'e',
-                 'thread': {'tag': "won't fix", 'path': 'a.py', 'line': '3-4', 'title': 't', 'body': ''}},
-                {'id': '2', 'disposition': 'withdraw', 'reason': 'r', 'evidence': 'e', 'thread': None}]
+                 'thread': {'tag': "won't fix", 'path': 'a.py', 'line': '3-4', 'title': 't', 'body': ''},
+                 'closure': '', 'duplicate_of': '', 'recurrence_of': ''},
+                {'id': '2', 'disposition': 'withdraw', 'reason': 'r', 'evidence': 'e', 'thread': None,
+                 'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': ''}]
         self.assertEqual(consult.registry.proposal_problems({'items': good}, ids, repo), [])
 
         def thread(**change):
@@ -52,6 +54,8 @@ class Protocol(unittest.TestCase):
                  'unknown id': ({'items': good + [{**good[1], 'id': '9'}]}, "unknown or repeated IDs ['9']"),
                  'numeric id': ({'items': [{**good[0], 'id': 1}, good[1]]}, 'with a string id'),
                  'extra key': ({'items': [{**good[0], 'note': ''}, good[1]]}, 'needs exactly'),
+                 'missing closure': ({'items': [{k: v for k, v in good[0].items() if k != 'closure'}, good[1]]},
+                                     'needs exactly'),
                  'unknown disposition': ({'items': [good[0], {**good[1], 'disposition': 'drop'}]},
                                          'retain or withdraw'),
                  'withdrawn with a thread': ({'items': [good[0], {**good[1], 'thread': good[0]['thread']}]},
@@ -143,18 +147,8 @@ class Protocol(unittest.TestCase):
         state['status'] = 'no-consensus'
         self.assertIn('`old.py:10` [pending]', reports.verdict_section(state, registry, {'items': []})[1])
 
-    def test_non_blocking_closure_is_new_format_only(self):
-        item = {'id': '1', 'disposition': 'withdraw', 'closure': 'non-blocking', 'duplicate_of': '',
-                'recurrence_of': ''}
-        for state, accepted in (({'mode': 'review', 'format': 9}, True), ({'mode': 'review', 'format': 7}, False),
-                                ({'mode': 'respond', 'format': 10}, True), ({'mode': 'respond', 'format': 8}, False),
-                                ({'mode': 'respond'}, False)):
-            with self.subTest(state=state):
-                problems = consult.resolution_problems([item], [{'id': '1'}], [], consult.closures_for(state))
-                self.assertEqual(not problems, accepted, problems)
-
     def test_answer_schema_is_enforced_locally(self):
-        state = {'with': 'codex', 'revision': 2, 'plan_sha': 'a' * 64, 'mode': 'review', 'format': 7}
+        state = {'with': 'codex', 'revision': 2, 'plan_sha': 'a' * 64, 'mode': 'review'}
         good = answer({'1': 'retain', '2': 'withdraw'})['text'] | {'revision': 2, 'proposal_sha': 'a' * 64}
         consult.check_answer(good, state, ['1', '2'])
         items = good['items']
@@ -349,15 +343,14 @@ class Telemetry(unittest.TestCase):
 
     def test_acceptance_corpus_has_negative_controls_for_each_orientation(self):
         cases=replay.corpus_report(Path(__file__).parent/'fixtures/consensus/acceptance.json')
-        self.assertEqual(len(cases),50)
+        self.assertEqual(len(cases),46)
         self.assertEqual(sum(row['accepted'] for row in cases),8)
-        # non-blocking closes a candidate only in the formats that know it, and only by agreement.
+        # non-blocking closes a candidate only by agreement.
         by_name={row['name']:row['accepted'] for row in cases}
         for provider in ('codex','claude'):
             self.assertTrue(by_name[f'review-{provider}-non-blocking'])
             self.assertTrue(by_name[f'respond-{provider}-non-blocking'])
-            for control in ('review-{}-non-blocking-format-7','respond-{}-non-blocking-format-8',
-                            'review-{}-non-blocking-disputed-retain','review-{}-non-blocking-disputed-closure'):
+            for control in ('review-{}-non-blocking-disputed-retain','review-{}-non-blocking-disputed-closure'):
                 self.assertFalse(by_name[control.format(provider)])
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'corpus.json'
@@ -464,8 +457,6 @@ class Corpus(unittest.TestCase):
                     'root_id': root, 'role': 'active-user'}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'corpus.json'
-            path.write_text(json.dumps([case]))  # Historical case without the new validation input.
-            self.assertTrue(replay.corpus_report(path)[0]['accepted'])
             for citation, role, expected in ((False, 'active-user', False), (True, 'third-party', False),
                                              (True, 'active-user', True)):
                 with self.subTest(citation=citation, role=role):
@@ -611,7 +602,7 @@ class RetryHints(unittest.TestCase):
     def test_hint_codes_come_from_validators(self):
         from consensus_core import engine, protocol
         state = {'with': 'codex', 'mode': 'review', 'verify': False,
-                 'format': 11, 'revision': 1, 'plan_sha': 'sha'}
+                 'revision': 1, 'plan_sha': 'sha'}
         registry = [{'id': '1'}]
         review = fixtures.answer({'1': 'retain'})['text']
         review.update(revision=1, proposal_sha='sha')
@@ -626,8 +617,7 @@ class RetryHints(unittest.TestCase):
                                          state, ['1'], registry, [])
 
         def assessment_check(row):
-            protocol.check_assessment({'items': [row], 'additions': []}, ['1'], True, registry, [],
-                                      consult.config.CLOSURES, lambda: False)
+            protocol.check_assessment({'items': [row], 'additions': []}, ['1'], registry, [], lambda: False)
 
         def plan_check(**overrides):
             protocol.validate({**plan, **overrides}, 1, ['1'], 'codex')
@@ -689,10 +679,10 @@ class ClosureDispositionRejection(unittest.TestCase):
         return [{'id': id_, 'disposition': disposition, 'closure': closure, 'duplicate_of': duplicate,
                  'recurrence_of': ''} for id_, disposition, closure, duplicate in rows]
 
-    def failure(self, *rows, closures=consult.config.CLOSURES):
+    def failure(self, *rows):
         from consensus_core import protocol
         items = self.items(*rows)
-        problems = protocol.resolution_problems(items, [{'id': r[0]} for r in rows], [], closures)
+        problems = protocol.resolution_problems(items, [{'id': r[0]} for r in rows], [])
         self.assertTrue(problems)
         return protocol.resolution_failure('invalid closure/relationships: ', problems)
 
@@ -710,18 +700,13 @@ class ClosureDispositionRejection(unittest.TestCase):
                 self.assertEqual(consult.hint_codes(error), ['closure-disposition'])
         broad = {'unsupported withdraw value': [('4', 'withdraw', 'typo', ''), ok],
                  'unsupported retain value': [('4', 'retain', 'typo', ''), ok],
-                 'legacy set lacks non-blocking': None,
                  'duplicate cycle': [('4', 'withdraw', 'duplicate', '5'), ('5', 'withdraw', 'duplicate', '4')],
                  'duplicate target missing': [('4', 'withdraw', 'duplicate', ''), ok],
                  'contradiction mixed with a relationship error':
                      [('4', 'withdraw', '', ''), ('5', 'withdraw', 'duplicate', '9')]}
         for label, rows in broad.items():
             with self.subTest(label):
-                if rows is None:
-                    error = self.failure(('4', 'retain', 'non-blocking', ''), ok,
-                                         closures=consult.config.LEGACY_CLOSURES)
-                else:
-                    error = self.failure(*rows)
+                error = self.failure(*rows)
                 self.assertNotIsInstance(error, ClosureDisposition)
                 self.assertEqual(consult.hint_codes(error), ['closure'])
 
@@ -732,8 +717,8 @@ class ClosureDispositionRejection(unittest.TestCase):
 
 
 class Prerequisite(unittest.TestCase):
-    """unresolved_prerequisite is nonblank exactly when check is blocked, from review format 11
-    and respond format 12; blocked never supports fixed/refuted; older formats are untouched."""
+    """unresolved_prerequisite is nonblank exactly when check is blocked, and blocked never supports
+    fixed/refuted."""
 
     def items(self, rows, closure=True):
         return [{'id': id_, 'disposition': disposition, 'reason': 'r', 'evidence': 'e', 'wording': 'approve',
@@ -741,21 +726,20 @@ class Prerequisite(unittest.TestCase):
                  **({'closure': closing, 'duplicate_of': '', 'recurrence_of': ''} if closure else {})}
                 for id_, disposition, check, prerequisite, closing in rows]
 
-    def check(self, state, rows, legacy=False):
+    def check(self, state, rows, omit=False):
         items = self.items(rows)
-        if legacy:
+        if omit:
             for item in items:
                 del item['unresolved_prerequisite']
         answer = {'revision': 1, 'proposal_sha': 'a' * 64, 'items': items, 'additions': []}
         consult.check_answer(answer, {'with': 'codex', 'revision': 1, 'plan_sha': 'a' * 64, 'verify': True, **state},
                              [r[0] for r in rows])
 
-    def test_answer_rule_applies_from_the_new_formats_only(self):
+    def test_answer_rule(self):
         from consensus_core.errors import PrerequisiteMismatch
         settled = ('2', 'withdraw', 'static', '', 'refuted')  # Source-settled claim beside the dependency.
         consistent = [('1', 'retain', 'blocked', 'schema service unavailable', ''), settled]
-        for state in ({'mode': 'review', 'format': consult.REVIEW_FORMAT},
-                      {'mode': 'respond', 'format': consult.RESPOND_FORMAT}):
+        for state in ({'mode': 'review'}, {'mode': 'respond'}):
             with self.subTest(state=state):
                 self.check(state, consistent)
                 bad = {'named but static': [('1', 'retain', 'static', 'schema service unavailable', ''), settled],
@@ -769,16 +753,9 @@ class Prerequisite(unittest.TestCase):
                 # A blocked withdrawal with a scope closure is valid here (agreement marks it incomplete).
                 self.check(state, [('1', 'withdraw', 'blocked', 'service down', 'out-of-scope'), settled])
                 with self.assertRaisesRegex(consult.Failed, 'item keys'):
-                    self.check(state, consistent, legacy=True)
-        for state in ({'mode': 'review', 'format': 9}, {'mode': 'respond', 'format': 10}):
-            with self.subTest(state=state):
-                # Archived answers have no field, and their mislabels stay what they were.
-                self.check(state, [('1', 'retain', 'static', '', ''), settled], legacy=True)
-                self.check(state, [('1', 'withdraw', 'blocked', '', 'refuted'), settled], legacy=True)
-                with self.assertRaisesRegex(consult.Failed, 'item keys'):
-                    self.check(state, consistent)
+                    self.check(state, consistent, omit=True)
 
-    def test_assessment_rule_and_feature_floors(self):
+    def test_assessment_rule(self):
         from consensus_core import protocol
         from consensus_core.errors import PrerequisiteMismatch
         rows = [('1', 'retain', 'blocked', 'schema service unavailable', ''), ('2', 'withdraw', 'static', '', 'fixed')]
@@ -787,17 +764,9 @@ class Prerequisite(unittest.TestCase):
         items[0]['check'] = 'static'
         with self.assertRaises(PrerequisiteMismatch):
             protocol.validate_assessment({'items': items, 'additions': []}, ['1', '2'])
-        legacy = [{k: v for k, v in item.items() if k != 'unresolved_prerequisite'} for item in items]
-        protocol.validate_assessment({'items': legacy, 'additions': []}, ['1', '2'], prerequisite=False)
-        for state, merge, prerequisite in (({'mode': 'review', 'format': 9}, True, False),
-                                            ({'mode': 'respond', 'format': 10}, True, False),
-                                            ({'mode': 'review', 'format': 11}, True, True),
-                                            ({'mode': 'respond', 'format': 12}, True, True),
-                                            ({'mode': 'plan', 'format': 5}, False, False)):
-            with self.subTest(state=state):
-                self.assertEqual(protocol.merge_policy(state), merge)
-                self.assertEqual(protocol.prerequisite_required(state), prerequisite)
-        self.assertTrue({9, 10, 11, 12} <= set(consult.config.ARCHIVE_FORMATS))
+        without = [{k: v for k, v in item.items() if k != 'unresolved_prerequisite'} for item in items]
+        with self.assertRaisesRegex(consult.Failed, 'assessment item'):
+            protocol.validate_assessment({'items': without, 'additions': []}, ['1', '2'])
 
     def test_hint_is_chosen_by_type_never_by_text(self):
         from consensus_core import engine

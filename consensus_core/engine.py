@@ -40,7 +40,7 @@ from .lifecycle import latest_failure, summaries
 from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
     agreed, by_root, candidate_mode, check_answer, check_assessment, check_review_answer, checks_required,
-    closures_for, fixed_history, judge, last_items, plan_ids, prerequisite_required, resolution_problems, structured_decisions,
+    fixed_history, judge, last_items, plan_ids, resolution_problems,
     validate,
 )
 from .providers import TURN, side_of
@@ -60,7 +60,7 @@ from .storage import atomic, dumps, load, locked, log, read_message, resolve_run
 
 
 def output_checklist(phase, history, prerequisite=False, additions=True):
-    """The answer-format checklist, the prerequisite rule for verified items of a current format,
+    """The answer-format checklist, the prerequisite rule for verified items,
     and for structured phases the recurrence rule derived from pinned history with the
     validator's own predicate (protocol.fixed_history). additions: whether the answer's additions
     carry recurrence_of (respond and assessment), which ordinary review additions never do."""
@@ -902,7 +902,7 @@ def cmd_assess(args):
         try:
             text, notes = turn(run, state, prompt, ASSESSMENT, phase='assess',
                                  retry=retry_cause(state['assess_invalid']),
-                                 tail=output_checklist('assess', history_items(run), prerequisite_required(state))
+                                 tail=output_checklist('assess', history_items(run), True)
                                  + retry_note(state, 'assess'))
         except BaseException as error:
             state['assess_invalid'] -= 1
@@ -925,8 +925,8 @@ def cmd_assess(args):
         save(run, state)
         error = None
         try:
-            check_assessment(answer, ids, prerequisite_required(state), registry, history_items(run),
-                             closures_for(state), lambda: has_execution(execution_history(run, state)))
+            check_assessment(answer, ids, registry, history_items(run),
+                             lambda: has_execution(execution_history(run, state)))
         except Failed as caught:
             error = caught
         error = rejection(error, malformed, lambda text: 'invalid assessment additions: ' + text)
@@ -1145,8 +1145,7 @@ def review_candidates(run, state, registry, *, compact=False):
                                candidates=json.dumps(shown, indent=1), driver_review=driver_review,
                                ids=', '.join(ids) or 'none: the registry is empty, so "items" is []',
                                note=driver_note(note), **CANDIDATE_TEXT[state['mode']])
-    if structured_decisions(state):
-        prompt += RESOLUTION_GUIDANCE + merge_bar(run, state)
+    prompt += RESOLUTION_GUIDANCE + merge_bar(run, state)
     if any('risk_acceptance' in item for item in proposal['items']):
         responses = pinned_json(run, 'bundle')['responses']
         by_id = {c['id']: c for c in registry}
@@ -1157,14 +1156,14 @@ def review_candidates(run, state, registry, *, compact=False):
     state['attempts'] += 1
     state['invalid'] += 1
     asked = state.get('registry_sha')
-    history = (history_items(run) if responding else []) if structured_decisions(state) else None
+    history = history_items(run) if responding else []
     try:
         if responding:
             schema = RESPOND_ANSWER
         else:
             schema = REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER
         text, notes = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']),
-                           tail=output_checklist('review', history, checks_required(state) and prerequisite_required(state),
+                           tail=output_checklist('review', history, checks_required(state),
                                                  additions=responding)
                            + retry_note(state, 'review', run=run, proposal=proposal, pins=pins))
     except BaseException as error:
@@ -1301,7 +1300,7 @@ def cmd_status(args):
     if archive:
         print(f'Completed archive; outcome: {Path(args.run) / "outcome.md"}; '
               f'transcript: {Path(args.run) / "transcript.md"}')
-    if candidate_mode(state) and readiness.readable(state) and type(state.get('verify')) is bool:
+    if candidate_mode(state) and state.get('format') == expected_format(state) and type(state.get('verify')) is bool:
         try:
             registry = candidates(args.run, state)
             print('\n' + pending(state, registry, limit=None if args.details else 10))
@@ -1309,8 +1308,7 @@ def cmd_status(args):
                 if args.details:
                     print(validation_index(args.run, state, registry, archived=bool(archive)))
                 else:
-                    source = PINNED['supplied' if readiness.pre_bundle_archive(state) else 'bundle']
-                    print(f'Source, anchor, reply and unchecked-history limits: {Path(args.run) / source}; '
+                    print(f'Source, anchor, reply and unchecked-history limits: {Path(args.run) / PINNED["bundle"]}; '
                           'use --details for the validation index.')
                 if state['assessment']:
                     print('Independent assessment (not an agreement)'

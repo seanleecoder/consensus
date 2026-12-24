@@ -5,10 +5,9 @@ import os
 import re
 
 from . import discovery, integrity, reports
-from .config import LOCAL_OBJECTS, MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, PINNED
+from .config import LOCAL_OBJECTS, PINNED
 from .errors import Failed
 from .metrics import number
-from .protocol import merge_policy, since
 from .readiness import completed_archive
 from .registry import ancestry, archive_snapshot, legacy_root
 from .replay import read, summarize
@@ -42,14 +41,10 @@ def pinned_chain(run, saved, files):
             scope = data['effective']
         elif state['mode'] == 'review':
             scope = 'full branch' if state.get('base_sha') else 'working tree'
-        elif state.get('discover') is True:
-            if since(state, 'pinned_scope'):
-                raise Failed('missing pinned discovery scope')
-            scope = 'full branch (legacy)'
         elif state.get('discover') is False:
             scope = 'candidates only'
         else:
-            scope = 'unknown'
+            raise Failed('missing pinned discovery scope')
         recorded_mb = discovery.recorded_merge_base(state, data, 'parent' in sources)
         chain.append((run, snapshot, digest, scope, recorded_mb))
         path = PINNED['bundle']
@@ -258,11 +253,7 @@ def render_chain(run):
     before, discoveries, anchor = None, 0, None
     for depth, (path, snapshot, digest, scope, recorded_mb) in enumerate(chain, 1):
         state = snapshot['state']
-        if discoveries is not None:
-            if state['mode'] == 'respond' and type(state.get('discover')) is not bool:
-                discoveries = None
-            else:
-                discoveries += discovery.ran_discovery(state)
+        discoveries += discovery.ran_discovery(state)
         state = {**state, 'chain_depth': depth, 'discovery_runs': discoveries}
         registry, proposal = snapshot['registry'], snapshot['proposal']
         inherited_base = None
@@ -284,14 +275,10 @@ def render_chain(run):
             anchor = ({**new_anchor, 'branch': state.get('branch'), 'merge_base': recorded_mb, 'pins': pins,
                        'legacy_replacements': state.get('scope_version') != integrity.SCOPE_VERSION}
                       if new_anchor else None)
-        if state['status'] != 'agreed' or merge_policy(state):
-            kind, verdict, ids = reports.merge_verdict(state, registry, proposal)
-        else:
-            kind, verdict, ids = None, 'UNKNOWN — LEGACY MERGE POLICY', []
+        kind, verdict, ids = reports.merge_verdict(state, registry, proposal)
         roots = {item['id']: legacy_root(item, digest) for item in registry}
         tags = {item['id']: (item.get('thread') or {}).get('tag') for item in proposal['items']}
-        blockers = ({roots[i]: (i, tags[i]) for i in ids}
-                    if kind not in (None, 'UNRESOLVED') else None)
+        blockers = {roots[i]: (i, tags[i]) for i in ids} if kind != 'UNRESOLVED' else None
         branch = state.get('branch', 'unknown') or '(detached)'
         head = state.get('head') or ('unborn' if recorded_unborn(state) else 'unknown')
         base = state.get('base') or ('none' if 'base_sha' in state and state['base_sha'] is None else 'unknown')
@@ -309,27 +296,19 @@ def render_chain(run):
                   f'   Dirty: {dirty}; snapshot: {state.get("scope") or "unknown"}',
                   f'   Snapshot: {current} ({why})',
                   '   ' + (tip_calls if path == run else parent_calls(path, digest))]
-        if discoveries is not None:
-            lines += ['   ' + line for line in reports.chain_lines(state)]
-        else:
-            lines.append(f'   Chain: run {depth}/{MAX_CHAIN_DEPTH}, discovery unknown/{MAX_DISCOVERY_RUNS}.')
+        lines += ['   ' + line for line in reports.chain_lines(state)]
         override = state.get('allow_extra_followup')
         lines.append('   Override authorization: ' + ('recorded' if override is True
                                                       else 'none' if override is False else 'unknown'))
         lines.append(f'   Archived verdict: {verdict}')
         label = 'Unresolved' if kind == 'UNRESOLVED' else 'Blockers'
-        known = kind is not None
         listed = ', '.join(blocker_label(roots[i], i, tags.get(i) if blockers is not None else None) for i in ids)
-        lines.append(f'   {label}: ' + ((listed or 'none') if known else 'unknown'))
+        lines.append(f'   {label}: ' + (listed or 'none'))
         if depth > 1:
             lines.append('   ' + blocker_changes(before, blockers))
         before = blockers
     if current != 'current':
         next_ = 'The selected verdict is not current. Check the current change before acting on it.'
-    elif kind is None:
-        next_ = 'No merge recommendation is available for this legacy verdict.'
-    elif discoveries is None and kind == 'FIX':
-        next_ = 'Resolve the blocking IDs. Discovery budget is unknown; no follow-up is suggested.'
     else:
         next_ = reports.next_action(state, kind, run)
     return '\n'.join([*lines, '', f'Owner decision: {next_}'])

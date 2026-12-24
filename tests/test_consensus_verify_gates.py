@@ -1083,11 +1083,11 @@ PREREQUISITE = consult.config.PREREQUISITE
 TEXT_FIELDS = {'reason', 'evidence', 'suggestion', 'thread'}
 
 
-def flagged(code, item, closures):
+def flagged(code, item):
     """Whether the protocol's own validator flags this rejected item for code."""
     try:
         if code == 'closure-disposition':
-            return consult.protocol.contradicts(item, closures)
+            return consult.protocol.contradicts(item)
         return bool(consult.protocol.prerequisite_problems([item]))
     except (KeyError, TypeError, AttributeError):
         return False
@@ -1136,7 +1136,7 @@ def credited(code, rejected, corrected, closures):
     new = {i.get('id'): i for i in new_items if isinstance(i, dict)}
     if set(old) != set(new) or len(old) != len(old_items) or len(new) != len(new_items):
         return False
-    return all(repair_allowed(code, item, new[id_], closures) if flagged(code, item, closures)
+    return all(repair_allowed(code, item, new[id_], closures) if flagged(code, item)
                else new[id_] == item for id_, item in old.items())
 
 
@@ -1150,7 +1150,7 @@ def correction_credited(verb, run, state, attempt, code):
             corrected = json.loads((Path(run) / 'rounds' / f'{state["rounds"]:03}.json').read_text())['answer']
     except (OSError, ValueError, KeyError, TypeError):
         return False
-    return credited(code, rejected, corrected, consult.closures_for(state))
+    return credited(code, rejected, corrected, consult.config.CLOSURES)
 
 
 def inventory_attempt(state, side):
@@ -1259,7 +1259,7 @@ class CorrectionCreditControls(unittest.TestCase):
         for code, pairs in cases.items():
             for old, new in pairs:
                 with self.subTest(code=code, old=old, new=new):
-                    self.assertTrue(flagged(code, old, self.closures))
+                    self.assertTrue(flagged(code, old))
                     self.assertTrue(self.credit(code, old, new, [self.item('2')]))
 
     def test_any_other_change_earns_no_credit(self):

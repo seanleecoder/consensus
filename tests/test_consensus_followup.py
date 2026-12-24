@@ -390,25 +390,6 @@ registry.append = append
         self.assertEqual(result[0], 1, result)
         self.assertIn('plan_sha', result[2])
 
-    def test_legacy_withdrawal_has_unknown_closure_and_is_reassessed(self):
-        source = fixtures.read_consult_sources()
-        source = fixtures.mutate_source(source, 'REVIEW_FORMAT = 11', 'REVIEW_FORMAT = 5')
-        source = fixtures.mutate_source(source, "return since(state, 'structured')",
-                                        "return state.get('mode') == 'respond'")
-        # The historical counterpart schema did not carry relationship fields either.
-        source = fixtures.mutate_source(source,
-            "schema = REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER",
-            "schema = config.VERIFY_ANSWER if state['verify'] else config.ANSWER")
-        entry = fixtures.copy_consult(self.home / 'legacy-review', source)
-        with mock.patch.object(self, 'entry', entry):
-            parent = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=['old false claim'])
-            fixtures.Consult.propose(self, parent, {'1': 'withdraw'})
-            result = fixtures.Consult.review(self, parent, {'1': 'withdraw'}, harness=self.counterpart)
-            self.assertEqual(result[0], 0, result)
-        run = self.child(parent)
-        self.assertEqual(len(self.registry(run)), 1)
-        self.assertNotIn('closure', self.registry(run)[0]['previous'])
-
     def test_closed_history_is_separate_and_can_be_reopened_without_losing_identity(self):
         parent = self.parent(closed=True)
         root = self.registry(parent)[0]['root_id']
@@ -1028,30 +1009,21 @@ registry.append = append
             self.assertEqual(self.state(old)['format'], consult.REVIEW_FORMAT if mode == 'review' else 5)
             self.assertIsNone(consult.unusable(self.state(old)))
 
-
-    def test_format_nine_and_ten_archives_stay_readable_parents_and_open_ones_are_refused(self):
-        # Completed records from before unresolved_prerequisite: status, roots and follow-up
-        # import still work, and nothing in the archive is rewritten.
-        for parent, old in ((self.review_parent(), 9), (self.parent(), 10)):  # Each retains a finding.
-            with self.subTest(format=old):
-                state = self.state(parent)
-                state['format'] = old
-                consult.save(parent, state)
-                before = tree(parent)
-                for verb in ('status', 'roots'):
-                    result = self.consult(verb, str(parent))
-                    self.assertEqual(result[0], 0, result)
-                child = self.child(parent)
-                self.assertEqual(self.state(child)['format'], consult.RESPOND_FORMAT)
-                self.assertGreaterEqual(len(self.registry(child)), 1)
-                self.assertEqual(tree(parent), before)
-        for mode, old, verb in (('respond', 10, 'assess'), ('review', 9, 'review')):
-            with self.subTest(mode=mode):
-                run = self.create() if mode == 'respond' else self.new(mode='review', plan=None)
-                state = self.state(run)
-                state['format'] = old
-                consult.save(run, state)
-                self.assertIn('older consult.py', self.consult(verb, str(run))[2])
+    def test_old_format_parents_are_refused_without_rewriting(self):
+        for parent, formats in ((self.review_parent(), (5, 7, 9)), (self.parent(), (5, 6, 8, 10, 13))):
+            state = self.state(parent)
+            self.assertEqual(self.consult('roots', str(parent))[0], 0)
+            for old in formats:
+                with self.subTest(mode=state['mode'], format=old):
+                    consult.save(parent, {**state, 'format': old})
+                    before = tree(parent)
+                    for args in (('roots', str(parent)),
+                                 ('new', '--mode', 'respond', '--title', 'T', '--with', self.counterpart,
+                                  '--driver', consult.DEFAULT_WITH[self.counterpart], '--previous', str(parent))):
+                        result = self.consult(*args)
+                        self.assertEqual(result[0], 1, result)
+                        self.assertIn('must be a supported completed review/respond', result[2])
+                    self.assertEqual(tree(parent), before)
 
     # Merge verdict and chain budget (references/merge-verdict.md).
     def test_chain_depth_budget_refuses_a_fourth_run_unless_the_user_authorizes_it(self):
@@ -1544,11 +1516,11 @@ registry.append = append
         self.assertEqual(json.loads(result.stdout)[0]['candidates'], 3)
         self.assertEqual(tree(child), before)
 
-    def test_legacy_wont_fix_is_still_active_on_direct_import(self):
+    def test_uncited_wont_fix_is_still_active_on_direct_import(self):
         source = fixtures.mutate_source(fixtures.read_consult_sources(self.entry),
-                                        "if responses is None and 'risk_acceptance' not in item:",
+                                        "if (item['thread'] or {}).get('tag') != \"won't fix\":",
                                         "if 'risk_acceptance' not in item:")
-        entry = fixtures.copy_consult(self.home / 'legacy-risk', source)
+        entry = fixtures.copy_consult(self.home / 'uncited-risk', source)
         with mock.patch.object(self, 'entry', entry):
             review = fixtures.Consult.collect(self, counterpart=self.counterpart, theirs=['unproven review risk'])
             fixtures.Consult.propose(self, review, {'1': 'retain'}, tags={'1': "won't fix"})
@@ -1556,12 +1528,8 @@ registry.append = append
             self.assertEqual(result[0], 0, result)
             respond = self.create(data=self.envelope(claims=('unproven respond risk',)))
             self.agree(respond, {'1': 'retain'}, tags={'1': "won't fix"})
-        for parent, legacy_format in ((review, 7), (respond, 8), (review, 9), (respond, 10)):
-            with self.subTest(format=legacy_format):
-                state = self.state(parent)
-                # These formats already recorded the same structured retain decision.
-                state['format'] = legacy_format
-                consult.save(parent, state)
+        for parent in (review, respond):
+            with self.subTest(mode=self.state(parent)['mode']):
                 before = tree(parent)
                 child = self.child(parent)
                 self.assertEqual([c['origin'] for c in self.registry(child)], ['inherited'])
@@ -1811,14 +1779,13 @@ registry.append = append
         self.agree(child, {})
         self.assertNotIn('more than 2x', (child / 'outcome.md').read_text())
 
-    def test_legacy_parent_import_survives_a_missing_historical_merge_base(self):
+    def test_parent_import_survives_a_missing_historical_merge_base(self):
         fork = consult.head(self.repo)
         base = self.commit('upstream.txt')
         fixtures.run_git(self.repo, 'checkout', '-qb', 'reviewed', fork)
         parent = self.branch_parent(base)
         state = self.state(parent)
-        state['format'] = 7
-        # Match the growth metadata available in a pre-budget review archive.
+        # Without recorded growth metadata, the import has to look at the history itself.
         for key in ('chain_depth', 'discovery_runs', 'root_stat', 'root_base', 'root_merge_base', 'diff_stat'):
             state.pop(key, None)
         consult.save(parent, state)
@@ -2255,8 +2222,8 @@ FOLLOWUP_MUTATIONS = [
          'test_refetched_provider_comment_cannot_duplicate_an_inherited_finding'),
         ("root = explicit or (source_root(state, sources[sid], ref, known) if ref else '')", "root = explicit",
          'test_source_additions_use_the_same_provider_root_as_supply'),
-        ("if candidate_mode(state) and readiness.readable(state) and",
-         "if readiness.readable(state) and candidate_mode(state) and",
+        ("if candidate_mode(state) and state.get('format') == expected_format(state) and type",
+         "if state.get('format') == expected_format(state) and candidate_mode(state) and type",
          'test_status_without_mode_reports_unsupported_state_cleanly'),
         ("with locked(parent, create=False, shared=True):", "with locked(parent, shared=True):",
          'test_read_only_parent_lock_can_be_imported_without_changes'),
@@ -2316,7 +2283,7 @@ FOLLOWUP_MUTATIONS = [
          'if discoveries > MAX_DISCOVERY_RUNS else [])',
          'test_candidate_only_does_not_incur_a_historical_discovery_overrun'),
         ('and risk_response(item, c, responses) is not None)', ')',
-         'test_legacy_wont_fix_is_still_active_on_direct_import'),
+         'test_uncited_wont_fix_is_still_active_on_direct_import'),
         ("parent['digest'] != state.get('previous_digest') or ", '',
          'test_short_ids_pin_the_selected_parent_until_supply'),
         ('if len(matches) > 1:', 'if False:',

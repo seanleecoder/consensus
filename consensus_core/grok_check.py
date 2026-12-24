@@ -67,8 +67,7 @@ def check(spec, text):
         if spec['kind'] == 'review':
             protocol.check_review_answer(answer, state, ids, registry, history)
         elif spec['kind'] == 'assessment':
-            protocol.check_assessment(answer, ids, protocol.prerequisite_required(state), registry, history,
-                                      protocol.closures_for(state), lambda: True)
+            protocol.check_assessment(answer, ids, registry, history, lambda: True)
     except Failed as error:
         parts = getattr(error, 'parts', None) or [error]
         return [str(part) for part in parts]

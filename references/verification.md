@@ -27,7 +27,7 @@ scope decision, judged by the merge-blocking bar with `check=static`. The label 
 what the evidence establishes about that claim's outcome: `static` when a source trace
 settles it, `blocked` when a missing prerequisite leaves it open, even if the evidence
 offered is a static trace of the surrounding code.
-From review format 11 and respond format 12, every verified item and assessment also
+Every verified item and assessment also
 carries `unresolved_prerequisite`: the missing prerequisite that leaves that item's
 outcome open, or `""` when the evidence settles it. The script rejects an answer
 whose field and label disagree (named exactly when `check=blocked`) or that closes a

@@ -363,7 +363,7 @@ def answer_spec(state, schema, facts):
     """What grok_check.py needs to judge a draft, from state the engine already holds (facts:
     the registered IDs and the respond history): never proposal.json or initial-proposal.json."""
     spec = {'version': GROK_ANSWER_VERSION, 'schema': schema, 'counterpart': 'grok',
-            'state': {key: state.get(key) for key in ('mode', 'format', 'verify', 'revision', 'plan_sha')}}
+            'state': {key: state.get(key) for key in ('mode', 'verify', 'revision', 'plan_sha')}}
     properties = schema.get('properties', {}) if isinstance(schema, dict) else {}
     if 'proposal_sha' in properties:
         spec['kind'] = 'review'

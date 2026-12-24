@@ -139,8 +139,8 @@ its command.
 Every run lives under `$XDG_STATE_HOME/agent-config/consensus/` (default
 `~/.local/state/agent-config/consensus/`). The `agent-config` segment is a
 historical name kept so existing archives stay in place; nothing else from
-agent-config is needed. Completed runs are never rewritten and stay readable;
-`consult.py list` summarises them. Delete a run directory to discard it.
+agent-config is needed. Completed runs are never rewritten;
+`consult.py list` summarises them. Runs from older formats stay as plain files. Delete a run directory to discard it.
 
 These read-only tools make no model calls.
 

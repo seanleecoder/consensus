@@ -16,7 +16,6 @@ from pathlib import Path
 from .config import NO_FILTERS, PINNED, SIDES
 from .errors import Failed
 from .integrity import git, head, replacement_pin, scope_fingerprint
-from .protocol import since
 from .rendering import prompted_review, side_harness, side_record
 
 POLICY = 1
@@ -153,7 +152,7 @@ def parent_chain(parent):
         manifest = json.loads(recorded)
         validate_shape(manifest)
         return manifest['chain']
-    # Reviews and earlier respond formats only ever ran full-branch discovery.
+    # A review has no manifest: it always covers the full branch.
     return [{'run': parent['path'], 'range': f'{state["base_sha"]}...{state["head"]}', 'scope': 'full'}]
 
 
@@ -228,13 +227,12 @@ def validate_shape(manifest):
 
 
 def manifest(run, state):
-    """The pinned manifest, checked against the frozen run. None when discovery is off, before
-    supply, or for a format-6 archive, whose discovery was always the full branch."""
+    """The pinned manifest, checked against the frozen run. None when discovery is off or before supply."""
     if not state.get('discover'):
         return None
     path = Path(run) / PINNED['discovery']
     if 'discovery' not in state.get('artifacts', {}):
-        if since(state, 'pinned_scope') and state.get('supplied'):
+        if state.get('supplied'):
             raise Failed('discovery scope was not pinned at supply; nothing was sent. Start a new run with `new`')
         return None
     try:
@@ -282,9 +280,6 @@ def prompted_lead(state):
 def describe(run, state):
     """One paragraph for prompts and reports: what fresh discovery targeted and what it did not."""
     data = manifest(run, state)
-    if not data:  # Format 6: always the full branch.
-        return (f'Native discovery covered the full pinned current base...HEAD scope '
-                f'{state["base_sha"]}...{state["head"]}, with native working-tree coverage.')
     if data['effective'] == 'full':
         lead = (prompted_lead(state) if any(prompted_review(state, side) for side in SIDES)
                 else 'Native discovery covered the full pinned current base...HEAD')

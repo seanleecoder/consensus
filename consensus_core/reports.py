@@ -11,13 +11,12 @@ from .config import (
     PROMPTED_PROVIDERS, RELATION_KEYS, SIDES,
 )
 from .protocol import checks_required, decisions, last_items
-from .readiness import pre_bundle_archive
 from .registry import history_items, lineage_note, pinned_json
 from .rendering import cell, earlier_note, prompted_review, round_table, run_notes, suggested, where, wording_objected
 from .storage import resolve_run
 from .errors import Failed
 from .config import STATE_ROOT
-from .sources import head_mismatch, provenance, risk_response
+from .sources import head_mismatch, risk_response
 
 
 def source_lines(label, source, state):
@@ -30,24 +29,7 @@ def source_lines(label, source, state):
     return lines
 
 
-def legacy_validation_index(run, state, registry):
-    """Original respond records pinned one envelope; the caller validates its pins before rendering."""
-    lines = ['## Legacy supplied findings (validation only)\n',
-             f'Local HEAD: {state["head"]}; base: {state["base_sha"] or "not supplied"}.',
-             *source_lines('Source', pinned_json(run, 'supplied')['source'], state),
-             'Legacy archive: recorded results, not fresh assessment; no bundle/reply history available.',
-             'Original anchors are provenance, not verified current locations.',
-             '', '| ID | Source ref / URL | Original anchor |', '| --- | --- | --- |']
-    for c in registry:
-        p = provenance(c)
-        anchor = f'{p["orig_path"]}:{p["orig_line"]}'
-        lines.append(f'| {c["id"]} | {cell(c.get("ref", "") + " " + p["url"])} | {cell(anchor)} |')
-    return '\n'.join(lines) + '\n'
-
-
 def validation_index(run, state, registry, archived=False):
-    if pre_bundle_archive(state):
-        return legacy_validation_index(run, state, registry)
     bundle = pinned_json(run, 'bundle')
     initial = pinned_json(run, 'initial') if state['initial'] else {'items': []}
     initial_by_id = {i['id']: i for i in initial['items']}
