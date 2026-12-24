@@ -719,6 +719,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(namespace['unusable'](self.state(run)), 'old format')
 
 
+@fixtures.full_suite
 class ClaudeRespond(Respond):
     counterpart = fake = 'claude'
 
@@ -736,6 +737,7 @@ class ClaudeRespond(Respond):
                     self.assertIn('executed claimed without recognized completed command', result[2])
 
 
+@fixtures.full_suite
 class RespondMutationGates(unittest.TestCase):
     def test_weakened_protocols_fail_their_behavior_controls(self):
         source = fixtures.read_consult_sources()

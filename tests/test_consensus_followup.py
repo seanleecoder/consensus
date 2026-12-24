@@ -23,6 +23,7 @@ tree = fixtures.tree
 
 
 class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
+    check_parallel_split = True  # The longest class; every test has its own repository and home.
     queue, registry = respond_fixtures.Respond.queue, respond_fixtures.Respond.registry
     envelope, create, propose, assess, review, ready = (
         respond_fixtures.Respond.envelope, respond_fixtures.Respond.create, respond_fixtures.Respond.propose,
@@ -2786,6 +2787,7 @@ os.execv({real_git!r}, [{real_git!r}, *args])
                 self.assertEqual(set(sessions), {'agy-1'})
 
 
+@fixtures.full_suite
 class ClaudeFollowUp(FollowUp):
     counterpart = fake = 'claude'
 
@@ -2970,6 +2972,7 @@ FOLLOWUP_MUTATIONS = [
 ]
 
 
+@fixtures.full_suite
 class FollowUpMutationGates(unittest.TestCase):
     def test_every_case_names_an_existing_follow_up_test(self):
         for _, _, name in FOLLOWUP_MUTATIONS:

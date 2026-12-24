@@ -11,10 +11,6 @@ An answer whose only resolution problems are dispositions their own closures
 contradict (withdrawn with no closure, or retained with one) is rejected with the
 fixed `closure-disposition` retry hint; any other closure or relationship error
 keeps the broader `closure` hint. Neither uses a round, and acceptance is unchanged.
-An answer whose only resolution problems are dispositions their own closures
-contradict (withdrawn with no closure, or retained with one) is rejected with the
-fixed `closure-disposition` retry hint; any other closure or relationship error
-keeps the broader `closure` hint. Neither uses a round, and acceptance is unchanged.
 Blocked withdrawals remain incomplete. A user can record risk acceptance in
 `respond` by citing an explicit pinned active-user reply with `risk_acceptance`.
 
