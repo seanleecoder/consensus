@@ -75,12 +75,6 @@ REVIEW_FORMAT = 11
 # non-blocking closure, the merge verdict and the chain budget; 12 adds
 # unresolved_prerequisite to assessments and verified answers.
 RESPOND_FORMAT = 12  # Older binaries must reject a run whose closures they would misread.
-STATIC_RESPOND_FORMAT = 13
-
-
-def static_respond(state):
-    return state.get('mode') == 'respond' and state.get('format') == STATIC_RESPOND_FORMAT
-
 
 # The first format of each mode with a feature; a mode not listed never has it.
 # structured: decisions carry closures and relationships (respond always did).
@@ -97,8 +91,9 @@ FEATURE_FORMATS = {
 # Completed review/respond records stay readable: 5 predates all bumps above; 6 is the
 # respond format before pinned discovery scope, whose discovery was always the full branch;
 # 7 and 8 are review and respond before non-blocking closures; 9 and 10 before
-# unresolved_prerequisite.
-ARCHIVE_FORMATS = (5, 6, 7, 8, 9, 10, REVIEW_FORMAT, RESPOND_FORMAT, STATIC_RESPOND_FORMAT)
+# unresolved_prerequisite. 13 was static-only Antigravity respond, which is no longer supported;
+# do not reuse the number.
+ARCHIVE_FORMATS = (5, 6, 7, 8, 9, 10, REVIEW_FORMAT, RESPOND_FORMAT)
 
 # A review -> fix -> follow-up chain: at most this many linked runs, and at most this many
 # of them with fresh native discovery (the first review counts as one). A further run needs
@@ -194,12 +189,7 @@ ANSWER = {
                    'items': objects(ANSWER_KEYS, **ITEM_ENUMS), 'additions': objects(ADDITION_KEYS)}}
 
 CHECKS = ('executed', 'static', 'blocked')
-STATIC_CHECKS = ('static', 'blocked')
-
-
-def check_enum(checks):
-    return {'type': 'string', 'enum': list(checks)}
-
+CHECK_ENUM = {'type': 'string', 'enum': list(CHECKS)}
 
 VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 
@@ -208,7 +198,7 @@ VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 PREREQUISITE = 'unresolved_prerequisite'
 
 VERIFY_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'], 'items': objects(
-    (*VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check=check_enum(CHECKS))}}
+    (*VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check=CHECK_ENUM)}}
 
 REGISTER_KEYS = {'claim', 'path', 'line', 'reason'}
 
@@ -240,30 +230,23 @@ RESPOND_VERIFY_KEYS = (*VERIFY_KEYS, *RELATION_KEYS)
 
 ASSESS_KEYS = ('id', 'disposition', 'reason', 'evidence', 'check', *RELATION_KEYS)
 
+ASSESSMENT = {
+    'type': 'object', 'additionalProperties': False, 'required': ['items', 'additions'],
+    'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_ENUMS['disposition'],
+                                    check=CHECK_ENUM),
+                   'additions': objects(RESPOND_ADDITION_KEYS)}}
 
-def assessment(checks):
-    return {'type': 'object', 'additionalProperties': False, 'required': ['items', 'additions'],
-            'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_ENUMS['disposition'],
-                                            check=check_enum(checks)),
-                           'additions': objects(RESPOND_ADDITION_KEYS)}}
-
-
-def respond_answer(checks):
-    return {**VERIFY_ANSWER, 'properties': {
-        **VERIFY_ANSWER['properties'], 'items': objects((*RESPOND_VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS,
-            check=check_enum(checks)), 'additions': objects(RESPOND_ADDITION_KEYS)}}
-
-
-# Static-only Antigravity respond cannot claim check=executed.
-ASSESSMENT, STATIC_ASSESSMENT = assessment(CHECKS), assessment(STATIC_CHECKS)
-RESPOND_ANSWER, STATIC_RESPOND_ANSWER = respond_answer(CHECKS), respond_answer(STATIC_CHECKS)
+RESPOND_ANSWER = {**VERIFY_ANSWER, 'properties': {
+    **VERIFY_ANSWER['properties'],
+    'items': objects((*RESPOND_VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check=CHECK_ENUM),
+    'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 REVIEW_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'],
     'items': objects((*ANSWER_KEYS, *RELATION_KEYS), **ITEM_ENUMS)}}
 
 REVIEW_VERIFY_ANSWER = {**VERIFY_ANSWER, 'properties': {**VERIFY_ANSWER['properties'],
     'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_ENUMS,
-                     check=check_enum(CHECKS))}}
+                     check=CHECK_ENUM)}}
 
 CANDIDATE_MODES = ('review', 'respond')
 
@@ -320,48 +303,6 @@ GROK_ISOLATION = {'GROK_SANDBOX': 'off', 'GROK_MEMORY': '0', 'GROK_WORKFLOWS': '
 
 CODEX_DISABLED = ('apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_use_external', 'computer_use',
                   'in_app_browser', 'multi_agent', 'hooks')
-
-# The agy executable on which the opt-in live gates last passed. Not a gate: another
-# build still runs, and its runs are labelled unverified. Update both only after
-# CONSENSUS_AGY=1 passes on the new executable, from the version and digest it prints.
-AGY_VERIFIED_VERSION = '1.5.25'
-
-AGY_VERIFIED_SHA256 = '63cf622c8ddb37b26a7f399f892ce680530723cf26869008edd205eb6b9cb3dc'
-
-# Shared read-only gates passed on these builds before runs recorded provenance.
-AGY_PRIOR_VERIFIED_BUILDS = (
-    ('1.5.23', '80e838f1f54a923d9387b882b0aeb324b338ae46d5766fc3d1682fdf03186b35'),
-)
-
-# Native Termux verification has a separate live gate for each workflow.
-# (runner backend, agy version/digest, architecture, Android API, kernel,
-#  policy/catalog/Python/Git digests) -> workflows.
-AGY_PROBE_QUALIFICATIONS = {
-    (
-        'termux-seccomp-notif',
-        '1.5.23',
-        '80e838f1f54a923d9387b882b0aeb324b338ae46d5766fc3d1682fdf03186b35',
-        'aarch64',
-        24,
-        '6.12.69-android16-6-p888a996-abogkiS942BXXS6BZK1-4k',
-        '7ca6206f462a89664aa860cec7b68ee53d7aaaf9ced0a894ddd35c93c6126af2',
-        'dde5f3f4dadaa8635da9c5d4e3e548e970c873ef32bdb28106240bb8bf65bd90',
-        '3bb14754d30d7ba58b2ab90d7b39799371cf308c493efd80c0f20a105698e055',
-        'd11080cc2138bef3dacef71a1391485141b69d848337e96bd0e72340860378e6',
-    ): ('respond', 'review', 'respond-discover'),
-    (
-        'termux-seccomp-notif',
-        '1.5.25',
-        '63cf622c8ddb37b26a7f399f892ce680530723cf26869008edd205eb6b9cb3dc',
-        'aarch64',
-        24,
-        '6.12.69-android16-6-p888a996-abogkiS942BXXS6BZK1-4k',
-        '7ca6206f462a89664aa860cec7b68ee53d7aaaf9ced0a894ddd35c93c6126af2',
-        'dde5f3f4dadaa8635da9c5d4e3e548e970c873ef32bdb28106240bb8bf65bd90',
-        '3bb14754d30d7ba58b2ab90d7b39799371cf308c493efd80c0f20a105698e055',
-        'd11080cc2138bef3dacef71a1391485141b69d848337e96bd0e72340860378e6',
-    ): ('respond', 'review', 'respond-discover'),
-}
 
 AGY_AGENT_NAME = 'consensus-counterpart'
 
@@ -487,14 +428,6 @@ REVIEW_GUIDANCE = ("Every candidate finding from either review is in a registry 
 
 AGY_REVIEW_GUIDANCE = ("The driver ran its own built-in code review and you ran an independent read-only review "
                        "of the same changes from the consensus review prompt. " + REVIEW_GUIDANCE)
-
-STATIC_EVIDENCE = """
-Assess the frozen code using read_file and the supplied evidence files. Use check=static
-only when the source settles the claim. Use check=blocked with a named
-unresolved_prerequisite when a missing observation or original revision leaves the claim
-open. Retain such an item as discuss, describing the limit. A driver's quoted check is
-context. You cannot independently run commands, and check=executed is invalid.
-"""
 
 GUIDANCE = {
     'respond': "Validate every supplied, inherited and discovered finding against the frozen local code. "
@@ -722,7 +655,6 @@ RETRY_HINTS = {
     'additions': 'an addition was malformed; follow the addition fields described above',
     'executed': 'it claimed check executed without a completed command in this turn; run the check, or '
                 'classify it static or blocked',
-    'static-check': 'a static-only check must be static or blocked; name the unresolved prerequisite when blocked',
     'prerequisite': 'an item\'s unresolved_prerequisite disagreed with its check, or a blocked item was '
                     'closed fixed or refuted; name the missing prerequisite and use check blocked only when '
                     'it leaves that item\'s outcome open, otherwise leave it "" and label what your evidence '
@@ -735,8 +667,7 @@ RETRY_HINTS = {
                         + MISSING_FILE_GUIDANCE + ' Keep every finding, its claim and excerpt',
     'invalid': 'it was rejected by the validator; recheck every required field',
 }
-ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'recurrence', 'executed', 'prerequisite',
-                     'static-check'}
+ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'recurrence', 'executed', 'prerequisite'}
 
 RESOLUTION_GUIDANCE = """
 For every decision include closure, duplicate_of and recurrence_of (strings).
@@ -772,15 +703,8 @@ def swapped(text, *swaps):
     return text
 
 
-# Static-only Antigravity respond: the counterpart reads files and cannot run commands.
-STATIC_ROLE = swapped(ROLE, ('Read, search and run read-only commands freely.', 'Read files by absolute path.'))
-# Respond guidance when discovery was not two native reviews: static-only, or a prompted side.
+# Respond guidance when discovery was not two native reviews.
 BRANCH_RESPOND_GUIDANCE = swapped(GUIDANCE['respond'], ('Native discovery', 'Branch discovery'))
-STATIC_RESPOND_GUIDANCE = BRANCH_RESPOND_GUIDANCE
-STATIC_ASSESS = swapped(ASSESS, ('check executed/static/blocked', 'check static/blocked'))
-STATIC_RESOLUTION_GUIDANCE = swapped(RESOLUTION_GUIDANCE, (
-    'with a bounded\nlocal command (for example git show <commit>:<path>)',
-    'in the supplied historical context')) + STATIC_EVIDENCE
 
 # Grok Build has no native review command its blind review can trust (Bugbot guesses its
 # base), so it always runs the prompted review, with read_file and grep and no shell.

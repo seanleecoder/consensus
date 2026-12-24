@@ -3,35 +3,9 @@ import json
 import textwrap
 
 from .config import (
-    AGY_PRIOR_VERIFIED_BUILDS, AGY_VERIFIED_SHA256, AGY_VERIFIED_VERSION, GROK_AUTO_ROUTER, PROMPTED_PROVIDERS,
-    RELATION_KEYS, SIDES, static_respond,
+    GROK_AUTO_ROUTER, PROMPTED_PROVIDERS, RELATION_KEYS, SIDES,
 )
 from .protocol import decisions
-
-
-def unverified_note(state):
-    """A run's warning when its agy is not the executable the live gates last passed on:
-    the version alone would also vouch for a different build that prints it."""
-    runtime = state.get('antigravity_runtime')
-    version, digest = (runtime.get('version'), runtime.get('sha256')) if isinstance(runtime, dict) else (None, None)
-    if 'antigravity_read_only_qualification' in state:
-        provenance = state['antigravity_read_only_qualification']
-        qualified = isinstance(provenance, dict) and provenance.get('source') in ('built-in', 'local')
-    else:
-        qualified = ((version, digest) == (AGY_VERIFIED_VERSION, AGY_VERIFIED_SHA256)
-                     or (version, digest) in AGY_PRIOR_VERIFIED_BUILDS)
-    if not isinstance(version, str) or not isinstance(digest, str):
-        return ''  # None or malformed: status also reads broken records.
-    build, notes = f'agy {version} (sha256 {digest[:12]})', []
-    if not qualified:
-        notes.append(f'{build} has not passed the Antigravity live '
-                     f'gates (last passed on {AGY_VERIFIED_VERSION}, sha256 {AGY_VERIFIED_SHA256[:12]}); '
-                     'its read-only isolation is unverified.')
-    verified = state.get('antigravity_verify_qualification')
-    if isinstance(verified, dict) and verified.get('source') == 'unqualified':
-        notes.append(f'{build} has not passed the live gate for this verified workflow. Its checks still run in '
-                     "Consensus's own sandbox, which is confirmed before each one.")
-    return ' '.join(notes)
 
 
 def side_record(state, side):
@@ -55,13 +29,6 @@ def prompted_review(state, side='counterpart'):
         return recorded == 'prompted'
     return (side_harness(state, side) in PROMPTED_PROVIDERS
             and (state.get('mode') == 'review' or (state.get('mode') == 'respond' and state.get('discover'))))
-
-
-def static_respond_note(state):
-    if not static_respond(state):
-        return ''
-    return ('Static-only Antigravity follow-up. The counterpart can read source evidence and cannot run commands. '
-            'A clean agreement yields CHECKED SCOPE CLEAR. Full-branch discovery uses a chain discovery slot.')
 
 
 def review_provenance(state):
@@ -131,17 +98,8 @@ def run_notes(state):
                        'and single-process unittest probes.')
     else:
         runner_note = ''
-    notes = [review_provenance(state), review_coverage_note(state), static_respond_note(state), runner_note,
-             grok_model_note(state)]
-    verify_label = 'macOS' if darwin_runner else 'Termux'
-    for label, key in (('read-only', 'antigravity_read_only_qualification'),
-                       (verify_label, 'antigravity_verify_qualification')):
-        qualification = state.get(key)
-        if isinstance(qualification, dict) and qualification.get('source') == 'local':
-            evidence = qualification.get('evidence')
-            if isinstance(evidence, str) and evidence:
-                notes.append(f'Antigravity local {label} qualification evidence: {evidence}')
-    return [note for note in (*notes, unverified_note(state)) if note]
+    notes = [review_provenance(state), review_coverage_note(state), runner_note, grok_model_note(state)]
+    return [note for note in notes if note]
 
 
 def driver_note(note):
@@ -166,9 +124,8 @@ def outcome(run, state, plan, verdict, headline):
     parts = [f'# {headline}\n', f'{state["title"]} — {state["mode"]}, counterpart {state["with"]}, '
              f'{state["rounds"]} round(s), plan sha256 {state["plan_sha"][:12]}, '
              f'HEAD {(state["head"] or "none")[:12]}\n']
-    for warning in (unverified_note(state), grok_model_note(state)):
-        if warning:
-            parts.append(f'**Warning:** {warning}\n')
+    if warning := grok_model_note(state):
+        parts.append(f'**Warning:** {warning}\n')
     if open_items:
         parts.append('## Still disputed\n\n' + '\n'.join(
             f'- **{i["id"]}** ({i["position"]}): {i["comment"]}\n  evidence: {i["evidence"]}'

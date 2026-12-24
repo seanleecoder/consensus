@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .config import (
     AGY_MODES, ARCHIVE_FORMATS, DRIVERS, FORMAT, GUIDANCE, PROVIDERS, RESPOND_FORMAT, REVIEW_FORMAT,
-    STATIC_RESPOND_FORMAT, TERMINAL, static_respond,
+    TERMINAL,
 )
 from .errors import Failed
 from .protocol import candidate_mode
@@ -34,8 +34,6 @@ def diagnostic_state(state):
 
 
 def expected_format(state):
-    if static_respond(state):
-        return STATIC_RESPOND_FORMAT
     return RESPOND_FORMAT if state['mode'] == 'respond' else REVIEW_FORMAT if state['mode'] == 'review' else FORMAT
 
 
@@ -59,11 +57,8 @@ def unusable(state):
     if state.get('mode') not in GUIDANCE \
             or state.get('format') != expected_format(state):
         return 'run created by an older consult.py; start a new run with `new`'
-    static = static_respond(state)
     if (type(state.get('verify')) is not bool or (state['verify'] and not candidate_mode(state))
-            or (static and (state.get('with') != 'antigravity' or state['verify']
-                            or state.get('executions') != [] or state.get('execution_attempts') != 0))
-            or (state['mode'] == 'respond' and not static and not state['verify'])
+            or (state['mode'] == 'respond' and not state['verify'])
             or (state['verify'] and state.get('with') == 'antigravity'
                 and not isinstance(state.get('antigravity_runner'), dict))):
         return 'run has invalid or missing verify state; start a new run with `new`'

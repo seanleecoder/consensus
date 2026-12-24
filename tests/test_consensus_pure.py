@@ -107,8 +107,8 @@ class Protocol(unittest.TestCase):
         for driver, other in (('claude', 'codex'), ('codex', 'claude')):
             with self.subTest(driver=driver, counterpart='antigravity'):
                 line = next_line(chain_depth=1, discovery_runs=1, driver=driver, **{'with': 'antigravity'})
-                self.assertIn(f'for example {other} driving with {driver} as counterpart for a verified follow-up', line)
-                self.assertIn('Antigravity respond requires --static-only', line)
+                self.assertIn(f'for example {other} driving with {driver} as counterpart, so that both reviews are native', line)
+                self.assertIn('Antigravity respond needs macOS on arm64', line)
         bare = next_line(chain_depth=1, discovery_runs=1)  # Synthetic states may lack harness fields.
         self.assertIn('preferably from the other harness:', bare)
         limit = next_line(chain_depth=2, discovery_runs=2, driver='claude', **{'with': 'codex'})
@@ -121,18 +121,6 @@ class Protocol(unittest.TestCase):
             {'items': []})[1])
         self.assertIn('no confirmed branch-wide discovery', reports.verdict_section(
             {'status': 'agreed', 'discovery_runs': 1, 'last': None}, [], {'items': []})[1])
-
-    def test_static_next_line_says_prompted_when_both_reviews_were(self):
-        def coverage(driver_kind):
-            sides = {'driver': {'phase': 'inventory-complete', 'review_kind': driver_kind, 'coverage_limits': []},
-                     'counterpart': {'phase': 'inventory-complete', 'review_kind': 'prompted', 'coverage_limits': []}}
-            state = {'mode': 'respond', 'format': consult.config.STATIC_RESPOND_FORMAT, 'discover': True,
-                     'base_sha': 'a' * 40, 'head': 'b' * 40, 'driver': 'grok', 'with': 'antigravity', 'sides': sides}
-            return reports.next_action(state, 'SCOPED')
-        prompted = coverage('prompted')
-        self.assertIn('Full-branch prompted discovery completed.', prompted)
-        self.assertNotIn('native', prompted)
-        self.assertIn('Full-branch native and prompted discovery completed.', coverage('native'))
 
     def test_missing_source_pin_names_no_provider(self):
         state = {'mode': 'respond', 'discover': False, 'supplied': None, 'initial': None, 'assessment': None}

@@ -2,7 +2,6 @@
 from pathlib import Path
 import json
 import os
-import platform
 import re
 import shutil
 import stat
@@ -10,11 +9,11 @@ import sys
 import tempfile
 import time
 
-from . import agy_probes, agy_qualifications, darwin_probes, metrics, platform_policy
+from . import darwin_probes, metrics, platform_policy
 from .capture import lenient_events, stream_events
 from .config import (
     AGY_AGENT, AGY_AGENT_NAME, AGY_MODES, AGY_REVIEW, AGY_REVIEW_SCOPES, AGY_TEXT, DRIVERS, INVENTORY,
-    SIDES, STATE_ROOT, TIMEOUT, harness_env, model_flags, static_respond,
+    SIDES, STATE_ROOT, TIMEOUT, harness_env, model_flags,
 )
 from .discovery import ran_discovery
 from .errors import Aborted, BudgetExhausted, CaptureIncomplete, Failed, in_call
@@ -23,8 +22,8 @@ from .integrity import (  # noqa: F401 (Uncovered and the review helpers moved t
     review_submodules, staged_gitlinks, write_context,
 )
 from .process import bounded, bounded_result
-from .rendering import denied_note, review_coverage_note, side_record
-from .storage import atomic, dumps, log, save, sha256, sha256_text
+from .rendering import denied_note, review_coverage_note
+from .storage import sha256, sha256_text
 
 
 AGY_AUTO_UPDATE_ENV = {'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}
@@ -353,41 +352,20 @@ def quota_exhausted(stderr):
     return None
 
 
-def verification_runner(state=None):
-    """The module that runs this platform's probes. An existing run keeps the backend it recorded, so
-    resuming it on another platform fails that backend's own identity check."""
-    if state is not None:
-        return darwin_probes if agy_qualifications.is_darwin_runner(state['antigravity_runner']) else agy_probes
-    kind = platform_policy.platform_kind()
-    if kind == 'android':
-        return agy_probes
-    if kind == 'darwin':
-        return darwin_probes
-    raise Failed(f'Antigravity verified workflows have no qualified backend on {kind}/{platform.machine()}; '
-                 'native verification requires separate containment and capture gates.')
+def require_verification():
+    """Consensus runs an Antigravity turn's checks itself, in a macOS sandbox that no other platform has."""
+    if platform_policy.platform_kind() != 'darwin':
+        raise Failed('Antigravity verification needs macOS on arm64. Here Antigravity can take part in plan, debug '
+                     'and review without --verify; use claude, codex or grok as the respond counterpart')
 
 
-def check_probe_setup(runner, repo, protected=(), scratch=None):
-    """Refuse what macOS probes could not use while that costs nothing. Termux checks when it runs a probe."""
-    if agy_qualifications.is_darwin_runner(runner):
-        darwin_probes.check_setup(repo, runner, protected, scratch)
-
-
-def check_admission(state, runtime, runner):
-    """Termux refuses an unqualified workflow on every turn. macOS admits one with a warning fixed when the run
-    was created, so a run that recorded a receipt may not continue once that receipt no longer applies."""
-    current = agy_qualifications.admit(runtime, runner, agy_probes.workflow(state['mode'], state.get('discover')))
-    recorded = state.get('antigravity_verify_qualification') or {}
-    if (agy_qualifications.is_darwin_runner(runner) and recorded.get('source') == 'local'
-            and any(current.get(key) != recorded.get(key) for key in ('source', 'contract_sha256'))):
-        raise Failed('the Antigravity verification qualification this run recorded no longer applies; start a new run')
+AGY_SUPPORT = 'antigravity requires a Claude, Codex or Grok driver in plan, debug, review or respond'
 
 
 def unsupported(state, session, prompt, capture, side='counterpart'):
     """Why this turn is outside what Antigravity supports, or None."""
     if side not in SIDES or state.get('mode') not in AGY_MODES or state.get('driver') not in DRIVERS:
-        return ('antigravity requires a Claude, Codex or Grok driver in plan, debug, review, '
-                'static-only respond or respond with --verify on a qualified runtime')
+        return AGY_SUPPORT
     if side == 'driver':
         if state.get('driver') != 'antigravity' or state.get('with') == 'antigravity':
             return 'antigravity driver turns require an Antigravity driver with another counterpart'
@@ -401,13 +379,10 @@ def unsupported(state, session, prompt, capture, side='counterpart'):
             return 'antigravity driver listing requires an active blind review session'
         return None
     if state.get('driver') == 'antigravity':
-        return ('antigravity requires a Claude, Codex or Grok driver in plan, debug, review, '
-                'static-only respond or respond with --verify on a qualified runtime')
+        return AGY_SUPPORT
     verified = state.get('verify') and isinstance(state.get('antigravity_runner'), dict)
-    if state['mode'] == 'respond' and not (static_respond(state) or verified):
-        return 'antigravity requires static-only respond or respond with --verify on a qualified runtime'
-    if (state.get('verify') or capture is not None) and not verified:
-        return 'antigravity cannot verify without a qualified local runner'
+    if (state['mode'] == 'respond' or state.get('verify') or capture is not None) and not verified:
+        return 'antigravity cannot verify without a recorded macOS runner; start a new run'
     if prompt is None and (session or not ran_discovery(state)):
         return 'antigravity runs its prompted review only as the first turn of a review thread'
     return None
@@ -542,53 +517,7 @@ def review_prompt(scope):
                              range_note=f'\nThe committed range is `git diff {scope}`.' if scope else '')
 
 
-def evidence_directory(directory):
-    if antigravity_read_path(directory, 'static evidence', strict=False) != directory:
-        raise Failed(f'static evidence directory must be at its recorded path: {directory}')
-    return directory
-
-
-def isolate_legacy_evidence(run, context):
-    evidence_directory(context)
-    if not context.is_dir():
-        return
-    legacy = [path for path in context.iterdir() if path.name in ('parent.diff', 'original-revisions.json')
-              or re.fullmatch(r'original-\d+\.txt', path.name)]
-    if legacy:
-        root = evidence_directory(run / 'evidence')
-        archive = evidence_directory(root / 'legacy-context')
-        archive.mkdir(parents=True, exist_ok=True)
-        for path in legacy:
-            target = archive / path.name
-            if os.path.lexists(target):
-                raise Failed(f'cannot preserve duplicate legacy evidence: {target}')
-            path.rename(target)
-
-
-def archive_evidence(run, state, phase, historical):
-    index, files = historical
-    attempt = state.get('static_evidence_attempts', 0) + 1
-    archive = evidence_directory(run / 'evidence' / f'{attempt:03}')
-    state['static_evidence_attempts'] = attempt
-    save(run, state)
-    archive.mkdir(parents=True)
-    for name, data in files:
-        atomic(archive / name, data)
-    for record in (index['parent_patch'], *index['candidates'].values()):
-        if 'file' in record:
-            record['file'] = str(archive / record['file'])
-    index_path = archive / 'original-revisions.json'
-    index.update(phase=phase, scope=state['scope'], registry_sha=state['registry_sha'])
-    atomic(index_path, dumps(index))
-    record = {'phase': phase, 'index': index_path.relative_to(run).as_posix(), 'sha256': sha256(index_path)}
-    state.setdefault('static_evidence', []).append(record)
-    save(run, state)
-    log(run, f'static evidence for {phase}', f'{record["index"]} (sha256 {record["sha256"]})')
-    return index_path
-
-
-def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *,
-                     side='counterpart', evidence=None, evidence_phase=None):
+def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *, side='counterpart'):
     if reason := unsupported(state, session, prompt, capture, side=side):
         raise Failed(reason)
     if side == 'driver' and prompt is not None and schema != INVENTORY:
@@ -609,31 +538,19 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
             raise Failed(f'saved Antigravity read grant {grant} covers the active run directory; '
                          'move the run outside the grant or start a new run with narrower grants')
     grants = [repo, context, *reads]
-    if evidence is not None:
-        if (side != 'counterpart' or not static_respond(state) or not state.get('supplied')
-                or prompt is None or schema == INVENTORY
-                or (state.get('discover') and any(side_record(state, side_).get('phase') != 'inventory-complete'
-                                                  for side_ in SIDES))):
-            raise Failed('static assessment evidence is only available after the blind inventories')
-        paths, historical = evidence
-        grants.extend(exact_evidence(paths))
     runtime = state.get('antigravity_runtime')
     if not isinstance(runtime, dict) or antigravity_runtime() != runtime:
         raise Failed('antigravity runtime is missing or changed; start a new verified run')
     if state.get('verify') and side == 'counterpart':
-        probes = verification_runner(state)
-        runner = probes.identity()
+        require_verification()
+        runner = darwin_probes.identity()
         if runner != state['antigravity_runner']:
             raise Failed('Antigravity verification runner changed; start a new run')
-        check_admission(state, runtime, runner)
-        protected = (run.parent, STATE_ROOT.resolve(), *agy_qualifications.protected_directory())
-        check_probe_setup(runner, repo, protected, capture and Path(capture['scratch']).resolve())
+        protected = (run.parent, STATE_ROOT.resolve())
+        darwin_probes.check_setup(repo, runner, protected, capture and Path(capture['scratch']).resolve())
     if capture is not None:
         grants.extend(exact_evidence(capture['reads']))
-    agy_qualifications.check_grants(grants)
     workspace = antigravity_workspace(run)
-    if static_respond(state) and side == 'counterpart':
-        isolate_legacy_evidence(run, context)
     # read_file cannot list or search: give the counterpart the paths to choose from.
     roots = grant_roots(grants)
     paths = (str(repo / name) for name in repository_files(repo))
@@ -647,13 +564,6 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
         extra.extend(review_files)
         prompt = review_prompt(scope)
     preamble = write_context(repo, context, scope, extra=extra)
-    if evidence is not None:
-        index_path = archive_evidence(run, state, evidence_phase, historical)
-        grants.append(index_path.parent)
-        preamble += (f'Read {index_path} for this turn\'s committed historical evidence and its limits. '
-                     'Use only the historical paths in this index for this turn. '
-                     'Committed blobs may be pointers or differ from materialized checkout text. '
-                     'Use the frozen checkout to judge current behavior. Page through long files.\n')
     if reviewing:
         if (context / 'submodules.diff').is_file():
             preamble += f'Read {context / "submodules.diff"} for the local submodule patches.\n'
@@ -673,14 +583,14 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
     else:
         started = time.monotonic()
         deadline = started + TIMEOUT
-        probe_budget = min(probes.MAX_PROBES * probes.PROBE_TIMEOUT, TIMEOUT / 5)
+        probe_budget = min(darwin_probes.MAX_PROBES * darwin_probes.PROBE_TIMEOUT, TIMEOUT / 5)
         request_deadline = started + (TIMEOUT - probe_budget) / 2
-        requested = prompt + '\n\n' + probes.REQUEST_GUIDANCE + ', '.join(capture['commits'])
+        requested = prompt + '\n\n' + darwin_probes.REQUEST_GUIDANCE + ', '.join(capture['commits'])
         thread, text, request_notes = antigravity_exchange(run, workspace, runtime, session, requested,
-                                                           probes.REQUEST, grants, capture, request_deadline,
+                                                           darwin_probes.REQUEST, grants, capture, request_deadline,
                                                            section='probe-request')
         probe_deadline = min(time.monotonic() + probe_budget, deadline)
-        batch = probes.requests(json.loads(text), capture['commits'])
+        batch = darwin_probes.requests(json.loads(text), capture['commits'])
         trace_row(capture, 'probe-request', session=thread, probes=batch)
         commands = []
         scratch = Path(capture['scratch']).resolve()
@@ -689,7 +599,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
             remaining = probe_deadline - time.monotonic()
             if remaining > 0:
                 trace_row(capture, 'probe-start', id=id_, request=request)
-            result = probes.run_probe(request, id_, repo, scratch, protected, runner, timeout=remaining)
+            result = darwin_probes.run_probe(request, id_, repo, scratch, protected, runner, timeout=remaining)
             trace_row(capture, 'probe-result', result=result)
             commands.append(result)
         reported = [{key: result[key] for key in ('id', 'command', 'cwd', 'status', 'exit_code')}
@@ -701,7 +611,7 @@ def antigravity_turn(run, state, session, prompt, schema, scope, capture=None, *
                  + json.dumps(reported))
         thread, text, notes = antigravity_exchange(run, workspace, runtime, thread, final, schema, grants, capture,
                                                    deadline, section='final-answer')
-        if probes.identity() != runner:
+        if darwin_probes.identity() != runner:
             raise Failed('Antigravity verification runner changed during verification; answer refused')
         # Both exchanges' denials reach the answer; identical notes appear once.
         answer = (thread, text, ''.join(dict.fromkeys(note for note in (request_notes, notes) if note)))

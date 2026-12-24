@@ -692,11 +692,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(self.state(run)['status'], 'stalled')
         self.assertFalse((run / 'threads.md').exists())
 
-    def test_respond_requires_verification_and_rejects_antigravity_before_artifacts(self):
-        result = self.consult('new', '--mode', 'respond', '--title', 'T', '--with', 'antigravity',
-                              '--driver', 'codex')
-        self.assertEqual(result[0], 2, result)
-        self.assertFalse((self.home / 'state').exists())
+    def test_respond_requires_verification(self):
         run = self.create(supplied=False, extra=('--verify',))
         state = self.state(run)
         self.assertTrue(state['verify'])

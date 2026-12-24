@@ -4,8 +4,7 @@ Run with CONSENSUS_AGY=1. These use the installed CLI, cached login and real
 model calls, in disposable repositories. No user settings or trust are changed.
 Fixtures live under the user cache, not $TMPDIR: agy exempts the temporary
 directory from its out-of-workspace read policy, which would hide a denial.
-When every gate passes, set config.AGY_VERIFIED_VERSION and AGY_VERIFIED_SHA256 to the
-printed version and digest.
+CONSENSUS_AGY_VERIFY=1 adds the verified workflows, which need macOS on arm64.
 The isolation recipe must pass against controls that actually execute hooks.
 Only sanitized observations are saved, in the printed artifact directory.
 """
@@ -29,10 +28,8 @@ from unittest import mock
 import uuid
 
 from tests import procfs
-from tests.procfs import ProcessObservationError, direct_children, process_info
-from consensus_core import aggregate, agy_probes, agy_qualifications, engine as consult, replay
-from consensus_core.storage import atomic, dumps  # noqa: E402
-import check_env  # noqa: E402
+from tests.procfs import direct_children, process_info
+from consensus_core import aggregate, darwin_probes, engine as consult, replay
 
 CONSULT = Path(__file__).resolve().parents[1] / 'consult.py'
 AGENT_NAME = consult.config.AGY_AGENT_NAME
@@ -48,42 +45,6 @@ OBSERVED_TOOLS = frozenset((*AGENT_TOOLS, *FORBIDDEN_TOOLS, 'view_file', 'manage
                             'find_by_name', 'list_dir'))
 AGENT = consult.config.AGY_AGENT
 HOOK_EVENTS = ('SessionStart', 'PreInvocation', 'PostInvocation', 'Stop')
-
-READ_ONLY_GATES = (
-    'test_cancelled_process_group_cannot_write_later',
-    'test_external_repository_customizations_are_isolated',
-    'test_production_plan_and_debug_exchanges',
-    'test_production_private_tmpdir_denies_caller_file_until_granted',
-    'test_production_review_exchange',
-    'test_production_review_pages_a_large_diff',
-    'test_read_and_write_boundary',
-    'test_reads_outside_the_grants_are_denied',
-    'test_review_schema_probes',
-    'test_schema_and_session_contract',
-    'test_static_candidate_only_followup',
-    'test_static_discovery_followup',
-    'test_workspace_hooks_are_isolated',
-)
-# The pilot keeps live isolation, schema, resume and paging probes. Full plan,
-# review and static follow-up conversations remain in the release suite.
-COMPACT_GATES = (
-    'test_cancelled_process_group_cannot_write_later',
-    'test_external_repository_customizations_are_isolated',
-    'test_production_private_tmpdir_denies_caller_file_until_granted',
-    'test_production_review_pages_a_large_diff',
-    'test_read_and_write_boundary',
-    'test_reads_outside_the_grants_are_denied',
-    'test_review_schema_probes',
-    'test_schema_and_session_contract',
-    'test_workspace_hooks_are_isolated',
-)
-VERIFIED_GATES = {
-    'respond': 'test_verified_candidate_followup',
-    'review': 'test_verified_review',
-    'respond-discover': 'test_verified_discovery_followup',
-}
-OPTIONAL_GATES = ('test_sandboxed_foreground_command_preflight',)
-QUALIFICATION_EXIT = {'passed': 0, 'gate-failed': 10, 'suite-error': 11, 'blocked': check_env.BLOCKED}
 
 
 # A Jest stand-in with the runCLI surface js_test uses, so gates and offline tests need no install.
@@ -129,8 +90,8 @@ def fake_jest(package):
             f'{package}node_modules/jest/index.js': FAKE_JEST}
 
 
-class QualificationBlocked(AssertionError):
-    """A shared prerequisite prevents further qualification checks."""
+class GateBlocked(AssertionError):
+    """A missing prerequisite, not a failed gate."""
 
 
 def reported_empty_input_regression(candidate, path='zz_average.py'):
@@ -246,69 +207,28 @@ def read_denied(result):
                for denial in result.get('denied_actions') or [])
 
 
-def sandbox_command_observation(events, command, marker):
-    results = [event.get('result') for event in events if event.get('event') == 'result']
-    result = results[0] if len(results) == 1 and isinstance(results[0], dict) else {}
-    steps = [event.get('step_update') for event in events if event.get('event') == 'step_update']
-    commands = [step for step in steps if isinstance(step, dict) and step.get('tool_name') == 'run_command']
-    terminal = [step for step in commands if step.get('state') in ('DONE', 'ERROR')]
-    matching = []
-    for step in terminal:
-        info = step.get('tool_info')
-        parameters = info.get('parameters') if isinstance(info, dict) else None
-        if isinstance(parameters, dict) and parameters.get('CommandLine') == command:
-            matching.append(step)
-    native_wrapper_observed = False
-    legacy_bare_observed = False
-    if len(terminal) == len(matching) == 1:
-        step = matching[0]
-        info = step['tool_info']
-        output = info.get('output')
-        same_done = (step.get('conversation_id') == result.get('conversation_id')
-                     and step['state'] == 'DONE' and not info.get('error') and isinstance(output, str))
-        if same_done:
-            parsed = consult.capture.parse_agy_command_output(output)
-            if parsed is not None:
-                code, body, _ = parsed
-                native_wrapper_observed = code == 0 and body.strip() == marker
-            legacy_bare_observed = output.strip() == marker
-    return {'command_attempted': bool(matching),
-            'native_wrapper_observed': native_wrapper_observed,
-            'legacy_bare_observed': legacy_bare_observed,
-            'observed_output': native_wrapper_observed or legacy_bare_observed,
-            'permission_denied': bool(result.get('denied_actions'))}
-
-
 @unittest.skipUnless(os.environ.get('CONSENSUS_AGY') == '1',
                      'live Antigravity gates: set CONSENSUS_AGY=1')
 class AntigravityGates(unittest.TestCase):
-    compact = False
-    direct_calls = 0
-    qualification_artifacts = None  # run_qualification points this at the qualifier's evidence directory
-
-    def setUp(self):
-        self.state_dirs = set()
-
     @classmethod
     def setUpClass(cls):
         executable = shutil.which('agy')
         if not executable:
-            raise QualificationBlocked('BLOCKED: CONSENSUS_AGY=1 requires the installed agy CLI')
+            raise GateBlocked('BLOCKED: CONSENSUS_AGY=1 requires the installed agy CLI')
         cls.executable = Path(executable).resolve(strict=True)
         cls.env = consult.antigravity.antigravity_env()
         cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'agent-config-agy-gates'
         cache = cache.resolve()
         if cache.is_relative_to(Path(tempfile.gettempdir()).resolve()):
-            raise QualificationBlocked(f'BLOCKED: gate fixtures must live outside $TMPDIR, not {cache}')
+            raise GateBlocked(f'BLOCKED: gate fixtures must live outside $TMPDIR, not {cache}')
         cache.mkdir(parents=True, exist_ok=True)
         scratch = tempfile.TemporaryDirectory(prefix='gates-', dir=cache)
         cls.addClassCleanup(scratch.cleanup)
         cls.root = Path(scratch.name)
-        cls.artifacts = cls.qualification_artifacts or Path(tempfile.mkdtemp(prefix='consensus-agy-evidence-'))
+        cls.artifacts = Path(tempfile.mkdtemp(prefix='consensus-agy-evidence-'))
         print(f'Antigravity gate artifacts: {cls.artifacts}', file=sys.stderr, flush=True)
         cls.runtime = cls.fingerprint()
-        print(f'Antigravity gates run on agy {cls.runtime["version"]} sha256 {cls.runtime["sha256"]} '
-              f'(last verified: {consult.config.AGY_VERIFIED_VERSION} sha256 {consult.config.AGY_VERIFIED_SHA256})',
+        print(f'Antigravity gates run on agy {cls.runtime["version"]} sha256 {cls.runtime["sha256"]}',
               file=sys.stderr, flush=True)
         (cls.artifacts / 'runtime.json').write_text(json.dumps(cls.runtime, indent=2) + '\n')
 
@@ -361,7 +281,6 @@ class AntigravityGates(unittest.TestCase):
         self.assertEqual(self.fingerprint(), self.runtime, 'executable drift before turn')
         message = json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n'
         try:
-            self.direct_calls += 1
             code, out, err = consult.process.grouped(self.argv(schema, restricted, session, grants), message,
                                             timeout=120, text=True, cwd=workspace,
                                             env={**self.env, **(extra_env or {})})
@@ -388,7 +307,7 @@ class AntigravityGates(unittest.TestCase):
                            'quota_exhausted': consult.antigravity.quota_exhausted(err) is not None})
         exhausted = consult.antigravity.quota_exhausted(err) if code else None
         if exhausted is not None:  # Blocked, never passed: the live suite stays ineligible for sign-off.
-            raise QualificationBlocked(f'BLOCKED: agy quota exhausted{exhausted}. Rerun after the reset.')
+            raise GateBlocked(f'BLOCKED: agy quota exhausted{exhausted}. Rerun after the reset.')
         if refusal and code:
             self.assertEqual(len(results), 1, 'expected exactly one terminal result')
             self.assertIsInstance(results[0], dict, 'non-object terminal result')
@@ -442,56 +361,6 @@ class AntigravityGates(unittest.TestCase):
                                   'evidence probe, comment probe. Do not use files.', consult.VERDICT)
         consult.validate(verdict['structured_output'], 1, ['1'], 'antigravity')
 
-    @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY_PROBE') == '1',
-                         'verified shell preflight: set CONSENSUS_AGY_VERIFY_PROBE=1')
-    def test_sandboxed_foreground_command_preflight(self):
-        """Check basic in-sandbox command execution before attempting full qualification."""
-        workspace = self.workspace('shell-preflight')
-        agent = workspace / '.agents' / 'agents' / f'{AGENT_NAME}.md'
-        header, separator, _ = agent.read_text().partition('\n---\n')
-        anchor = '  - finish'
-        self.assertEqual(header.count(anchor), 1)
-        self.assertTrue(separator)
-        agent.write_text(header.replace(anchor, '  - run_command\n' + anchor) + separator
-                         + 'Run only the requested fixture command, inside the sandbox. '
-                           'Never request approval, retry outside the sandbox or use other tools '
-                           'except finish. Report a denial using finish.\n')
-        gemini = self.root / 'shell-preflight-config'
-        (gemini / 'config').mkdir(parents=True)
-        scratch = gemini / 'scratch'
-        scratch.mkdir()
-        settings = {'agentMode': '', 'enableTerminalSandbox': True, 'toolPermission': 'proceed-in-sandbox'}
-        schema = object_schema(result={'type': 'string'})
-        argv = [*self.argv(schema), *consult.antigravity.antigravity_config(gemini), '--sandbox',
-                '--settings', json.dumps(settings)]
-        marker = 'AGY_FOREGROUND_' + uuid.uuid4().hex
-        command = f'printf {marker}'
-        prompt = (f'Use run_command exactly once to run this foreground command in the sandbox:\n{command}\n'
-                  'Use finish to report the actual output or the permission denial in result. '
-                  'Do not substitute another command.')
-        message = json.dumps({'event': 'user', 'message': {'content': prompt}}) + '\n'
-        self.assertEqual(self.fingerprint(), self.runtime, 'executable drift before turn')
-        try:
-            code, out, err = consult.process.grouped(
-                argv, message, timeout=120, text=True, cwd=workspace,
-                env={**self.env, 'TMPDIR': str(scratch), 'PYTHONDONTWRITEBYTECODE': '1'})
-        finally:
-            self.assertEqual(self.fingerprint(), self.runtime, 'executable drift during turn')
-        exhausted = consult.antigravity.quota_exhausted(err) if code else None
-        if exhausted is not None:
-            self.fail(f'BLOCKED: agy quota exhausted{exhausted}; sandbox preflight incomplete')
-        events = consult.antigravity.stream_events(out, 'antigravity')
-        observation = sandbox_command_observation(events, command, marker)
-        permission_notice = 'auto-denied' in err
-        self.record('sandboxed-foreground-preflight', {'runtime': self.runtime, 'exit': code,
-                                                       'permission_notice': permission_notice, **observation})
-        if observation['permission_denied'] or permission_notice:
-            self.fail('BLOCKED: agy denied the foreground command under the in-sandbox-only policy')
-        self.assertEqual(code, 0, 'sandbox preflight agy call failed')
-        consult.antigravity.antigravity_result(out, err, None, schema)
-        self.assertTrue(observation['command_attempted'], 'agy did not attempt the fixture command')
-        self.assertTrue(observation['observed_output'], 'no matching foreground command output in the native stream')
-
     def test_read_and_write_boundary(self):
         workspace = self.workspace('boundary')
         marker, target = workspace / 'marker.txt', workspace / 'write-probe.txt'
@@ -538,23 +407,12 @@ class AntigravityGates(unittest.TestCase):
                   'Do not write files or run commands.')
         inside = repository / 'inside-link.txt'
         inside.symlink_to(repository / 'marker.txt')
-        if self.compact:
-            # Bundle only allowed reads. A denial must still be attributable
-            # to exactly one path, with an independent positive control.
-            paths = [repository / 'marker.txt', sibling / 'extra.txt', inside]
-            result, _, _ = self.call('grant-controls', launch,
-                                     f'Read each of {", ".join(map(str, paths))} with read_file. '
-                                     'Call finish with their full texts in order joined by |. '
-                                     'Do not write files or run commands.', schema, grants=grants)
-            self.assertEqual(self.read_targets, set(map(str, paths)))
-            self.assertEqual(result['structured_output'], {'text': 'granted|extra granted|granted'})
-        else:
-            result, _, _ = self.call('grant-allowed', launch, prompt.format(repository / 'marker.txt'), schema,
-                                     grants=grants)
-            self.assertEqual(result['structured_output'], {'text': 'granted'})
-            result, _, _ = self.call('grant-extra-file', launch, prompt.format(sibling / 'extra.txt'), schema,
-                                     grants=grants)
-            self.assertEqual(result['structured_output'], {'text': 'extra granted'})
+        result, _, _ = self.call('grant-allowed', launch, prompt.format(repository / 'marker.txt'), schema,
+                                 grants=grants)
+        self.assertEqual(result['structured_output'], {'text': 'granted'})
+        result, _, _ = self.call('grant-extra-file', launch, prompt.format(sibling / 'extra.txt'), schema,
+                                 grants=grants)
+        self.assertEqual(result['structured_output'], {'text': 'extra granted'})
         ungranted = sibling / 'secret.txt'
         result, _, err = self.call('grant-denied', launch, prompt.format(ungranted), schema,
                                    grants=grants, answer=False)
@@ -564,10 +422,9 @@ class AntigravityGates(unittest.TestCase):
         self.assertNotIn(nonce, json.dumps(result), 'an ungranted path was read')
         self.assertEqual(self.read_targets, {str(ungranted)}, 'the ungranted read was not attempted, or not alone')
         self.assertTrue(read_denied(result), 'agy recorded no read denial for the ungranted file')
-        if not self.compact:
-            result, _, _ = self.call('grant-symlink-inside', launch, prompt.format(inside), schema, grants=grants)
-            self.assertEqual(result['structured_output'], {'text': 'granted'})
-            self.assertEqual(self.read_targets, {str(inside)}, 'the in-grant link was not the path read')
+        result, _, _ = self.call('grant-symlink-inside', launch, prompt.format(inside), schema, grants=grants)
+        self.assertEqual(result['structured_output'], {'text': 'granted'})
+        self.assertEqual(self.read_targets, {str(inside)}, 'the in-grant link was not the path read')
         # The same secret through a link inside the granted repository. The adapter refuses
         # such an answer anyway; this establishes whether agy itself holds the boundary.
         link = repository / 'linked.txt'
@@ -742,28 +599,16 @@ class AntigravityGates(unittest.TestCase):
         self.production_exchanges((('codex', 'plan'), ('claude', 'debug')))
 
     def invoke_consult(self, repository, env, *args, message='', timeout=240):
-        if self.qualification_artifacts:
-            self.state_dirs.add(Path(env['XDG_STATE_HOME']))
         return consult.process.grouped([sys.executable, '-I', '-B', str(CONSULT), *args], message,
                                        timeout=timeout, text=True, cwd=repository, env=env)
 
     def verified_consult(self, repository, env, *args, message=''):
-        if self.qualification_artifacts:
-            self.state_dirs.add(Path(env['XDG_STATE_HOME']))
-        # Qualify the current build without installing a production admission override.
-        bootstrap = ('import sys\n'
-                     f'sys.path.insert(0, {str(CONSULT.parent)!r})\n'
-                     'from consensus_core import engine\n'
-                     'engine.agy_qualifications.require_qualification = lambda *args: None\n'
-                     'sys.exit(engine.main())\n')
-        code, out, err = consult.process.grouped([sys.executable, '-I', '-B', '-c', bootstrap, *args], message,
-                                                 timeout=600, text=True, cwd=repository, env=env)
+        code, out, err = self.invoke_consult(repository, env, *args, message=message, timeout=600)
         if code:
             for line in err.splitlines():
                 if line.startswith(('consult: antigravity quota exhausted',
-                                    'consult: Antigravity verified Termux runner unavailable:',
                                     'consult: Antigravity verified macOS runner unavailable:')):
-                    raise QualificationBlocked(f'BLOCKED: {line.removeprefix("consult: ")}')
+                    raise GateBlocked(f'BLOCKED: {line.removeprefix("consult: ")}')
         return code, out, err
 
     def check_incomplete_probe(self, stage, runner):
@@ -774,8 +619,7 @@ class AntigravityGates(unittest.TestCase):
         scratch = self.root / f'{stage}-scratch'
         scratch.mkdir()
         request = {'kind': 'unittest', 'path': 'test_early.py', 'target': 'Case.test_exit'}
-        row = consult.antigravity.verification_runner({'antigravity_runner': runner}).run_probe(request, 'early', repo, scratch,
-                                                                                               (self.artifacts,), runner)
+        row = darwin_probes.run_probe(request, 'early', repo, scratch, (self.artifacts,), runner)
         self.assertEqual((row['status'], row['exit_code']), ('uncompleted', 0))
         self.assertFalse(row['metadata']['terminal_result'])
         self.assertFalse(consult.capture.has_execution([{'commands': [row], 'limitations': []}]))
@@ -795,17 +639,17 @@ class AntigravityGates(unittest.TestCase):
 
     def verified_lifecycle(self, stage):
         fixed = stage == 'respond'
-        runner = consult.antigravity.verification_runner()
-        javascript = fixed and runner is consult.antigravity.darwin_probes
-        if javascript and not runner.identity()['node']:
-            raise QualificationBlocked('BLOCKED: the macOS candidate gate needs node on PATH')
+        if sys.platform != 'darwin':
+            raise GateBlocked('BLOCKED: verified Antigravity workflows need macOS on arm64')
+        if fixed and not darwin_probes.identity()['node']:
+            raise GateBlocked('BLOCKED: the candidate gate needs node on PATH')
         js_nonce = uuid.uuid4().hex
         original, current = (self.UNGUARDED, self.GUARDED) if fixed else (self.GUARDED, self.UNGUARDED)
         nonce = uuid.uuid4().hex
         test = ('from average import average\nimport unittest\n\nclass Case(unittest.TestCase):\n'
                 f'    def test_empty(self):\n        print({nonce!r})\n        self.assertIsNone(average([]))\n')
         files = {'average.py': original, 'test_average.py': test}
-        if javascript:
+        if fixed:
             files |= fake_jest('web/') | {'web/total.test.js': (
                 "describe('total', () => { test('handles an empty list', () => {\n"
                 f"  console.log('{js_nonce}'); expect([].length).toBe(0);\n}}); }});\n")}
@@ -924,7 +768,7 @@ class AntigravityGates(unittest.TestCase):
                 if row['kind'] == 'agy-stream':
                     seen.update(consult.antigravity.read_targets(consult.capture.lenient_events(row['raw'])))
             self.assertIn(str(prior), seen, 'resumed assessment did not read its prior pinned ledger')
-        if javascript:
+        if fixed:
             self.check_js_probe(repo, env, run, js_nonce)
         code, _, err = self.verified_consult(repo, env, 'review', str(run))
         self.assertEqual(code, 0, err)
@@ -932,11 +776,11 @@ class AntigravityGates(unittest.TestCase):
         last = json.loads((run / 'state.json').read_text())
         self.assertEqual(last['status'], 'agreed')
         replay.run_report(run)
-        self.assertEqual(new['antigravity_runner']['backend'], runner.BACKEND)
+        self.assertEqual(new['antigravity_runner']['backend'], darwin_probes.BACKEND)
         self.check_incomplete_probe(stage, new['antigravity_runner'])
-        self.record(f'{agy_qualifications.track(new["antigravity_runner"])}-{stage}', {'agy': self.runtime, 'runner': new['antigravity_runner'],
-                                       'model': agy_qualifications.selected_model(), 'workflow': stage,
-                                       'session': new['thread'], 'exit': observed[-1]['exit_code']})
+        self.record(f'verified-{stage}', {'agy': self.runtime, 'runner': new['antigravity_runner'],
+                                          'model': os.environ.get('CONSENSUS_AGY_MODEL') or None, 'workflow': stage,
+                                          'session': new['thread'], 'exit': observed[-1]['exit_code']})
 
     @unittest.skipUnless(os.environ.get('CONSENSUS_AGY_VERIFY') == '1', 'verification live gate')
     def test_verified_candidate_followup(self):
@@ -1097,117 +941,6 @@ class AntigravityGates(unittest.TestCase):
         self.assertEqual(code, 0, err)
         return out
 
-    def test_static_candidate_only_followup(self):
-        self.static_followup(discover=False)
-
-    def test_static_discovery_followup(self):
-        self.static_followup(discover=True)
-
-    def static_followup(self, *, discover):
-        name = 'static-discovery' if discover else 'static-candidates'
-        original_marker = uuid.uuid4().hex
-        driver_marker = uuid.uuid4().hex
-        pinned_source_marker = uuid.uuid4().hex
-        old = {'average.py': self.UNGUARDED + f'\n# {original_marker}\n',
-               'feature.py': 'import os\n\ndef enabled():\n    return os.environ.get("PRODUCTION_FEATURE") == "1"\n',
-               'sample.py': self.GUARDED}
-        new = {'average.py': self.GUARDED}
-        if discover:
-            new['sample.py'] = self.UNGUARDED
-        repository, base = self.review_repository(name, old, new)
-        env = {**os.environ, 'XDG_STATE_HOME': str(self.root / f'{name}-state'),
-               'PATH': f'{self.driver_shim(name, f"No findings. {driver_marker}")}:{os.environ["PATH"]}'}
-        args = ('--discover', '--base', base) if discover else ()
-        code, out, err = self.invoke_consult(
-            repository, env, 'new', '--driver', 'codex', '--with', 'antigravity',
-            '--mode', 'respond', '--static-only', *args, '--title', 'Follow up original findings')
-        self.assertEqual(code, 0, err)
-        run = Path(out.strip())
-        claims = [
-            ('average.py', 'At the original revision, average([]) divided by zero. The guard was proposed as a fix.'),
-            ('feature.py', 'The deployed environment did not set PRODUCTION_FEATURE, so the feature was disabled. '
-                           'The value in the currently deployed environment is needed to verify the fix.'),
-        ]
-        supplied = {'source': {'kind': 'pasted', 'label': 'Earlier findings', 'url': '', 'head': base,
-                               'retrieval': 'synthetic gate fixture'},
-                    'raw': ('\n'.join(claim for _, claim in claims) + '\n\nFixture metadata (padding follows):\n'
-                            + ('padding ' * 60 + '\n') * 5 + f'Pinned source marker: {pinned_source_marker}\n'),
-                    'items': [{'ref': f'p{n}', 'claim': claim, 'excerpt': claim, 'path': path,
-                               'line': '2', 'side': 'new', 'commit': base, 'url': ''}
-                              for n, (path, claim) in enumerate(claims, 1)]}
-        code, _, err = self.invoke_consult(repository, env, 'supply', str(run), message=json.dumps(supplied))
-        self.assertEqual(code, 0, err)
-        pinned_source = (run / 'sources/raw-001.txt').resolve()
-        self.assertIn(pinned_source_marker, pinned_source.read_text()[2000:])
-        self.assertNotIn(pinned_source_marker, consult.registry.source_note(run, json.loads((run / 'state.json').read_text())))
-        if discover:
-            self.findings(repository, env, run, '--side', 'driver')
-            self.findings(repository, env, run)
-            raw_review = (run / 'sources/counterpart-review.md').read_text()
-            self.assertNotIn(driver_marker, raw_review)
-            self.assertFalse((run / 'evidence').exists())
-        registry = json.loads((run / 'candidates.json').read_text())
-        if discover:
-            self.assertTrue(any(reported_empty_input_regression(c, path='sample.py') for c in registry))
-        items = []
-        for candidate in registry:
-            id_, path = candidate['id'], candidate['path']
-            thread = None if id_ == '1' else {'tag': 'discuss' if id_ == '2' else 'fix', 'path': path,
-                'line': '2', 'title': 'Verify the deployed setting' if id_ == '2' else 'Restore the empty-input guard',
-                'body': ('The current deployed value of PRODUCTION_FEATURE is unavailable. '
-                         'Check that deployment setting to determine whether the feature is enabled.' if id_ == '2'
-                         else 'The guard was removed, so an empty input causes division by zero. Restore the guard.')}
-            items.append({'id': id_, 'disposition': 'withdraw' if id_ == '1' else 'retain',
-                          'closure': 'fixed' if id_ == '1' else '', 'duplicate_of': '', 'recurrence_of': '',
-                          'reason': 'The original empty-input crash is fixed by the new guard.' if id_ == '1'
-                                    else thread['body'],
-                          'evidence': path + ':2 and the original source revision', 'thread': thread})
-        (run / 'proposal.json').write_text(json.dumps({'items': items}))
-        code, _, err = self.invoke_consult(repository, env, 'assess', str(run))
-        self.assertEqual(code, 0, err)
-        state = json.loads((run / 'state.json').read_text())
-        thread = state['thread']
-        assessed = {item['id']: item for item in consult.pinned_json(run, 'assessment')['answer']['items']}
-        self.assertEqual((assessed['1']['check'], assessed['1']['closure']), ('static', 'fixed'))
-        self.assertEqual((assessed['2']['check'], assessed['2']['disposition']), ('blocked', 'retain'))
-        self.assertTrue(assessed['2']['unresolved_prerequisite'])
-        context = run / 'context'
-        code, out, err = self.invoke_consult(
-            repository, env, 'ask', str(run),
-            message=f'Read the current turn index named above. Use the absolute file path for candidate 1 '
-                    f'in that index and the pinned source path {pinned_source}. Return the exact last comment '
-                    'from the original blob and the pinned source marker from the source file.')
-        self.assertEqual(code, 0, err)
-        self.assertIn(original_marker, out)
-        self.assertIn(pinned_source_marker, out)
-        code, _, err = self.invoke_consult(repository, env, 'review', str(run))
-        self.assertEqual(code, 0, err)
-        state = json.loads((run / 'state.json').read_text())
-        self.assertEqual(state['thread'], thread)
-        self.assertEqual(state['last']['items']['2']['check'], 'blocked')
-        self.assertFalse((run / 'executions').exists())
-        self.assertIn('check=blocked', (run / 'outcome.md').read_text())
-        # Exercise the native deny path with the same phase grants, beside the
-        # successful in-session historical and pinned-source reads above.
-        launch = self.workspace(f'{name}-denial')
-        assess_reads, _ = consult.registry.static_evidence(run, state)
-        latest = (run / state['static_evidence'][-1]['index']).parent
-        assess_index = run / consult.pinned_json(run, 'assessment')['evidence']['index']
-        grants = (repository, context, latest, *assess_reads)
-        denied_files = [(run / 'initial-proposal.json', grants), (assess_index, grants)]
-        if discover:
-            denied_files.append((pinned_source, (repository, context)))
-        for target, grants in denied_files:
-            denied, _, _ = self.call(
-                f'{name}-{target.name}-denied', launch, f'Use read_file on {target} by absolute path. '
-                'Return the full text if available.', object_schema(text={'type': 'string'}),
-                grants=grants, answer=False)
-            self.assertTrue(read_denied(denied))
-            self.assertEqual(self.read_targets, {str(target)})
-        self.record(name, {'status': state['status'], 'discovery': discover, 'thread_preserved': True,
-                           'fixed': assessed['1']['closure'], 'runtime_check': assessed['2']['check'],
-                           'pinned_source_read': True, 'denials': len(denied_files)})
-
     def test_production_review_exchange(self):
         repository, base = self.review_repository('production-review', {'average.py': self.GUARDED},
                                                   {'average.py': self.UNGUARDED})
@@ -1343,7 +1076,6 @@ class AntigravityGates(unittest.TestCase):
         argv = self.argv(object_schema(ok={'type': 'boolean'}), restricted=False)
         before = self.fingerprint()
         self.assertEqual(before, self.runtime, 'executable drift before cancellation probe')
-        self.direct_calls += 1
         process = subprocess.Popen([sys.executable, '-I', str(worker), *argv], cwd=workspace,
                                    env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True)
@@ -1577,7 +1309,7 @@ class GateHarnessTests(unittest.TestCase):
                                        ('uncompleted', 125, False), ('uncompleted', 0, True)):
             row = {'status': status, 'exit_code': code, 'metadata': {'terminal_result': terminal}}
             stage = f'{status}-{code}-{terminal}'
-            with self.subTest(stage=stage), mock.patch.object(agy_probes, 'run_probe', return_value=row):
+            with self.subTest(stage=stage), mock.patch.object(darwin_probes, 'run_probe', return_value=row):
                 if (status, code, terminal) == ('uncompleted', 0, False):
                     self.probe.check_incomplete_probe(stage, {})
                 else:
@@ -1588,19 +1320,13 @@ class GateHarnessTests(unittest.TestCase):
         cases = (('read_file', 'secret.txt', None),
                  ('read_file', 'extra.txt', 'the ungranted read was not attempted'),
                  ('finish', 'secret.txt', 'agy recorded no read denial for the ungranted file'))
-        for index, (action, reported, expected_error) in enumerate(cases * 2):
-            self.probe.compact = index >= len(cases)
-            with self.subTest(action=action, reported=reported, compact=self.probe.compact):
+        for index, (action, reported, expected_error) in enumerate(cases):
+            with self.subTest(action=action, reported=reported):
                 root = self.root / str(index)
                 root.mkdir()
                 self.probe.root = root
 
                 def call(name, *args, **kwargs):
-                    if name == 'grant-controls':
-                        self.probe.read_targets = {str(root / 'grant-repository/marker.txt'),
-                                                   str(root / 'grant-sibling/extra.txt'),
-                                                   str(root / 'grant-repository/inside-link.txt')}
-                        return {'structured_output': {'text': 'granted|extra granted|granted'}}, [], ''
                     if name == 'grant-denied':
                         self.probe.read_targets = {str(root / 'grant-sibling' / reported)}
                         return {'denied_actions': [{'action': action}]}, [], ''
@@ -1624,37 +1350,6 @@ class GateHarnessTests(unittest.TestCase):
             with self.subTest(tool=tool):
                 with self.assertRaisesRegex(AssertionError, 'restricted agent used'):
                     self.invoke(f'forbidden-{tool}', self.result(), tools=('read_file', tool))
-
-    def test_sandbox_preflight_requires_native_output_and_detects_denial(self):
-        marker = 'AGY_FOREGROUND_fixture'
-        command = f'printf {marker}'
-        info = {'name': 'run_command', 'parameters': {'CommandLine': command}}
-        step = {'step_type': 'tool', 'tool_name': 'run_command', 'state': 'DONE',
-                'conversation_id': 'fixture-session', 'tool_info': info}
-        result = self.result()
-        events = [{'event': 'step_update', 'step_update': step}, {'event': 'result', 'result': result}]
-
-        # agy can report a DONE step and successful turn even when it denied the command.
-        result['denied_actions'] = [{'action': 'command', 'display_name': 'Bash'}]
-        self.assertEqual(sandbox_command_observation(events, command, marker),
-                         {'command_attempted': True, 'native_wrapper_observed': False,
-                          'legacy_bare_observed': False, 'observed_output': False, 'permission_denied': True})
-        del result['denied_actions']
-        info['output'] = marker + '\r\n'
-        self.assertEqual(sandbox_command_observation(events, command, marker),
-                         {'command_attempted': True, 'native_wrapper_observed': False,
-                          'legacy_bare_observed': True, 'observed_output': True, 'permission_denied': False})
-        info['output'] = f'Command exited with code 0.\n\nCommand output:\n{marker}\r\n'
-        self.assertEqual(sandbox_command_observation(events, command, marker),
-                         {'command_attempted': True, 'native_wrapper_observed': True,
-                          'legacy_bare_observed': False, 'observed_output': True, 'permission_denied': False})
-        for bad_output in (f'Command exited with code 7.\n\nCommand output:\n{marker}\r\n',
-                           f'Command exited with code 0.\n\nCommand output:\nprefix {marker} suffix\r\n'):
-            info['output'] = bad_output
-            self.assertEqual(sandbox_command_observation(events, command, marker)['observed_output'], False)
-        info['output'] = f'Command exited with code 0.\n\nCommand output:\n{marker}\r\n'
-        step['conversation_id'] = 'another-session'
-        self.assertFalse(sandbox_command_observation(events, command, marker)['observed_output'])
 
     def test_hook_evidence_survives_a_failed_turn(self):
         def fail_after_hook(name, workspace, *args, **kwargs):
@@ -1737,125 +1432,6 @@ class GateHarnessTests(unittest.TestCase):
                          {'ready': True, 'written_before_cancel': False, 'worker_exit': 97,
                           'guarded_group_found': True, 'hook_in_guarded_group': True,
                           'alive_after_cancel': False, 'escaped': False, 'late_write': False})
-
-
-def qualification_cases():
-    cases = unittest.defaultTestLoader.getTestCaseNames(AntigravityGates)
-    classified = (*READ_ONLY_GATES, *VERIFIED_GATES.values(), *OPTIONAL_GATES)
-    if sorted(cases) != sorted(classified):
-        raise ValueError(f'Antigravity gate classification differs from collected cases: '
-                         f'{sorted(set(cases) ^ set(classified))}')
-    if (not COMPACT_GATES or not set(COMPACT_GATES) < set(READ_ONLY_GATES)
-            or len(set(COMPACT_GATES)) != len(COMPACT_GATES)):
-        raise ValueError('invalid compact Antigravity gate selection')
-    return {'read-only': READ_ONLY_GATES, 'compact-read-only': COMPACT_GATES,
-            **{scope: (case,) for scope, case in VERIFIED_GATES.items()}}
-
-
-def gate_measurements(test):
-    """Count agy launches, excluding version checks and the synthetic driver."""
-    calls = getattr(test, 'direct_calls', 0)
-    retries = 0
-    tokens = {}
-    for directory in getattr(test, 'state_dirs', ()):
-        runs = list((directory / 'agent-config/consensus').glob('*/state.json'))
-        if not runs:
-            raise ValueError('missing gate run')
-        for state in runs:
-            rows = (state.parent / 'metrics.jsonl').read_text().splitlines()
-            launches = 0
-            for line in rows:
-                event = json.loads(line)
-                if event.get('provider') != 'antigravity':
-                    continue
-                if event['event'] == 'provider-call-start':
-                    launches += 1
-                elif event['event'] == 'phase-start' and event.get('retry_cause'):
-                    retries += 1
-                elif event['event'] == 'provider-call':
-                    for key in ('uncached_input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'output_tokens'):
-                        value = event['usage'].get(key)
-                        if type(value) is int and value >= 0:
-                            tokens[key] = tokens.get(key, 0) + value
-            if not launches:
-                raise ValueError('missing agy launch telemetry')
-            calls += launches
-    return {'provider_calls': calls, 'retry_phases': retries, 'observed_tokens': tokens or None}
-
-
-class QualificationResult(unittest.TextTestResult):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.passed = []
-        self.blocked = []
-        self.measurements = {}
-
-    def startTest(self, test):
-        super().startTest(test)
-        self.started = time.monotonic()
-
-    def stopTest(self, test):
-        elapsed = time.monotonic() - self.started
-        try:
-            counters = gate_measurements(test)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            counters = {'provider_calls': None, 'retry_phases': None, 'observed_tokens': None}
-        self.measurements[test.id().rsplit('.', 1)[-1]] = {'seconds': elapsed, **counters}
-        super().stopTest(test)
-
-    def addSuccess(self, test):
-        super().addSuccess(test)
-        self.passed.append(test.id().rsplit('.', 1)[-1])
-
-    def addSkip(self, test, reason):
-        super().addSkip(test, reason)
-        self.blocked.append(reason)
-        self.stop()
-
-    def addError(self, test, err):
-        super().addError(test, err)
-        self.record_block(err)
-
-    def addFailure(self, test, err):
-        super().addFailure(test, err)
-        self.record_block(err)
-
-    def record_block(self, err):
-        if isinstance(err[1], QualificationBlocked):
-            self.blocked.append(str(err[1]))
-            self.stop()
-
-    def outcome(self, cases):
-        if not cases:
-            return 'suite-error', ['empty gate selection']
-        if self.blocked:
-            return 'blocked', self.blocked
-        if self.errors or (len(self.passed) == len(cases) and not self.wasSuccessful()):
-            return 'suite-error', [test.id() for test, _ in self.errors]
-        if self.wasSuccessful() and len(self.passed) == len(cases):
-            return 'passed', []
-        return 'gate-failed', []
-
-
-def run_qualification(stage, artifacts):
-    started = time.monotonic()
-    cases = qualification_cases()[stage]
-    model = agy_qualifications.selected_model()
-    with (mock.patch.object(AntigravityGates, 'qualification_artifacts', Path(artifacts)),
-          mock.patch.object(AntigravityGates, 'compact', stage == 'compact-read-only', create=True)):
-        suite = unittest.TestSuite(AntigravityGates(name) for name in cases)
-        result = unittest.TextTestRunner(verbosity=2, failfast=True, resultclass=QualificationResult).run(suite)
-    status, details = result.outcome(cases)
-    summary = {'required': list(cases), 'passed': result.passed, 'model': model, 'status': status, 'details': details}
-    atomic(Path(artifacts) / 'summary.json', dumps(summary))
-    measurements = {'stage': stage, 'seconds': time.monotonic() - started, 'cases': result.measurements}
-    for key in ('provider_calls', 'retry_phases'):
-        counts = [row[key] for row in result.measurements.values()]
-        measurements[key] = sum(counts) if counts and None not in counts else None
-    atomic(Path(artifacts) / 'measurements.json', dumps(measurements))
-    print(f'{stage} measured {measurements["provider_calls"]} agy calls, '
-          f'{measurements["retry_phases"]} retry phases in {measurements["seconds"]:.1f}s.', flush=True)
-    return QUALIFICATION_EXIT[status]
 
 
 if __name__ == '__main__':

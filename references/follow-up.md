@@ -11,15 +11,6 @@ verdict) and must have reviewed a clean checkout. Its tip must be an ancestor of
 with the same unique merge base and no intervening merges. A dirty current
 checkout qualifies readiness with the requirement to publish the reviewed edits.
 
-With `--with antigravity --static-only`, either driver can check inherited or
-supplied findings. Discovery uses the driver's native review and Antigravity's
-prompted blind review on the full branch, including with `--discovery-scope auto`.
-A clean agreement yields `CHECKED SCOPE CLEAR`. A static-only pass breaks
-inheritance of earlier native discovery, even when it closes no findings. A later
-candidate-only agreement stays scoped until fresh native full-branch discovery
-establishes coverage. Static discovery takes a discovery slot.
-See [the adapter](../docs/antigravity.md#static-only-follow-up).
-
 A follow-up chain is bounded: at most 3 runs, at most 2 with fresh discovery. The
 second discovery run re-reviews the full branch (preferably from the other harness)
 and may retain blockers the first review missed, but not new hardening of fix code.

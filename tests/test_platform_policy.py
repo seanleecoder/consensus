@@ -12,7 +12,7 @@ import unicodedata
 import unittest
 from unittest import mock
 
-from consensus_core import agy_qualifications, antigravity, grok, platform_policy, providers
+from consensus_core import antigravity, grok, platform_policy, providers
 from consensus_core.errors import Failed
 from tests import procfs
 from tests.hostfs import link_or_skip
@@ -625,7 +625,7 @@ class PlatformPolicyTests(unittest.TestCase):
             self.assertEqual(base, platform_policy.canonical_path(real_tmp))
             self.assertEqual((base / rel).resolve(), platform_policy.canonical_path(real_home / '.gemini/antigravity-cli'))
 
-    def test_grok_and_qualification_overlap_checks_catch_case_and_symlink_aliases(self):
+    def test_grok_overlap_checks_catch_symlink_aliases(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / 'MyRepo'
@@ -636,16 +636,6 @@ class PlatformPolicyTests(unittest.TestCase):
                 grok.check_checkout(repo, state_alias / 'state')
             with self.assertRaisesRegex(Failed, 'cover the checkout'):
                 grok.check_checkout(state_alias / 'sub', repo)
-            with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(root / 'state')}):
-                qual_dir = agy_qualifications.directory()
-                self.assertEqual(str(qual_dir).count('agy-qualification'), 1)
-                variant = Path(str(qual_dir).replace('agy-qualification', 'AGY-QUALIFICATION'))
-                self.assertNotEqual(variant, qual_dir)
-                with mock.patch.object(platform_policy, 'volume_case_insensitive', return_value=True):
-                    with self.assertRaisesRegex(Failed, 'overlaps the local qualification'):
-                        agy_qualifications.check_grants((variant,))
-                with mock.patch.object(platform_policy, 'volume_case_insensitive', return_value=False):
-                    agy_qualifications.check_grants((variant,))
 
 
 class ProcessObservationTests(unittest.TestCase):

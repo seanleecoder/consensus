@@ -2,13 +2,20 @@
 
 ## Unreleased
 
+- Antigravity verification runs only on macOS arm64, and without any qualification: the
+  Termux runner, the local receipts and `tools/qualify_agy.py` are gone, and so are the
+  unverified-build warnings. `respond --with antigravity` now always verifies; elsewhere
+  `new` refuses it and names the other counterparts. Plan, debug and plain review with
+  Antigravity still work everywhere. `~/.local/state/consensus/agy-qualification` is no
+  longer used and can be deleted.
+- Removed `respond --static-only`. `status` shows only the result of its archived runs (format 13),
+  but the replay and aggregate tools refuse them. Their files stay as they are.
 - Removed `tools/platform_check.py`, `tools/disposable_copy.py` and the
   `CONSENSUS_PREVENT_IDLE_SLEEP` setting. `consult.py new` still refuses an unusable
   setup. For a check that writes files, copy the checkout to scratch first; on macOS, run
   long gates under `caffeinate -i`.
 - A local offline suite skips the mutation gates and the repeats with a second provider.
   CI always runs them; `CONSENSUS_FULL_SUITE=1` runs them locally.
-- Local Antigravity qualification receipts must be renewed, because shared sources changed.
 - Shortened CONTRIBUTING, this changelog and the maintenance reference.
 - `tools/install.py --uninstall` replaces `--rollback`: it removes the skill links that
   point at this checkout and restores nothing. The installer no longer replaces links to
@@ -18,12 +25,9 @@
 - `--with antigravity --verify` has a macOS arm64 runner for respond, respond
   `--discover` and review. agy stays read-only: Consensus runs Git history, Python
   unittest and single Jest or Vitest (Vite 8 or later) probes in its own Seatbelt
-  sandbox without network, child processes or checkout writes. An agy build that
-  has not passed `tools/qualify_agy.py` runs with a warning in the report, and never
-  falls back to `--static-only`. The Termux runner and its built-in qualifications are unchanged.
-  Local receipts must be renewed, because shared gate sources changed.
+  sandbox without network, child processes or checkout writes.
 - The macOS runner refuses an unusable checkout, Python or Git location before any
-  billed call, and stops a run whose local qualification no longer applies. It reports as
+  billed call. It reports as
   unavailable, instead of as a test result, a Jest name that differs in case, a scratch
   file over 64 MiB, a native library the sandbox blocks, a damaged or out-of-checkout
   `package.json`, and a version manager's Node shim.
@@ -44,14 +48,12 @@
   directories of a MacPorts prefix. Python and Node installed in their own directory inside a
   Homebrew or MacPorts prefix work. A test path that cannot be looked up no longer ends the
   batch, and the result token is no longer in the probe's arguments. Restart open verified
-  macOS runs and renew their local receipts.
+  macOS runs.
 - On macOS, a Node or Git outside Homebrew and MacPorts makes only its own file and the `lib`
   directory beside its `bin` readable, no longer everything around that `bin`. A Vitest test
   that calls `process.chdir()` or another function that worker threads lack is unavailable
-  instead of failed. Restart open verified macOS runs and renew their local receipts.
-- An Antigravity qualification no longer depends on the model. The qualifier runs on
-  the cheapest model measured to pass (`GATE_MODEL`), and consensus runs use the model
-  selected in agy unless `CONSENSUS_AGY_MODEL` is set.
+  instead of failed. Restart open verified macOS runs.
+- Consensus runs use the model selected in agy unless `CONSENSUS_AGY_MODEL` is set.
 - agy enforces the read grants again on every turn. Since agy 1.5.14 its default Auto
   mode reads outside the workspace without asking, and so does a saved
   `allowNonWorkspaceAccess`. Only verified turns turned Auto mode off, so on other turns

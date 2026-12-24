@@ -13,7 +13,7 @@ findings is unaffected: it always judges the full current code.
 import json
 from pathlib import Path
 
-from .config import NO_FILTERS, PINNED, SIDES, static_respond
+from .config import NO_FILTERS, PINNED, SIDES
 from .errors import Failed
 from .integrity import git, head, replacement_pin, scope_fingerprint
 from .protocol import since
@@ -67,7 +67,7 @@ def native_discovery(state):
 
 def inheritance_boundary(state):
     """Return whether this run replaces earlier coverage and its native anchor, if any."""
-    if not (static_respond(state) or (ran_discovery(state) and state.get('base_sha'))):
+    if not (ran_discovery(state) and state.get('base_sha')):
         return False, None
     if not native_discovery(state):
         return True, None
@@ -162,8 +162,6 @@ def ineligible(state, parent):
     repo, current = state['repo'], state['head']
     prompted = [side for side in SIDES if prompted_review(state, side)]
     if prompted:
-        if static_respond(state):
-            return 'static-only Antigravity discovery uses the full branch'
         names = sorted({side_harness(state, side) for side in prompted})
         if names == ['antigravity']:
             return 'prompted Antigravity discovery uses the full branch'

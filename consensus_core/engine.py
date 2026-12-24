@@ -15,7 +15,7 @@ import check_env
 
 # Tests and copied-package fixtures also access the imported modules here.
 from . import (
-    agy_probes, agy_qualifications, antigravity, capture, config, discovery, grok, integrity, metrics,
+    antigravity, capture, config, darwin_probes, discovery, grok, integrity, metrics,
     platform_policy, process, projections, protocol, providers, readiness, registry, sources,
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
@@ -30,8 +30,7 @@ from .config import (
     AGY_REVIEWED, AGY_REVIEW_GUIDANCE,
     RESPOND_ANSWER, RESPOND_FORMAT, RESPOND_REGISTER_KEYS, REVIEW, REVIEWED, REVIEW_ANSWER,
     REVIEW_FORMAT, REVIEW_VERIFY_ANSWER, ROLE, ROUNDS, SCOPE, SIDES, STATE_ROOT, STRUCTURE, USAGE,
-    VERDICT, VERIFY, STATIC_ASSESS, STATIC_ASSESSMENT, STATIC_EVIDENCE, STATIC_RESOLUTION_GUIDANCE,
-    STATIC_RESPOND_ANSWER, STATIC_RESPOND_FORMAT, STATIC_RESPOND_GUIDANCE, STATIC_ROLE, static_respond,
+    VERDICT, VERIFY,
 )
 from .errors import (
     Aborted, Cancelled, Exited, Failed, FindingLocation, InvalidListing, Rejected,
@@ -53,7 +52,7 @@ from .registry import (
 )
 from .rendering import (
     compact_decisions, driver_note, earlier_note, grok_model_note, listed, outcome, prompted_review, render,
-    render_proposal, round_table, run_notes, static_respond_note, suggested, unverified_note, where, wording_objected,
+    render_proposal, round_table, run_notes, suggested, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
 from .sources import normalize_bundle, reopening, source_map, source_root, validate_responses
@@ -73,10 +72,6 @@ def output_checklist(phase, history, prerequisite=False, additions=True):
         lines.append(SOME_RECURRENCE.format(roots=', '.join(roots)) if roots
                      else NO_RECURRENCE if additions else NO_RECURRENCE_ITEMS)
     return '\n'.join(lines) + '\n'
-
-
-def resolution_guidance(state):
-    return STATIC_RESOLUTION_GUIDANCE if static_respond(state) else RESOLUTION_GUIDANCE
 
 
 def hint_codes(error, parsed=True):
@@ -305,7 +300,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         if harness == 'antigravity':
             canonical_run = platform_policy.canonical_path(run)
             capture['reads'] = [canonical_run / 'executions' / f'{turn["turn"]:03}' / 'commands.json' for turn in history]
-            prompt += antigravity.verification_runner(state).VERIFY_GUIDANCE + ledger_note
+            prompt += darwin_probes.VERIFY_GUIDANCE + ledger_note
         else:
             prompt += VERIFY[state['mode']].format(environment=', '.join(HARNESS_ENV), scratch=scratch.name,
                                           ledger=ledger_note, check_guidance=check_env.guidance().strip())
@@ -326,12 +321,10 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                                   fixed=FIXED[state['mode']]) + prompt
     briefing = prompt is not None and brief and side == 'counterpart'
     if briefing and not holder['briefed']:
-        static = static_respond(state)
-        role = STATIC_ROLE if static else ROLE
         guidance = (review_guidance(state) if state['mode'] == 'review'
                     else respond_guidance(state) if state['mode'] == 'respond' else GUIDANCE[state['mode']])
         reviewed = reviewed_note(state)
-        prompt = role.format(mode=state['mode'], guidance=guidance, title=state['title'],
+        prompt = ROLE.format(mode=state['mode'], guidance=guidance, title=state['title'],
                              goal=goal_note(state)) \
             + (reviewed if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
     try:
@@ -354,12 +347,6 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         if candidate_mode(state):
             in_scope(state)
         options = {}
-        if static_respond(state) and side == 'counterpart' and phase in ('assess', 'ask', 'review'):
-            collected(state, assessing=phase == 'assess')
-            options['evidence'] = registry.static_evidence(run, state)
-            options['evidence_phase'] = phase
-            if phase == 'ask':
-                prompt += STATIC_EVIDENCE
         if harness == 'grok':
             options.update(side=side, **grok_inputs(run, state, prompt, schema, capture))
         elif harness == 'antigravity':
@@ -373,7 +360,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                 commits.extend(item.get('orig_commit') for item in candidates(run, state))
             else:
                 capture['reads'].extend(platform_policy.canonical_path(run) / PINNED[side_] for side_ in SIDES)
-            capture['commits'] = agy_probes.allowed_commits(commits)
+            capture['commits'] = darwin_probes.allowed_commits(commits)
         thread, text, notes = TURN[harness](run, state, session, prompt, schema, scope, capture=capture, **options)
         if not thread or (session and thread != session):
             raise Failed(f'{harness} reported thread {thread!r}, expected {session or "a new one"}')
@@ -493,8 +480,6 @@ def review_guidance(state):
 
 def respond_guidance(state):
     """Respond guidance: 'Native discovery' only when both discovery reviews can be native."""
-    if static_respond(state):
-        return STATIC_RESPOND_GUIDANCE
     if state.get('discover') and (prompted_review(state) or prompted_review(state, 'driver')):
         return BRANCH_RESPOND_GUIDANCE
     return GUIDANCE['respond']
@@ -532,21 +517,14 @@ def cmd_new(args):
     counterpart_state = {}
     if agy_headless:
         repo, counterpart_state = antigravity.antigravity_new(repo, STATE_ROOT, args.read if agy_counterpart else ())
-        agy = counterpart_state['antigravity_runtime']
-        counterpart_state['antigravity_read_only_qualification'] = agy_qualifications.read_only_provenance(agy)
         if args.verify and agy_counterpart:
-            runner = antigravity.verification_runner().identity()
-            scope = agy_probes.workflow(args.mode, args.discover)
-            counterpart_state['antigravity_verify_qualification'] = agy_qualifications.admit(
-                agy, runner, scope)
-            counterpart_state['antigravity_runner'] = runner
+            antigravity.require_verification()
+            counterpart_state['antigravity_runner'] = darwin_probes.identity()
     # After Antigravity's own, more specific repository refusals; before anything is created.
     check_run_location(STATE_ROOT, repo, args.verify, args.counterpart, args.driver,
                        new=True, mode=args.mode, discover=args.discover)
-    if agy_headless:
-        agy_qualifications.check_grants((repo, *(args.read if agy_counterpart else ())))
-        if 'antigravity_runner' in counterpart_state:
-            antigravity.check_probe_setup(counterpart_state['antigravity_runner'], repo)
+    if 'antigravity_runner' in counterpart_state:
+        darwin_probes.check_setup(repo, counterpart_state['antigravity_runner'])
     parent = load_parent(args.previous, repo) if args.previous else None
     earlier, earlier_parent = (earlier_runs(repo, base_sha) if args.mode in CANDIDATE_MODES and not args.previous
                                else ([], None))
@@ -558,7 +536,7 @@ def cmd_new(args):
         os.umask(previous_umask)
     run = Path(tempfile.mkdtemp(prefix=f'{dt.datetime.now():%Y%m%d-%H%M}-{slug}-', dir=STATE_ROOT))
     (run / 'lock').touch(exist_ok=False)
-    state = {'format': STATIC_RESPOND_FORMAT if args.static_only else expected_format({'mode': args.mode}),
+    state = {'format': expected_format({'mode': args.mode}),
              'with': args.counterpart, 'driver': args.driver, 'mode': args.mode,
              'verify': args.verify, 'executions': [], 'execution_attempts': 0,
              'title': args.title, 'repo': repo, 'base': args.base, 'base_sha': base_sha, 'head': None,
@@ -587,14 +565,14 @@ def cmd_new(args):
                               'counterpart': {'phase': 'not-started', 'source_sha': None}}
     save(run, state)
     metrics.write_runtime(run, Path(__file__).parent.parent)
-    warnings = [w for w in (unverified_note(state), earlier_note(state), static_respond_note(state)) if w]
+    warning = earlier_note(state)
     readable = ''.join(f'- {path}\n' for path in state.get('antigravity_reads', []))
     (run / 'transcript.md').write_text(f'# {args.title}\n\n{args.mode}, counterpart {args.counterpart}, '
                                        f'repo {repo}\n' + (f'\nAlso readable:\n{readable}' if readable else '')
-                                       + ''.join(f'\n**Warning:** {w}\n' for w in warnings))
+                                       + (f'\n**Warning:** {warning}\n' if warning else ''))
     print(run)
     print(f'counterpart: {args.counterpart}', file=sys.stderr)
-    for warning in warnings:
+    if warning:
         print(f'consult: warning: {warning}', file=sys.stderr)
     return OK
 
@@ -917,13 +895,12 @@ def cmd_assess(args):
             state['assess_attempts'] += 1
             state['assess_invalid'] += 1
         ids = [c['id'] for c in registry]
-        static = static_respond(state)
-        prompt = (STATIC_ASSESS if static else ASSESS).format(source=source_note(run, state),
+        prompt = ASSESS.format(source=source_note(run, state),
                                  candidates=json.dumps(projections.candidate_index(registry), indent=1),
-                                 ids=', '.join(ids)) + resolution_guidance(state) + merge_bar(run, state)
+                                 ids=', '.join(ids)) + RESOLUTION_GUIDANCE + merge_bar(run, state)
         asked = state.get('registry_sha')
         try:
-            text, notes = turn(run, state, prompt, STATIC_ASSESSMENT if static else ASSESSMENT, phase='assess',
+            text, notes = turn(run, state, prompt, ASSESSMENT, phase='assess',
                                  retry=retry_cause(state['assess_invalid']),
                                  tail=output_checklist('assess', history_items(run), prerequisite_required(state))
                                  + retry_note(state, 'assess'))
@@ -949,7 +926,7 @@ def cmd_assess(args):
         error = None
         try:
             check_assessment(answer, ids, prerequisite_required(state), registry, history_items(run),
-                             closures_for(state), lambda: has_execution(execution_history(run, state)), static=static)
+                             closures_for(state), lambda: has_execution(execution_history(run, state)))
         except Failed as caught:
             error = caught
         error = rejection(error, malformed, lambda text: 'invalid assessment additions: ' + text)
@@ -966,8 +943,7 @@ def cmd_assess(args):
                             else 'no round used; decide any additions and retry assess (initial draft stays pinned)'))
         path = run / PINNED['assessment']
         atomic(path, dumps({'answer': answer, 'scope': state['scope'],
-                            'sources': source_pins(state), 'ids': ids,
-                            **({'evidence': state['static_evidence'][-1]} if static else {})}))
+                            'sources': source_pins(state), 'ids': ids}))
         state['assessment'] = {'sha': sha256(path)}
         state['assess_invalid'] = 0
         state.pop('retry_hint', None)
@@ -1170,7 +1146,7 @@ def review_candidates(run, state, registry, *, compact=False):
                                ids=', '.join(ids) or 'none: the registry is empty, so "items" is []',
                                note=driver_note(note), **CANDIDATE_TEXT[state['mode']])
     if structured_decisions(state):
-        prompt += resolution_guidance(state) + merge_bar(run, state)
+        prompt += RESOLUTION_GUIDANCE + merge_bar(run, state)
     if any('risk_acceptance' in item for item in proposal['items']):
         responses = pinned_json(run, 'bundle')['responses']
         by_id = {c['id']: c for c in registry}
@@ -1184,7 +1160,7 @@ def review_candidates(run, state, registry, *, compact=False):
     history = (history_items(run) if responding else []) if structured_decisions(state) else None
     try:
         if responding:
-            schema = STATIC_RESPOND_ANSWER if static_respond(state) else RESPOND_ANSWER
+            schema = RESPOND_ANSWER
         else:
             schema = REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER
         text, notes = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']),
@@ -1264,7 +1240,6 @@ def review_candidates(run, state, registry, *, compact=False):
         'round': round_, 'revision': state['revision'], 'proposal_sha': state['plan_sha'], 'proposal': proposal,
         'registry_sha': state['registry_sha'], 'sources': pins, 'scope': state['scope'],
         'answer': answer, 'items': rows, 'additions': [c['id'] for c in added], 'progress': progress,
-        **({'evidence': state['static_evidence'][-1]} if static_respond(state) else {}),
         **({'execution': history[-1]} if history else {})}, indent=1) + '\n')
     log(run, f'round {round_}: driver sends revision {state["revision"]}', note or '(proposal only)')
     table = round_table(rows, added) + notes + execution
@@ -1422,9 +1397,7 @@ def main(argv=None):
     new.add_argument('--read', action='append', default=[], metavar='PATH',
                      help='antigravity: also grant reads of this file or directory outside the '
                           'repository (repeatable); keep each as narrow as the task allows')
-    new.add_argument('--verify', action='store_true', help='capture verification in review; native respond always verifies')
-    new.add_argument('--static-only', action='store_true',
-                     help='Antigravity respond only: source-based checks, scoped verdict; discovery uses a chain slot')
+    new.add_argument('--verify', action='store_true', help='capture verification in review; respond always verifies')
     new.add_argument('--previous', metavar='RUN', help='respond: pin a completed parent by absolute path or exact 8-character suffix')
     new.add_argument('--discover', action='store_true', help='respond: two independent reviews before assessment; requires --base')
     new.add_argument('--goal', help='review/respond: what the branch is for and which adversaries are out of '
@@ -1476,12 +1449,7 @@ def main(argv=None):
                 parser.error('driver and counterpart must be different harnesses')
             if args.driver == 'antigravity' and args.mode not in AGY_DRIVER_MODES:
                 parser.error(f'antigravity driver supports {", ".join(AGY_DRIVER_MODES)}')
-            if args.static_only and (args.mode != 'respond' or args.counterpart != 'antigravity' or args.verify):
-                parser.error('--static-only requires --mode respond --with antigravity without --verify')
-            if (args.counterpart == 'antigravity' and args.mode == 'respond'
-                    and not (args.static_only or args.verify)):
-                parser.error('antigravity cannot be a respond counterpart without --static-only or --verify')
-            if args.mode == 'respond' and not args.static_only:
+            if args.mode == 'respond':
                 args.verify = True
             if args.read and args.counterpart != 'antigravity':
                 parser.error('--read applies only to an antigravity counterpart')

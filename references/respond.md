@@ -5,11 +5,8 @@ and wants both agents to validate them. Without `--discover`, no native reviews 
 The active driver investigates each claim; the other harness assesses the same
 claims without seeing the driver's initial decisions, then they resolve differences.
 This independent assessment concerns supplied candidates, not blind discovery.
-Either Codex or Claude can drive. Those counterparts always verify. To use
-Antigravity, pass `--with antigravity --static-only` for source-based checks
-and a scoped verdict, or explicit `--with antigravity --verify` on
-[macOS](../docs/antigravity.md#native-macos-verification) or a qualified
-[Termux](../docs/antigravity.md#native-termux-verification) runtime.
+The counterpart always verifies. Antigravity can be the counterpart only on
+[macOS](../docs/antigravity.md#native-macos-verification).
 The default round limit is six.
 
 For previous review rounds, changed code, or human replies, also read
@@ -79,9 +76,6 @@ you checked another local HEAD.
 - `path`/`line` are original anchors, not promises about current code. `side` is
   `old`, `new` or empty. `commit`/`head` are full literal object IDs or empty, never
   arbitrary git expressions. Missing locations use empty strings.
-  In a static follow-up an old-side anchor needs the exact original base
-  revision. The index reports unavailable original evidence when the stored
-  review commit cannot establish the base side.
 
 `supply` runs no harness. It saves hashed source files in `RUN/sources/`, registers
 stable numbered candidates and freezes local HEAD, staged entries and source bytes.

@@ -110,8 +110,7 @@ movement ends the run as `stalled`.
   Codex's shell has on every turn. Denied calls are listed under the answer.
 - **Antigravity** uses read-only access to the checkout, generated context and
   explicit grants. Its review is the consensus review prompt (`AGY_REVIEW`).
-  Respond requires `--static-only` or explicit `--verify` on macOS
-  or a qualified Termux runtime. Only the local runner executes verification probes. A grant
+  Respond, and review with `--verify`, need macOS on arm64. Only the local runner executes verification probes. A grant
   covering the state directory is refused because it would expose the driver
   review. A reported out-of-scope read retires the run. See the [adapter](../docs/antigravity.md#consensus-provider)
   for grant recovery, stream diagnostics, executable verification and the
