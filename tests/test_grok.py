@@ -676,7 +676,7 @@ class GrokCheck(unittest.TestCase):
 
     def test_assessments_and_plain_schemas(self):
         item = {'id': '1', 'disposition': 'withdraw', 'reason': 'r', 'evidence': 'e', 'check': 'static',
-                'closure': '', 'duplicate_of': '', 'recurrence_of': '', 'unresolved_prerequisite': ''}
+                'closure': '', 'duplicate_of': '', 'unresolved_prerequisite': ''}
         with tempfile.TemporaryDirectory() as tmp:
             spec = self.spec(tmp, config.ASSESSMENT, 'assessment', mode='respond')
             bad = self.run_check(spec, json.dumps({'items': [item], 'additions': []}))
@@ -1297,9 +1297,9 @@ class GrokRespond(GrokFixture, unittest.TestCase):
             self.assertFalse(any(name.startswith('sources/') for name in call['staged']))
 
         fixtures.Consult.propose(self, run, {'1': 'withdraw'},
-                                 **{'1': {'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': ''}})
+                                 **{'1': {'closure': 'refuted', 'duplicate_of': ''}})
         ans = fixtures.answer({'1': 'withdraw'}, checks={'1': 'static'})
-        ans['text']['items'][0].update(closure='refuted', duplicate_of='', recurrence_of='')
+        ans['text']['items'][0].update(closure='refuted', duplicate_of='')
         self.queue('grok', {**ans, 'events': shell_call('1', 'git status', SUCCESS)})
         code, out, err = self.consult('review', str(run))
         self.assertEqual(code, 0, out + err)

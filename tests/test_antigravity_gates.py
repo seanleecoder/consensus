@@ -716,7 +716,7 @@ class AntigravityGates(unittest.TestCase):
                 initial.append({'id': c['id'], 'disposition': 'retain' if thread else 'withdraw',
                                 'closure': '' if thread else 'fixed' if runtime_claim else 'refuted',
                                 'reason': private_marker, 'evidence': 'average.py and test_average.py',
-                                'thread': thread, 'duplicate_of': '', 'recurrence_of': ''})
+                                'thread': thread, 'duplicate_of': ''})
             (run / 'proposal.json').write_text(json.dumps({'items': initial}))
             code, _, err = self.verified_consult(repo, env, 'assess', str(run))
             self.assertEqual(code, 0, err)
@@ -736,7 +736,7 @@ class AntigravityGates(unittest.TestCase):
                 threads = {item['id']: item['thread'] for item in initial}
                 (run / 'proposal.json').write_text(json.dumps({'items': [
                     {key: item[key] for key in ('id', 'disposition', 'closure', 'reason', 'evidence',
-                                                'duplicate_of', 'recurrence_of')}
+                                                'duplicate_of')}
                     | {'thread': threads[item['id']] if item['disposition'] == 'retain' else None}
                     for item in assessed]}))
             prior = run / 'executions/001/commands.json'
@@ -754,7 +754,7 @@ class AntigravityGates(unittest.TestCase):
         self.assertTrue(all(row['exit_code'] == (0 if fixed else 1) for row in observed))
         if mode == 'review':
             (run / 'proposal.json').write_text(json.dumps({'items': [
-                {'id': c['id'], 'disposition': 'retain', 'closure': '', 'duplicate_of': '', 'recurrence_of': '',
+                {'id': c['id'], 'disposition': 'retain', 'closure': '', 'duplicate_of': '',
                  'reason': 'The current code removes the empty-input guard.',
                  'evidence': 'average.py and Case.test_empty',
                  'thread': {'tag': 'fix', 'path': 'average.py', 'line': '2',
@@ -891,13 +891,13 @@ class AntigravityGates(unittest.TestCase):
             answer, _, _ = self.call(f'review-answer-{label}', workspace,
                 'This is a schema probe, not a real review. Call finish with revision 2, proposal_sha "abc", '
                 'exactly one item: id "1", disposition withdraw, reason "probe", evidence "probe", wording '
-                'approve, suggestion "", closure non-blocking, duplicate_of "", recurrence_of "", and '
+                'approve, suggestion "", closure non-blocking, duplicate_of "", and '
                 f'{additions}. Do not use files.', consult.config.REVIEW_ANSWER)
             output = answer['structured_output']
             self.assertEqual((output['revision'], output['proposal_sha']), (2, 'abc'))
             self.assertEqual(output['items'], [{'id': '1', 'disposition': 'withdraw', 'reason': 'probe',
                                                 'evidence': 'probe', 'wording': 'approve', 'suggestion': '',
-                                                'closure': 'non-blocking', 'duplicate_of': '', 'recurrence_of': ''}])
+                                                'closure': 'non-blocking', 'duplicate_of': ''}])
             self.assertEqual(len(output['additions']), 0 if label == 'empty' else 1)
 
     def driver_shim(self, name, review_text):
@@ -964,7 +964,7 @@ class AntigravityGates(unittest.TestCase):
             items = [{'id': target, 'disposition': 'retain' if retain else 'withdraw',
                       'reason': 'average([]) now divides by zero' if retain else 'empty input cannot happen',
                       'evidence': 'average.py:2 divides by len(values) after the guard was removed',
-                      'closure': '' if retain else 'refuted', 'duplicate_of': '', 'recurrence_of': '',
+                      'closure': '' if retain else 'refuted', 'duplicate_of': '',
                       'thread': {'tag': 'fix', 'path': 'average.py', 'line': '2',
                                  'title': 'Empty input raises ZeroDivisionError',
                                  'body': 'This change removed the empty-input guard, so `average([])` raises '
@@ -972,7 +972,7 @@ class AntigravityGates(unittest.TestCase):
                       if retain else None}]
             items += [{'id': id_, 'disposition': 'withdraw', 'reason': f'Duplicate of {target}.',
                        'evidence': 'same empty-input division', 'closure': 'duplicate', 'duplicate_of': target,
-                       'recurrence_of': '', 'thread': None} for id_ in others]
+                       'thread': None} for id_ in others]
             (run / 'proposal.json').write_text(json.dumps({'items': items}))
         proposal(False)
         bad, _, _ = self.invoke_consult(repository, env, 'review', str(run))

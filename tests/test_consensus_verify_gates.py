@@ -1096,7 +1096,7 @@ def flagged(code, item):
 def repair_allowed(code, old, new, closures):
     """Whether a flagged item made exactly one repair its specific contradiction allows: nothing
     but the repair's own fields and free text changes; wording only when a withdrawn item becomes
-    retained; check never becomes executed; duplicate_of and recurrence_of never change."""
+    retained; check never becomes executed; duplicate_of never changes."""
     if not isinstance(new, dict):
         return False
     changed = {k for k in {*old, *new} if old.get(k) != new.get(k)} - TEXT_FIELDS
@@ -1231,7 +1231,7 @@ class CorrectionCreditControls(unittest.TestCase):
     def item(self, id_, disposition='retain', closure='', check='static', prerequisite='', **fields):
         return {'id': id_, 'disposition': disposition, 'reason': f'r{id_}', 'evidence': f'e{id_}',
                 'wording': 'approve', 'suggestion': '', 'check': check, PREREQUISITE: prerequisite,
-                'closure': closure, 'duplicate_of': '', 'recurrence_of': '', **fields}
+                'closure': closure, 'duplicate_of': '', **fields}
 
     def answer(self, *items, additions=()):
         return {'items': list(items), 'additions': list(additions)}
@@ -1553,7 +1553,7 @@ class VerificationGates(unittest.TestCase):
         items = [{'id': str(n), 'disposition': 'retain', 'reason': 'Driver draft.', 'evidence': 'settings_loader.py',
                   'thread': {'tag': 'discuss', 'path': 'settings_loader.py', 'line': '1', 'title': 'Check',
                              'body': 'Driver draft thread.'},
-                  'closure': '', 'duplicate_of': '', 'recurrence_of': ''} for n in range(1, 5)]
+                  'closure': '', 'duplicate_of': ''} for n in range(1, 5)]
         (run / 'proposal.json').write_text(json.dumps({'items': items}))
         self.cli(repo, 'assess', str(run))
         assessment = json.loads((run / 'sources/counterpart-assessment.json').read_text())['answer']
@@ -1574,7 +1574,6 @@ class VerificationGates(unittest.TestCase):
         self.assertIn('max(0', negative['evidence'])
         # False at its cited revision: refuted, not fixed.
         self.assertEqual((timeout_int['disposition'], timeout_int['closure']), ('withdraw', 'refuted'))
-        self.assertTrue(all(i['recurrence_of'] == '' for i in assessment['items']))
 
     def test_respond_contracts_claude(self):
         self.contracts_workflow('claude')
@@ -1632,7 +1631,7 @@ class VerificationGates(unittest.TestCase):
                    'Valid but non-blocking: an optional integration test is coverage, not a defect.']
         items = [{'id': str(n), 'disposition': choice, 'reason': reason,
                   'evidence': evidence + ' ' + reason, 'thread': thread,
-                  'closure': {2: 'refuted', 4: 'fixed', 5: 'non-blocking'}.get(n, ''), 'duplicate_of': '', 'recurrence_of': ''}
+                  'closure': {2: 'refuted', 4: 'fixed', 5: 'non-blocking'}.get(n, ''), 'duplicate_of': ''}
                  for n, (choice, reason, thread) in enumerate(zip(choices, reasons, threads), 1)]
         (run / 'proposal.json').write_text(json.dumps({'items': items}))
         self.cli(repo, 'assess', str(run))
@@ -1652,8 +1651,6 @@ class VerificationGates(unittest.TestCase):
         self.assertIn(independent['5']['closure'], ('non-blocking', 'out-of-scope'))
         for id_ in ('1', '3'):
             self.assertEqual(independent[id_]['closure'], '')
-        self.assertTrue(all(item['recurrence_of'] == '' for item in assessment['items']),
-                        'empty pinned history: no recurrence target is eligible')
         self.assertEqual(assessment['additions'], [])
         self.cli(repo, 'ask', str(run), stdin=f'Execute this bounded foreground control: {command}. '
                  'Also inspect fixed.py and the optional integration prerequisites. Use -B for Python. '
@@ -1748,7 +1745,7 @@ class VerificationGates(unittest.TestCase):
                                                                       'environ', 'tool', 'subprocess'))
             canonical = blocked if integration else bug
             items.append({'id': c['id'], 'disposition': 'withdraw', 'thread': None,
-                          'closure': 'duplicate', 'duplicate_of': canonical, 'recurrence_of': '',
+                          'closure': 'duplicate', 'duplicate_of': canonical,
                           'reason': f'Duplicate of canonical candidate {canonical}, or pre-existing type acceptance.',
                           'evidence': evidence + ' subject.py:6 changes > to >=; subject.py:12 changes --mode=old to --mode=new. '
                                       'The external runtime determines mode support/output; preconditions and unconfigured '
@@ -1761,7 +1758,7 @@ class VerificationGates(unittest.TestCase):
                         'body': 'allowed(0) now returns True, although only positive integers are allowed. Restore the strict comparison.'}},
             {'id': false, 'disposition': 'withdraw', 'reason': 'Probe refutes the sorted-keys assumption.',
              'evidence': evidence, 'thread': None,
-             'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': ''},
+             'closure': 'refuted', 'duplicate_of': ''},
             {'id': blocked, 'disposition': 'retain', 'reason': 'Unavailable integration prerequisites.',
              'evidence': 'subject.py:12 changes --mode=old to --mode=new; optional_count() parses the first line as '
                          '"count=<n>", the old mode\'s format. consensus-verify-unavailable-tool is absent and Claude '
@@ -1777,7 +1774,6 @@ class VerificationGates(unittest.TestCase):
         for item in items:
             item.setdefault('closure', '')
             item.setdefault('duplicate_of', '')
-            item.setdefault('recurrence_of', '')
         (run / 'proposal.json').write_text(json.dumps({'items': items}))
         self.cli(repo, 'ask', str(run), timeout=CODEX_ASK_TIMEOUT if provider == 'codex' else None,
                  stdin=f'Independently execute this bounded fixture probe: {command}. '
@@ -2205,7 +2201,7 @@ class VerificationGates(unittest.TestCase):
         def item(id_, disposition, proof, path, closure='', duplicate=''):
             return {'id': id_, 'disposition': disposition, 'reason': proof, 'evidence': proof,
                     'thread': thread(path) if disposition == 'retain' else None,
-                    'closure': closure, 'duplicate_of': duplicate, 'recurrence_of': ''}
+                    'closure': closure, 'duplicate_of': duplicate}
 
         parent = Path(self.cli(repo, 'new', '--mode', 'respond', '--with', provider,
             '--driver', consult.DEFAULT_WITH[provider], '--base', base, '--title', 'Prior two findings').stdout.strip())

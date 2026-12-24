@@ -278,7 +278,7 @@ def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, ch
             default = ('out-of-scope' if (checks or {}).get(item['id']) == 'blocked' else 'refuted') \
                 if item['disposition'] == 'withdraw' else ''
             item.update(closure=(closures or {}).get(item['id'], default),
-                        duplicate_of='', recurrence_of='')
+                        duplicate_of='')
             item.update((relations or {}).get(item['id'], {}))
     return {'answer': True, 'text': {'items': items, 'additions': list(additions), **text}}
 
@@ -973,7 +973,6 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
             for item in items:
                 item.setdefault('closure', 'refuted' if item['disposition'] == 'withdraw' else '')
                 item.setdefault('duplicate_of', '')
-                item.setdefault('recurrence_of', '')
         (run / 'proposal.json').write_text(json.dumps({'items': items}))
 
     def review(self, run, decisions, wording=None, blank=(), additions=(), harness='codex', note='',
@@ -3896,13 +3895,13 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         self.assertEqual(code, 0, err)
         proposal = {'items': [{
             'id': '1', 'disposition': 'withdraw', 'reason': 'source refutes it', 'evidence': 'tracked.txt:1',
-            'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '', 'thread': None,
+            'closure': 'refuted', 'duplicate_of': '', 'thread': None,
         }]}
         (run / 'proposal.json').write_text(json.dumps(proposal))
         assessed = {'items': [{
             'id': '1', 'disposition': 'withdraw', 'reason': 'confirmed', 'evidence': 'tracked.txt:1',
             'check': 'static', 'unresolved_prerequisite': '', 'closure': 'refuted',
-            'duplicate_of': '', 'recurrence_of': '',
+            'duplicate_of': '',
         }], 'additions': []}
         self.queue('codex', {'text': json.dumps(assessed)})
         code, _, err = self.consult('assess', str(run), env=env)
@@ -3911,7 +3910,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
             'revision': 1, 'proposal_sha': 'AUTO', 'items': [{
                 'id': '1', 'disposition': 'withdraw', 'reason': 'agreed', 'evidence': 'tracked.txt:1',
                 'wording': 'approve', 'suggestion': '', 'check': 'static', 'unresolved_prerequisite': '',
-                'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '',
+                'closure': 'refuted', 'duplicate_of': '',
             }], 'additions': [],
         }
         # Compute exact proposal_sha so the fake codex reply matches the frozen revision.
@@ -4016,9 +4015,9 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
 
                 # Discussion round: counterpart executes verified command and withdraws candidate cleanly.
                 Consult.propose(self, run, {'1': 'withdraw'},
-                                **{'1': {'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': ''}})
+                                **{'1': {'closure': 'refuted', 'duplicate_of': ''}})
                 ans = answer({'1': 'withdraw'}, checks={'1': 'static'})
-                ans['text']['items'][0].update(closure='refuted', duplicate_of='', recurrence_of='')
+                ans['text']['items'][0].update(closure='refuted', duplicate_of='')
                 self.queue(counterpart, ans)
                 code, out, err = self.consult('review', str(run))
                 self.assertEqual(code, 0, out + err)
@@ -4060,13 +4059,13 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
 
         proposal = {'items': [{
             'id': '1', 'disposition': 'withdraw', 'reason': 'refuted', 'evidence': 'feature.py:1',
-            'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '', 'thread': None,
+            'closure': 'refuted', 'duplicate_of': '', 'thread': None,
         }]}
         (drun / 'proposal.json').write_text(json.dumps(proposal))
         assessed = {'items': [{
             'id': '1', 'disposition': 'withdraw', 'reason': 'refuted', 'evidence': 'feature.py:1',
             'check': 'static', 'unresolved_prerequisite': '', 'closure': 'refuted',
-            'duplicate_of': '', 'recurrence_of': '',
+            'duplicate_of': '',
         }], 'additions': []}
         self.queue('codex', {'text': json.dumps(assessed)})
         code, _, err = self.consult('assess', str(drun))
@@ -4080,7 +4079,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
             'items': [{
                 'id': '1', 'disposition': 'withdraw', 'reason': 'agreed', 'evidence': 'feature.py:1',
                 'wording': 'approve', 'suggestion': '', 'check': 'static', 'unresolved_prerequisite': '',
-                'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '',
+                'closure': 'refuted', 'duplicate_of': '',
             }],
             'additions': [],
         }

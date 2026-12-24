@@ -15,7 +15,7 @@ from .errors import Failed, FindingLocation, InvalidListing, LookupFailed
 from .integrity import (SCOPE_VERSION, changes, current_branch, dirty, entry, head, plan_digest,
                         scope_digest, scope_fingerprint, snapshot)
 from .protocol import (
-    by_root, commit_id, coverage, fixed_history, resolution_problems, string_fields,
+    by_root, commit_id, coverage, resolution_problems, string_fields,
 )
 from .providers import side_of
 from .readiness import completed_archive
@@ -298,7 +298,7 @@ def parent_snapshot(parent, repo):
                         and risk_response(item, c, responses) is not None)
             closed = known_closed or accepted
             h = {'candidate': c, 'decision': row, 'closed': closed, 'parent_id': c['id'], 'parent_snapshot': digest}
-            if accepted:  # Its closure stays empty, so fixed_history() never counts it as fixed.
+            if accepted:  # Its closure stays empty: it was never fixed.
                 h['accepted'] = "won't fix"
                 h['risk_acceptance'] = item['risk_acceptance']
             history[c['root_id']] = h
@@ -495,10 +495,8 @@ def respond_addition(state, source, raw, keys, what, registry, commits, **fields
         raise Failed(f'{what}: {ACTIVE_ROOT}')
     if raw['duplicate_of'] and raw['duplicate_of'] not in {c.get('id') for c in registry}:
         raise Failed(f'{what}: unknown duplicate target')
-    if raw['recurrence_of'] and not fixed_history(history.get(raw['recurrence_of'])):
-        raise Failed(f'{what}: recurrence target must be a known fixed historical root')
     result = candidate(state['repo'], raw, keys, what, **fields, ref=ref, **provenance(raw),
-                     source_id=sid, root_id=root, duplicate_of=raw['duplicate_of'], recurrence_of=raw['recurrence_of'],
+                     source_id=sid, root_id=root, duplicate_of=raw['duplicate_of'],
                      location_status='unanchored')
     if reopened:
         result.update(reopened)
@@ -667,11 +665,11 @@ def thread_problems(thread, what, repo):
     return problems
 
 
-def proposal_check(proposal, ids, repo, state, registry, history, responses=()):
+def proposal_check(proposal, ids, repo, state, registry, responses=()):
     """Every problem read_proposal refuses; replay's corpus uses the same rule."""
     problems = proposal_problems(proposal, ids, repo)
     if not problems:
-        resolution = resolution_problems(proposal['items'], registry, history)
+        resolution = resolution_problems(proposal['items'], registry)
         problems.extend(message for _, message in resolution)
     if not problems:
         by_id = {c['id']: c for c in registry}
@@ -694,7 +692,6 @@ def read_proposal(run, state, registry):
         raise Failed(f'proposal.json is not JSON ({error}); nothing was sent') from None
     responding = state['mode'] == 'respond'
     problems = proposal_check(proposal, [c['id'] for c in registry], state['repo'], state, registry,
-                              history_items(run) if responding else [],
                               pinned_json(run, 'bundle')['responses'] if responding else [])
     if problems:
         raise Failed('proposal.json does not decide every candidate completely; nothing was sent:\n- '

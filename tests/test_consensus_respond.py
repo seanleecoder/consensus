@@ -19,7 +19,7 @@ consult = fixtures.consult
 
 def relation_fields(id_, choice, closures, relations):
     return {'closure': (closures or {}).get(id_, 'refuted' if choice == 'withdraw' else ''),
-            'duplicate_of': '', 'recurrence_of': '', **(relations or {}).get(id_, {})}
+            'duplicate_of': '', **(relations or {}).get(id_, {})}
 
 
 class Respond(fixtures.ConsultFixture, unittest.TestCase):
@@ -143,7 +143,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
             self.assertIn('Read,Grep,Glob,Bash', call['argv'])
             self.assertIn(str(run / 'sources'), call['argv'])
         addition = {'claim': 'genuinely new bug', 'path': 'tracked.txt', 'line': '1',
-                    'reason': 'new source trace', 'ref': '', 'excerpt': '', 'source_id': '', 'root_id': '', 'closure': '', 'duplicate_of': '', 'recurrence_of': ''}
+                    'reason': 'new source trace', 'ref': '', 'excerpt': '', 'source_id': '', 'root_id': '', 'closure': '', 'duplicate_of': ''}
         self.assertEqual(self.consult('register', str(run), stdin=json.dumps([addition]))[0], 0)
         self.propose(run, {'1': 'retain', '2': 'withdraw', '3': 'retain'})
         result = self.review(run, {'1': 'retain', '2': 'withdraw', '3': 'retain'})
@@ -300,7 +300,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertNotIn('INJECTED', second)
         for prompt in (first, second):
             self.assertIn('Output checklist: ' + consult.config.OUTPUT_SHAPE['assess'], prompt)
-            self.assertIn(consult.config.NO_RECURRENCE, prompt)  # Empty pinned history.
+            self.assertNotIn('recurrence', prompt)
             # The blocked-label and fixed/refuted rules reach the independent assessment.
             self.assertIn("Label what the evidence establishes about THIS claim's outcome", prompt)
             self.assertIn('judge the report at the revision it applies to', prompt)
@@ -310,7 +310,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         run = self.create()
         self.propose(run, {'1': 'retain', '2': 'retain'})
         addition = {'claim': 'missed claim', 'path': '', 'line': '', 'reason': 'raw source omitted',
-                    'evidence': 'verbatim source', 'ref': 'p3', 'excerpt': 'omitted source claim', 'source_id': 's1', 'root_id': '', 'closure': '', 'duplicate_of': '', 'recurrence_of': ''}
+                    'evidence': 'verbatim source', 'ref': 'p3', 'excerpt': 'omitted source claim', 'source_id': 's1', 'root_id': '', 'closure': '', 'duplicate_of': ''}
         self.assertEqual(self.assess(run, {'1': 'retain'}, additions=[addition])[0], 1)
         pin = self.state(run)['initial']
         self.assertEqual(self.registry(run)[2]['origin'], 'supplied')
@@ -483,7 +483,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
                 fixtures.run_git(self.repo, 'rm', '--cached', 'tracked.txt')
             else:
                 (self.repo / ('tracked.txt' if change == 'tracked' else 'new.txt')).write_text('changed')
-            addition = {'claim': 'new', 'path': '', 'line': '', 'reason': 'e', 'ref': '', 'excerpt': '', 'source_id': '', 'root_id': '', 'closure': '', 'duplicate_of': '', 'recurrence_of': ''}
+            addition = {'claim': 'new', 'path': '', 'line': '', 'reason': 'e', 'ref': '', 'excerpt': '', 'source_id': '', 'root_id': '', 'closure': '', 'duplicate_of': ''}
             result = self.consult('register', str(run), stdin=json.dumps([addition]))
             self.assertEqual(result[0], 1, (change, result))
             self.assertIn('reviewed code changed', result[2])
@@ -639,7 +639,7 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(len(self.calls(self.counterpart)), 1)
         self.propose(run, {'1': 'retain', '2': 'retain'})
         addition = {'claim': 'missing input', 'path': '', 'line': '', 'reason': 'raw omission',
-                    'evidence': 'raw', 'ref': 'p3', 'excerpt': 'omitted source claim', 'source_id': 's1', 'root_id': '', 'closure': '', 'duplicate_of': '', 'recurrence_of': ''}
+                    'evidence': 'raw', 'ref': 'p3', 'excerpt': 'omitted source claim', 'source_id': 's1', 'root_id': '', 'closure': '', 'duplicate_of': ''}
         result = self.review(run, additions=[addition])
         self.assertEqual(result[0], 3, result)
         self.assertEqual(self.registry(run)[2]['origin'], 'supplied')

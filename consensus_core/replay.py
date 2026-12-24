@@ -135,13 +135,12 @@ def corpus_report(path):
             else:
                 # Corpus locations are synthetic paths relative to its directory;
                 # these validators normalize anchors without reading target code.
-                findings_history = case.get('findings_history', []) if case['state']['mode'] == 'respond' else []
                 problems = proposal_check(case['proposal'], case['ids'], str(Path(path).resolve().parent),
-                                          case['state'], case['registry'], findings_history,
+                                          case['state'], case['registry'],
                                           responses=case.get('responses', []))
                 if problems:
                     raise Failed('; '.join(problems))
-                check_review_answer(case['answer'], case['state'], case['ids'], case['registry'], findings_history)
+                check_review_answer(case['answer'], case['state'], case['ids'], case['registry'])
                 observed = has_execution(case.get('history', []))
                 judged = judge(case['proposal'], case['answer'], checks_required(case['state']), observed)
                 # Valid additions keep a live round open; malformed additions

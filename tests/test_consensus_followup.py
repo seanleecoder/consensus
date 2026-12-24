@@ -67,7 +67,7 @@ class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
     def addition(self, claim='additional issue', **extra):
         return {'claim': claim, 'path': 'tracked.txt', 'line': '1', 'reason': 'source trace',
                 'source_id': '', 'ref': '', 'excerpt': '', 'root_id': '', 'closure': '',
-                'duplicate_of': '', 'recurrence_of': '', **extra}
+                'duplicate_of': '', **extra}
 
     def response_bundle(self, root='', raw='Fixed now, please check.', sid='terminal', role='third-party'):
         return {'sources': [{'id': sid, 'source': {'kind': 'pasted', 'label': 'Human response',
@@ -989,14 +989,36 @@ registry.append = append
                     self.assertNotIn('Traceback', result[2])
                     self.assertEqual(len(self.registry(run)), 3)
 
-    def test_recurrence_links_a_new_finding_to_fixed_history(self):
-        parent = self.parent(closed=True)
-        root = self.registry(parent)[0]['root_id']
-        run = self.child(parent, discover=True)
-        self.discover(run, theirs=('regression returns',))
-        self.agree(run, {'1': 'retain'}, relations={'1': {'recurrence_of': root}})
-        self.assertIn('recurrence_of', (run / 'outcome.md').read_text())
-        self.assertIn('## 1.', (run / 'threads.md').read_text())
+    def test_runs_recorded_with_the_dropped_recurrence_field_stay_usable(self):
+        """Current-format runs made before recurrence_of was dropped store it, empty, everywhere."""
+        source = fixtures.read_consult_sources(self.entry)
+        for new, old in (("RELATION_KEYS = ('closure', 'duplicate_of')",
+                          "RELATION_KEYS = ('closure', 'duplicate_of', 'recurrence_of')"),
+                         ("id_, closure, target = (item[k]", "id_, closure, target, _ = (item[k]"),
+                         ("duplicate_of=raw['duplicate_of'],",
+                          "duplicate_of=raw['duplicate_of'], recurrence_of=raw['recurrence_of'],")):
+            source = fixtures.mutate_source(source, new, old)
+        empty = {'recurrence_of': ''}
+        fields = {'1': empty, '2': empty}
+        with mock.patch.object(self, 'entry', fixtures.copy_consult(self.home / 'with-recurrence', source)):
+            parent = self.create()
+            self.propose(parent, {'1': 'retain', '2': 'withdraw'}, relations=fields)
+            assessed = self.assess(parent, {'1': 'retain', '2': 'withdraw'}, relations=fields)
+            self.assertEqual(assessed[0], 0, assessed)
+            reviewed = self.review(parent, {'1': 'retain', '2': 'withdraw'}, relations=fields)
+            self.assertEqual(reviewed[0], 0, reviewed)
+        state = self.state(parent)
+        self.assertEqual((state['status'], state['format']), ('agreed', consult.RESPOND_FORMAT))
+        self.assertEqual(state['last']['items']['1']['driver_recurrence_of'], '')
+        before = tree(parent)
+        for args in (('status', str(parent), '--details'), ('status', str(parent), '--chain'), ('roots', str(parent))):
+            with self.subTest(args=args):
+                result = self.consult(*args)
+                self.assertEqual(result[0], 0, result)
+        child = self.child(parent)
+        self.assertEqual([c['claim'] for c in self.registry(child)], [self.registry(parent)[0]['claim']])
+        self.agree(child, {'1': 'retain'})
+        self.assertEqual(tree(parent), before)
 
     def test_new_loader_refuses_old_respond_and_preserves_other_modes(self):
         run = self.create()
@@ -1400,7 +1422,7 @@ registry.append = append
         history = {h['candidate']['root_id']: h for h in consult.history_items(child)}
         self.assertTrue(history[roots[0]]['closed'] and history[roots[1]]['closed'])
         self.assertEqual(history[roots[1]]['accepted'], "won't fix")
-        self.assertFalse(consult.registry.fixed_history(history[roots[1]]))
+        self.assertEqual(history[roots[1]]['decision']['closure'], '')  # Accepted, not fixed.
         self.agree(child, {})
         self.assertIn('## Merge verdict: CHECKED SCOPE CLEAR', (child / 'outcome.md').read_text())
         index = consult.validation_index(child, self.state(child), self.registry(child))
@@ -2135,7 +2157,7 @@ class FollowUpGateNegotiation(fixtures.ConsultFixture, unittest.TestCase):
     def vote(self, wording):
         spec = fixtures.answer({'1': 'retain'}, wording={'1': wording}, checks={'1': 'static'},
                                suggestions={'1': 'Keep the thread; clarify the evidence.'} if wording == 'object' else {})
-        spec['text']['items'][0].update(closure='', duplicate_of='', recurrence_of='')
+        spec['text']['items'][0].update(closure='', duplicate_of='')
         self.queue(self.counterpart, spec)
 
     def test_parent_and_child_reconcile_wording_without_forcing_approval(self):

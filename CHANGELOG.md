@@ -14,6 +14,9 @@
   be a `--previous` parent, or be opened by `roots`, `status --chain` or `tools/replay.py`.
   `status` shows only their result. Their files stay as they are; to follow up on one, supply
   its findings as a source.
+- Removed `recurrence_of` from proposals, answers, assessments and `register`. When a fixed
+  finding comes back, reopen its historical root instead. Completed runs that store the field
+  still work; in an open run, delete it from `proposal.json`.
 - Removed the statistics tools `tools/aggregate.py` (with `--baseline`) and
   `tools/prompt_counts.py`. `status --timing`, `status --chain` and `tools/replay.py` stay,
   and runs keep the same records.

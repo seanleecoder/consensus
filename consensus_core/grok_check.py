@@ -62,12 +62,11 @@ def check(spec, text):
     state = {**spec['state'], 'with': spec.get('counterpart', 'grok')}
     ids = spec.get('ids', [])
     registry = [{'id': id_} for id_ in ids]
-    history = spec.get('history', [])
     try:
         if spec['kind'] == 'review':
-            protocol.check_review_answer(answer, state, ids, registry, history)
+            protocol.check_review_answer(answer, state, ids, registry)
         elif spec['kind'] == 'assessment':
-            protocol.check_assessment(answer, ids, registry, history, lambda: True)
+            protocol.check_assessment(answer, ids, registry, lambda: True)
     except Failed as error:
         parts = getattr(error, 'parts', None) or [error]
         return [str(part) for part in parts]

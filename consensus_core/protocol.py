@@ -81,10 +81,6 @@ def commit_id(value, what):
         raise Failed(f'{what}: commit must be a full literal object ID or empty')
 
 
-def fixed_history(item):
-    return bool(item and item['closed'] and item['decision'].get('closure') == 'fixed')
-
-
 def checks_required(state):
     return bool(state.get('verify'))
 
@@ -104,16 +100,15 @@ def prerequisite_problems(items):
 CONTRADICTION = 'ID {}: withdraw needs a closure; retain needs empty closure'
 
 
-def resolution_problems(items, registry, history):
+def resolution_problems(items, registry):
     """Resolution diagnostics paired with their retry codes."""
     problems, links = [], {}
     ids = {c['id'] for c in registry}
-    past = by_root(history)
     for item in items:
         if not all(isinstance(item.get(k), str) for k in RELATION_KEYS):
             problems.append(('closure', 'closure and relationship targets must be strings'))
             continue
-        id_, closure, target, recurrence = (item[k] for k in ('id', *RELATION_KEYS))
+        id_, closure, target = (item[k] for k in ('id', *RELATION_KEYS))
         if (item['disposition'] == 'withdraw' and closure not in CLOSURES) \
                 or (item['disposition'] == 'retain' and closure != ''):
             code = 'closure-disposition' if contradicts(item) else 'closure'
@@ -121,8 +116,6 @@ def resolution_problems(items, registry, history):
         if (closure == 'duplicate') != bool(target) or target and (target not in ids or target == id_):
             problems.append(('closure', f'ID {id_}: duplicate closure needs another active duplicate_of ID, '
                                         'otherwise empty'))
-        if recurrence and not fixed_history(past.get(recurrence)):
-            problems.append(('recurrence', f'ID {id_}: recurrence_of must name a known fixed historical root'))
         links[id_] = target
     for id_ in links:
         visited, current = set(), id_
@@ -165,10 +158,10 @@ def combined(*errors):
     return mixed
 
 
-def check_review_answer(answer, state, ids, registry, history):
+def check_review_answer(answer, state, ids, registry):
     """Every acceptance check a candidate round makes on the answer itself; the replay corpus shares it."""
     prerequisite = answer_prerequisite(answer, state, ids)
-    problems = resolution_problems(answer['items'], registry, history)
+    problems = resolution_problems(answer['items'], registry)
     resolution = resolution_failure('invalid closure/relationships: ', problems) if problems else None
     error = combined(prerequisite, resolution)
     if error is not None:
@@ -267,10 +260,10 @@ def validate_assessment(answer, ids):
         raise error
 
 
-def check_assessment(answer, ids, registry, history, observed):
+def check_assessment(answer, ids, registry, observed):
     """Validate shape and coverage before collecting all three kinds of semantic problems."""
     mismatch = assessment_prerequisite(answer, ids)
-    problems = resolution_problems(answer['items'], registry, history)
+    problems = resolution_problems(answer['items'], registry)
     resolution = resolution_failure('invalid assessment: ', problems) if problems else None
     execution = None
     if any(item['check'] == 'executed' for item in answer['items']) and not observed():
