@@ -40,12 +40,11 @@ Keep the resumable inventory call. All 184 native reviews inspected on 2026-11-0
 prose, so there is no structured artifact to read instead. Do not infer a clean review
 from prose or regexes, or alter provider-owned review prompts.
 
-## Replay and aggregate
+## Replay
 
 ```sh
 agent-check -- python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
 agent-check -- python3 -I -B tools/replay.py --run RUN_A --run RUN_B
-agent-check -- python3 -I -B tools/aggregate.py --root ~/.local/state/agent-config/consensus
 ```
 
 Replay takes the existing lock read-only, validates all registry, source and execution
@@ -55,14 +54,6 @@ generated name. Successful JSON goes to stdout and diagnostics to stderr with ex
 Corpus acceptance cannot accept a round containing additions. Respond corpus cases may
 provide `findings_history` in the item shape of `sources/history.json`; it is separate
 from `history`, the command-execution evidence, and defaults to `[]`.
-
-Aggregate validates each run as replay does and emits one row per candidate and one timing
-row per run. Every run it cannot read is listed with its reason, and it exits 1 only when
-no run was read. Plan and debug runs are excluded. Missing timing is `null` and labelled
-`unknown` or `partial`, never zero; only a phase the run state disabled counts as zero.
-The `native_review_*` columns include prompted reviews: `review_kind` in `state.json`
-tells them apart. Regenerate `tests/fixtures/consensus/aggregate.golden.json` with
-`UPDATE_GOLDEN=1` only for an intended format change.
 
 ## Measurements
 

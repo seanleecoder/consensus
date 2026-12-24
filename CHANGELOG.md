@@ -9,7 +9,10 @@
   Antigravity still work everywhere. `~/.local/state/consensus/agy-qualification` is no
   longer used and can be deleted.
 - Removed `respond --static-only`. `status` shows only the result of its archived runs (format 13),
-  but the replay and aggregate tools refuse them. Their files stay as they are.
+  but the replay tool refuses them. Their files stay as they are.
+- Removed the statistics tools `tools/aggregate.py` (with `--baseline`) and
+  `tools/prompt_counts.py`. `status --timing`, `status --chain` and `tools/replay.py` stay,
+  and runs keep the same records.
 - Removed `tools/platform_check.py`, `tools/disposable_copy.py` and the
   `CONSENSUS_PREVENT_IDLE_SLEEP` setting. `consult.py new` still refuses an unusable
   setup. For a check that writes files, copy the checkout to scratch first; on macOS, run

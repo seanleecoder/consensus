@@ -14,7 +14,7 @@ from tests import test_consensus as fixtures
 from tests import test_consensus_pure as pure_fixtures
 
 # Import after the supported entry point establishes isolated package paths.
-from consensus_core import projections
+from consensus_core import projections, timing
 
 
 class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
@@ -308,6 +308,25 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
         path.rename(self.home / 'outside')
         path.symlink_to(self.home / 'outside')
         self.assertIn('unavailable', report())
+
+    def test_timeout_observation_requires_positive_evidence(self):
+        for error, expected in (
+                ('timeout', 1), ('/my tools/grok timed out after 1.5e+02s (CONSENSUS_TIMEOUT)', 1),
+                ('grok timed out after 2s (CONSENSUS_TIMEOUT)', 1), (None, 0), ('exit -9', 0),
+                ('grok: stdout: exceeded the verification capture limit', None),
+                ('cannot capture grok timed out after 2s (CONSENSUS_TIMEOUT)', None),
+                ('grok timed out after 1e999s (CONSENSUS_TIMEOUT)', None), (17, None)):
+            with self.subTest(error=error):
+                self.assertEqual(timing.timeout_observation({'event': 'provider-call', 'error': error}), expected)
+        self.assertIsNone(timing.timeout_observation({'event': 'provider-call'}))
+        self.assertIsNone(timing.timeout_observation({'event': 'provider-call-start', 'error': None}))
+
+    def test_timing_refuses_an_oversized_log(self):
+        path = self.home / 'metrics.jsonl'
+        path.write_text('{}\n')
+        for limit, expected in ((3, 'Partial telemetry'), (2, 'unavailable')):
+            with self.subTest(limit=limit), mock.patch.object(timing, 'LIMIT', limit):
+                self.assertIn(expected, timing.timing_report(self.home))
 
     def test_timing_recognizes_antigravity_stream_events_and_error_status(self):
         run = self.new()

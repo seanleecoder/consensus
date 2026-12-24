@@ -2,7 +2,7 @@
 
 Issues and pull requests are welcome. Maintainer rules for agents and humans
 working in this repository are in [AGENTS.md](AGENTS.md); module layout,
-acceptance boundaries and the replay/aggregate tools are in
+acceptance boundaries and the replay tool are in
 [references/maintenance.md](references/maintenance.md).
 
 ## Tests

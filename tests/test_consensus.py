@@ -3925,13 +3925,10 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         self.assertEqual(final_state['status'], 'agreed')
         self.assertTrue(consult.readiness.completed_archive(final_state))
         self.assertEqual(self.consult('list', env=env)[0], 0)
-        from consensus_core import aggregate, replay
+        from consensus_core import replay
         report = replay.run_report(run)
         self.assertEqual((report['driver'], report['counterpart'], report['status']),
                          ('antigravity', 'codex', 'agreed'))
-        agg = aggregate.aggregate([run])
-        self.assertEqual(agg['runs_read'], 1)
-        self.assertEqual(agg['runs_refused'], [])
         self.assertEqual(self.calls('agy'), [])
 
     def test_driver_is_never_inferred_for_antigravity_and_followup_advice_names_valid_pair(self):
@@ -3961,7 +3958,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
                 self.assertNotIn('does not run discovery', action)
 
     def test_antigravity_driver_verified_review_and_respond_discover_with_claude_and_codex(self):
-        from consensus_core import aggregate, discovery, replay
+        from consensus_core import discovery, replay
         (self.repo / 'feature.py').write_text('def f():\n    return 1\n')
         run_git(self.repo, 'add', 'feature.py')
         run_git(self.repo, 'commit', '-qm', 'add feature')
@@ -4036,7 +4033,6 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
                 self.assertIn(consult.config.DRIVER_PROMPTED_GUIDANCE, self.calls(counterpart)[-1]['stdin'])
                 self.assertIn('driver-only-secret-review', self.calls(counterpart)[-1]['stdin'])
                 self.assertEqual(replay.run_report(run)['status'], 'agreed')
-                self.assertEqual(aggregate.aggregate([run])['runs_read'], 1)
 
         # respond --discover --discovery-scope auto with Antigravity driving Codex forces full-branch discovery.
         code, out, err = self.consult(

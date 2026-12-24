@@ -70,12 +70,6 @@ def summarize(records):
 
 
 def run_report(run):
-    return inspect(run)[0]
-
-
-def inspect(run):
-    """(report, state, registry), all read under one read-only lock hold, so a
-    caller never pairs a validated report with a registry read later."""
     # Check contention before reading files that a healthy writer replaces in
     # stages. Existing locks are opened read-only; replay creates no artifacts.
     run = Path(run)
@@ -117,14 +111,14 @@ def inspect(run):
             except (OSError, ValueError) as error:
                 runtime = None
                 limitations.append('optional runtime metadata unusable: ' + str(error))
-        return ({'run': str(run), 'mode': state['mode'], 'driver': state['driver'],
+        return {'run': str(run), 'mode': state['mode'], 'driver': state['driver'],
                 'counterpart': state['with'], 'status': state['status'], 'candidates': len(registry),
                 'ledgers': len(history), 'replay_seconds': time.monotonic() - started,
                 'runtime': runtime, 'measurement_limitations': limitations,
                 'telemetry_available': (run / 'metrics.jsonl').exists(),
                 'phases': phases,
                 'quality': 'not inferred from historical agreement',
-                'command_seconds': None}, state, registry)
+                'command_seconds': None}
 
 
 def corpus_report(path):
