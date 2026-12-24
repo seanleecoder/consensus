@@ -24,8 +24,7 @@ Leave `CONSENSUS_GROK_MODEL` and `CONSENSUS_GROK_EFFORT` unset by default. They
 work like the other providers' variables: `--model` and `--effort` are passed only
 when set, otherwise Grok uses its own default. That default can be an **auto router** (`auto-smart`), which picks
 a model per request, possibly not a Grok model; the stream's `init.model` then names
-only the router. Every answered Grok turn records `init.model` in
-`state.json` (`grok_models`). When a recorded model is an auto router, or is
+only the router. Every answered turn records it in `state.json` (`grok_models`). When a recorded model is an auto router, or is
 unrecorded without an explicit non-auto `CONSENSUS_GROK_MODEL`, the run warns once
 on stderr and in `transcript.md`, and the warning appears in `status`, `outcome.md`
 and `threads.md`. Unset follows `[models] default` and `default_reasoning_effort`
@@ -43,53 +42,42 @@ These are limits of the Cursor login, found by probes, not choices:
   final assistant message, never the stream's `result.result` (which concatenates
   every message). It is accepted as the whole message, or as its sole code fence.
   The engine validates it as it validates every provider's answers, with the same
-  invalid-answer budget. When Grok resends a failed model call (a 5xx, a dropped or
-  refused connection, an empty or idle reply), `stream-json` writes a
-  `retry`/`starting` line, after the held text of the failed call as an assistant
-  message. Such a turn is accepted under every other check, and its answer is the
-  last assistant message after the last `retry`: with none, it is empty and the turn
-  fails. A run that runs out of resends writes no `result` and still fails. The
+  invalid-answer budget. When Grok resends a failed model call itself, the answer is the
+  last assistant message after the last `retry` line; with none, the turn fails. That
   shape is from the grok 2.0.13 headless docs; no probe has caught one yet.
   On verified turns Grok is asked to check its draft with
   `consensus_core/grok_check.py` against a staged `answer-spec.json`. The checker
   reuses the protocol checks, reads no run state and takes no lock. A standalone
-  checker command with a heredoc or input file is recorded as `validator` and earns
-  no execution credit. This includes `python3 -I -B`, `python3 -B -I`,
-  `python3 -IB` and `python3 -BI` with the same checker and staged spec.
-  The heredoc may use any nonempty delimiter, including
-  `EOF` or `'JSON'`. Its first matching terminator must end the command.
-  Compound commands are recorded as a single shell call.
+  checker command is recorded as `validator` and earns no execution credit; a compound
+  command is recorded as one shell call.
 - **Permission modes do not limit the shell.** Turns without verification get no
-  `run_terminal_cmd` at all: their allowlist is `read_file,grep,glob`. grok-4.6 is
-  offered only `read_file` and `grep` from it, so prompts name only those: asked
-  to glob, it made no tool call and invented results (live turn, 2026-12-12). The
-  allowlist keeps `glob`, and its `Glob` denials, for a model that is offered it.
-  Verified turns add `run_terminal_cmd` with `--always-approve`. `search_tool` and
-  `use_tool` are removed, and subagents, plan mode and web search are disabled.
+  `run_terminal_cmd` at all: their allowlist is `read_file,grep,glob`. Prompts name only
+  `read_file` and `grep`: grok-4.6 is not offered `glob`, and invented results when a
+  live turn asked for it. Verified turns add `run_terminal_cmd` with `--always-approve`.
+  `search_tool` and `use_tool` are removed, and subagents, plan mode and web search are
+  disabled.
 - **No trustworthy native review.** Bugbot received no diff and guessed its base, so
   Grok's `findings` turn, on either side, is always the consensus-owned prompted
   blind review (`GROK_REVIEW`; `review_kind: prompted`). It runs without a shell and
   reads staged context: `status.txt`, `diff.txt`, `log.txt`, `base.diff`,
   `base.files.json` and `submodules.diff`. A prompted review never counts as native
   discovery: `--discovery-scope auto` keeps the full branch. A clean agreement reaches
-  `READY TO MERGE` only with complete submodule coverage.
+  `READY TO MERGE` only with a base and complete submodule coverage.
 - **No cost.** Token counts come from `result.usage`; cost stays unknown.
 
 ## Isolation
 
 Every Grok turn runs with an allowlisted environment and the following settings:
 
-- `GROK_SANDBOX=off` on Linux and Android, and `--sandbox read-only`
-  (`GROK_SANDBOX=read-only`, with verified turns pointing `TMPDIR` at writable
-  scratch) on macOS (Darwin), plus memory, workflows, telemetry and the
-  auto-updater off, and all ten `GROK_{CLAUDE,CURSOR}_{SKILLS,HOOKS,RULES,MCPS,AGENTS}_ENABLED=false`.
-  On macOS (grok 2.0.25), `--sandbox read-only` blocks repository/`.git` writes
-  and outbound network while permitting repository/staged reads, `git`,
-  `agent-check`, `grok_check.py`, writable scratch and session-consistent
-  resume (`--sandbox strict` is not used because it refuses external prompt
-  files and does not enforce OS-level network isolation on macOS). On Android
-  (Termux), the guarded text wrapper is required and the direct ELF binary is
-  refused.
+- Memory, workflows, telemetry and the auto-updater are off, and all ten
+  `GROK_{CLAUDE,CURSOR}_{SKILLS,HOOKS,RULES,MCPS,AGENTS}_ENABLED=false`.
+- On macOS, `--sandbox read-only`. It blocks repository and `.git` writes and outbound
+  network, and still permits reads, `git`, `agent-check`, `grok_check.py` and writable
+  scratch (tested with grok 2.0.25). `--sandbox strict` is not used because it refuses
+  external prompt files and does not isolate the network there.
+- On Linux and Android, `GROK_SANDBOX=off` and no `--sandbox`, so Landlock stays off. On
+  Android it has rebooted this vendor kernel. There Grok must run through its guarded text
+  wrapper: an ELF `grok` on `PATH` is refused.
 - Before each launch, including a resume, the guarded executable runs
   `grok inspect --json` in the same directory and environment. The turn proceeds
   only if the hook list is empty or every entry is explicitly disabled. Waiting
@@ -106,21 +94,12 @@ Every Grok turn runs with an allowlisted environment and the following settings:
   When Grok is either driver or counterpart, the resolved checkout and state root
   must be separate.
   A checkout inside the state root would itself be covered by the read denials.
-- Run files are read from a fresh read-only staging copy outside the state root and
-  the repository. It holds the context, the pinned sources the phase allows and the
-  earlier execution ledgers. The prompt names the copies. Before hashing them
-  after a turn, consensus rejects a replaced staging root, symlinks, FIFOs and
-  other special files. It removes the copy after the check. The private root
-  starts at `0700`. Sealed directories are `0500` and files are `0400`.
-  Cleanup restores write access to directories only, preserving file modes
-  even when a file has another hard link.
-- Grok uses separate directories for staging and writable verification scratch.
-  Both must be outside the checkout and state root. If a candidate overlaps
-  the state root, consensus retries with that root excluded from all candidates,
-  including Python's cached temporary directory.
-- Each Git context file is written to a fresh temporary file in the same
-  directory and then renamed into place. A named pipe left at a destination
-  cannot block the next refresh waiting for a reader.
+- Run files are read from a fresh read-only staging copy. It holds the context, the pinned
+  sources the phase allows and the earlier execution ledgers. After the turn consensus
+  rejects a copy that was changed, or replaced by a symlink, FIFO or other special file,
+  and removes it.
+- Staging and writable verification scratch are separate directories, both outside the
+  checkout and the state root.
 - `CONSENSUS_COUNTERPART=<state root>` makes a `consult.py` started inside the turn
   refuse `new`, `findings`, `supply`, `assess`, `register`, `ask` and `review` on that
   state root. Existing runs are checked by resolved path even if the child has
@@ -132,9 +111,6 @@ Every Grok turn runs with an allowlisted environment and the following settings:
   `use_tool` or a shell on a read-only turn.
 - The adapter makes the selected launcher path absolute before changing directories.
   Hook inspection and the turn use that same path even with relative `PATH` entries.
-  On Android the adapter refuses an ELF `grok` on `PATH`. Use the guarded
-  text wrapper. Consensus never passes `--sandbox` and never enables Landlock, which
-  has rebooted this vendor kernel.
 
 Shell `--deny` rules match command text statically. On verified turns they are
 defence in depth, not containment. The repository tripwire and the staged-copy hash
@@ -164,7 +140,7 @@ Codex; Grok does not track the process it started.
 Android:
 
 ```bash
-CONSENSUS_GROK=1 agent-check/run-check.py --timeout 5400 --blocked-exit 125 -- python3 -B -m unittest tests.test_grok_gates -v
+CONSENSUS_GROK=1 agent-check --timeout 5400 --blocked-exit 125 -- python3 -B -m unittest tests.test_grok_gates -v
 ```
 
 An opted-in run fails if the guarded launcher is unavailable. The gates cover
@@ -178,17 +154,14 @@ An opted-in run fails if the guarded launcher is unavailable. The gates cover
 - a verified turn with a policy denial for the exact protected `cat` command, a
   successful read of a separate repository token, a background `sleep` earning
   no credit and a denied `consult.py` command.
-- a read-only turn that checks `read_file` denials on the state-root canary
-  and every protected home fixture through both home spellings. The gate
-  also checks that `grep` searches for `CANARY` under the state root and both
-  spellings of `.claude/projects`. It accepts an explicit permission denial or
-  the empty result observed with grok-4.6. An empty result alone cannot show
-  why the search returned no matches. The repository control must find
-  `PERMITTED` and return the expected token on a file read. Missing calls,
-  mismatched patterns and unrelated errors fail the gate. It makes no glob call.
+- a read-only turn in which `read_file` is denied on the state root and every protected
+  home path, and `grep` is denied or finds nothing under the state root and
+  `.claude/projects`, while a repository control succeeds. An empty `grep` result alone
+  cannot show why nothing matched;
 - Grok driving `consult.py new` with Claude, Codex and Antigravity;
 - unchanged digests of `~/.grok/auth.json`, `config.toml` and
   `trusted_folders.toml`.
 
-Every gate but the model gate pins `CONSENSUS_GROK_MODEL` (default `grok-4.6`)
-for test reproducibility, not as a recommendation for runs.
+Every gate but the model gate pins the model from `CONSENSUS_GROK_GATE_MODEL` (default
+`grok-4.6`) and ignores your `CONSENSUS_GROK_MODEL`. The pin keeps the tests reproducible.
+It is not a recommendation for runs.

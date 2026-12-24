@@ -1,32 +1,31 @@
 # Antigravity (Gemini) as a consensus counterpart
 
 **Experimental.** Claude Code, Codex and Grok Build can call Antigravity with
-`--with antigravity` for plan, debug, review, and respond. Respond, and review with
+`--with antigravity` for plan, debug, review and respond. Respond, and review with
 `--verify`, need macOS on arm64.
-Antigravity can also drive with explicit `--driver antigravity --with claude|codex|grok`
-in every mode: `plan`, `debug` and candidate-only `respond` skip headless `agy`,
-while `review` (plain or `--verify`) and `respond --discover` initialize headless
-`agy` only for driver-side blind discovery and listing (the counterpart runs any
-verified discussion, without requiring the Antigravity verification backend).
-Letting `agy` itself discover the skill is an
-optional route that needs agent-config's Antigravity plugin
-(`~/.gemini/config/plugins/agent-config`); the public install does not set it up. Runs use the model selected in agy. Set
-`CONSENSUS_AGY_MODEL` to choose another.
 
-The CLI is `agy`. Set `AGY_CLI_DISABLE_AUTO_UPDATE=true` per process to suppress
-the background updater; the adapter does this for its own processes.
-[Vendor troubleshooting](https://antigravity.google/docs/cli-troubleshooting?hl=en).
-Antigravity discovers skills through installed plugins; `tools/install.py` links
-this repository into agent-config's plugin `skills/` only when that plugin exists.
+Antigravity can also drive, in every mode, with an explicit
+`--driver antigravity --with claude|codex|grok`. Plan, debug and candidate-only respond
+then start no headless `agy`; review and `respond --discover` use it only for the
+driver's blind review and listing. The counterpart runs any verified discussion, so
+driving does not need macOS.
+
+The CLI is `agy`. Runs use the model selected in agy; set `CONSENSUS_AGY_MODEL` to choose
+another. The adapter turns the background updater off for its own processes. Set
+`AGY_CLI_DISABLE_AUTO_UPDATE=true` to do the same for others
+([vendor troubleshooting](https://antigravity.google/docs/cli-troubleshooting?hl=en)).
+
+Letting `agy` discover the skill itself is optional and needs agent-config's Antigravity
+plugin (`~/.gemini/config/plugins/agent-config`). `tools/install.py` links this
+repository into that plugin only when it exists.
 
 ## Consensus provider
 
-Select `--with antigravity` for a plan or debugging discussion driven by Codex
-or Claude Code. When driver detection is ambiguous, pass `--driver codex` or
-`--driver claude`.
+Claude Code, Codex and Grok Build can each drive. When driver detection is ambiguous, pass
+`--driver claude`, `--driver codex` or `--driver grok`.
 
 ```sh
-python3 -I -B ~/.claude/skills/consensus/consult.py new --mode plan --with antigravity \
+python3 -I -B ~/.agents/skills/consensus/consult.py new --mode plan --with antigravity \
   --driver codex --base origin/main --title "Review the plan" </dev/null
 ```
 
@@ -38,39 +37,26 @@ or search tool, or native review command.
 
 ### Review counterpart
 
-`new --mode review --with antigravity` (without `--verify`) runs the ordinary
-review protocol. Claude and Codex each run a built-in review at `findings`;
-agy has none, so its side runs the **prompted blind review**: the fixed
-consensus-owned `AGY_REVIEW` prompt in
-[`consensus_core/config.py`](../consensus_core/config.py), with the scope
-(`base.files.json`, `base.diff`, `diff.txt`, `status.txt`, `files.txt` in
-`RUN/context/`) and the committed range. It is the conversation's first turn
-and carries no role brief, title, goal, merge bar or driver view, like a native
-review. The listing resumes the same conversation; the rounds then see the
-driver's review inline and use the agy variants of the review brief.
+agy has no built-in review, so its side of `findings` runs the **prompted blind review**:
+the fixed `AGY_REVIEW` prompt in [`consensus_core/config.py`](../consensus_core/config.py),
+with the scope files in `RUN/context/` and the committed range. Like a native review, it
+carries no role brief, title, goal, merge bar or driver view. The listing and the rounds
+resume the same conversation.
 
-The side records `review_kind: prompted` and `review_prompt_sha` (the digest of
-the template, comparable across runs). The transcript, `outcome.md`,
-`threads.md` and `status` say the review was prompted, read-only and without a
-shell or search, so its coverage can be narrower than a native review's.
-A prompted parent causes `--discovery-scope auto` to select the full branch.
-Reaching `READY TO MERGE` after a prompted review needs fresh native discovery
-with the Claude ↔ Codex pair.
+The side records `review_kind: prompted` and `review_prompt_sha`, the digest of the
+template. The transcript, `outcome.md`, `threads.md` and `status` say the review was
+prompted, read-only and without a shell or search, so its coverage can be narrower than a
+native review's.
 
-`base.files.json` contains exact repository-relative paths, including both sides
-of a rename. `submodules.diff`, when present, contains patches generated from
-local submodule objects and working trees. A changed initialized submodule
-that a nested `ignore` setting hides from the top-level diff is checked
-directly and reported as missing coverage. The review reports any missing
-submodule coverage and a clean agreement with missing coverage yields
+With `--base`, a clean checkout, both inventories and complete submodule coverage, a run
+with a prompted review can end in `READY TO MERGE`. It cannot support later runs: a
+candidate-only follow-up cannot inherit merge readiness from it, and
+`--discovery-scope auto` selects the full branch. Prefer the Claude ↔ Codex pair for the
+merge decision, as [merge verdict](../references/merge-verdict.md) advises.
+
+The review reports any missing submodule coverage, including a changed submodule that a
+nested `ignore` setting hides. A clean agreement with missing coverage yields
 `CHECKED SCOPE CLEAR`.
-
-Verification with `--verify` on macOS arm64 uses the local runner described below after
-the inventories.
-A `--read` grant that is, or contains, the
-consensus state directory is refused in every mode, since it would cover the
-run's own `sources/driver-review.md`. Before each turn, the adapter also checks
-saved grants against the active run's resolved directory.
 
 ### Native macOS verification
 
@@ -81,143 +67,77 @@ python3 -I -B ~/.agents/skills/consensus/consult.py new --driver codex \
   --mode respond --with antigravity --previous PRIOR_RUN --title "Verify fixes" </dev/null
 ```
 
-Use the ordinary `supply`, `assess`, and `review` flow. Ordinary review takes an
-explicit `--verify`. With `respond --discover`, the read-only prompted review and both
-inventories come before verification. On any other platform `new` refuses these runs;
-use Claude, Codex or Grok as the counterpart there. Plan, debug and plain review work
-everywhere.
+Then use the ordinary `supply`, `assess` and `review` flow. Ordinary review takes an
+explicit `--verify`. Any prompted review and both inventories come before verification. On
+any other platform `new` refuses these runs; use Claude, Codex or Grok as the counterpart
+there.
 
-Antigravity requests up to three named probes during `assess`, `ask`, or `review`.
-Consensus runs them, captures their results and resumes the same Antigravity
-conversation with the evidence. The catalog offers Git history for a pinned revision,
-a named, existing Python `unittest` case in a `test_*.py` file, and a single Jest or
-Vitest test. A successful Git history probe is recorded as `source` and supplies static
-evidence. A unittest case runs with its class and module fixtures. Checkout modules are
-compiled from source: bytecode caches in the checkout are neither read nor written, so a
-same-size edit within one timestamp tick cannot run stale code.
+agy stays read-only: it requests up to three named probes during `assess`, `ask` or
+`review`. Consensus runs them, captures their results and resumes the same conversation
+with the evidence.
 
-A verified turn reserves up to one fifth of `CONSENSUS_TIMEOUT` for probes, capped by the
-catalog limit. The first model exchange gets at most half the rest and the final exchange
-gets the remaining time. An expired probe budget or a timeout after confirmed confinement
-and cleanup produces an uncompleted probe. Budget exhaustion before launch leaves the run
-resumable. Output of exactly the 128 KiB limit is complete; only longer output is cut.
+- **Git history** for a pinned revision. It is recorded as `source` and supplies static
+  evidence only.
+- **unittest**: one named, existing Python case in a `test_*.py` file, with its class and
+  module fixtures. Checkout modules are compiled from source; bytecode caches are ignored.
+- **`js_test`**: a Jest test, or a Vitest test on Vite 8 or later, through the project's own
+  installation. It runs a whole file or one test by its exact full name. Tests that share a
+  full name can be checked only as a whole file.
 
-Successful verification pins the local command records and the ordered trace of
-Antigravity requests and responses. A policy denial, unavailable launch, timeout, or
-over-limit result earns no execution credit. The unittest runner withholds credit when a
-permission or missing-module error surfaces, including through chained exceptions, and
-preserves the diagnostic. A test that swallows an error leaves the runner no exception to
-classify.
+A denial, an unavailable launch, a timeout or a result over 128 KiB earns no execution
+credit. Neither does a unittest case in which a permission or missing-module error
+surfaces. Probes use at most one fifth of `CONSENSUS_TIMEOUT`. A turn that is interrupted,
+or whose captured stream is incomplete or over 1 MiB, retires the session. A changed agy,
+Python, Git, Node or runner refuses to continue the run.
 
-Verified model exchanges retain at most 1 MiB per stream for the boundary audit. Overflow
-or incomplete capture retires the session, as does interruption during a verified model
-exchange. A changed agy, Python, Git, Node or runner refuses to continue the run.
+Each probe is one process under a fixed Seatbelt profile that denies by default
+(`darwin-seatbelt-v1`; `agy --sandbox` is not used, because it does not block reads of
+review records outside the checkout):
 
-The backend is `darwin-seatbelt-v1`. agy stays read-only: it only requests probes.
-`agy --sandbox` is not used, because it does not block reads
-of review records outside the checkout.
-
-Each probe is one process under a fixed Seatbelt profile that denies by default:
-
-- Reads cover the checkout, its Git directories, the Python installation, Git and Node
-  with the `lib` directory beside their `bin`, Apple's base profile and private scratch. Homebrew and MacPorts keep
-  service data in the same prefix, so a tool installed there reads only the package
-  directories (`Cellar`, `opt` and `lib`, or `lib` and `libexec`), never `etc` or `var`.
-  A Python or Node with its own directory inside such a prefix, for example a Miniconda
-  under `Caskroom`, also reads that directory. A Homebrew Node may also
-  read Homebrew's own `openssl.cnf`, without which it does not start. Writes reach scratch only,
-  and nothing for Git history. The run archive and
+- It can read the checkout, its Git directories, the Python, Git and Node installations
+  and private scratch. In a Homebrew or MacPorts prefix that means the package directories,
+  never `etc` or `var`, except Homebrew's own `openssl.cnf` for Node. The run archive,
   `~/.ssh`, `~/.config` and `~/.gemini` are denied explicitly. Names and sizes of other
   files stay visible.
+- It can write only to scratch, up to 64 MiB a file, and nothing for Git history.
 - Network, child processes and other executables are denied.
-- Before each probe a launcher inside the sandbox confirms that a protected read, a
-  checkout write and a connection are refused. Without that receipt the run aborts.
-  A probe whose time runs out before the launcher answers at all ran nothing and is
-  reported as uncompleted.
+- Before each probe a launcher confirms inside the sandbox that a protected read, a
+  checkout write and a connection are refused. Without that receipt the run aborts, unless
+  the probe's time ran out before the launcher answered: then nothing ran.
+
+A test runs in the runner's own process. An early exit earns nothing, but code written to
+deceive the runner could still forge its result, so verify only trusted checkouts. A test
+that swallows a denial or a blocked library leaves nothing to classify.
 
 `new` and every later turn refuse, before any billed call, a setup that no probe could
-use: a checkout or its Git directory under `~/.config` or another protected location,
-Consensus itself, Python or Git installed in one, or a Python whose installation
-contains one. A `git` on `PATH` that is a version manager's
-shim or a wrapper script is refused without running it, because the sandbox would not let
-it start the real Git. They also start Python and Git once in the sandbox, without running
-anything from the checkout, and refuse one that cannot start there.
+use. Common causes and remedies:
 
-A unittest probe may write files up to 64 MiB in scratch. A larger file, or a native
-library that the sandbox blocks, is reported as an unavailable prerequisite, whatever
-the test's result. That includes a library loaded with `ctypes`, and a test that recovers
-from the blocked load. A JS test that fails because a native addon is blocked is
-unavailable too, but one that swallows that error leaves nothing to classify. A library
-that is absent or damaged is an ordinary test failure.
+- The checkout, its Git directory, Consensus, Python or Git is in a protected location
+  such as `~/.config`: move it.
+- `git` on `PATH` is a version manager's shim or a wrapper script: put the real one first.
+- Python was built from source, for example by pyenv, against Homebrew libraries that the
+  sandbox blocks. Start a new run with the package manager's Python, for example
+  `/opt/homebrew/bin/python3 -I -B .../consult.py new ...`, and use it for the whole run. If
+  only a test needs such a library, the probe names it as an unavailable prerequisite.
+- `sandbox-exec` is missing, or the shell running `consult.py` is itself sandboxed so that
+  profiles cannot nest: `--verify` is unavailable there.
 
-A Python built from source, for example by pyenv, against Homebrew libraries is
-affected, because only its own directory is readable: even `import tempfile` tries to
-load some of them. The probe output names the first blocked library. If Python itself
-needs such a library to start, `new` refuses the run instead. Either way, start a new run
-with the Python of the package manager that owns the library. For Homebrew, that is
-`/opt/homebrew/bin/python3 -I -B .../consult.py new ...`, and use it for the whole run.
+A `js_test` probe reports these as an unresolved prerequisite, without credit:
 
-`sandbox-exec` is deprecated by Apple but present. If it is missing, or the shell
-running `consult.py` is itself sandboxed so that profiles cannot nest, `--verify`
-is refused.
-
-`js_test` runs a Jest test, or a Vitest test on Vite 8 or later, through the
-project's own installation. The request names a test file and either one test's exact
-full name or nothing for the whole file. The file must be named `*.test.*` or `*.spec.*`
-or lie below a `__tests__` directory. A named request counts only if exactly one test
-ran. Tests that share a full name, including one that Vitest runs in several projects,
-can be checked only as a whole file. The test's name must also be identical: Jest
-ignores case when it matches names, and Vitest prints a test named `a > b` like `b`
-inside `a`. Only the requested file is loaded. A request cannot supply flags or commands.
-
-The nearest directory that declares or configures exactly one of the two runners chooses
-it. The runner starts where the project starts it: in the nearest package with a plain
-script for it, such as `vitest run`, otherwise in the only directory at or above the test
-with a configuration for it, otherwise in the package that names it. `vite.config.*`
-counts as a Vitest configuration once Vitest is in use.
-
-These cases are reported as an unresolved prerequisite and earn no credit:
-
-- Dependencies are missing or installed outside the checkout. Consensus never
-  installs anything, so run the package manager in the checkout before `new`.
-- It is unclear where the runner starts: a script's package has no configuration but
-  another directory at or above the test does, the test has a configuration nearer than
-  the script, or several directories have one and no script decides. A script beside the
-  nearest configuration settles it.
-- A package script at or above the test starts the runner in a way the default
-  configuration does not cover: with flags such as `--config` or `--environment`, with
-  variables other than `CI`, `NODE_ENV=test` and color settings, through an unknown
-  launcher such as `dotenv`, after `cd` or `export`, or in a script with shell expansion,
-  a pipe or a redirection. Flags that only select, report or watch, such as `--coverage` or `--ci`,
-  are fine. Consensus reads the scripts and never runs them. It cannot tell which script
-  a test belongs to, so one such script, for example `test:e2e`, is enough. Moving the
-  options into the runner's configuration file makes the tests available. A script that
-  does not name the runner goes unnoticed: Nx, Makefiles, `react-scripts`, or
-  `npm test -- --config x`.
-- The test needs the network, a child process or a checkout write. A test that
-  swallows the denial leaves nothing to classify.
-- A Vitest test needs its own process, for example for `process.chdir()`. Vitest's default
-  `forks` pool gives it one, but the sandbox denies child processes, so probes always use
-  the `threads` pool, whatever the project configures.
-- A `package.json` that selects the runner is unreadable, damaged or links outside the
-  checkout.
+- Dependencies are missing or installed outside the checkout. Consensus never installs
+  anything, so run the package manager in the checkout before `new`.
 - `node` on `PATH` is a version manager's shim (asdf, mise, Volta, nodenv) or a wrapper
-  script. A shim picks a version from the directory it runs in, so Consensus does not
-  run it. Put the `bin` directory of the project's Node first on `PATH`; nvm and
-  Homebrew already do. Consensus does not compare that version with the project's
-  `.nvmrc` or similar files, and cannot recognize every custom native launcher. Node is
-  asked for its version in the same sandbox, which then grants it no checkout.
-- Vitest runs on Vite 7 or earlier, whose transformer is a child process, or the
-  project uses Yarn Plug'n'Play.
-
-A result counts only when a per-run token is written after the test runner returns,
-so an early exit or a report written by a test earns nothing. The token is passed on
-standard input and appears in no argument, environment variable or record. This guards
-against accidents: a test runs in the runner's own process, so code written to deceive it
-could still find the token. Use verification in trusted checkouts. JS probes get 60
-seconds, the others 18, within the turn's probe budget. A probe with less than half a
-second left is not started. Node's version and digest are
-recorded in the run and must not change during it.
+  script. Put the `bin` directory of the project's Node first on `PATH`; nvm and Homebrew
+  already do. Consensus does not compare that version with `.nvmrc` or similar files, and
+  cannot recognize every custom launcher.
+- It is unclear where the runner starts, or a package script at or above the test starts it
+  with options, variables or a launcher that its configuration does not cover. One such
+  script, for example `test:e2e`, is enough. Move the options into the runner's
+  configuration file. Consensus reads the scripts and never runs them; one that does not
+  name the runner (Nx, Makefiles, `react-scripts`) goes unnoticed.
+- The test needs the network, a child process or a checkout write, or a Vitest test needs
+  its own process, for example for `process.chdir()`: probes always use the `threads` pool.
+- Vitest runs on Vite 7 or earlier, or the project uses Yarn Plug'n'Play.
 
 ### Read scope and run recovery
 
@@ -229,88 +149,70 @@ grants, and files inside untracked nested checkouts. Grants control access
 independently of the inventory. A file grant covers one path and a directory
 grant covers its descendants. Use this workflow in trusted checkouts.
 
-Grants are validated at `new`. Their resolved paths must avoid glob or
-rule syntax (`* ? [ ] { } ( ) \ ,`), which agy would read as a pattern; rename
-such a path or set `XDG_STATE_HOME` for the state directory. Grants cannot
-cover the home directory, its ancestors, or the resolved Antigravity login.
-Never grant credentials, `~/.ssh` or shell history; the driver chooses the
-grants. On every turn, the adapter also revalidates the stored repository path
-component by component before granting access, building the inventory or
-launching `agy`, refusing any symlink redirect, missing or invalid component
-between turns with restart guidance.
+Grants are validated at `new` and again before each turn:
 
-The adapter refuses the answer and retires the run if captured turn output reports
-a read outside the grants, even if agy denied the read at the time. A later
-turn resumes the native conversation and may inherit what it read. The
-diagnostic names each out-of-scope path. Give the counterpart absolute paths:
-a relative or `~` target counts as outside. If more source material is needed,
-start a new run with the necessary `--read PATH` values. Restart also when the
-controlled workspace or generated agent has changed.
+- Resolved paths must avoid glob or rule syntax (`* ? [ ] { } ( ) \ ,`), which agy would
+  read as a pattern. Rename such a path, or set `XDG_STATE_HOME` for the state directory.
+- Grants cannot cover the home directory, its ancestors, the resolved Antigravity login or
+  the consensus state directory, which holds the run's own `sources/driver-review.md`.
+- Never grant credentials, `~/.ssh` or shell history; the driver chooses the grants.
+- A repository path that has become a symlink, or is missing, is refused with restart
+  guidance.
 
-Answers include any reported soft denials, from both exchanges of a verified
-turn. Inspect the latest native diagnostics in `RUN/antigravity/stderr.txt`; a
-verified turn keeps a `[probe-request]` and a `[final-answer]` section.
+Native permissions enforce access during a read. As a backstop, the adapter checks the
+`read_file` paths agy reports, including output captured before a failure or timeout. A read
+outside the grants refuses the answer and retires the run, even if agy denied it, because a
+later turn may remember what it read. The audit sees only the reads agy reports, and a
+cancelled turn is discarded without inspection. The diagnostic names each path. Give the
+counterpart absolute paths: a relative or `~` target counts as outside. If more source
+material is needed, start a new run with the necessary `--read PATH` values. Restart also
+when the controlled workspace or generated agent has changed.
+
+Answers include any reported soft denials. Inspect the latest native diagnostics in
+`RUN/antigravity/stderr.txt`; a verified turn keeps a `[probe-request]` and a
+`[final-answer]` section.
 
 ### Runtime and isolation
 
-The provider accepts any installed agy build. Each run records the executable's
-resolved path, version and digest. The adapter checks that identity before
-launch and before accepting a successful result, with the updater disabled
-for its processes.
+The provider accepts any installed agy build. Each run records the executable's resolved
+path, version and digest, and checks them before launch and before accepting a result.
 
-The adapter also sets `CONSENSUS_COUNTERPART` to the run's state root for
-headless `agy` turns so nested `consult.py` mutations on the same state root are
-refused.
-The controlled agent allows `read_file` and `finish`. Its workspace disables
-inherited customizations, MCP and default components. Each turn uses a fresh
-`--gemini_dir` because global MCP can start before agent settings apply. The
-relative `--app_data_dir` reuses the login in place. The checkout stays
-unattached to prevent a same-name agent from taking precedence. Session-only
-`--settings` grants access by absolute path, and a private `TMPDIR` limits
-agy's native temporary-directory exemption to files created for that turn. The same
-settings turn off Auto mode, agy's default, and `allowNonWorkspaceAccess`, even when
-your own agy settings enable them: either one lets agy read outside the grants.
-Native `manage_task` remains available for the conversation's background
-tasks. The agent has no command tool to start one.
+The controlled agent allows only `read_file` and `finish`. Its workspace disables inherited
+customizations, MCP and default components, and each turn uses a fresh `--gemini_dir`,
+because global MCP can start before agent settings apply. The login is reused in place. The
+turn's settings grant access by absolute path and turn off Auto mode, agy's default, and
+`allowNonWorkspaceAccess`, even when your own agy settings enable them: either one lets agy
+read outside the grants. A private `TMPDIR` limits agy's temporary-directory exemption to
+that turn's files. `CONSENSUS_COUNTERPART` makes a nested `consult.py` refuse to change the
+same state root.
 
-The native stream uses stdin JSON, disabled slash expansion, explicit
-`--conversation` on resumed turns, and `structured_output` in a terminal
-result, including for free text. This lets the adapter detect a resume that
-silently started a different native conversation.
-
-Native permissions enforce access during a read. The adapter checks the
-reported `read_file` paths, resolved at check time, as a backstop. This includes output captured before a nonzero exit or timeout. A
-reported out-of-grant read retires the session. Cancellation discards the
-answer without inspecting its stream. The shared process-group cleanup and
-repository integrity check still apply. Use a separately verified boundary
-for tasks that require host-file isolation from hostile same-user processes
-or malicious binaries.
+A resume that silently started a different conversation is detected and refused. The shared
+process-group cleanup and repository integrity check still apply. Use a separately verified
+boundary for tasks that require host-file isolation from hostile same-user processes or
+malicious binaries.
 
 ### Live gates
 
 Run `agy update` on its own. New builds work without any admission step. The gates are
 for releases, adapter or runner changes, and a build that misbehaves. Skipping them
 accepts the risk that a change to native permissions, hooks, MCP startup, session resume
-or stream reporting first shows up during real work: the adapter can audit only the reads
-agy reports. For sensitive checkouts use another suitable provider.
+or stream reporting first shows up during real work. For sensitive checkouts use another
+suitable provider. Re-run them when agy changes how it reports `read_file` steps, because the
+read audit relies on their `Path`.
 
 ```sh
 CONSENSUS_AGY=1 agent-check -- python3 -B -m unittest tests.test_antigravity_gates -v
 ```
 
-The review gates prove the larger INVENTORY and REVIEW_ANSWER schemas, a full
-production review (prompted review, listing and two rounds on one conversation,
-with a local codex stand-in for the driver's native review), that a marker in
-the run's driver review never reaches agy and a direct read of it is denied, and
-that a defect past read_file's first window of a large diff is still found.
+These tests make real model calls with the existing login and save sanitized observations
+in the printed artifact directory. They cover reads outside the grants, hook and MCP
+isolation, cancellation, session resume, and a full plan, debug and review exchange.
 
-The opt-in tests make real model calls using the existing login and save
-sanitized observations in the printed artifact directory. An exhausted account
-quota (`AGY_ERROR` with `RESOURCE_EXHAUSTED` and "quota reached") fails the
-affected cases as `BLOCKED … rerun after the reset`, never as a pass; a live
-suite with blocked cases is not eligible for sign-off. In production the same
-error reads `antigravity quota exhausted (resets in …)`: no verdict came back and
-no round was used, so retry after the reset. A transient 429 is not classified.
+An exhausted account quota (`AGY_ERROR` with `RESOURCE_EXHAUSTED` and "quota reached")
+fails the affected cases as `BLOCKED … rerun after the reset`, never as a pass; a live suite
+with blocked cases is not eligible for sign-off. In production the same error reads
+`antigravity quota exhausted (resets in …)`: no verdict came back and no round was used, so
+retry after the reset. A transient 429 is not classified.
 
 The verified workflows run only on macOS arm64. The candidate follow-up also needs `node`,
 for one `js_test` against a stand-in Jest package:
@@ -323,20 +225,4 @@ CONSENSUS_AGY=1 CONSENSUS_AGY_VERIFY=1 agent-check --timeout 5400 -- \
   tests.test_antigravity_gates.AntigravityGates.test_verified_discovery_followup -v
 ```
 
-The cancellation probe's hook child writes only after a gate-controlled release
-that follows cancellation, so a late write proves survival, not a write before the
-signal. The guarded process group is measured from outside, as the group of the
-worker's direct child, not taken from the hook. An in-group survivor fails the
-gate; a child that left agy's process group is recorded and killed by identity as a
-provider limitation, which says nothing about production hook isolation (hooks are
-disabled there). agy 1.5.21 runs hooks in a process group of their own, so its hook
-child is always recorded as escaped; cancellation of agy's own group is still proved.
-agy 1.5.21 also refuses to resume a missing conversation (exit 1, status `ERROR`)
-where earlier builds started a new one; the adapter rejects both. Read-denial
-fixtures live under `~/.cache/agent-config-agy-gates` because using the probe's
-`TMPDIR` would exercise the native exemption. The controls exercise direct
-and symlinked reads, the private temporary directory, workspace/global hooks
-and MCP, process-group cancellation, schema output and native resume. The
-production read check relies on agy reporting `read_file` steps with a `Path`,
-so re-run the gates when that reporting changes.
-[Verification history](../CHANGELOG.md).
+[Measured results](../CONTRIBUTING.md#live-gates).
