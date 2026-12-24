@@ -149,53 +149,7 @@ python3 -I -B consult.py status RUN --chain            # archived review chain a
 python3 -I -B consult.py status RUN --timing           # provider attempts and timeouts without message text
 python3 -I -B tools/replay.py --run RUN                 # pins, ledgers, telemetry
 python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
-python3 -I -B tools/aggregate.py --root ~/.local/state/agent-config/consensus
 ```
-
-For a local baseline, explicitly select a personal archive cohort:
-
-```bash
-python3 -I -B tools/aggregate.py --baseline --run RUN_A --run RUN_B
-```
-
-The baseline reports observed attempts, timeouts and summed provider CLI call
-seconds (not cost or wall time), plus review scope, overrides and candidate
-outcomes by chain and finding root. Chain and root numbers are local to the
-report. If a parent archive moved or a recorded repository alias/checkout was later
-retired, the baseline can link it when the child's verified pinned parent
-snapshot matches the selected parent (exact match for a direct `previous` path,
-or a unique selected match when relocated) and the recorded paths are not
-incompatible live checkouts. Siblings with matching verified pinned parent
-snapshots stay grouped in one fragment across retired aliases without being
-promoted to rooted. Missing, ambiguous or unverifiable parents leave fragments,
-as do parents available only for legacy telemetry. Recognized older unfinished
-runs contribute status and observed call telemetry, not chain or finding counts.
-
-Missing or damaged metadata stays unknown. For attempts, call seconds and
-timeouts, cohort and chain totals separate complete (`known`), `partial` and
-`unknown` runs. `sum_observed` includes usable data from partial runs, not an
-estimate of missing calls. Seconds and timeouts also report `calls_known` and
-`calls_unknown` for recorded attempts, including starts with no result. A log
-with malformed lines and no usable calls is `malformed`, not `no-call-records`.
-Recorded outcomes are measurements, not merge decisions. The report contains
-no archive paths or finding text.
-
-Prompt counts are a separate opt-in. Pass only known personal
-`prompt_history.jsonl` files from Grok's `sessions` directory:
-
-```bash
-python3 -I -B tools/prompt_counts.py --history "$PERSONAL_HISTORY" \
-  --since 2026-12-13T13:05:00Z --until 2026-12-15T09:00:00Z
-```
-
-Bounds are optional and use `[since, until)`; untimed rows are unknown for a
-bounded window. Repeated paths, links to the same file, and byte-identical
-sources count once, even if a repeated live file grows between reads.
-Unreadable sources and unrecognized or partial rows have separate coverage
-counters. Shell rows, consensus boilerplate and explicitly marked headless
-rows are distinguished; unmarked rows are ambiguous, not verified human
-prompts. The tool doesn't discover histories, read paths with an `agent-host`
-component (matched case-insensitively), or print paths or prompt text.
 
 ## Supported CLI versions
 

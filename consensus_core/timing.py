@@ -35,13 +35,13 @@ def timeout_observation(row):
     return None
 
 
-def attempts(path, limit):
+def attempts(path):
     """Pair start/end checkpoints, preserving launch order and unfinished attempts."""
     if path.is_symlink() or not path.is_file():
         raise ValueError('not a regular metrics file')
     with path.open('rb') as source:
-        raw = source.read(limit + 1)
-    if len(raw) > limit:
+        raw = source.read(LIMIT + 1)
+    if len(raw) > LIMIT:
         raise ValueError('metrics file too large')
     starts, ends, ordered, outcomes = {}, {}, {}, {}
     conflicts = set()
@@ -85,7 +85,7 @@ def attempts(path, limit):
             row = {'event': row['event']}
             outcome = None
         results.append((row, outcome))
-    return results[::-1], malformed, len(starts.keys() - ends.keys())
+    return results[::-1], malformed
 
 
 def duration(row):
@@ -129,7 +129,7 @@ def seconds(value):
 
 def timing_report(run):
     try:
-        records, malformed, _ = attempts(run / 'metrics.jsonl', LIMIT)
+        records, malformed = attempts(run / 'metrics.jsonl')
     except (OSError, ValueError):
         return 'Provider timing unavailable.'
     lines = ['Observed provider calls (CLI time including tools).']

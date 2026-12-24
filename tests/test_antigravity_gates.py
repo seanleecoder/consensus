@@ -29,7 +29,7 @@ import uuid
 
 from tests import procfs
 from tests.procfs import direct_children, process_info
-from consensus_core import aggregate, darwin_probes, engine as consult, replay
+from consensus_core import darwin_probes, engine as consult, replay
 
 CONSULT = Path(__file__).resolve().parents[1] / 'consult.py'
 AGENT_NAME = consult.config.AGY_AGENT_NAME
@@ -772,7 +772,6 @@ class AntigravityGates(unittest.TestCase):
             self.check_js_probe(repo, env, run, js_nonce)
         code, _, err = self.verified_consult(repo, env, 'review', str(run))
         self.assertEqual(code, 0, err)
-        self.assertEqual(aggregate.aggregate([run])['runs_read'], 1)
         last = json.loads((run / 'state.json').read_text())
         self.assertEqual(last['status'], 'agreed')
         replay.run_report(run)
