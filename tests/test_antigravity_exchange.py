@@ -535,11 +535,10 @@ class VerifiedRespond(fixtures.ConsultFixture, unittest.TestCase):
                        'commit': '', 'url': ''}]}))
         self.assertEqual(code, 0, err)
         item = {'id': '1', 'disposition': 'withdraw', 'closure': 'refuted', 'reason': 'driver-only-reason',
-                'evidence': 'test_a.py', 'thread': None, 'duplicate_of': '', 'recurrence_of': ''}
+                'evidence': 'test_a.py', 'thread': None, 'duplicate_of': ''}
         (run / 'proposal.json').write_text(json.dumps({'items': [item]}))
         judged = {'id': '1', 'disposition': 'withdraw', 'reason': 'the test passes', 'evidence': 'observed-marker',
-                  'check': 'executed', 'unresolved_prerequisite': '', 'closure': 'refuted', 'duplicate_of': '',
-                  'recurrence_of': ''}
+                  'check': 'executed', 'unresolved_prerequisite': '', 'closure': 'refuted', 'duplicate_of': ''}
         self.script('agy', {'text': {'probes': [self.PROBE]}}, {'text': {'items': [judged], 'additions': []}})
         code, _, err = self.mac('assess', str(run))
         self.assertEqual(code, 0, err)

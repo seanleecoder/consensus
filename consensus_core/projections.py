@@ -12,6 +12,7 @@ def candidate_index(registry):
     lose a new limitation. History stays complete until a separately tested
     revision-relative projection exists.
     """
+    # recurrence_of: only candidates inherited from older runs still have it.
     fields = ('id', 'origin', 'claim', 'path', 'line', 'excerpt', 'reason', 'evidence',
               'root_id', 'source_id', 'ref', 'url', 'orig_path', 'orig_line', 'orig_side',
               'orig_commit', 'location_status', 'previous', 'reopens', 'recurrence_of',

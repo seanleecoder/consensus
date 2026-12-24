@@ -633,8 +633,7 @@ class RespondLocations(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(self.registry(run)[1]['path'], 'since/removed.py')
         self.propose(run, {'1': 'retain', '2': 'retain'})
         new = {'claim': 'new bug', 'path': 'bot/labels.py', 'line': '3', 'reason': 'r', 'evidence': 'e',
-               'source_id': '', 'ref': '', 'excerpt': '', 'root_id': '', 'closure': '', 'duplicate_of': '',
-               'recurrence_of': ''}
+               'source_id': '', 'ref': '', 'excerpt': '', 'root_id': '', 'closure': '', 'duplicate_of': ''}
         code, _, err = self.assess(run, additions=[new])
         self.assertEqual(code, 1, err)
         self.assertIn('names no entry', err)
@@ -662,7 +661,7 @@ class RespondLocations(fixtures.ConsultFixture, unittest.TestCase):
             self.assertEqual(self.assess(run, {'9': 'retain'})[0], 1)  # Two genuinely invalid answers.
         self.assertEqual(self.state(run)['assess_invalid'], 2)
         new = {**BUILD, 'source_id': '', 'ref': '', 'excerpt': '', 'root_id': '', 'closure': '',
-               'duplicate_of': '', 'recurrence_of': ''}
+               'duplicate_of': ''}
         for label, patch in lookup_failures():
             with self.subTest(label):
                 with mock.patch.object(self, 'consult', return_value=(None, '', '')):

@@ -188,7 +188,8 @@ CLOSURES = ('fixed', 'refuted', 'duplicate', 'out-of-scope', 'non-blocking')
 # Retained thread tags that block a merge until fixed or decided; won't fix is accepted risk.
 BLOCKING_TAGS = ('fix', 'discuss')
 
-RELATION_KEYS = ('closure', 'duplicate_of', 'recurrence_of')
+# Older runs also store recurrence_of; it is no longer read or accepted.
+RELATION_KEYS = ('closure', 'duplicate_of')
 # A counterpart that changes any of these on an item has made progress.
 PROGRESS_KEYS = ('counterpart', 'wording', *RELATION_KEYS)
 
@@ -496,7 +497,7 @@ CANDIDATE_TEXT = {  # CANDIDATES' per-mode slots.
         'wording_guidance': 'for validation of supplied findings, or a draft of a genuinely new finding (tag, '
                             'location, title, body)',
         'addition_guidance': 'missing source claims or genuinely new findings. Include required string '
-                             'source_id/ref/excerpt/root_id and closure/duplicate_of/recurrence_of fields. '
+                             'source_id/ref/excerpt/root_id and closure/duplicate_of fields. '
                              'Use a known source_id and unique ref with verbatim excerpt for source claims; '
                              'source_id/ref/excerpt are empty for new code findings. closure is empty in additions. '
                              'root_id is empty for new identities or an existing historical root when reopening.'},
@@ -584,7 +585,7 @@ This is candidate validation, not a native review or a fresh repository-wide fin
 
 Return items for exactly IDs {ids}, each with disposition retain/withdraw, reason, evidence,
 check executed/static/blocked and unresolved_prerequisite. No wording vote is needed yet. Audit raw source for omitted claims;
-additions use claim/path/line/reason/evidence/source_id/ref/excerpt/root_id/closure/duplicate_of/recurrence_of
+additions use claim/path/line/reason/evidence/source_id/ref/excerpt/root_id/closure/duplicate_of
 (all strings). Use a known source_id, unique ref and verbatim excerpt for an omitted source claim;
 source_id/ref/excerpt are empty for a genuinely new code finding. closure is empty in additions.
 A new finding's path names an existing entry. """ + MISSING_FILE_GUIDANCE + """
@@ -604,12 +605,6 @@ OUTPUT_SHAPE = {
 }
 PREREQUISITE_RULE = ('Every item has "unresolved_prerequisite": the missing prerequisite that leaves that '
                      'item\'s outcome open, nonblank exactly when "check" is "blocked"; otherwise "".')
-NO_RECURRENCE = ('There is no eligible recurrence target: set "recurrence_of": "" on every item and addition.')
-# Ordinary review additions have no relation keys (ADDITION_KEYS), so only items carry the field.
-NO_RECURRENCE_ITEMS = ('There is no eligible recurrence target: set "recurrence_of": "" on every item.')
-SOME_RECURRENCE = ('Eligible recurrence targets (previously fixed roots): {roots}. Use one only when this '
-                   'finding is that fixed defect come back; otherwise "". A finding fixed now is closure '
-                   '"fixed" with "recurrence_of": "", and a candidate\'s own root_id is never its recurrence.')
 
 # Protocol-owned retry hints: fixed sentences chosen by code from the validator's own
 # messages, never the raw validator or provider text, which can echo answer or source content.
@@ -623,7 +618,6 @@ RETRY_HINTS = {
     'closure-disposition': 'an item\'s disposition and closure contradicted each other: a withdrawn item '
                            'needs a closure and a retained item an empty one; decide which disposition your '
                            'own evidence supports, then make its closure, reason and thread agree with it',
-    'recurrence': 'recurrence_of named an ineligible root; follow the recurrence rule in the checklist',
     'additions': 'an addition was malformed; follow the addition fields described above',
     'executed': 'it claimed check executed without a completed command in this turn; run the check, or '
                 'classify it static or blocked',
@@ -639,13 +633,13 @@ RETRY_HINTS = {
                         + MISSING_FILE_GUIDANCE + ' Keep every finding, its claim and excerpt',
     'invalid': 'it was rejected by the validator; recheck every required field',
 }
-ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'recurrence', 'executed', 'prerequisite'}
+ID_SPECIFIC_HINTS = {'coverage', 'closure', 'closure-disposition', 'executed', 'prerequisite'}
 
 RESOLUTION_GUIDANCE = """
-For every decision include closure, duplicate_of and recurrence_of (strings).
+For every decision include closure and duplicate_of (strings).
 Withdrawals require closure fixed/refuted/duplicate/out-of-scope/non-blocking; retains use empty closure.
 For duplicate closure, duplicate_of names the canonical active ID; otherwise it is empty.
-recurrence_of is empty or a historical root_id of a previously fixed finding. Targets must agree.
+Targets must agree.
 Before deciding a claim tied to a supplied original commit, read that revision with a bounded
 local command (for example git show <commit>:<path>); a stale or unavailable location is a
 reason to check the original, never evidence for refuted.

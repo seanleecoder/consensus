@@ -23,8 +23,8 @@ from .config import (
     AGREED, AGY_DRIVER_MODES, ASSESS, ASSESSMENT, BOTH_PROMPTED_GUIDANCE, BRANCH_RESPOND_GUIDANCE, CANDIDATES,
     CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH, DRIVERS, DRIVER_PROMPTED_GUIDANCE, GROK_REVIEWED,
     GROK_REVIEW_GUIDANCE, PROMPTED_DRIVER_REVIEW, PROMPTED_DRIVER_REVIEWED, PROMPTED_PROVIDERS, PROVIDERS,
-    DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, NO_RECURRENCE, NO_RECURRENCE_ITEMS, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
-    SOME_RECURRENCE, FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
+    DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
+    FOLLOW_UP_BAR, FOLLOW_UP_FULL_BAR, FORMAT, GOAL, GUIDANCE, HARNESS_ENV, INVALID_LIMIT, INVENTORY,
     MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, MERGE_BAR, NO_CONSENSUS, NO_GOAL,
     OBJECTIONS, OK, PINNED, PROGRESS_KEYS, REGISTER_KEYS, RELATION_KEYS, RESOLUTION_GUIDANCE,
     AGY_REVIEWED, AGY_REVIEW_GUIDANCE,
@@ -40,7 +40,7 @@ from .lifecycle import latest_failure, summaries
 from .integrity import changes, current_branch, dirty, entry, git, head, plan_digest, snapshot
 from .protocol import (
     agreed, by_root, candidate_mode, check_answer, check_assessment, check_review_answer, checks_required,
-    fixed_history, judge, last_items, plan_ids, resolution_problems,
+    judge, last_items, plan_ids, resolution_problems,
     validate,
 )
 from .providers import TURN, side_of
@@ -59,18 +59,11 @@ from .sources import normalize_bundle, reopening, source_map, source_root, valid
 from .storage import atomic, dumps, load, locked, log, read_message, resolve_run, save, sha256, sha256_text
 
 
-def output_checklist(phase, history, prerequisite=False, additions=True):
-    """The answer-format checklist, the prerequisite rule for verified items,
-    and for structured phases the recurrence rule derived from pinned history with the
-    validator's own predicate (protocol.fixed_history). additions: whether the answer's additions
-    carry recurrence_of (respond and assessment), which ordinary review additions never do."""
+def output_checklist(phase, prerequisite=False):
+    """The answer-format checklist, and the prerequisite rule for verified items."""
     lines = [f'\nOutput checklist: {OUTPUT_SHAPE[phase]}.']
     if prerequisite:
         lines.append(PREREQUISITE_RULE)
-    if history is not None:  # Phases whose decisions carry recurrence_of.
-        roots = sorted(root for root, item in by_root(history).items() if fixed_history(item))
-        lines.append(SOME_RECURRENCE.format(roots=', '.join(roots)) if roots
-                     else NO_RECURRENCE if additions else NO_RECURRENCE_ITEMS)
     return '\n'.join(lines) + '\n'
 
 
@@ -453,8 +446,7 @@ def grok_inputs(run, state, prompt, schema, capture):
     if (prompt is not None and schema != INVENTORY and state['mode'] == 'respond' and state.get('supplied')):
         sources = registry.assessment_source_paths(Path(run).resolve(), state, pinned_json(run, 'bundle'))
     if capture is not None and candidate_mode(state):
-        facts = {'ids': [c['id'] for c in candidates(run, state)],
-                 'history': history_items(run) if state['mode'] == 'respond' else []}
+        facts = {'ids': [c['id'] for c in candidates(run, state)]}
     return {'sources': sources, 'facts': facts}
 
 
@@ -902,7 +894,7 @@ def cmd_assess(args):
         try:
             text, notes = turn(run, state, prompt, ASSESSMENT, phase='assess',
                                  retry=retry_cause(state['assess_invalid']),
-                                 tail=output_checklist('assess', history_items(run), True)
+                                 tail=output_checklist('assess', True)
                                  + retry_note(state, 'assess'))
         except BaseException as error:
             state['assess_invalid'] -= 1
@@ -925,8 +917,7 @@ def cmd_assess(args):
         save(run, state)
         error = None
         try:
-            check_assessment(answer, ids, registry, history_items(run),
-                             lambda: has_execution(execution_history(run, state)))
+            check_assessment(answer, ids, registry, lambda: has_execution(execution_history(run, state)))
         except Failed as caught:
             error = caught
         error = rejection(error, malformed, lambda text: 'invalid assessment additions: ' + text)
@@ -1041,7 +1032,7 @@ def review(args, state, registry):
                            note=driver_note(note))
     try:
         text, notes = turn(run, state, prompt, VERDICT, phase='review',
-                           tail=output_checklist('plan', None) + retry_note(state, 'plan'))
+                           tail=output_checklist('plan') + retry_note(state, 'plan'))
     except Exited as error:
         if remember_exit(state, 'plan', error, None):
             save(run, state)
@@ -1156,15 +1147,13 @@ def review_candidates(run, state, registry, *, compact=False):
     state['attempts'] += 1
     state['invalid'] += 1
     asked = state.get('registry_sha')
-    history = history_items(run) if responding else []
     try:
         if responding:
             schema = RESPOND_ANSWER
         else:
             schema = REVIEW_VERIFY_ANSWER if state['verify'] else REVIEW_ANSWER
         text, notes = turn(run, state, prompt, schema, phase='review', retry=retry_cause(state['invalid']),
-                           tail=output_checklist('review', history, checks_required(state),
-                                                 additions=responding)
+                           tail=output_checklist('review', checks_required(state))
                            + retry_note(state, 'review', run=run, proposal=proposal, pins=pins))
     except BaseException as error:
         state['invalid'] -= 1
@@ -1191,7 +1180,7 @@ def review_candidates(run, state, registry, *, compact=False):
     rounds_dir.mkdir(exist_ok=True)
     error = None
     try:
-        check_review_answer(answer, state, ids, registry, history_items(run) if responding else [])
+        check_review_answer(answer, state, ids, registry)
     except Failed as caught:
         error = caught
     error = rejection(error, malformed, lambda text: f'{state["with"]} returned an invalid answer ({text})')

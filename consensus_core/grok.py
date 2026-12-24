@@ -361,7 +361,7 @@ class Staging:
 
 def answer_spec(state, schema, facts):
     """What grok_check.py needs to judge a draft, from state the engine already holds (facts:
-    the registered IDs and the respond history): never proposal.json or initial-proposal.json."""
+    the registered IDs): never proposal.json or initial-proposal.json."""
     spec = {'version': GROK_ANSWER_VERSION, 'schema': schema, 'counterpart': 'grok',
             'state': {key: state.get(key) for key in ('mode', 'verify', 'revision', 'plan_sha')}}
     properties = schema.get('properties', {}) if isinstance(schema, dict) else {}
@@ -373,9 +373,6 @@ def answer_spec(state, schema, facts):
         spec['kind'] = 'schema'
     if spec['kind'] != 'schema':
         spec['ids'] = list((facts or {}).get('ids', []))
-        history = (facts or {}).get('history', [])
-        spec['history'] = [{'candidate': {'root_id': h['candidate']['root_id']}, 'closed': h['closed'],
-                            'decision': {'closure': h['decision'].get('closure')}} for h in history]
     return spec
 
 

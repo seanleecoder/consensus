@@ -230,13 +230,13 @@ from a technical fix. Read every listed source file in full; previews are bounde
 
 ## Decisions and agreement
 
-Respond proposal items add required strings `closure`, `duplicate_of`,
-`recurrence_of` to the review proposal schema. Assessment and round answers carry
+Respond proposal items add required strings `closure` and `duplicate_of`
+to the review proposal schema. Assessment and round answers carry
 the same fields. Example withdrawal:
 
 ```json
 {"id":"1","disposition":"withdraw","closure":"fixed",
- "duplicate_of":"","recurrence_of":"",
+ "duplicate_of":"",
  "reason":"The original empty-input failure was removed.",
  "evidence":"Exact before/after probe or causal old/new source trace.","thread":null}
 ```
@@ -249,8 +249,7 @@ the same fields. Example withdrawal:
   decision for the same finding. See [respond](respond.md#independently-assess-then-agree).
 - Only a duplicate withdrawal uses `duplicate_of`, a current active ID. Targets
   must exist, be non-self and form no cycles; do not erase the canonical issue.
-- `recurrence_of` is empty or a historical root with a known agreed fixed closure.
-  It links a newly discovered reintroduction to the earlier issue.
+- When a finding fixed earlier has come back, reopen its historical root with `register`.
 
 Both agents must agree on closure/targets, dispositions and retained wording.
 Fixed versus refuted is disputed even when both withdraw. For a claim tied to a
@@ -267,7 +266,7 @@ claims need a failure-detecting control. Nonreproduction, stale/deleted anchors,
 resolved flags and unavailable dependencies alone never establish a fix.
 
 `register` entries require claim/path/line/reason plus source_id/ref/excerpt/root_id
-and closure/duplicate_of/recurrence_of, all strings. Counterpart additions also
+and closure/duplicate_of, all strings. Counterpart additions also
 need evidence. An addition's closure is empty because it is not a decision.
 For omitted source claims name the source/ref/excerpt; for new code findings those
 three are empty. For reopening use an inactive historical root; for a new identity

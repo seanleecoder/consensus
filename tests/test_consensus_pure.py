@@ -41,9 +41,9 @@ class Protocol(unittest.TestCase):
         ids, repo = ['1', '2'], str(self.repo)
         good = [{'id': '1', 'disposition': 'retain', 'reason': 'r', 'evidence': 'e',
                  'thread': {'tag': "won't fix", 'path': 'a.py', 'line': '3-4', 'title': 't', 'body': ''},
-                 'closure': '', 'duplicate_of': '', 'recurrence_of': ''},
+                 'closure': '', 'duplicate_of': ''},
                 {'id': '2', 'disposition': 'withdraw', 'reason': 'r', 'evidence': 'e', 'thread': None,
-                 'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': ''}]
+                 'closure': 'refuted', 'duplicate_of': ''}]
         self.assertEqual(consult.registry.proposal_problems({'items': good}, ids, repo), [])
 
         def thread(**change):
@@ -54,6 +54,7 @@ class Protocol(unittest.TestCase):
                  'unknown id': ({'items': good + [{**good[1], 'id': '9'}]}, "unknown or repeated IDs ['9']"),
                  'numeric id': ({'items': [{**good[0], 'id': 1}, good[1]]}, 'with a string id'),
                  'extra key': ({'items': [{**good[0], 'note': ''}, good[1]]}, 'needs exactly'),
+                 'dropped field': ({'items': [{**good[0], 'recurrence_of': ''}, good[1]]}, 'needs exactly'),
                  'missing closure': ({'items': [{k: v for k, v in good[0].items() if k != 'closure'}, good[1]]},
                                      'needs exactly'),
                  'unknown disposition': ({'items': [good[0], {**good[1], 'disposition': 'drop'}]},
@@ -466,32 +467,6 @@ class Corpus(unittest.TestCase):
                     path.write_text(json.dumps([case]))
                     self.assertEqual(replay.corpus_report(path)[0]['accepted'], expected)
 
-    def test_respond_recurrence_uses_findings_history_separately_from_commands(self):
-        cases = json.loads((self.root / 'acceptance.json').read_text())
-        root = 'f' * 64
-        fixed = {'candidate': {'root_id': root}, 'closed': True, 'decision': {'closure': 'fixed'}}
-        controls = (([fixed], True), ([], False), ([{**fixed, 'closed': False}], False),
-                    ([{**fixed, 'decision': {'closure': 'refuted'}}], False))
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'corpus.json'
-
-            def accepted(case, history, expected):
-                # corpus_report also raises when a case's own `accepted` label disagrees.
-                case.update(findings_history=history, accepted=expected)
-                path.write_text(json.dumps([case]))
-                return replay.corpus_report(path)[0]['accepted']
-
-            for provider in ('codex', 'claude'):
-                case = copy.deepcopy(next(c for c in cases if c['name'] == 'respond-' + provider))
-                for field in ('proposal', 'answer'):
-                    case[field]['items'][0]['recurrence_of'] = root
-                for history, expected in controls:
-                    with self.subTest(provider=provider, history=history):
-                        self.assertEqual(accepted(case, history, expected), expected)
-                # Historical roots never grant command-execution credit.
-                case['answer']['items'][0]['check'] = 'executed'
-                self.assertFalse(accepted(case, [fixed], False))
-
     def test_plan_and_debug_replay_retains_coverage_controls(self):
         result = replay.corpus_report(self.root / 'planning.json')
         self.assertEqual(len(result), 4)
@@ -575,30 +550,6 @@ class Settings(unittest.TestCase):
 
 
 class RetryHints(unittest.TestCase):
-    def test_checklist_lists_exactly_the_roots_the_validator_accepts(self):
-        from consensus_core import engine, protocol
-        def entry(root, closed, closure):
-            return {'candidate': {'root_id': root}, 'closed': closed, 'decision': {'closure': closure}}
-        history = [entry('r-fixed', True, 'fixed'), entry('r-open', False, 'fixed'), entry('r-refuted', True, 'refuted')]
-        text = engine.output_checklist('assess', history)
-        self.assertIn('r-fixed', text)
-        self.assertNotIn('r-open', text)
-        self.assertNotIn('r-refuted', text)
-        registry = [{'id': '1'}]
-        for root in ('r-fixed', 'r-open', 'r-refuted'):
-            item = {'id': '1', 'disposition': 'retain', 'closure': '', 'duplicate_of': '', 'recurrence_of': root}
-            accepted = not protocol.resolution_problems([item], registry, history)
-            self.assertEqual(accepted, root in text, root)  # Same predicate as validation.
-        self.assertIn(consult.config.NO_RECURRENCE, engine.output_checklist('review', []))
-        self.assertNotIn('recurrence', engine.output_checklist('plan', None))
-        # The sentence follows the answer schema: ordinary review additions have no recurrence_of.
-        ordinary = engine.output_checklist('review', [], True, additions=False)
-        self.assertIn(consult.config.NO_RECURRENCE_ITEMS, ordinary)
-        self.assertNotIn('addition.', ordinary.split('recurrence target')[1])
-        self.assertNotIn('recurrence_of', str(consult.config.REVIEW_VERIFY_ANSWER['properties']['additions']))
-        for respond_or_assess in (engine.output_checklist('review', [], True), engine.output_checklist('assess', [])):
-            self.assertIn(consult.config.NO_RECURRENCE, respond_or_assess)
-
     def test_hint_codes_come_from_validators(self):
         from consensus_core import engine, protocol
         state = {'with': 'codex', 'mode': 'review', 'verify': False,
@@ -614,10 +565,10 @@ class RetryHints(unittest.TestCase):
 
         def review_check(**overrides):
             protocol.check_review_answer({**review, 'items': [{**item, **overrides}]},
-                                         state, ['1'], registry, [])
+                                         state, ['1'], registry)
 
         def assessment_check(row):
-            protocol.check_assessment({'items': [row], 'additions': []}, ['1'], registry, [], lambda: False)
+            protocol.check_assessment({'items': [row], 'additions': []}, ['1'], registry, lambda: False)
 
         def plan_check(**overrides):
             protocol.validate({**plan, **overrides}, 1, ['1'], 'codex')
@@ -626,7 +577,7 @@ class RetryHints(unittest.TestCase):
         assessment_check({**assessment, 'unresolved_prerequisite': ''})
         plan_check()
         cases = [
-            ('recurrence', lambda: review_check(recurrence_of='unknown'), ['recurrence']),
+            ('dropped field', lambda: review_check(recurrence_of=''), ['fields']),
             ('duplicate target', lambda: review_check(duplicate_of='9'), ['closure']),
             ('missing assessment field', lambda: assessment_check(assessment), ['fields']),
             ('unsupported execution', lambda: assessment_check({
@@ -635,7 +586,7 @@ class RetryHints(unittest.TestCase):
             ('plan coverage', lambda: plan_check(items=[]), ['coverage']),
             ('plan revision', lambda: plan_check(revision='1'), ['revision']),
         ]
-        for item_id in ('1', 'closure-1', 'recurrence_of', 'exactly once'):
+        for item_id in ('1', 'closure-1', 'duplicate_of', 'exactly once'):
             cases.append((f'review item {item_id}', lambda id_=item_id: review_check(id=id_, wording='bad'),
                           ['fields']))
             cases.append((f'plan item {item_id}', lambda id_=item_id: plan_check(
@@ -645,7 +596,7 @@ class RetryHints(unittest.TestCase):
                 with self.assertRaises(consult.Failed) as raised:
                     call()
                 self.assertEqual(engine.hint_codes(raised.exception), codes)
-        self.assertEqual(engine.hint_codes(consult.Failed('closure recurrence_of')), ['invalid'])
+        self.assertEqual(engine.hint_codes(consult.Failed('closure duplicate_of')), ['invalid'])
         self.assertEqual(engine.hint_codes(None, parsed=False), ['not-json'])
 
     def test_addition_only_rejections_get_only_the_additions_hint(self):
@@ -676,13 +627,13 @@ class ClosureDispositionRejection(unittest.TestCase):
     values, relationship errors and mixed rejections keep the broader closure hint."""
 
     def items(self, *rows):
-        return [{'id': id_, 'disposition': disposition, 'closure': closure, 'duplicate_of': duplicate,
-                 'recurrence_of': ''} for id_, disposition, closure, duplicate in rows]
+        return [{'id': id_, 'disposition': disposition, 'closure': closure, 'duplicate_of': duplicate}
+                for id_, disposition, closure, duplicate in rows]
 
     def failure(self, *rows):
         from consensus_core import protocol
         items = self.items(*rows)
-        problems = protocol.resolution_problems(items, [{'id': r[0]} for r in rows], [])
+        problems = protocol.resolution_problems(items, [{'id': r[0]} for r in rows])
         self.assertTrue(problems)
         return protocol.resolution_failure('invalid closure/relationships: ', problems)
 
@@ -723,7 +674,7 @@ class Prerequisite(unittest.TestCase):
     def items(self, rows, closure=True):
         return [{'id': id_, 'disposition': disposition, 'reason': 'r', 'evidence': 'e', 'wording': 'approve',
                  'suggestion': '', 'check': check, 'unresolved_prerequisite': prerequisite,
-                 **({'closure': closing, 'duplicate_of': '', 'recurrence_of': ''} if closure else {})}
+                 **({'closure': closing, 'duplicate_of': ''} if closure else {})}
                 for id_, disposition, check, prerequisite, closing in rows]
 
     def check(self, state, rows, omit=False):
@@ -782,5 +733,5 @@ class Prerequisite(unittest.TestCase):
         for moved in ({**state, 'registry_sha': 'b'}, {**state, 'revision': 4}):
             self.assertEqual(engine.retry_note(moved, 'assess'), '')
         self.assertEqual(engine.retry_note(state, 'review'), '')
-        self.assertIn(consult.config.PREREQUISITE_RULE, engine.output_checklist('assess', [], True))
-        self.assertNotIn(consult.config.PREREQUISITE_RULE, engine.output_checklist('review', [], False))
+        self.assertIn(consult.config.PREREQUISITE_RULE, engine.output_checklist('assess', True))
+        self.assertNotIn(consult.config.PREREQUISITE_RULE, engine.output_checklist('review'))

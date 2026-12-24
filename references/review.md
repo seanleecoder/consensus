@@ -42,12 +42,12 @@
    ```json
    {"items": [
      {"id": "1", "disposition": "retain", "reason": "...", "evidence": "src/a.py:42 divides by len(xs)",
-      "closure": "", "duplicate_of": "", "recurrence_of": "",
+      "closure": "", "duplicate_of": "",
       "thread": {"tag": "fix", "path": "src/a.py", "line": "42",
                  "title": "Division by zero when the list is empty",
                  "body": "`average([])` raises ZeroDivisionError. Return None for an empty list."}},
      {"id": "2", "disposition": "withdraw", "reason": "Duplicate of 1.", "evidence": "same line", "thread": null,
-      "closure": "duplicate", "duplicate_of": "1", "recurrence_of": ""}
+      "closure": "duplicate", "duplicate_of": "1"}
    ]}
    ```
 
