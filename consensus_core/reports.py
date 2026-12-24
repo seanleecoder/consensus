@@ -8,7 +8,7 @@ from .capture import execution_history, execution_note
 from . import discovery
 from .config import (
     BLOCKING_TAGS, DEFAULT_WITH, GROWTH_FACTOR, GROWTH_FLOOR, MAX_CHAIN_DEPTH, MAX_DISCOVERY_RUNS, PINNED,
-    PROMPTED_PROVIDERS, RELATION_KEYS, SIDES, static_respond,
+    PROMPTED_PROVIDERS, RELATION_KEYS, SIDES,
 )
 from .protocol import checks_required, decisions, last_items
 from .readiness import pre_bundle_archive
@@ -45,22 +45,6 @@ def legacy_validation_index(run, state, registry):
     return '\n'.join(lines) + '\n'
 
 
-def historical_evidence_note(run, state):
-    root = Path(run).resolve()
-    indexes = []
-    for entry in state.get('static_evidence', []):
-        index = (root / entry['index']).resolve()
-        if index.is_relative_to(root / 'evidence') and index.is_file():
-            indexes.append(f'{entry["phase"]}: {index}')
-    if indexes:
-        return 'Archived historical evidence by turn:\n' + '\n'.join(f'- {index}' for index in indexes)
-    for legacy in ('context', 'evidence/legacy-context'):
-        index = root / legacy / 'original-revisions.json'
-        if index.is_file():
-            return f'Legacy historical evidence (turn attribution unavailable): {index}'
-    return 'No historical evidence index has been recorded.'
-
-
 def validation_index(run, state, registry, archived=False):
     if pre_bundle_archive(state):
         return legacy_validation_index(run, state, registry)
@@ -75,8 +59,6 @@ def validation_index(run, state, registry, archived=False):
              'Agreement covers registered candidates, not the entire PR/MR or input completeness.',
              'Existing findings were already raised; this section contains no new-thread paste blocks.',
              lineage_note(run, state, archived)]
-    if static_respond(state):
-        lines.append(historical_evidence_note(run, state))
     kind = 'discovery' if any(prompted_review(state, side) for side in SIDES) else 'native discovery'
     if state['discover']:
         lines.append(f'Fresh {kind}: ' + discovery.describe(run, state)
@@ -163,7 +145,7 @@ def merge_verdict(state, registry, proposal):
                 if i['disposition'] == 'retain' and i['thread']['tag'] in BLOCKING_TAGS]
     depth = state.get('chain_depth') or 1
     if not blockers:
-        if not static_respond(state) and (state.get('branch_discovery') or discovery.based_discovery(state)):
+        if state.get('branch_discovery') or discovery.based_discovery(state):
             if state.get('dirty') is not False:
                 return 'READY_DIRTY', 'READY TO MERGE — COMMIT AND PUSH REVIEWED CHANGES', []
             return 'READY', 'READY TO MERGE', []
@@ -242,20 +224,6 @@ def followup_example(run, state, discover):
 def next_action(state, kind, run=None):
     """The Next line. While discovery budget remains, a blocker fix is followed by a full-branch
     re-review, preferably from the other harness (recommended, never enforced)."""
-    if kind == 'SCOPED' and static_respond(state):
-        if state.get('branch_discovery'):
-            coverage = 'Earlier native reviews cover the branch range.'
-        elif discovery.based_discovery(state):
-            coverage = ('Full-branch prompted discovery completed.'
-                        if all(prompted_review(state, side) for side in SIDES)
-                        else 'Full-branch native and prompted discovery completed.')
-        elif state.get('discover'):
-            coverage = 'Full-branch discovery has coverage limits.'
-        else:
-            coverage = 'The checked scope covers the registered findings.'
-        dirty = ' The reviewed checkout includes uncommitted changes.' if state.get('dirty') else ''
-        return ('The checked scope has no open blockers. Static-only follow-up cannot establish merge readiness. '
-                + coverage + dirty)
     if kind == 'FIX' and (state.get('discovery_runs') or 0) < MAX_DISCOVERY_RUNS:
         driver, other = state.get('driver'), state.get('with')
         if driver in PROMPTED_PROVIDERS and other in DEFAULT_WITH:
@@ -265,8 +233,7 @@ def next_action(state, kind, run=None):
             swap = f' (for example {other} driving with {driver} as counterpart)'
         elif driver in DEFAULT_WITH and other == 'antigravity':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as '
-                    'counterpart for a verified follow-up with native discovery; Antigravity respond requires --static-only '
-                    'or --verify on a qualified runtime)')
+                    'counterpart, so that both reviews are native; Antigravity respond needs macOS on arm64)')
         elif driver in DEFAULT_WITH and other == 'grok':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as counterpart, so that both '
                     'reviews are native)')

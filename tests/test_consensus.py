@@ -140,7 +140,7 @@ def copy_consult(root, source):
 
 # Plays back $HOME/fake/<name>.json, one response per call, and logs each call.
 # Written behind an absolute shebang: Termux resolves /usr/bin/env only with termux-exec preloaded.
-FAKE = f'VERIFIED = {consult.config.AGY_VERIFIED_VERSION!r}\n' + r'''import json, os, sys, time
+FAKE = "VERIFIED = '1.5.25'\n" + r'''import json, os, sys, time
 from pathlib import Path
 name = Path(sys.argv[0]).name
 fake = Path(os.environ['HOME']) / 'fake'
@@ -2941,12 +2941,8 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                                 '--read applies only to an antigravity counterpart'),
                                (('--driver', 'antigravity', '--with', 'claude', '--mode', 'review', '--read', str(self.home)),
                                 '--read applies only to an antigravity counterpart'),
-                               (('--driver', 'antigravity', '--with', 'claude', '--mode', 'respond', '--static-only'),
-                                '--static-only requires --mode respond --with antigravity'),
-                               (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond'),
-                                'cannot be a respond counterpart'),
-                               (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond',
-                                 '--verify', '--static-only'), 'without --verify')):
+                               (('--driver', 'codex', '--with', 'antigravity', '--mode', 'respond', '--static-only'),
+                                'unrecognized arguments: --static-only')):
             code, _, err = self.consult('new', *extra, '--title', 'T')
             self.assertEqual(code, 2)
             self.assertIn(message, err)
@@ -2963,30 +2959,16 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         self.script('claude', {'text': verdict()})
         self.assertEqual(self.consult('review', str(run))[0], 0)
 
-    def test_unverified_version_runs_with_a_warning(self):
-        config = consult.config
-        warning = (f'has not passed the Antigravity live gates (last passed on {config.AGY_VERIFIED_VERSION}, '
-                   f'sha256 {config.AGY_VERIFIED_SHA256[:12]})')
-        digest = consult.sha256(self.home / 'bin/agy')[:12]
-        # The fake reports the verified version, so only its digest differs.
-        for version in ('0.0.0-unverified', config.AGY_VERIFIED_VERSION):
-            with self.subTest(version=version):
-                (self.home / 'fake/runtime.json').write_text(json.dumps([version]))
-                self.script('agy', {'text': verdict()})
-                code, out, err = self.consult(*self.NEW)
-                self.assertEqual(code, 0, err)
-                self.assertIn(f'agy {version} (sha256 {digest}) {warning}', err)
-                run = Path(out.strip())
-                self.assertIn(warning, (run / 'transcript.md').read_text())
-                (run / 'plan.md').write_text('1. a\n2. b\n')
-                code, _, err = self.consult('review', str(run))
-                self.assertEqual(code, 0, err)
-                self.assertIn(warning, (run / 'outcome.md').read_text())
-        # Sanity: the verified version and digest together carry no warning.
-        verified = {'version': config.AGY_VERIFIED_VERSION, 'sha256': config.AGY_VERIFIED_SHA256, 'path': 'agy'}
-        self.assertEqual(consult.unverified_note({'antigravity_runtime': verified}), '')
-        self.assertIn(warning, consult.unverified_note(
-            {'antigravity_runtime': {**verified, 'sha256': '0' * 64}}))
+    def test_any_readable_version_runs_without_a_warning_and_is_recorded(self):
+        (self.home / 'fake/runtime.json').write_text(json.dumps(['0.0.0-unknown']))
+        self.script('agy', {'text': verdict()})
+        code, out, err = self.consult(*self.NEW)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('warning', err)
+        run = Path(out.strip())
+        runtime = self.state(run)['antigravity_runtime']
+        self.assertEqual((runtime['version'], runtime['sha256']),
+                         ('0.0.0-unknown', consult.sha256(self.home / 'bin/agy')))
 
     def test_unreadable_version_is_refused(self):
         for versions in ([''], ['1.5.12\nextra']):
@@ -3081,7 +3063,7 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         turn = consult.antigravity.antigravity_turn
         review = {'mode': 'review', 'driver': 'codex', 'verify': False}
         cases = [({'mode': 'respond', 'driver': 'codex', 'verify': True}, None, 'q', None,
-                  'requires static-only respond or respond with --verify on a qualified runtime'),
+                  'cannot verify without a recorded macOS runner'),
                  ({'mode': 'plan', 'driver': 'antigravity'}, None, 'q', None, 'Claude, Codex or Grok driver'),
                  ({**review, 'verify': True}, None, 'q', None, 'cannot verify'),
                  (review, None, 'q', {}, 'cannot verify'),
@@ -3478,11 +3460,6 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
         self.propose(archive, {})
         self.assertEqual(self.review(archive, {}, harness='agy')[0], 0)
         interrupted = self.review_new()
-        for run in (archive, interrupted):
-            state = self.state(run)
-            state['antigravity_runtime'] = {**state['antigravity_runtime'], 'version': 'x', 'sha256': 'ab' * 32}
-            (run / 'state.json').write_text(json.dumps(state))
-            self.assertIn('agy x (sha256 abababababab) has not passed', self.consult('status', str(run))[1])
         for broken in ({'sha256': None}, {'sha256': 123}, {'version': None}):
             for run, expected in ((archive, 'Completed archive; outcome: '),
                                   (interrupted, "the repository is unverified")):
@@ -3497,7 +3474,6 @@ class AntigravityReview(ConsultFixture, unittest.TestCase):
                     self.assertEqual(code, 0, err)
                     self.assertNotIn('Traceback', err)
                     self.assertIn(expected, out)
-                    self.assertNotIn('has not passed', out)
                     self.assertEqual(tree(run), before)
 
 
@@ -3883,7 +3859,6 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
                     self.assertEqual((state['driver'], state['with'], state['mode']),
                                      ('antigravity', counterpart, mode))
                     for key in ('antigravity_runtime', 'antigravity_reads',
-                                'antigravity_read_only_qualification', 'antigravity_verify_qualification',
                                 'antigravity_runner'):
                         self.assertNotIn(key, state)
                     (run / 'plan.md').write_text('1. Step one\n2. Step two\n')
@@ -3991,7 +3966,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         run_git(self.repo, 'add', 'feature.py')
         run_git(self.repo, 'commit', '-qm', 'add feature')
 
-        # Verified review with Antigravity driving Claude and Codex: never demands Termux agy runner,
+        # Verified review with Antigravity driving Claude and Codex: never demands a sandbox runner,
         # runs driver blind review + listing retry on the same agy session, sets CONSENSUS_COUNTERPART,
         # and lets only the counterpart collect verification credit.
         for counterpart in ('claude', 'codex'):
@@ -4004,9 +3979,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
                 state = self.state(run)
                 self.assertEqual((state['driver'], state['with'], state['verify']), ('antigravity', counterpart, True))
                 self.assertIn('antigravity_runtime', state)
-                self.assertIn('antigravity_read_only_qualification', state)
                 self.assertNotIn('antigravity_runner', state)
-                self.assertNotIn('antigravity_verify_qualification', state)
 
                 # Driver blind review + invalid listing retry + valid listing on the same agy session.
                 self.script('agy',

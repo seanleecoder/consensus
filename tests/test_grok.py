@@ -1322,48 +1322,6 @@ class GrokRespond(GrokFixture, unittest.TestCase):
         self.assertEqual(manifest['effective'], 'full')
         self.assertEqual(manifest['reason'], 'prompted Antigravity and Grok discovery uses the full branch')
 
-        # 3. Grok driving Antigravity in static-only respond --discover: both prompted, clean stays scoped.
-        code, out, err = self.consult(
-            'new', '--driver', 'grok', '--with', 'antigravity', '--mode', 'respond',
-            '--static-only', '--discover', '--base', 'HEAD~1', '--title', 'Grok AGY Static Discover')
-        self.assertEqual(code, 0, err)
-        srun = Path(out.strip())
-        code, _, err = self.consult('supply', str(srun), stdin=json.dumps(self.envelope(claims=('c1',))))
-        self.assertEqual(code, 0, err)
-        self.queue('grok', {'text': 'grok-driver-blind-secret'}, {'text': fixtures.listing([])})
-        self.assertEqual(self.consult('findings', str(srun), '--side', 'driver')[0], 0)
-        self.script('agy', {'text': 'agy-counterpart-blind-secret'}, {'text': fixtures.listing([])})
-        self.assertEqual(self.consult('findings', str(srun), '--side', 'counterpart')[0], 0)
-        for call in self.calls('agy')[-2:]:
-            self.assertNotIn('grok-driver-blind-secret', call['stdin'])
-        self.propose(srun, {'1': 'withdraw'})
-        self.script('agy', {'text': {
-            'items': [{
-                'id': '1', 'disposition': 'withdraw', 'reason': 'refuted', 'evidence': 'tracked.txt:1',
-                'check': 'static', 'unresolved_prerequisite': '', 'closure': 'refuted',
-                'duplicate_of': '', 'recurrence_of': '',
-            }], 'additions': [],
-        }})
-        code, _, err = self.consult('assess', str(srun))
-        self.assertEqual(code, 0, err)
-        sstate = self.state(srun)
-        sprop = json.loads((srun / 'proposal.json').read_text())
-        self.script('agy', {'text': {
-            'revision': 1,
-            'proposal_sha': consult.plan_digest(
-                sprop, sstate['registry_sha'], consult.source_pins(sstate), sstate['scope']),
-            'items': [{
-                'id': '1', 'disposition': 'withdraw', 'reason': 'agreed', 'evidence': 'tracked.txt:1',
-                'wording': 'approve', 'suggestion': '', 'check': 'static', 'unresolved_prerequisite': '',
-                'closure': 'refuted', 'duplicate_of': '', 'recurrence_of': '',
-            }], 'additions': [],
-        }})
-        code, out, err = self.consult('review', str(srun))
-        self.assertEqual(code, 0, out + err)
-        self.assertIn('MERGE VERDICT: CHECKED SCOPE CLEAR', out)
-        self.assertIn('Full-branch prompted discovery completed.', (srun / 'outcome.md').read_text())
-        self.assertFalse(discovery.native_discovery(self.state(srun)))
-
 
 if __name__ == '__main__':
     unittest.main()

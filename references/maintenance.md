@@ -10,9 +10,8 @@ and orchestration sit above provider dispatch.
 - `providers.py` owns counterpart dispatch and the Claude and Codex adapters;
   `harness_config.py` holds the environment allowlist and headless Claude defaults.
 - `antigravity.py` owns the Antigravity adapter, including the prompted review that
-  replaces a native review command. `agy_probes.py` with `termux_policy.py`, and
-  `darwin_probes.py` with `darwin_policy.py`, run its verification probes. The digests of
-  the Termux pair key the built-in qualifications, so put macOS changes in the macOS pair.
+  replaces a native review command. `darwin_probes.py` with
+  `darwin_policy.py` runs its verification probes, on macOS only.
 - Shared helpers (`check_env`, `procgroup`) live in agent-check's `lib/`, linked as
   `agent-check` at this repository's root and put on `sys.path` by
   `consensus_core/agent_check.py`.

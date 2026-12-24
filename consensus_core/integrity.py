@@ -10,29 +10,25 @@ import check_env
 
 from .config import CLAUDE_BASE, CLAUDE_CONTEXT, CLAUDE_DELTA, LOCAL_OBJECTS, NO_FILTERS, QUIET_GIT, SUBMODULE_DIFF
 from .errors import Failed
-from .process import file_size_limited, grouped
+from .process import grouped
 from .storage import record
 
 SCOPE_VERSION = 3
 SCOPE_VERSIONS = (2, SCOPE_VERSION)
 
 
-def git(repo, *args, quiet=False, index=None, extra_env=None, stdout_file=None, stdout_limit=None, base_env=None,
-        reject_warnings=False):
+def git(repo, *args, quiet=False, index=None, extra_env=None, base_env=None, reject_warnings=False):
     """git's stdout; any failure raises. With quiet, exit 1 and no stderr is an empty
     answer, as for an unborn or detached HEAD, not a failure. Grouped like a counterpart
     turn: `git status` and `git diff` run configured clean filters, which can fork.
     extra_env overrides inherited variables for this one call; base_env, when given,
-    replaces os.environ as what is inherited. stdout_limit
-    caps writes to the regular stdout file via the child process's file-size limit."""
+    replaces os.environ as what is inherited."""
     env = {**(os.environ if base_env is None else base_env), **QUIET_GIT, **(extra_env or {})}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     argv = ['git', '-C', str(repo), *args]
-    if stdout_limit is not None:
-        argv = file_size_limited(argv, stdout_limit)
     try:
-        code, out, err = grouped(argv, env=env, stdout_file=stdout_file)
+        code, out, err = grouped(argv, env=env)
     except OSError as error:  # No git to start: the same diagnostic as an unreadable snapshot path.
         raise Failed(f'cannot read {error.filename or "git"}: {error.strerror or error}') from None
     if (reject_warnings and err.strip()) or (code and not (quiet and code == 1 and not err.strip())):

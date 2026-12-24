@@ -14,7 +14,6 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from consensus_core import protocol  # noqa: E402
 from consensus_core.grok import answer_json  # noqa: E402  (the engine's own fence rule)
-from consensus_core.config import static_respond  # noqa: E402
 from consensus_core.errors import Failed  # noqa: E402
 
 TYPES = {'object': dict, 'array': list, 'string': str, 'boolean': bool}
@@ -69,7 +68,7 @@ def check(spec, text):
             protocol.check_review_answer(answer, state, ids, registry, history)
         elif spec['kind'] == 'assessment':
             protocol.check_assessment(answer, ids, protocol.prerequisite_required(state), registry, history,
-                                      protocol.closures_for(state), lambda: True, static=static_respond(state))
+                                      protocol.closures_for(state), lambda: True)
     except Failed as error:
         parts = getattr(error, 'parts', None) or [error]
         return [str(part) for part in parts]

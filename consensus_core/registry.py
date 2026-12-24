@@ -4,12 +4,12 @@ from pathlib import Path
 import json
 import os
 
-from . import discovery, platform_policy, projections
+from . import discovery, platform_policy
 from .capture import execution_history
 from .config import (
     ACTIVE_ROOT, ADDITION_KEYS, CANDIDATE_KEYS, DISPOSITIONS, INVENTORY, LINE,
     PINNED, PROPOSAL_KEYS, RELATION_KEYS, RESPOND_ADDITION_KEYS, SIDES, SUPPLIED_KEYS, TAGS,
-    THREAD_KEYS, static_respond,
+    THREAD_KEYS,
 )
 from .errors import Failed, FindingLocation, InvalidListing, LookupFailed
 from .integrity import (SCOPE_VERSION, changes, current_branch, dirty, entry, head, plan_digest,
@@ -330,9 +330,6 @@ def lineage_note(run, state, archived=False):
     parent = bundle.get('parent')
     if not parent:
         return ''
-    if static_respond(state):
-        return (f'Parent snapshot {parent["digest"]}; prior HEAD {parent["head"]}; prior scope {parent["scope"]}.\n'
-                f'{parent["limitation"]}\n')
     try:
         available = bool(parent['head'] and head(state['repo'], parent['head']))
     except Failed:
@@ -392,22 +389,6 @@ def assessment_source_paths(run, state, bundle):
     if any(not pins.get(key) or Path(pin_path(key)).parent != Path('sources') for key in paths):
         raise Failed('assessment source is missing a source pin')
     return [run / pin_path(key) for key in dict.fromkeys(paths)]
-
-
-def static_evidence(run, state):
-    """Phase-gated by the engine before producing any counterpart read grants."""
-    run = platform_policy.canonical_path(run)
-    registry = candidates(run, state)
-    bundle = pinned_json(run, 'bundle')
-    paths = assessment_source_paths(run, state, bundle)
-    parent = bundle.get('parent') or {}
-    parent_dirty = None
-    if parent:
-        snapshot = json.loads((run / 'sources/parent-snapshot.json').read_text())
-        parent_dirty = snapshot['state'].get('dirty')
-    historical = projections.historical_context(state['repo'], state['head'], state['dirty'], parent.get('head'),
-                                                registry, parent_dirty=parent_dirty)
-    return paths, historical
 
 
 def source_candidate(repo, raw, text, what, source_sha):

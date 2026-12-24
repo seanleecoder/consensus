@@ -16,9 +16,7 @@ python3 -B agent-check/run-check.py --blocked-exit 125 --log "$TMPDIR/consensus-
 ```
 
 An empty collection is a failure, and a missing prerequisite is reported as
-blocked, not passed. The native Termux sandbox tests are skipped unless
-`CONSENSUS_TERMUX_SANDBOX=1` is set (see [docs](docs/antigravity.md#live-gates));
-report them as blocked when they did not run. The native macOS sandbox tests
+blocked, not passed. The native macOS sandbox tests
 (`tests.test_darwin_probes.DarwinSandbox`) run by default on macOS arm64 and are
 skipped where `sandbox-exec` cannot apply a profile. Set
 `CONSENSUS_JS_CHECKOUT=CHECKOUT:TEST_FILE[:TEST NAME]` to also run one passing test of
@@ -46,11 +44,8 @@ agent-check -- python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/a
 
 Opt-in gates make real, billed model calls against synthetic fixture
 repositories. Run full gates before a release and when investigating
-regressions. After an agy update, Termux needs its verified workflows
-qualified again; macOS runs them with a warning until then.
-Use the [Antigravity gate instructions](docs/antigravity.md#live-gates) for
-scope selection, the unverified read-only option and the measurement pilot.
-For other providers, run the relevant gates after a CLI update.
+regressions. Run the relevant gates after a CLI update. Antigravity has
+[its own instructions](docs/antigravity.md#live-gates).
 
 | Variable | Module |
 |---|---|
@@ -70,7 +65,7 @@ select a model and effort per CLI. Use the cheapest settings measured to pass:
 ```bash
 export CONSENSUS_CLAUDE_MODEL=haiku CONSENSUS_CLAUDE_EFFORT=low
 export CONSENSUS_CODEX_MODEL=gpt-6-luna CONSENSUS_CODEX_EFFORT=low
-export CONSENSUS_AGY_MODEL=gemini-4-hydrogen-low  # tools/qualify_agy.py uses this by default
+export CONSENSUS_AGY_MODEL=gemini-4-hydrogen-low
 ```
 
 | Setting | Last measured result |
@@ -99,9 +94,7 @@ Rules for a gate run:
   while the phone sleeps. On macOS run the gates under `caffeinate -i`.
 - Record the CLI versions, models and executed/skipped counts, and update "Supported
   CLI versions" in the README when they pass on a new version.
-- Promote one provider or pairing at a time. After a shared contract change
-  (`agy_qualifications.contract_digest()`), qualify the affected Termux and macOS
-  workflows again before claiming device support.
+- Promote one provider or pairing at a time.
 
 ## Pull requests
 

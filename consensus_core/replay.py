@@ -8,7 +8,6 @@ import sys
 import time
 
 from .capture import execution_history, has_execution
-from .config import static_respond
 from .errors import Failed
 from .protocol import agreed, candidate_mode, check_review_answer, checks_required, judge, plan_ids, validate
 from .readiness import readable
@@ -88,9 +87,6 @@ def inspect(run):
             raise ValueError('unsupported run format')
         total, count = 0, 0
         for directory, dirs, files in os.walk(run):
-            if Path(directory) == run and static_respond(state) and 'evidence' in dirs:
-                # The optional historical views are not inputs to replay.
-                dirs.remove('evidence')
             count += len(dirs) + len(files)
             if count > 5000:
                 raise ValueError('replay run exceeds 5000 entries')

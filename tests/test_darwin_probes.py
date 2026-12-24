@@ -14,12 +14,11 @@ from unittest import mock
 
 from tests.test_antigravity_gates import FAKE_JEST, fake_jest
 from consensus_core import (
-    agy_probes, agy_qualifications, antigravity, capture, config, darwin_policy as policy, darwin_probes as probes,
+    antigravity, capture, darwin_policy as policy, darwin_probes as probes,
     engine, platform_policy, rendering,
 )
 from consensus_core.errors import Aborted, BudgetExhausted, Cancelled, Failed, in_call
 from consensus_core.integrity import git, head, snapshot
-from consensus_core.storage import sha256
 
 NODE = shutil.which('node')
 IDENTITY = ('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false')
@@ -154,17 +153,6 @@ class Requests(unittest.TestCase):
         for rule in ('NAME.test.EXT', 'NAME.spec.EXT', 'below a __tests__ directory', 'js, jsx, ts or tsx',
                      'c or m\nin front', 'node_modules segment', 'one invalid request rejects all of them'):
             self.assertIn(rule, probes.REQUEST_GUIDANCE)
-
-    def test_the_termux_catalog_is_unchanged_and_refuses_js(self):
-        with self.assertRaises(Failed):
-            agy_probes.requests({'probes': [dict(kind='js_test', path='a.test.js', target='')]}, [])
-        self.assertNotIn('js_test', json.dumps(agy_probes.REQUEST))
-        self.assertIn('js_test', json.dumps(probes.REQUEST))
-        self.assertIn('macOS sandbox', probes.VERIFY_GUIDANCE)
-        self.assertNotIn('Termux', probes.VERIFY_GUIDANCE + probes.REQUEST_GUIDANCE)
-        # Both digests key the built-in Termux qualifications: change the macOS modules instead.
-        digests = (sha256(Path(agy_probes.policy.__file__)), sha256(Path(agy_probes.__file__)))
-        self.assertTrue(any(key[6:8] == digests for key in config.AGY_PROBE_QUALIFICATIONS))
 
 
 class Profile(Fixture):
@@ -653,10 +641,10 @@ describe('x > y', () => { test('z', () => {}); });
         with mock.patch.object(probes.secrets, 'token_hex', side_effect=['expected', 'other']):
             directory = self.scratch / 'd'
             directory.mkdir()
-            (directory / agy_probes.TERMINAL).write_text('forged 0\n')
-            self.assertFalse(agy_probes.terminal_result(directory, 'expected', 0))
-            (directory / agy_probes.TERMINAL).write_text('expected 0\n')
-            self.assertTrue(agy_probes.terminal_result(directory, 'expected', 0))
+            (directory / probes.TERMINAL).write_text('forged 0\n')
+            self.assertFalse(probes.terminal_result(directory, 'expected', 0))
+            (directory / probes.TERMINAL).write_text('expected 0\n')
+            self.assertTrue(probes.terminal_result(directory, 'expected', 0))
 
 
 class Budget(Fixture):
@@ -749,8 +737,7 @@ class BeforeBilling(Fixture):
         self.enterContext(mock.patch.object(probes.sys, 'base_prefix', str(self.home / 'tools')))
         for module in (probes, antigravity, engine):
             self.enterContext(mock.patch.object(module, 'STATE_ROOT', self.archive))
-        self.runner = {**dict.fromkeys(agy_qualifications.DARWIN_RUNNER_FIELDS, 'x'),
-                       'backend': probes.BACKEND, 'platform': 'darwin', 'node': None,
+        self.runner = {'backend': probes.BACKEND, 'platform': 'darwin', 'node': None,
                        'python': str(self.home / 'tools/bin/python3'), 'git': str(self.home / 'tools/bin/git')}
         self.runtime = {'version': 'fixture', 'sha256': 'a' * 64}
         # These tools are empty files. DarwinSandbox starts a real Python.
@@ -766,12 +753,11 @@ class BeforeBilling(Fixture):
 
     def create(self, repo, runner):
         args = argparse.Namespace(base=None, counterpart='antigravity', driver='claude', mode='review', discover=False,
-                                  verify=True, read=[], previous=None, title='x', static_only=False)
+                                  verify=True, read=[], previous=None, title='x')
         with (mock.patch.object(engine, 'checkout_root', return_value=str(repo)),
               mock.patch.object(antigravity, 'antigravity_runtime', return_value=self.runtime),
-              mock.patch.object(antigravity, 'verification_runner',
-                                return_value=mock.Mock(identity=mock.Mock(return_value=runner))),
-              mock.patch.object(agy_qualifications, 'admit', return_value={'source': 'unqualified'}),
+              mock.patch.object(platform_policy, 'platform_kind', return_value='darwin'),
+              mock.patch.object(probes, 'identity', return_value=runner),
               mock.patch.object(engine.tempfile, 'mkdtemp', side_effect=self.Reached)):
             engine.cmd_new(args)
 
@@ -784,6 +770,7 @@ class BeforeBilling(Fixture):
         with (mock.patch.object(antigravity, 'antigravity_runtime', return_value=self.runtime),
               mock.patch.object(antigravity, 'antigravity_workspace', return_value=self.root),
               mock.patch.object(antigravity, 'write_context', return_value=''),
+              mock.patch.object(platform_policy, 'platform_kind', return_value='darwin'),
               mock.patch.object(probes, 'identity', return_value=runner),
               mock.patch.object(antigravity, 'antigravity_exchange', side_effect=self.Reached)):
             antigravity.antigravity_turn(run, state, 'agy-1', 'verify', {}, None, capture=cap)
@@ -813,7 +800,7 @@ class BeforeBilling(Fixture):
             for place in ('tools', '.local'):  # The archive below ~/.local is not beside its bin.
                 with self.subTest(start=start.__name__, permitted=place), self.assertRaises(self.Reached):
                     start(good, {**self.runner, 'git': str(self.home / place / 'bin/git')})
-        # Callers without a repository, such as the qualifier, learn about the tools from identity().
+        # Callers without a repository, such as the live gates, learn about the tools from identity().
         with (mock.patch.object(policy, 'native'), mock.patch.object(probes, 'node_identity', return_value=(None, '')),
               mock.patch.object(probes, 'python_executable', return_value=Path(self.runner['python'])),
               mock.patch.object(probes, 'git_executable', return_value=Path(private['git'])),
@@ -829,62 +816,15 @@ class BeforeBilling(Fixture):
             probes.check_tool(self.home / '.config/node/node')
         probes.check_tool(self.home / 'node/node')
 
-    def test_a_lost_receipt_ends_the_run_before_the_next_call(self):
-        repo = self.checkout(self.home / 'work/repo')
-        receipt = {'source': 'local', 'contract_sha256': 'c' * 64, 'model': 'gate-model'}
-        unqualified = {'source': 'unqualified'}
-        for name, recorded, current, refused in (
-                ('unchanged', receipt, receipt, False), ('other gate model', receipt, {**receipt, 'model': 'x'}, False),
-                ('lost', receipt, unqualified, True), ('other contract', receipt, {**receipt, 'contract_sha256': 'd'}, True),
-                ('never qualified', unqualified, unqualified, False), ('qualified since', unqualified, receipt, False)):
-            with (self.subTest(name=name), mock.patch.object(agy_qualifications, 'admit', return_value=current),
-                  self.assertRaisesRegex(Failed, 'no longer applies; start a new run') if refused
-                  else self.assertRaises(self.Reached)):
-                self.turn(repo, self.runner, antigravity_verify_qualification=recorded)
-        broken = agy_qualifications.LocalQualificationError('invalid record')
-        with (mock.patch.object(agy_qualifications, 'admit', side_effect=broken),
-              self.assertRaisesRegex(Failed, 'invalid record')):
-            self.turn(repo, self.runner, antigravity_verify_qualification=receipt)
-
 
 class Dispatch(unittest.TestCase):
-    def test_new_runs_use_the_platform_and_existing_runs_their_backend(self):
-        for kind, module in (('android', agy_probes), ('darwin', probes)):
-            with mock.patch.object(platform_policy, 'platform_kind', return_value=kind):
-                self.assertIs(antigravity.verification_runner(), module)
-        with mock.patch.object(platform_policy, 'platform_kind', return_value='linux'), \
-                self.assertRaisesRegex(Failed, 'no qualified backend on linux'):
-            antigravity.verification_runner()
-        for runner, module in (({'backend': agy_probes.BACKEND}, agy_probes), ({'backend': probes.BACKEND}, probes)):
-            for kind in ('android', 'darwin', 'linux'):
-                with mock.patch.object(platform_policy, 'platform_kind', return_value=kind):
-                    self.assertIs(antigravity.verification_runner({'antigravity_runner': runner}), module)
-
-    def test_an_unqualified_macos_runtime_runs_with_a_warning_and_never_becomes_static_only(self):
-        runner = {field: 'x' for field in agy_qualifications.DARWIN_RUNNER_FIELDS} | {
-            'backend': probes.BACKEND, 'platform': 'darwin'}
-        termux = {field: 'x' for field in agy_qualifications.RUNNER_FIELDS} | {'backend': agy_probes.BACKEND}
-        agy = {'version': '9', 'sha256': 'a' * 64}
-        with tempfile.TemporaryDirectory() as state, mock.patch.dict(os.environ, XDG_STATE_HOME=state):
-            for scope in agy_qualifications.WORKFLOWS:
-                with self.assertRaisesRegex(Failed, f'{scope} is unqualified on this macOS runtime.*--workflow {scope}'):
-                    agy_qualifications.require_qualification(agy, runner, scope)
-                self.assertEqual(agy_qualifications.admit(agy, runner, scope), {'source': 'unqualified'})
-                with self.assertRaisesRegex(Failed, 'unqualified on this Termux runtime'):
-                    agy_qualifications.admit(agy, termux, scope)
-            # A broken record is a fault to report, not a missing qualification.
-            broken = agy_qualifications.LocalQualificationError('invalid record')
-            with (mock.patch.object(agy_qualifications, 'load_local', side_effect=broken),
-                  self.assertRaisesRegex(Failed, 'invalid record')):
-                agy_qualifications.admit(agy, runner, 'review')
-        warning = 'has not passed the live gate for this verified workflow'
-        state = {'antigravity_runtime': agy, 'antigravity_runner': runner,
-                 'antigravity_read_only_qualification': {'source': 'local'}}
-        for source, warned in (('unqualified', True), ('local', False), ('built-in', False)):
-            state['antigravity_verify_qualification'] = {'source': source}
-            self.assertEqual(warning in rendering.unverified_note(state), warned, source)
-            self.assertEqual(any(warning in note for note in rendering.run_notes(state)), warned, source)
-        self.assertEqual(engine.config.static_respond({'mode': 'respond', 'format': 12}), False)
+    def test_verification_needs_macos(self):
+        with mock.patch.object(platform_policy, 'platform_kind', return_value='darwin'):
+            antigravity.require_verification()
+        for kind in ('android', 'linux'):
+            with mock.patch.object(platform_policy, 'platform_kind', return_value=kind), \
+                    self.assertRaisesRegex(Failed, 'needs macOS on arm64'):
+                antigravity.require_verification()
 
     def test_reports_name_the_macos_runner_and_js_requests(self):
         notes = rendering.run_notes({'antigravity_runner': {'backend': probes.BACKEND}})
@@ -943,15 +883,12 @@ class DarwinSandbox(Fixture):
         with (mock.patch.object(antigravity, 'antigravity_runtime', return_value=runtime),
               mock.patch.object(antigravity, 'antigravity_workspace', return_value=self.root),
               mock.patch.object(antigravity, 'write_context', return_value=''),
-              mock.patch.object(agy_qualifications, 'require_qualification') as qualified,
               mock.patch.object(probes, 'identity', side_effect=identities),
-              mock.patch.object(agy_probes, 'run_probe', side_effect=AssertionError('Termux runner used')),
               mock.patch.object(antigravity, 'antigravity_exchange', side_effect=answers) as exchange):
             try:
                 answer = antigravity.antigravity_turn(run, state, 'agy-1', 'verify', {}, None, capture=cap)
             finally:
                 self.exchanges += exchange.call_count
-        self.assertEqual(qualified.call_args.args[1], self.runtime)
         return answer, exchange, cap
 
     def test_history_unittests_and_a_linked_worktree(self):
@@ -1426,7 +1363,6 @@ class A(unittest.TestCase):
         again = probes.identity()
         self.assertEqual(again, self.runtime)
         self.assertEqual(json.loads(json.dumps(again)), again)
-        self.assertLessEqual(set(agy_qualifications.DARWIN_RUNNER_FIELDS), set(again))
         self.assertNotEqual(Path(again['git']).parent, Path('/usr/bin'))
 
 
