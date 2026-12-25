@@ -1226,6 +1226,19 @@ registry.append = append
         self.assertEqual(consult.discovery.comparison_base(self.repo, base, 'HEAD'), base)
         verify_child(False)
 
+    def test_static_only_ancestor_ends_inherited_discovery(self):
+        """Current runs can still pin a static-only respond (format 13, no longer created) as an ancestor."""
+        base = consult.head(self.repo)
+        second = self.child(self.branch_parent(base))
+        self.agree(second, {'1': 'retain'})
+        with consult.registry.archive_snapshot(second, self.repo) as (saved, files):
+            (_, *pinned), *older = consult.registry.ancestry(saved, files)
+        for changes, anchored in (({}, True), ({'format': 13, 'verify': False}, False)):
+            snapshot = {**saved, 'state': {**saved['state'], **changes}}
+            with self.subTest(anchored=anchored), \
+                    mock.patch.object(consult.registry, 'ancestry', return_value=[(snapshot, *pinned), *older]):
+                self.assertIs(bool(consult.registry.lineage(snapshot, files)['discovery_anchor']), anchored)
+
     def test_prompted_parent_does_not_anchor_candidate_only_readiness(self):
         base = consult.head(self.repo)
         self.commit('earlier.txt', 'earlier branch work\n')
