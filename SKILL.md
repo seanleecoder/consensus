@@ -1,6 +1,6 @@
 ---
 name: consensus
-description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or an investigation (debugging, audit, decision, comparison), then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart (with verification on macOS) and an explicit outer driver in every mode; Grok Build is an optional counterpart or driver.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or an investigation (debugging, audit, decision, comparison), then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart (with verification on macOS) and an explicit outer driver in every mode; Grok Build is an optional counterpart or driver, and Cursor a driver.
 ---
 
 # Consensus
@@ -86,11 +86,12 @@ read [ordinary closures](references/ordinary-closures.md). Verified respond uses
 format 12, and plan/investigate stays at 5.
 Runs in any other format, open or completed, require a new run.
 
-Driver detection uses CLAUDECODE/CODEX_THREAD_ID/GROK_SESSION_ID. Pass
-`--driver claude|codex|grok|antigravity` when several or none are set (Antigravity
+Driver detection uses CLAUDECODE/CODEX_THREAD_ID/GROK_SESSION_ID/
+CURSOR_CONVERSATION_ID. Pass `--driver claude|codex|grok|cursor|antigravity` when several or none are set (Antigravity
 is never inferred automatically). A Grok driver always passes
 `--with claude|codex|antigravity`; an Antigravity driver always passes
-`--with claude|codex|grok`. In `plan`, `investigate` and candidate-only `respond`
+`--with claude|codex|grok`. The Cursor CLI drives `plan`, `investigate` and candidate-only
+`respond`, with an explicit `--with`; it cannot be a counterpart. In `plan`, `investigate` and candidate-only `respond`
 (without `--discover`), driving with Antigravity starts no headless `agy`; in
 `review` (plain or `--verify`) and `respond --discover`, the driver side runs a
 headless `agy` prompted blind review and listing while the counterpart collects
