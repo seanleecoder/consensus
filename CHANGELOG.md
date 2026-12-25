@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The Cursor CLI can drive `plan`, `investigate` and `respond` without `--discover`, with an
+  explicit `--with`. Consensus recognizes it by `CURSOR_CONVERSATION_ID`.
+- Grok turns are also denied reads of Cursor's login, chats and project records.
 - New mode `investigate` replaces `debug`. It covers debugging, audits, decisions and
   comparisons, and ends in a conclusion, ranked options or the next experiment, never in a
   fix. Finished `debug` runs stay readable; an open one needs a new run.

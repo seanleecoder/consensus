@@ -324,7 +324,7 @@ class ConsultFixture:
                     'PATH': f'{bin_}:{os.environ["PATH"]}', 'BUN_OPTIONS': '--preload ../x.js',
                     'CONSENSUS_TIMEOUT': '30'}
         # This suite runs inside any driving harness, or inside a Grok consensus turn.
-        for marker in ('CLAUDECODE', 'CODEX_THREAD_ID', 'GROK_SESSION_ID', 'CONSENSUS_COUNTERPART'):
+        for marker in ('CLAUDECODE', 'CODEX_THREAD_ID', 'GROK_SESSION_ID', 'CURSOR_CONVERSATION_ID', 'CONSENSUS_COUNTERPART'):
             self.env.pop(marker, None)
 
     def script(self, name, *responses):

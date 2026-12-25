@@ -85,9 +85,9 @@ GROWTH_FACTOR, GROWTH_FLOOR = 2, 100
 
 ROUNDS = {'review': 6, 'respond': 6, 'plan': 3, 'investigate': 3}  # Default --rounds.
 
-DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}  # Grok and Antigravity drive only with an explicit --with.
+DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}  # The other harnesses drive only with an explicit --with.
 
-DRIVERS = ('claude', 'codex', 'grok', 'antigravity')
+DRIVERS = ('claude', 'codex', 'grok', 'antigravity', 'cursor')
 
 PROVIDERS = ('claude', 'codex', 'antigravity', 'grok')
 
@@ -267,7 +267,8 @@ GROK_FLAGS = ('--output-format', 'stream-json', '--no-wait-for-background', '--n
 GROK_DENY = ('Bash(git push*)', 'Bash(git remote*)', 'Bash(git fetch*)', 'Bash(*consult.py*)', 'MCPTool(*)')
 GROK_READ_TOOLS = ('Read', 'Grep', 'Glob')
 # Home-relative paths whose reads every Grok turn denies: credentials and harness transcripts.
-GROK_DENIED_HOME = ('.grok/auth*', '.grok/agent-host/**', '.grok/sessions/**', '.claude/projects/**', '.codex/sessions/**')
+GROK_DENIED_HOME = ('.grok/auth*', '.grok/agent-host/**', '.grok/sessions/**', '.claude/projects/**', '.codex/sessions/**',
+                    '.config/cursor/auth*', '.cursor/chats/**', '.cursor/projects/**')
 GROK_RULE_SYNTAX = frozenset('*?[](),\\')
 GROK_ISOLATION = {'GROK_SANDBOX': 'off', 'GROK_MEMORY': '0', 'GROK_WORKFLOWS': '0', 'GROK_DISABLE_AUTOUPDATER': '1',
                   'GROK_TELEMETRY_ENABLED': '0',

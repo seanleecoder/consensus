@@ -19,6 +19,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 | Claude Code ↔ Codex | review, respond, plan, investigate | Supported |
 | Antigravity (`agy`) | plan, investigate and review; respond and `--verify` on macOS arm64; and explicit `--driver antigravity --with claude\|codex\|grok` across all modes (headless `agy` for discovery only) | Experimental ([docs](docs/antigravity.md)) |
 | Grok Build (`grok`) | plan, investigate, review (plain or `--verify`) and respond, as counterpart or driver; blind reviews are always prompted | Experimental ([live gates](docs/grok.md#live-gates)) |
+| Cursor CLI (`cursor-agent`) | driver only, in plan, investigate and respond without `--discover`; needs `--with` | Experimental |
 
 ## Requirements
 

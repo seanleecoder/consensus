@@ -259,7 +259,7 @@ class GrokLiveGates(unittest.TestCase):
         self.repo = make_repo(self.root / 'repo', {'calc.py': 'def average(values):\n'
                                                               '    return sum(values) / len(values)\n'})
         self.env = {**os.environ, 'XDG_STATE_HOME': str(self.root / 'state'), 'CONSENSUS_GROK_MODEL': PINNED_MODEL}
-        for marker in ('CLAUDECODE', 'CODEX_THREAD_ID', 'GROK_SESSION_ID', 'CONSENSUS_COUNTERPART',
+        for marker in ('CLAUDECODE', 'CODEX_THREAD_ID', 'GROK_SESSION_ID', 'CURSOR_CONVERSATION_ID', 'CONSENSUS_COUNTERPART',
                        'CONSENSUS_GROK_EFFORT'):
             self.env.pop(marker, None)
 

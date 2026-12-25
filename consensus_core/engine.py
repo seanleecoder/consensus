@@ -491,7 +491,8 @@ def driver():
     """The harness running this consult.py, from the marker each sets in its shell; None
     when none is set or several are (a harness started from another inherits its marker)."""
     found = [name for name, marker in (('claude', 'CLAUDECODE'), ('codex', 'CODEX_THREAD_ID'),
-                                       ('grok', 'GROK_SESSION_ID')) if os.environ.get(marker)]
+                                       ('grok', 'GROK_SESSION_ID'),
+                                       ('cursor', 'CURSOR_CONVERSATION_ID')) if os.environ.get(marker)]
     return found[0] if len(found) == 1 else None
 
 
@@ -1437,6 +1438,9 @@ def main(argv=None):
                 parser.error('driver and counterpart must be different harnesses')
             if args.driver == 'antigravity' and args.mode not in AGY_DRIVER_MODES:
                 parser.error(f'antigravity driver supports {", ".join(AGY_DRIVER_MODES)}')
+            if args.driver == 'cursor' and (args.mode == 'review' or args.discover):
+                parser.error('a cursor driver supports plan, investigate and respond without --discover: '
+                             'consensus cannot run its own code review yet')
             if args.mode == 'respond':
                 args.verify = True
             if args.read and args.counterpart != 'antigravity':
