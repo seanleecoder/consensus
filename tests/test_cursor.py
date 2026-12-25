@@ -70,6 +70,11 @@ if spec.get('validator'):
                        'stdout': checked.stdout, 'exitCode': checked.returncode}, 'isBackground': False}}}}]
 with open(fake / 'cursor.log', 'a') as log:
     log.write(json.dumps(record) + '\n')
+if spec.get('settings'):  # What Cursor writes back; None drops a key.
+    changed = {**record['config'], **spec['settings']}
+    (config / 'cli-config.json').write_text(json.dumps({k: v for k, v in changed.items() if v is not None}))
+if spec.get('reject_config'):
+    (config / 'cli-config.json').rename(config / 'cli-config.json.bad')
 if spec.get('write'):
     Path(spec['write']).write_text('changed')
 if spec.get('background'):
@@ -127,6 +132,23 @@ def task(name, report, prompt=SCOPE, background=False, id_=None):
 SUCCESS = {'success': {'exitCode': 0, 'stdout': 'ok\n'}, 'isBackground': False}
 FAILURE = {'failure': {'exitCode': 3, 'stdout': 'bad\n', 'stderr': 'Error\n', 'interleavedOutput': 'bad\nError\n',
                        'aborted': False}, 'isBackground': False}
+MODEL_KEYS = ('selectedModel', 'model', 'modelParameters', 'hasChangedDefaultModel', 'maxMode')
+
+
+def chosen(model='some-model', effort='high'):
+    """The model keys that Cursor stores for a selection."""
+    parameters = [{'id': 'context', 'value': '272k'}, {'id': 'reasoning', 'value': effort}]
+    name = f'{model} 272K {effort}'
+    return {'selectedModel': {'modelId': model, 'parameters': parameters},
+            'model': {'modelId': model, 'displayModelId': model, 'displayName': name, 'displayNameShort': name,
+                      'aliases': ['some'], 'maxMode': False},
+            'modelParameters': {model: parameters}, 'hasChangedDefaultModel': True, 'maxMode': False}
+
+
+def model_keys(settings):
+    return {key: settings[key] for key in MODEL_KEYS if key in settings}
+
+
 BACKGROUND = {'success': {'exitCode': 0, 'stdout': '', 'pid': 7}, 'isBackground': True}
 DENIED = {'permissionDenied': {'command': 'git push', 'error': 'Command blocked by permissions configuration'}}
 REJECTED = {'rejected': {'command': 'x > y', 'reason': ''}}
@@ -183,7 +205,8 @@ class CursorFixture(fixtures.ConsultFixture):
         guard.write_text(CURSOR_FAKE)
         bin_.write_text(f'#!{shutil.which("sh")}\nexec {shlex.quote(sys.executable)} {shlex.quote(str(guard))} "$@"\n')
         bin_.chmod(0o755)
-        self.env.pop('CONSENSUS_CURSOR_MODEL', None)
+        for name in ('CONSENSUS_CURSOR_MODEL', 'CURSOR_CONFIG_DIR', 'XDG_CONFIG_HOME'):
+            self.env.pop(name, None)
 
     queue, propose, registry, branch = (fixtures.Consult.queue, fixtures.Consult.propose,
                                          fixtures.Consult.registry, fixtures.Consult.branch)
@@ -303,6 +326,203 @@ class CursorConsult(CursorFixture, unittest.TestCase):
                                     env=env)
         self.assertEqual(code, 1, err)
         self.assertIn('inside the Git checkout', err)
+
+
+@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
+class CursorSelection(CursorFixture, unittest.TestCase):
+    """The model and effort selected in Cursor reach the private configuration of every turn."""
+    ask = CursorConsult.ask
+
+    def select(self, settings, directory='.cursor'):
+        path = self.home / directory / 'cli-config.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(settings if isinstance(settings, str) else json.dumps(settings))
+        return path
+
+    def seeded(self):
+        return model_keys(self.calls('cursor')[-1]['config'])
+
+    def records(self, run):
+        return self.state(run)['cursor_models']
+
+    def test_the_selection_and_nothing_else_is_copied(self):
+        settings = chosen()
+        path = self.select({
+            **settings, 'version': 9, 'channel': 'prod', 'permissions': {'allow': ['Shell(*)'], 'deny': []},
+            'authInfo': {'email': 'secret'}, 'tokenCommand': 'secret',
+            'model': {**settings['model'], 'credentials': 'secret'},
+            'modelParameters': {**settings['modelParameters'], 'other': [{'id': 'secret', 'value': 'x'}]}})
+        before = path.read_bytes()
+        run = self.new()
+        code, _, err = self.ask(run)
+        self.assertEqual((code, err), (0, ''))
+        call = self.calls('cursor')[-1]
+        self.assertEqual(self.seeded(), settings)
+        self.assertEqual(set(call['config']), {*MODEL_KEYS, 'version', 'channel', 'permissions'})
+        self.assertEqual((call['config']['version'], call['config']['channel']), (1, 'static'))
+        self.assertEqual(call['config']['permissions']['allow'], [])
+        self.assertIn('Shell(*)', call['config']['permissions']['deny'])
+        self.assertNotIn('secret', json.dumps(call['config']))
+        self.assertNotIn('--model', call['argv'])
+        self.assertEqual(path.read_bytes(), before)
+        record, = self.records(run)
+        self.assertEqual((record['selection'], record['explicit']), (settings['selectedModel'], None))
+        self.assertNotIn('replaced', record)
+
+    def test_the_directory_is_the_one_cursor_uses(self):
+        own, xdg = str(self.home / 'own'), str(self.home / 'xdg')
+        for directory in ('.cursor', 'own', 'xdg/cursor'):
+            self.select(chosen(directory.replace('/', '-')), directory)
+        for env, model in (({}, '.cursor'), ({'XDG_CONFIG_HOME': xdg}, 'xdg-cursor'),
+                           ({'XDG_CONFIG_HOME': xdg, 'CURSOR_CONFIG_DIR': own}, 'own'),
+                           ({'XDG_CONFIG_HOME': ' ', 'CURSOR_CONFIG_DIR': ''}, '.cursor')):
+            with self.subTest(env=env), mock.patch.dict(self.env, env):
+                self.assertEqual(self.ask(self.new())[0], 0)
+                self.assertEqual(self.seeded()['selectedModel']['modelId'], model)
+
+    def test_no_selection_leaves_the_default(self):
+        for settings in (None, {}, {'version': 1, 'maxMode': True}):
+            with self.subTest(settings=settings):
+                if settings is not None:
+                    self.select(settings)
+                run = self.new()
+                self.assertEqual(self.ask(run)[0], 0)
+                self.assertEqual((self.seeded(), self.records(run)[0]['selection']), ({}, None))
+
+    def test_a_damaged_file_stops_the_turn_before_the_call(self):
+        run, good = self.new(), chosen()
+        for settings, why in (
+                ('{"secret', 'not valid JSON'), ('["secret"]', 'the content'), (' ' * (cursor.CONFIG_LIMIT + 1), '1 MiB'),
+                ({**good, 'selectedModel': 'secret'}, 'selectedModel'), ({**good, 'selectedModel': None}, 'selectedModel'),
+                ({**good, 'selectedModel': {'modelId': '', 'parameters': []}}, 'selectedModel.modelId'),
+                ({**good, 'selectedModel': {'modelId': 'secret'}}, 'selectedModel.parameters'),
+                ({**good, 'selectedModel': {'modelId': 'm', 'parameters': [{'id': 'secret', 'value': 1}]}},
+                 'selectedModel.parameters'),
+                ({**good, 'model': {'displayName': 'secret'}}, 'model.modelId'),
+                ({**good, 'model': {**good['model'], 'aliases': [1]}}, 'model.aliases'),
+                ({**good, 'modelParameters': {'some-model': {'secret': 1}}}, 'modelParameters'),
+                ({**good, 'maxMode': 1}, 'maxMode'), ({**good, 'hasChangedDefaultModel': 'secret'}, 'hasChanged')):
+            with self.subTest(why=why):
+                path = self.select(settings)
+                code, _, err = self.ask(run)
+                self.assertEqual(code, 1)
+                for text in (str(path), why, 'CONSENSUS_CURSOR_MODEL'):
+                    self.assertIn(text, err)
+                self.assertNotIn('secret', err)
+        path.unlink()
+        path.symlink_to(self.home / 'gone')
+        self.assertIn('broken link', self.ask(run)[2])
+        path.unlink()
+        path.mkdir()
+        self.assertIn('not a regular file', self.ask(run)[2])
+        self.assertEqual(self.calls('cursor'), [])
+
+    def test_an_explicit_model_ignores_the_file(self):
+        self.env['CONSENSUS_CURSOR_MODEL'] = 'composer-2.5'
+        for settings in ({**chosen(), 'maxMode': True}, '{damaged'):
+            with self.subTest(settings=settings):
+                self.select(settings)
+                run = self.new()
+                self.assertEqual(self.ask(run)[0], 0)
+                self.assertEqual((self.seeded(), self.records(run)[0]['selection']), ({}, None))
+                self.assertIn('--model', self.calls('cursor')[-1]['argv'])
+
+    def test_a_run_keeps_its_first_selection(self):
+        self.select(chosen())
+        run = self.new()
+        self.assertEqual(self.ask(run)[0], 0)
+        for settings in (chosen('later-model', 'low'), '{damaged'):
+            self.select(settings)
+            self.assertEqual(self.ask(run)[0], 0)
+            self.assertEqual(self.seeded(), chosen())
+        self.assertEqual(len(self.records(run)), 3)
+
+    def test_a_verified_turn_keeps_the_selection(self):
+        self.select(chosen())
+        self.branch()
+        run = self.review_new(extra=('--verify',))
+        self.collect(run)
+        self.select(chosen('later-model'))
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        self.queue('cursor', fixtures.answer({'1': 'retain', '2': 'retain'}))
+        self.consult('review', str(run))  # Its verdict does not matter here.
+        calls = self.calls('cursor')
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([call['config']['permissions']['allow'] for call in calls], [[], [], ['Shell(*)']])
+        for call in calls:
+            self.assertEqual(model_keys(call['config']), chosen())
+
+    def test_a_native_review_as_driver_is_seeded(self):
+        self.select(chosen())
+        self.branch()
+        run = self.review_new(driver='cursor', counterpart='claude')
+        self.collect(run, driver='cursor', counterpart='claude')
+        self.assertEqual([model_keys(call['config']) for call in self.calls('cursor')], [chosen()] * 2)
+        self.assertEqual({record['side'] for record in self.records(run)}, {'driver'})
+
+    def test_a_failed_first_turn_does_not_fix_the_selection(self):
+        for explicit in (None, 'gone-model'):
+            with self.subTest(explicit=explicit):
+                self.select(chosen('gone-model'))
+                run = self.new()
+                with mock.patch.dict(self.env, {'CONSENSUS_CURSOR_MODEL': explicit} if explicit else {}):
+                    self.assertEqual(self.ask(run, exit=1, settings=chosen('gone-model'))[0], 1)
+                self.select(chosen('good-model'))
+                self.assertEqual(self.ask(run)[0], 0)
+                self.assertEqual(self.seeded(), chosen('good-model'))
+
+    def test_a_replaced_selection_is_reported_everywhere(self):
+        self.select(chosen())
+        for name, settings in (('Composer 2.5', {**chosen('composer-2.5'), 'hasChangedDefaultModel': False}),
+                               ('Auto Balance', {**chosen('auto-smart'), 'hasChangedDefaultModel': False}),
+                               ('some-model 272K medium', chosen(effort='medium')),
+                               ('Only Model Changed', {'model': chosen('other')['model']})):
+            with self.subTest(name=name):
+                run = self.new()
+                self.script('cursor', {'text': fixtures.verdict(), 'model': name, 'settings': settings})
+                code, out, err = self.consult('review', str(run))
+                self.assertEqual(code, 0, out + err)
+                self.assertIs(self.records(run)[0]['replaced'], True)
+                expected = f'Cursor ran {name} instead of the selected some-model (context=272k, reasoning=high)'
+                status = self.consult('status', str(run))[1]
+                for text in (err, status, (run / 'transcript.md').read_text(), (run / 'outcome.md').read_text()):
+                    self.assertIn(expected, text)
+                self.assertEqual('auto-routing' in err, name == 'Auto Balance')
+
+    def test_an_accepted_selection_is_not_flagged(self):
+        added = chosen()
+        added['selectedModel']['parameters'].append({'id': 'fast', 'value': 'false'})
+        legacy = {'model': {'modelId': 'some-model-high'}, 'hasChangedDefaultModel': True}
+        undecided = {**legacy, 'hasChangedDefaultModel': False}
+        renamed = {**chosen(), 'model': {'modelId': 'some-model-high'}}
+        for before, after, selection in (
+                (chosen(), added, chosen()['selectedModel']), (renamed, {}, chosen()['selectedModel']),
+                (legacy, chosen(), {'modelId': 'some-model-high', 'parameters': []}),
+                (undecided, {**chosen('composer-2.5'), 'hasChangedDefaultModel': False}, None)):
+            with self.subTest(before=before):
+                self.select(before)
+                run = self.new()
+                code, _, err = self.ask(run, settings=after)
+                self.assertEqual((code, err), (0, ''))
+                record, = self.records(run)
+                self.assertEqual(record['selection'], selection)
+                self.assertNotIn('replaced', record)
+        self.assertTrue(cursor.was_replaced(legacy, undecided | {'model': {'modelId': 'default'}}))
+
+    def test_a_rejected_configuration_retires_the_run(self):
+        self.select(chosen())
+        run = self.new()
+        code, _, err = self.ask(run, reject_config=True)
+        self.assertEqual(code, 1)
+        self.assertIn('without the permissions of this run', err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
+        run = self.new()
+        config_dir = cursor.Layout(run, 'counterpart').config
+        (config_dir / 'cli-config.json.bad').symlink_to('gone')
+        code, _, err = self.ask(run)
+        self.assertEqual(code, 1)
+        self.assertIn('rejected its configuration', err)
+        self.assertEqual(len(self.calls('cursor')), 1)
 
 
 @unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')

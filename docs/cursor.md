@@ -41,10 +41,24 @@ for the reviewer, and Bugbot never runs. A checkout with its own skill or comman
 
 ## Model selection
 
-Leave `CONSENSUS_CURSOR_MODEL` unset to use Cursor's default. Effort is part of Cursor's model names, so
-there is no effort variable. The default can be an auto router, which picks a model per request. The run
-then warns once, as [for Grok](grok.md#model-selection). `state.json` records the reported model of every
-turn in `cursor_models`.
+Leave `CONSENSUS_CURSOR_MODEL` unset: turns then use the model selected in Cursor, with its effort, context
+size, fast and max mode. Consensus reads the selection from Cursor's own `cli-config.json`, in
+`CURSOR_CONFIG_DIR`, `$XDG_CONFIG_HOME/cursor` or `~/.cursor`, whichever Cursor itself would use. Without a
+selection there, Cursor uses the account's default.
+
+- The first completed turn fixes the choice for its side of the run. A selection changed later applies to the
+  next run.
+- `CONSENSUS_CURSOR_MODEL` replaces the selection, and nothing of it is copied. Effort is part of Cursor's
+  model names, so there is no effort variable.
+- A file that is damaged or has another shape than expected stops the turn before it starts Cursor.
+- Cursor silently runs its default when it no longer offers the selected model. The run then warns, with the
+  selection and the model that ran.
+- The selection can be an auto router, which picks a model per request. The run then warns once, as
+  [for Grok](grok.md#model-selection).
+
+`state.json` records for every turn in `cursor_models` the `model` that Cursor reported, the `selection` it was
+given, and `replaced` when it did not use that selection. Bugbot and Security Review can use other models
+inside; Cursor decides that and does not report it.
 
 ## Isolation
 
@@ -53,6 +67,9 @@ turn in `cursor_models`.
   So both stay the same for the whole run, and before each resume consensus checks that the chat is stored.
 - **Empty working directory.** The repository is added with `--add-dir`, so that the checkout's hooks and
   rules do not load. The consensus state root must be outside every Git checkout.
+- **Private configuration.** It holds the run's permissions and, from the user's `cli-config.json`, only the
+  model selection. Cursor replaces a configuration that it cannot load by its defaults, without the run's
+  permissions. So the copied values are checked first, and a run where this happened is retired.
 - **Private home.** Headless Cursor runs the user's Cursor and Claude Code hooks. During a turn `HOME`
   holds links to everything in the real home except `.claude`, `.claude.json`, `.cursor`, `.agents`,
   `.codex` and `.grok`. The links are removed when the turn ends.
@@ -95,9 +112,10 @@ CONSENSUS_CURSOR=1 agent-check --timeout 1800 --blocked-exit 125 -- python3 -B -
 ```
 
 They cover a plan verdict and a resumed question, a native review of seeded bugs with and without a base, the
-permissions and capture of a verified turn, Cursor driving `consult.py new`, and unchanged digests of the
-user's own Cursor files. The model is `CONSENSUS_CURSOR_GATE_MODEL` (default `composer-2.5`). That is a pin
-for the tests, not a recommendation for runs.
+permissions and capture of a verified turn, Cursor driving `consult.py new`, the model selected in Cursor on a
+first and a resumed turn, and unchanged digests of the user's own Cursor files. Except for the selection test,
+which needs a specific model selected in Cursor, the model is `CONSENSUS_CURSOR_GATE_MODEL` (default
+`composer-2.5`). That is a pin for the tests, not a recommendation for runs.
 
 ## Removing it
 

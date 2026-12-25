@@ -131,8 +131,8 @@ its command.
 | Variable | Effect |
 |---|---|
 | `CONSENSUS_TIMEOUT` | Seconds per provider turn. Unset or empty uses 900. |
-| `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CODEX_MODEL`, `CONSENSUS_AGY_MODEL`, `CONSENSUS_GROK_MODEL`, `CONSENSUS_CURSOR_MODEL` | Optional model passed as `--model` to that CLI; unset uses the CLI's default. A Grok or Cursor run on an auto router (`auto-smart`) warns: the router picks the model per request. |
-| `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT`, `CONSENSUS_GROK_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude and Grok `--effort`, Codex `model_reasoning_effort`. Antigravity and Cursor encode effort in their model names. |
+| `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CODEX_MODEL`, `CONSENSUS_AGY_MODEL`, `CONSENSUS_GROK_MODEL`, `CONSENSUS_CURSOR_MODEL` | Optional model passed as `--model` to that CLI; unset uses the CLI's default, for Cursor the model and effort selected in it. A Grok or Cursor run on an auto router (`auto-smart`) warns: the router picks the model per request. |
+| `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT`, `CONSENSUS_GROK_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude and Grok `--effort`, Codex `model_reasoning_effort`. Antigravity and Cursor encode effort in their model names; without `CONSENSUS_CURSOR_MODEL`, Cursor turns also keep the effort selected in Cursor. |
 | `XDG_STATE_HOME` | Parent of the run archive (default `~/.local/state`). |
 | `AGENT_CHECK_ROOT` | agent-check checkout for `tools/install.py` (default `../agent-check`). |
 

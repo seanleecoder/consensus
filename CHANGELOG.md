@@ -5,6 +5,9 @@
 - The Cursor CLI can be the counterpart or the driver in every mode, with its own Bugbot and Security
   Review as native review ([docs](docs/cursor.md)). Consensus recognizes a driving Cursor by
   `CURSOR_CONVERSATION_ID` and does not start `cursor-agent` on macOS. Support is experimental and temporary.
+- Cursor turns use the model and effort selected in Cursor unless `CONSENSUS_CURSOR_MODEL` is set. Until now they
+  always ran on the account's default, usually an auto router, so a run can now cost more or less and counts
+  against the limits of the selected model.
 - Grok turns are also denied reads of Cursor's login, chats and project records.
 - New mode `investigate` replaces `debug`. It covers debugging, audits, decisions and
   comparisons, and ends in a conclusion, ranked options or the next experiment, never in a
