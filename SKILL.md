@@ -1,11 +1,11 @@
 ---
 name: consensus
-description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or an investigation (debugging, audit, decision, comparison), then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart (with verification on macOS) and an explicit outer driver in every mode; Grok Build is an optional counterpart or driver, and Cursor a driver.
+description: Reach agreement with a second harness on a fresh review, follow-up review after code changes or human replies, supplied findings, an implementation plan, or an investigation (debugging, audit, decision, comparison), then report instead of implementing. Use for consensus, second opinions or sign-off with Codex or Claude Code. Antigravity is an optional counterpart (with verification on macOS) and an explicit outer driver in every mode; Grok Build and the Cursor CLI are optional counterparts or drivers.
 ---
 
 # Consensus
 
-You are the driver: Claude Code, Codex, Grok Build or Antigravity. The counterpart
+You are the driver: Claude Code, Codex, Grok Build, Cursor or Antigravity. The counterpart
 defaults to the other of Claude Code and Codex; Antigravity is an optional
 plan/investigate/review/respond counterpart and an explicit outer driver (`--driver
 antigravity --with claude|codex|grok`) in every mode; Grok is an optional
@@ -90,8 +90,8 @@ Driver detection uses CLAUDECODE/CODEX_THREAD_ID/GROK_SESSION_ID/
 CURSOR_CONVERSATION_ID. Pass `--driver claude|codex|grok|cursor|antigravity` when several or none are set (Antigravity
 is never inferred automatically). A Grok driver always passes
 `--with claude|codex|antigravity`; an Antigravity driver always passes
-`--with claude|codex|grok`. The Cursor CLI drives `plan`, `investigate` and candidate-only
-`respond`, with an explicit `--with`; it cannot be a counterpart. In `plan`, `investigate` and candidate-only `respond`
+`--with claude|codex|grok`. A Cursor driver always passes
+`--with` too. In `plan`, `investigate` and candidate-only `respond`
 (without `--discover`), driving with Antigravity starts no headless `agy`; in
 `review` (plain or `--verify`) and `respond --discover`, the driver side runs a
 headless `agy` prompted blind review and listing while the counterpart collects
@@ -114,6 +114,10 @@ so Grok uses the model and effort configured in Grok. Set them only when the use
 asks for a specific model or effort, or when a run warns that Grok's default is an
 auto router; then ask the user which model to pin. Never copy a model name from
 these docs or the tests. See the [Grok adapter](docs/grok.md).
+
+The Cursor CLI supports every mode as counterpart or driver, except that consensus does not start it on
+macOS. Its `findings` turn is native: Cursor's own `/review-bugbot` and `/review-security` together. The model
+rules for Grok apply to `CONSENSUS_CURSOR_MODEL` too. See the [Cursor adapter](docs/cursor.md).
 
 `findings` makes two bounded provider turns plus integrity/setup overhead.
 `assess`, `ask` and `review` may take minutes too. Claude: run long calls in

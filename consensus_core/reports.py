@@ -216,6 +216,8 @@ def next_action(state, kind, run=None):
         elif driver in DEFAULT_WITH and other == 'antigravity':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as '
                     'counterpart, so that both reviews are native; Antigravity respond needs macOS on arm64)')
+        elif driver in DEFAULT_WITH and other == 'cursor':
+            swap = f' (for example cursor driving with {driver} as counterpart)'
         elif driver in DEFAULT_WITH and other == 'grok':
             swap = (f' (for example {DEFAULT_WITH[driver]} driving with {driver} as counterpart, so that both '
                     'reviews are native)')

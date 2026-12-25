@@ -106,34 +106,39 @@ def grok_env(state_root, verified=False, *, scratch=None):
     return harness_config.base_env(**QUIET_GIT, **extra)
 
 
-def check_checkout(repo, state_root):
-    """The resolved checkout must remain readable under the Grok state-root denial."""
+def check_checkout(repo, state_root, name='Grok'):
+    """The resolved checkout must remain readable under the state-root denial."""
     try:
         repo_path = platform_policy.canonical_path(repo)
         state_path = platform_policy.canonical_path(state_root)
         repo_in_state = platform_policy.path_within(repo_path, state_path, conservative=True)
         state_in_repo = platform_policy.path_within(state_path, repo_path, conservative=True)
     except (OSError, RuntimeError) as error:
-        raise Failed(f'cannot verify Grok checkout placement: {error}') from None
+        raise Failed(f'cannot verify {name} checkout placement: {error}') from None
     if repo_in_state:
-        raise Failed('Grok read denials cover the checkout inside the consensus state root; '
+        raise Failed(f'{name} read denials cover the checkout inside the consensus state root; '
                      'set XDG_STATE_HOME so the state root and checkout are disjoint')
     if state_in_repo:
         raise Failed('run artifacts must live outside the repository; set XDG_STATE_HOME accordingly')
 
 
-def deny_rules(state_root):
-    """--deny flags for every turn: deny beats allow and has no exceptions. Grok does not
-    resolve symlinks in rule text, so a rule must name the resolved path: one written through a
-    symlink never denies reads through the resolved path."""
+def denied_roots(state_root, name='Grok'):
+    """Every spelling of the state root and the home directory that a read denial must name. Rule text
+    is matched without resolving symlinks: a rule written through one never denies the resolved path."""
     home_paths = list(dict.fromkeys(str(path) for path in (
         Path.home().resolve(), platform_policy.canonical_path(Path.home()))))
     roots = list(dict.fromkeys(str(path) for path in (
         state_root, Path(state_root).resolve(), platform_policy.canonical_path(state_root))))
     for text in (*roots, *home_paths):
         if set(text) & GROK_RULE_SYNTAX:
-            raise Failed(f'{text} contains Grok permission-rule syntax ({"".join(sorted(GROK_RULE_SYNTAX))}); '
+            raise Failed(f'{text} contains {name} permission-rule syntax ({"".join(sorted(GROK_RULE_SYNTAX))}); '
                          'move it (set XDG_STATE_HOME for the state root) so that its read denial is exact')
+    return roots, home_paths
+
+
+def deny_rules(state_root):
+    """--deny flags for every turn: deny beats allow and has no exceptions."""
+    roots, home_paths = denied_roots(state_root)
     rules = [f'{tool}({root}/**)' for root in roots for tool in GROK_READ_TOOLS]
     rules += [f'{tool}({home}/{relative})' for home in home_paths
               for relative in GROK_DENIED_HOME for tool in GROK_READ_TOOLS]
@@ -196,7 +201,7 @@ def audit(events, verified):
         raise Failed(f'grok called {kind}, outside this turn\'s tool profile; turn refused')
 
 
-def final_message(events):
+def final_message(events, provider='grok'):
     """The text of the last assistant message after the last retry: the answer. Before a retry
     line Grok writes the held text of the failed or discarded model call as an assistant message,
     which is never the answer: with no assistant message after the last retry, the answer is empty.
@@ -209,7 +214,7 @@ def final_message(events):
         message = event.get('message')
         content = message.get('content') if isinstance(message, dict) else None
         if not isinstance(content, list):
-            raise Failed('grok returned a malformed assistant message')
+            raise Failed(f'{provider} returned a malformed assistant message')
         return ''.join(block.get('text', '') for block in content
                        if isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str))
     return ''
@@ -233,30 +238,30 @@ def answer_json(text):
     return text
 
 
-def accepted(out, err, expected):
-    """The stream's events, after every acceptance check of a Grok turn."""
+def accepted(out, err, expected, provider='grok', known=EVENTS):
+    """The stream's events, after every acceptance check of a turn."""
     if VOIDED.search(err or ''):
-        raise Failed(f'grok ignored a tool restriction ({VOIDED.search(err).group(0)}): '
+        raise Failed(f'{provider} ignored a tool restriction ({VOIDED.search(err).group(0)}): '
                      f'{err.strip()[:300]}; turn refused')
-    events = stream_events(out, 'grok')
+    events = stream_events(out, provider)
     if message := error_message(events):
-        raise Failed(f'grok reported an error: {message}')
-    unknown = sorted({str(e.get('type')) for e in events if e.get('type') not in EVENTS})
+        raise Failed(f'{provider} reported an error: {message}')
+    unknown = sorted({str(e.get('type')) for e in events if e.get('type') not in known})
     if unknown:
-        raise Failed(f'grok printed unsupported event types {unknown}; turn refused')
+        raise Failed(f'{provider} printed unsupported event types {unknown}; turn refused')
     results = [e for e in events if e.get('type') == 'result']
     if len(results) != 1 or events[-1].get('type') != 'result':
-        raise Failed('grok stream needs exactly one terminal result')
+        raise Failed(f'{provider} stream needs exactly one terminal result')
     result = results[0]
     if result.get('subtype') != 'success' or result.get('is_error') is not False:
-        raise Failed(f'grok turn failed: {json.dumps(result)[:600]}')
+        raise Failed(f'{provider} turn failed: {json.dumps(result)[:600]}')
     sessions = {e['session_id'] for e in events if 'session_id' in e}
     if sessions != {expected}:
-        raise Failed(f'grok reported session(s) {sorted(map(str, sessions))}, expected {expected}')
+        raise Failed(f'{provider} reported session(s) {sorted(map(str, sessions))}, expected {expected}')
     return events
 
 
-def scratch_outside(repo, state_root):
+def scratch_outside(repo, state_root, name='Grok'):
     """Allocate staging or verification scratch outside both the checkout and denied tree."""
     try:
         excluded = (platform_policy.canonical_path(repo), platform_policy.canonical_path(state_root))
@@ -272,22 +277,23 @@ def scratch_outside(repo, state_root):
                 return scratch
             scratch.cleanup()
     except (OSError, RuntimeError) as error:  # Includes check_env.Unavailable.
-        raise Failed('cannot allocate Grok scratch; set TMPDIR outside the state root and repository') from error
-    raise Failed('Grok scratch overlaps the state root or repository; set TMPDIR outside both')
+        raise Failed(f'cannot allocate {name} scratch; set TMPDIR outside the state root and repository') from error
+    raise Failed(f'{name} scratch overlaps the state root or repository; set TMPDIR outside both')
 
 
 class Staging:
-    """A per-turn read-only copy of the run files a Grok turn may read, outside the state root
+    """A per-turn read-only copy of the run files a turn may read, outside the state root
     and the repository. The prompt names the copies; their hashes are checked after the turn."""
 
-    def __init__(self, repo, state_root):
-        self.scratch = scratch_outside(repo, state_root)
+    def __init__(self, repo, state_root, name='Grok'):
+        self.name = name
+        self.scratch = scratch_outside(repo, state_root, name)
         try:
             self.root = Path(self.scratch.name).resolve(strict=True)
             self.identity = self.root.lstat()
         except (OSError, RuntimeError) as error:
             self.scratch.cleanup()
-            raise Failed('cannot stage Grok files; set TMPDIR outside the state root and repository') from error
+            raise Failed(f'cannot stage {name} files; set TMPDIR outside the state root and repository') from error
         self.mapping, self.hashes = {}, {}
 
     def add(self, source, relative):
@@ -311,6 +317,17 @@ class Staging:
                 self.add(path, Path(relative) / path.name)
         self.mapping[str(source)] = str(self.root / relative)
 
+    def alias(self, run, caller_run):
+        """Also map the run's files as the caller spelled its path."""
+        if caller_run == run:
+            return
+        for source, target in list(self.mapping.items()):
+            try:
+                rel = Path(source).relative_to(run)
+            except ValueError:
+                continue
+            self.mapping.setdefault(str(caller_run / rel), target)
+
     def seal(self):
         for path in sorted(self.root.rglob('*'), reverse=True):
             path.chmod(0o400 if path.is_file() else 0o500)
@@ -322,7 +339,7 @@ class Staging:
         return text
 
     def check(self):
-        refused = 'grok changed its staged run files during the turn; answer refused: '
+        refused = f'{self.name.lower()} changed its staged run files during the turn; answer refused: '
         try:
             root = self.root.lstat()
             if not stat.S_ISDIR(root.st_mode) or not os.path.samestat(root, self.identity):
@@ -359,10 +376,10 @@ class Staging:
         self.scratch.cleanup()
 
 
-def answer_spec(state, schema, facts):
+def answer_spec(state, schema, facts, provider='grok'):
     """What grok_check.py needs to judge a draft, from state the engine already holds (facts:
     the registered IDs): never proposal.json or initial-proposal.json."""
-    spec = {'version': GROK_ANSWER_VERSION, 'schema': schema, 'counterpart': 'grok',
+    spec = {'version': GROK_ANSWER_VERSION, 'schema': schema, 'counterpart': provider,
             'state': {key: state.get(key) for key in ('mode', 'verify', 'revision', 'plan_sha')}}
     properties = schema.get('properties', {}) if isinstance(schema, dict) else {}
     if 'proposal_sha' in properties:
@@ -423,13 +440,7 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
     staging = Staging(repo, state_root)
     try:
         stage_run_files(staging, run, state, blind, schema, verified, sources)
-        if caller_run != run:
-            for source, target in list(staging.mapping.items()):
-                try:
-                    rel = Path(source).relative_to(run)
-                except ValueError:
-                    continue
-                staging.mapping.setdefault(str(caller_run / rel), target)
+        staging.alias(run, caller_run)
         text = (GROK_NO_RECURSION + f'The repository to investigate is {repo}. Run files outside it are read-only '
                 f'copies under {staging.root}.\n' + preamble + prompt)
         if schema:
@@ -460,7 +471,7 @@ def grok_turn(run, state, session, prompt, schema, scope, capture=None, *, side=
         if verified:
             capture.update(command_events('grok', events, validator=validator))
         answer = final_message(events)
-        state['grok_turn_model'] = model_record(events)
+        state['turn_model'] = model_record(events)
     finally:
         staging.cleanup()
     if limits is not None:

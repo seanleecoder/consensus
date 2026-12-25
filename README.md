@@ -19,7 +19,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 | Claude Code ↔ Codex | review, respond, plan, investigate | Supported |
 | Antigravity (`agy`) | plan, investigate and review; respond and `--verify` on macOS arm64; and explicit `--driver antigravity --with claude\|codex\|grok` across all modes (headless `agy` for discovery only) | Experimental ([docs](docs/antigravity.md)) |
 | Grok Build (`grok`) | plan, investigate, review (plain or `--verify`) and respond, as counterpart or driver; blind reviews are always prompted | Experimental ([live gates](docs/grok.md#live-gates)) |
-| Cursor CLI (`cursor-agent`) | driver only, in plan, investigate and respond without `--discover`; needs `--with` | Experimental |
+| Cursor CLI (`cursor-agent`) | plan, investigate, review (plain or `--verify`) and respond, as counterpart or driver, with native Bugbot and Security Review; not started on macOS | Experimental, temporary ([docs](docs/cursor.md)) |
 
 ## Requirements
 
@@ -114,7 +114,8 @@ its command.
   writable scratch via `TMPDIR`, denied repository/`.git` writes, network
   disabled) alongside deny rules and staging; on Linux and Termux, Grok stays
   on `GROK_SANDBOX=off` (Android requires the guarded text wrapper and refuses
-  the ELF binary). In every mode
+  the ELF binary). Cursor runs with its own sandbox off, in an empty directory with a private
+  home ([docs](docs/cursor.md#isolation)). In every mode
   `consult.py` hashes the repository before and after each turn and aborts the
   run if anything changed; this detects changes, it does not contain them
   ([troubleshooting](references/troubleshooting.md)). Do not run it on a
@@ -130,8 +131,8 @@ its command.
 | Variable | Effect |
 |---|---|
 | `CONSENSUS_TIMEOUT` | Seconds per provider turn. Unset or empty uses 900. |
-| `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CODEX_MODEL`, `CONSENSUS_AGY_MODEL`, `CONSENSUS_GROK_MODEL` | Optional model passed as `--model` to that CLI; unset uses the CLI's default. A Grok run on an auto router (`auto-smart`) warns: the router picks the model per request. |
-| `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT`, `CONSENSUS_GROK_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude and Grok `--effort`, Codex `model_reasoning_effort`. Antigravity encodes effort in its model names. |
+| `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CODEX_MODEL`, `CONSENSUS_AGY_MODEL`, `CONSENSUS_GROK_MODEL`, `CONSENSUS_CURSOR_MODEL` | Optional model passed as `--model` to that CLI; unset uses the CLI's default. A Grok or Cursor run on an auto router (`auto-smart`) warns: the router picks the model per request. |
+| `CONSENSUS_CLAUDE_EFFORT`, `CONSENSUS_CODEX_EFFORT`, `CONSENSUS_GROK_EFFORT` | Optional effort level (`low`, `medium`, `high`, …): Claude and Grok `--effort`, Codex `model_reasoning_effort`. Antigravity and Cursor encode effort in their model names. |
 | `XDG_STATE_HOME` | Parent of the run archive (default `~/.local/state`). |
 | `AGENT_CHECK_ROOT` | agent-check checkout for `tools/install.py` (default `../agent-check`). |
 
@@ -164,6 +165,7 @@ The adapters depend on specific CLI flags and JSON event shapes (for example
 | Codex CLI | 0.172.0 (Termux live gates); 0.179.0 (macOS arm64 full live gates under Seatbelt `consensus_verify`, `gpt-6-luna` medium, plus `CodexCapture`) |
 | Antigravity | 1.5.25 for read-only mode; macOS `agy 1.6.0` read-only driver/counterpart observed, macOS `agy 1.6.2` `--verify` gates passed for all three workflows (`gemini-4-hydrogen-low`) |
 | Grok Build | 2.0.13 (offline fixture baseline); macOS `2.0.25` verified under built-in `--sandbox read-only` |
+| Cursor CLI | 2026.12.23 (Termux) |
 
 Newer versions are not blocked; each run records the CLI it used.
 On macOS, Codex's verified inline Seatbelt profile and

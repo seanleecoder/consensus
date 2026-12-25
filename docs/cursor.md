@@ -1,0 +1,106 @@
+# Cursor CLI as a consensus provider
+
+**Experimental, and meant to be temporary.** The legacy Cursor CLI (`cursor-agent`) can be the
+counterpart in every mode and can drive every mode. It is here for accounts that cannot use
+[Grok Build](grok.md) yet; see [Removing it](#removing-it). The adapter was developed against
+`cursor-agent` 2026.12.23 on Termux.
+
+```sh
+# Claude Code or Codex driving, Cursor as counterpart:
+python3 -I -B ~/.claude/skills/consensus/consult.py new --mode review --with cursor --base origin/main \
+  --title "Review" </dev/null
+# Cursor driving (CURSOR_CONVERSATION_ID identifies it); --with is always explicit:
+python3 -I -B ~/.agents/skills/consensus/consult.py new --mode plan --with codex --title "Plan" </dev/null
+```
+
+Consensus does not start `cursor-agent` on macOS yet, because its live gates have only run on Termux.
+Cursor can still drive `plan`, `investigate` and `respond` without `--discover` there: those modes
+start no headless Cursor.
+
+## Native review
+
+The first `findings` turn sends one message with Cursor's own two review commands:
+
+```text
+/review-bugbot and /review-security: run both reviews on the branch changes in the repository at REPO, with commit SHA as the base branch.
+```
+
+Without a base it asks for `only the uncommitted changes`. The review counts as native, like Claude's
+`/code-review` and Codex's `review`, and can narrow a follow-up's discovery. Consensus accepts it only when
+the event stream proves that
+
+- Bugbot and Security Review each ran exactly once, in the foreground, on exactly this repository and base;
+- both returned a report, and neither opened with "could not …". "The diff is empty" is accepted only when
+  local Git agrees that there is nothing to review;
+- the main agent did nothing else.
+
+`sources/<side>-review.md` holds both full reports, not the main agent's summary. The
+wording matters. A prompt with `Full Repository Path:` or `Diff:` lines makes `/review-bugbot` take itself
+for the reviewer, and Bugbot never runs. A checkout with its own skill or command named `review-bugbot` or
+`review-security` replaces Cursor's, so consensus refuses to review it with Cursor.
+
+## Model selection
+
+Leave `CONSENSUS_CURSOR_MODEL` unset to use Cursor's default. Effort is part of Cursor's model names, so
+there is no effort variable. The default can be an auto router, which picks a model per request. The run
+then warns once, as [for Grok](grok.md#model-selection). `state.json` records the reported model of every
+turn in `cursor_models`.
+
+## Isolation
+
+- **Fixed directories.** Each side of a run has `RUN/cursor/<side>/{cwd,config,home}`. Cursor files a chat
+  under its config directory and working directory, and it reports success for a session it cannot find.
+  So both stay the same for the whole run, and before each resume consensus checks that the chat is stored.
+- **Empty working directory.** The repository is added with `--add-dir`, so that the checkout's hooks and
+  rules do not load. The consensus state root must be outside every Git checkout.
+- **Private home.** Headless Cursor runs the user's Cursor and Claude Code hooks. During a turn `HOME`
+  holds links to everything in the real home except `.claude`, `.claude.json`, `.cursor`, `.agents`,
+  `.codex` and `.grok`. The links are removed when the turn ends.
+- **Permissions.** Reads of the state root, of login files and of other harnesses' transcripts are denied,
+  as are all edits and MCP tools. Only verified turns have a shell. Their `Shell` rules deny
+  `git push`, `git remote`, `git fetch` and any command containing `consult.py`. Rules match command text
+  only: a shell `cat` can still read a denied path, and a shell command can still write to the repository.
+  The repository tripwire is the integrity check.
+- **`--force` on verified turns.** Without it a headless Cursor refuses every command that redirects input
+  or output. Deny rules still win.
+- **Environment.** Turns receive the same allowlisted environment as Claude and Grok turns.
+- Run files are read from a staged read-only copy, and answers are prompted and validated, both
+  [as for Grok](grok.md#what-differs-from-claude-code-and-codex).
+
+## Verification capture
+
+`shellToolCall` events are read [as for Grok](grok.md#verification-capture). Cursor's shell starts in the empty
+directory, so one plain leading `cd DIR &&` is ignored when the self-check command is recognized. A command
+that moves to the background, for example at its timeout, earns no credit.
+
+## Termux
+
+`cursor-agent` on `PATH` must be a wrapper script that execs through `seccomp-exec.py`. Cursor's own launcher
+is a script too, but without that guard its Landlock sandbox can reboot the phone. Consensus refuses
+anything else on Android.
+
+### Resume on Termux
+
+Cursor's bundle keeps a fallback directory under `/tmp`, which Termux does not have, so `--resume` fails with
+an error that names `/tmp`. Set the constant in the installed `index.js` to Termux's own temporary directory,
+keep the original file, and repeat this after every Cursor update.
+
+## Live gates
+
+`CONSENSUS_CURSOR=1` runs `tests.test_cursor_gates` (billed). Hold `termux-wake-lock` on Android:
+
+```bash
+CONSENSUS_CURSOR=1 agent-check --timeout 1800 --blocked-exit 125 -- python3 -B -m unittest tests.test_cursor_gates -v
+```
+
+They cover a plan verdict and a resumed question, a native review of seeded bugs with and without a base, the
+permissions and capture of a verified turn, Cursor driving `consult.py new`, and unchanged digests of the
+user's own Cursor files. The model is `CONSENSUS_CURSOR_GATE_MODEL` (default `composer-2.5`). That is a pin
+for the tests, not a recommendation for runs.
+
+## Removing it
+
+Delete `consensus_core/cursor.py`, this file, `tests/test_cursor.py` and `tests/test_cursor_gates.py`. Then
+remove what `grep -rni cursor` still finds in `consensus_core/`, `tests/` and the other docs, except Grok's own mentions:
+its Cursor login, the `GROK_CURSOR_*` settings and the denied `~/.cursor` and `~/.config/cursor` paths.
+Runs that used Cursor then no longer open, like runs of any removed format.

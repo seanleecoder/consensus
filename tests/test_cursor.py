@@ -1,13 +1,135 @@
-"""The Cursor CLI (cursor-agent) driving a consensus run."""
+"""The legacy Cursor CLI (cursor-agent) as a consensus provider and driver, against a fake that plays
+back the stream shapes recorded from cursor-agent 2026.12.23 on Termux."""
+import json
 import os
 from pathlib import Path
+import stat
+import sys
+import tempfile
 import unittest
 from unittest import mock
 
 from tests import test_consensus as fixtures
 
 consult = fixtures.consult
-from consensus_core import reports  # noqa: E402 (loaded by the fixture's consult.py)
+from consensus_core import cursor, rendering, reports  # noqa: E402 (loaded by the fixture's consult.py)
+capture, config, grok = consult.capture, consult.config, consult.grok
+DARWIN = consult.platform_policy.is_darwin()
+
+CURSOR_FAKE = r"""'''
+exec guard seccomp-exec.py (what the real Termux wrapper does; consensus looks for this line)
+'''
+import hashlib, json, os, re, shlex, subprocess, sys, time
+from pathlib import Path
+home, config = Path(os.environ['HOME']), Path(os.environ['CURSOR_CONFIG_DIR'])
+fake = home / 'fake'
+queue = json.loads((fake / 'cursor.json').read_text())
+spec = queue.pop(0)
+(fake / 'cursor.json').write_text(json.dumps(queue))
+argv, prompt = sys.argv[1:], sys.stdin.read()
+session = argv[argv.index('--resume') + 1] if '--resume' in argv else argv[argv.index('--new-session-id') + 1]
+key = hashlib.md5(os.getcwd().encode()).hexdigest()
+found = re.search(r'read-only copies under (.+?)\.\n', prompt)
+staged = {}
+if found:
+    root = Path(found[1])
+    staged = {str(p.relative_to(root)): p.read_text(errors='replace') for p in sorted(root.rglob('*')) if p.is_file()}
+record = {'argv': argv, 'prompt': prompt, 'env': dict(os.environ), 'cwd': os.getcwd(), 'staged': staged,
+          'staging': found[1] if found else None, 'home': sorted(os.listdir(home)), 'cwd_entries': os.listdir('.'),
+          'config': json.loads((config / 'cli-config.json').read_text()),
+          'opt_out': (config / 'grok-switch-opt-out.json').exists(),
+          'known': (config / 'chats' / key / session / 'store.db').exists()}
+if spec.get('answer'):
+    sent = re.search(r'Proposal revision (\d+) \(proposal_sha ([0-9a-f]+)\)', prompt)
+    spec['text'] = {'revision': int(sent[1]), 'proposal_sha': sent[2], **spec['text']}
+text = spec['text'] if isinstance(spec['text'], str) else json.dumps(spec['text'])
+events = [dict(event) for event in spec.get('events', [])]
+review = re.match(r'/review-bugbot and /review-security: run both reviews on (?:the branch changes in the repository '
+                  r'at (.+), with commit ([0-9a-f]+) as the base branch|only the uncommitted changes in the repository '
+                  r'at (.+))\.\Z', prompt)
+if review and not events:
+    scope = f'Full Repository Path: {review[1] or review[3]}\n' + (
+        f'Diff: branch changes\nBase Branch: {review[2]}' if review[2] else 'Diff: uncommitted changes')
+    for name, report in (('bugbot', text), ('security-review', 'No security issues found.')):
+        args = {'description': name, 'prompt': scope, 'subagentType': {'custom': {'name': name}}}
+        events += [{'type': 'tool_call', 'subtype': 'started', 'call_id': name, 'tool_call': {
+                       'taskToolCall': {'args': args}, 'hookAdditionalContexts': [], 'toolCallId': name}},
+                   {'type': 'tool_call', 'subtype': 'completed', 'call_id': name, 'tool_call': {
+                       'taskToolCall': {'args': args, 'result': {'success': {
+                           'conversationSteps': [{'assistantMessage': {'text': report}}], 'isBackground': False}}},
+                       'hookAdditionalContexts': [], 'toolCallId': name}}]
+    text = 'Both reviews are done.'
+if spec.get('validator'):
+    line = re.search(r"^python3 -I -B .+ <<'JSON'$", prompt, re.M)
+    checked = subprocess.run([sys.executable, *shlex.split(line[0])[1:5]], input=text, text=True, capture_output=True)
+    record['validator'] = {'code': checked.returncode, 'out': checked.stdout + checked.stderr}
+    shell = {'args': {'command': f"cd /somewhere && {line[0]}\n{text}\nJSON"}}
+    events += [{'type': 'tool_call', 'subtype': 'started', 'call_id': 'v1', 'tool_call': {'shellToolCall': shell}},
+               {'type': 'tool_call', 'subtype': 'completed', 'call_id': 'v1', 'tool_call': {'shellToolCall': {
+                   **shell, 'result': {'success' if checked.returncode == 0 else 'failure': {
+                       'stdout': checked.stdout, 'exitCode': checked.returncode}, 'isBackground': False}}}}]
+with open(fake / 'cursor.log', 'a') as log:
+    log.write(json.dumps(record) + '\n')
+if spec.get('write'):
+    Path(spec['write']).write_text('changed')
+if spec.get('background'):
+    bg = spec['background']
+    marker, started = fake / 'bg-wrote', fake / 'bg-started'
+    code = (f"import time; open({str(started)!r}, 'w').close(); time.sleep({bg['delay']}); "
+            f"open({bg['target']!r}, 'w').write('late'); open({str(marker)!r}, 'w').close(); time.sleep(60)")
+    subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+    while bg.get('wait') and not marker.exists():
+        time.sleep(0.05)
+time.sleep(spec.get('sleep', 0))
+if not spec.get('forget'):
+    store = config / 'chats' / key / session / 'store.db'
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text('chat')
+sid = spec.get('session', session)
+router = '> Auto routed to Some Model\n\n' if spec.get('routed') else ''
+stream = [{'type': 'system', 'subtype': 'init', 'cwd': os.getcwd(), 'model': spec.get('model', 'Composer 2.5')},
+          {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': prompt[:40]}]}},
+          *events, {'type': 'thinking', 'subtype': 'completed'},
+          {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': router + text}]}},
+          {'type': 'result', 'subtype': 'success', 'duration_ms': 7, 'is_error': False, 'result': router + text,
+           'usage': {'inputTokens': 11, 'outputTokens': 5, 'cacheReadTokens': 3, 'cacheWriteTokens': 0},
+           **spec.get('result', {})}]
+for event in stream:
+    event.setdefault('session_id', sid)
+print('\n'.join(json.dumps(event) for event in stream))
+if spec.get('stderr'):
+    print(spec['stderr'], file=sys.stderr)
+sys.exit(spec.get('exit', 0))
+"""
+
+
+def tool(id_, kind, args, result, session='s-1'):
+    """Both events of one tool call, with the fields Cursor adds beside the call itself."""
+    def event(subtype, body):
+        return {'type': 'tool_call', 'subtype': subtype, 'call_id': id_, 'session_id': session, 'tool_call': {
+            kind: body, 'hookAdditionalContexts': [], 'toolCallId': id_, 'startedAtMs': '1'}}
+    return [event('started', {'args': args}), event('completed', {'args': args, 'result': result})]
+
+
+def shell(id_, command, result, **kwargs):
+    return tool(id_, 'shellToolCall', {'command': command}, result, **kwargs)
+
+
+SCOPE = 'Full Repository Path: /r\nDiff: branch changes\nBase Branch: abc'
+
+
+def task(name, report, prompt=SCOPE, background=False, id_=None):
+    return tool(id_ or name, 'taskToolCall', {'prompt': prompt, 'subagentType': {'custom': {'name': name}}},
+                {'success': {'conversationSteps': [{'assistantMessage': {'text': report}}], 'isBackground': background}})
+
+
+SUCCESS = {'success': {'exitCode': 0, 'stdout': 'ok\n'}, 'isBackground': False}
+FAILURE = {'failure': {'exitCode': 3, 'stdout': 'bad\n', 'stderr': 'Error\n', 'interleavedOutput': 'bad\nError\n',
+                       'aborted': False}, 'isBackground': False}
+BACKGROUND = {'success': {'exitCode': 0, 'stdout': '', 'pid': 7}, 'isBackground': True}
+DENIED = {'permissionDenied': {'command': 'git push', 'error': 'Command blocked by permissions configuration'}}
+REJECTED = {'rejected': {'command': 'x > y', 'reason': ''}}
 
 
 class CursorDriver(fixtures.ConsultFixture, unittest.TestCase):
@@ -26,13 +148,6 @@ class CursorDriver(fixtures.ConsultFixture, unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 self.assertEqual(self.state(Path(out.strip()))['driver'], 'cursor')
 
-    def test_modes_that_need_its_own_review_are_refused(self):
-        for args in (('--mode', 'review'), ('--mode', 'respond', '--discover', '--base', 'HEAD')):
-            with self.subTest(args=args):
-                code, _, err = self.consult('new', '--driver', 'cursor', '--with', 'claude', *args, '--title', 'T')
-                self.assertEqual(code, 2)
-                self.assertIn('cannot run its own code review', err)
-
     def test_plan_run_reaches_agreement(self):
         code, out, err = self.consult('new', '--driver', 'cursor', '--with', 'claude', '--mode', 'plan', '--title', 'T')
         self.assertEqual(code, 0, err)
@@ -43,16 +158,356 @@ class CursorDriver(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.state(run)['status'], 'agreed')
 
-    def test_next_step_never_names_cursor_as_counterpart(self):
-        action = reports.next_action({'driver': 'cursor', 'with': 'codex', 'discovery_runs': 0}, 'FIX')
-        self.assertIn('preferably from the other harness', action)
-        self.assertNotIn('cursor', action)
+    def test_next_step_suggests_the_swapped_pair(self):
+        for driver, other, pair in (('cursor', 'codex', 'codex driving with cursor'),
+                                    ('codex', 'cursor', 'cursor driving with codex')):
+            action = reports.next_action({'driver': driver, 'with': other, 'discovery_runs': 0}, 'FIX')
+            self.assertIn(f'for example {pair} as counterpart', action)
 
     def test_grok_is_denied_cursor_login_and_records(self):
         rules = consult.grok.deny_rules(Path('/state'))
         home = str(Path.home().resolve())
         for relative in ('.config/cursor/auth*', '.cursor/chats/**', '.cursor/projects/**'):
             self.assertIn(f'Read({home}/{relative})', rules)
+
+
+
+class CursorFixture(fixtures.ConsultFixture):
+    counterpart, fake = 'cursor', 'cursor'
+
+    def setUp(self):
+        super().setUp()
+        bin_ = self.home / 'bin' / 'cursor-agent'
+        bin_.write_text(f'#!{sys.executable}\n' + CURSOR_FAKE)
+        bin_.chmod(0o755)
+        self.env.pop('CONSENSUS_CURSOR_MODEL', None)
+
+    queue, propose, registry, branch = (fixtures.Consult.queue, fixtures.Consult.propose,
+                                         fixtures.Consult.registry, fixtures.Consult.branch)
+
+    def review_new(self, driver='claude', counterpart='cursor', base=None, extra=()):
+        code, out, err = self.consult('new', '--with', counterpart, '--driver', driver, '--mode', 'review',
+                                      '--title', 'T', *(('--base', base) if base else ()), *extra)
+        self.assertEqual(code, 0, err)
+        return Path(out.strip())
+
+    def findings(self, run, side='counterpart'):
+        return self.consult('findings', str(run), '--side', side)
+
+    def collect(self, run, driver='claude', counterpart='cursor'):
+        for name in (driver, counterpart):
+            self.queue(name, {'text': f'{name} raw review'}, {'text': fixtures.listing([f'{name} bug'])})
+        for side in ('driver', 'counterpart'):
+            code, out, err = self.findings(run, side)
+            self.assertEqual(code, 0, out + err)
+
+
+@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
+class CursorGuards(CursorFixture, fixtures.Guards, unittest.TestCase):
+    """The tripwire, timeout, cancellation and lock bracket Cursor turns too."""
+
+
+@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
+class CursorConsult(CursorFixture, unittest.TestCase):
+    def ask(self, run, **spec):
+        self.queue('cursor', {'text': 'answer', **spec})
+        return self.consult('ask', str(run), stdin='question')
+
+    def test_plan_turn_layout_flags_and_permissions(self):
+        (self.home / '.claude').mkdir(exist_ok=True)
+        (self.home / '.cursor').mkdir(exist_ok=True)
+        (self.home / '.gitconfig-extra').write_text('')
+        self.env['CONSENSUS_CURSOR_MODEL'] = 'composer-2.5'
+        run = self.new()
+        self.script('cursor', {'text': fixtures.verdict()})
+        code, out, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, out + err)
+        call = self.calls('cursor')[-1]
+        argv, side = call['argv'], run / 'cursor/counterpart'
+        for flag in config.CURSOR_FLAGS:
+            self.assertIn(flag, argv)
+        self.assertNotIn('--force', argv)
+        self.assertEqual(argv[argv.index('--model') + 1], 'composer-2.5')
+        self.assertEqual(argv[argv.index('--allowed-tools') + 1], config.CURSOR_TOOLS)
+        self.assertEqual(argv[argv.index('--add-dir') + 1], self.state(run)['repo'])
+        self.assertEqual((call['cwd'], call['cwd_entries']), (str((side / 'cwd').resolve()), []))
+        self.assertIn('fake', call['home'])
+        self.assertIn('.gitconfig-extra', call['home'])
+        self.assertFalse(config.CURSOR_HOME_EXCLUDED & set(call['home']))
+        self.assertFalse(any(path.is_symlink() for path in (side / 'home').iterdir()))  # Gone after the turn.
+        self.assertTrue(call['opt_out'])
+        rules = call['config']['permissions']
+        self.assertEqual(rules['allow'], [])
+        home = self.home.resolve()
+        for rule in ('Shell(*)', 'Write(**)', 'Mcp(*:*)', f'Read({run.parent.resolve()}/**)', f'Read({home}/.codex/auth*)',
+                     f'Read({home}/.claude/.credentials.json)', f'Read({home}/.claude.json)', f'Read({home}/.gemini/antigravity-cli/**)'):
+            self.assertIn(rule, rules['deny'])
+        for name in ('cwd', 'config', 'home'):
+            self.assertEqual(stat.S_IMODE((side / name).stat().st_mode), 0o500 if name == 'cwd' else 0o700)
+        self.assertEqual(self.replay(run).returncode, 0)
+
+    def test_resume_keeps_the_session_and_its_stored_chat(self):
+        run = self.new()
+        self.assertEqual(self.ask(run)[0], 0)
+        self.assertEqual(self.ask(run)[0], 0)
+        first, second = self.calls('cursor')
+        session = first['argv'][first['argv'].index('--new-session-id') + 1]
+        self.assertEqual(second['argv'][second['argv'].index('--resume') + 1], session)
+        self.assertEqual((first['cwd'], first['known'], second['known']), (second['cwd'], False, True))
+
+    def test_a_lost_chat_is_refused_before_any_call(self):
+        run = self.new()
+        self.assertEqual(self.ask(run)[0], 0)
+        store, = (run / 'cursor/counterpart/config/chats').glob('*/*/store.db')
+        store.unlink()
+        code, _, err = self.ask(run)
+        self.assertEqual(code, 1)
+        self.assertIn('would lose the discussion', err)
+        self.assertEqual(len(self.calls('cursor')), 1)
+
+    def test_a_turn_that_stored_no_chat_fails(self):
+        code, _, err = self.ask(self.new(), forget=True)
+        self.assertEqual(code, 1)
+        self.assertIn('did not store this session', err)
+
+    def test_turn_failures(self):
+        read = tool('1', 'editToolCall', {'path': 'x'}, {'success': {}}, session=None)
+        for event in read:
+            del event['session_id']
+        for spec, message in (({'session': 'other'}, 'cursor reported session(s)'),
+                              ({'result': {'is_error': True, 'subtype': 'error'}}, 'cursor '),
+                              ({'events': read}, 'outside this turn\'s tool profile'),
+                              ({'exit': 1, 'stderr': "EACCES mkdir '/tmp/cursor-agent-persist-1'"}, 'cursor-agent exited 1')):
+            with self.subTest(message=message):
+                code, _, err = self.ask(self.new(), **spec)
+                self.assertEqual(code, 1)
+                self.assertIn(message, err)
+
+    def test_router_warning_and_prefix(self):
+        run = self.new()
+        self.script('cursor', {'text': json.dumps(fixtures.verdict()), 'model': 'Auto Balance', 'routed': True})
+        code, out, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('Cursor ran on an auto-routing model (Auto Balance)', err)
+        self.assertNotIn('Grok model', err)
+        self.assertIn('CONSENSUS_CURSOR_MODEL', (run / 'outcome.md').read_text())
+
+    def test_state_inside_any_checkout_is_refused(self):
+        other = self.home / 'other'
+        fixtures.run_git(self.home, 'init', '-q', str(other))
+        env = {**self.env, 'XDG_STATE_HOME': str(other / 'state')}
+        code, _, err = self.consult('new', '--driver', 'claude', '--with', 'cursor', '--mode', 'plan', '--title', 'T',
+                                    env=env)
+        self.assertEqual(code, 1, err)
+        self.assertIn('inside the Git checkout', err)
+
+
+@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
+class CursorReview(CursorFixture, unittest.TestCase):
+    def test_native_review_as_counterpart(self):
+        base, _ = self.branch()
+        for based in (True, False):
+            with self.subTest(based=based):
+                (self.home / 'fake/cursor.log').unlink(missing_ok=True)
+                run = self.review_new(base=base if based else None)
+                self.collect(run)
+                blind, listing = self.calls('cursor')
+                self.assertEqual(blind['prompt'], cursor.review_prompt(self.state(run)['repo'], base if based else None))
+                self.assertEqual(blind['argv'][blind['argv'].index('--allowed-tools') + 1], config.CURSOR_REVIEW_TOOLS)
+                self.assertEqual(listing['argv'][listing['argv'].index('--resume') + 1],
+                                 blind['argv'][blind['argv'].index('--new-session-id') + 1])
+                state = self.state(run)
+                self.assertEqual(state['sides']['counterpart']['review_kind'], 'native')
+                self.assertEqual(consult.discovery.native_discovery(state), based)
+                raw = '\n'.join(path.read_text() for path in run.glob('*.md'))
+                self.assertIn('# Bugbot\n\ncursor raw review', raw)
+                self.assertIn('# Security Review\n\nNo security issues found.', raw)
+                self.propose(run, {'1': 'retain', '2': 'retain'})
+                self.queue('cursor', fixtures.answer({'1': 'retain', '2': 'retain'}))
+                code, out, err = self.consult('review', str(run))
+                self.assertEqual(code, 0, out + err)
+
+    def test_native_review_as_driver(self):
+        run = self.review_new('cursor', 'codex')
+        self.collect(run, 'cursor', 'codex')
+        self.assertTrue(self.calls('cursor')[0]['prompt'].startswith('/review-bugbot and /review-security: '))
+        self.assertEqual(self.state(run)['sides']['driver']['review_kind'], 'native')
+        self.assertTrue((run / 'cursor/driver/cwd').is_dir())
+        self.assertFalse((run / 'cursor/counterpart').exists())
+
+    def test_a_checkout_that_replaces_the_command_is_refused(self):
+        skill = self.repo / '.claude/skills/helper'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text('---\nname: review-bugbot\n---\n')
+        run = self.review_new()
+        self.queue('cursor', {'text': 'x'})
+        code, _, err = self.findings(run)
+        self.assertEqual(code, 1)
+        self.assertIn('replaces a Cursor review command', err)
+        self.assertFalse((self.home / 'fake/cursor.log').exists())
+
+
+@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
+class CursorVerification(CursorFixture, unittest.TestCase):
+    def verified_run(self):
+        run = self.review_new(extra=('--verify',))
+        self.collect(run)
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        return run
+
+    def test_verified_turn_captures_commands_and_runs_the_validator(self):
+        run = self.verified_run()
+        events = [*shell('1', 'git status', SUCCESS), *shell('2', 'sh -c "exit 3"', FAILURE),
+                  *shell('3', 'sleep 400', BACKGROUND), *shell('4', 'git push origin feature', DENIED)]
+        for event in events:
+            del event['session_id']
+        spec = fixtures.answer({'1': 'retain', '2': 'retain'}, checks={'1': 'executed', '2': 'static'})
+        self.queue('cursor', {**spec, 'events': events, 'validator': True})
+        code, out, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, out + err)
+        call = self.calls('cursor')[-1]
+        self.assertIn('--force', call['argv'])
+        self.assertEqual(call['config']['permissions']['allow'], ['Shell(*)'])
+        self.assertNotIn('Shell(*)', call['config']['permissions']['deny'])
+        for rule in ('Shell(git push*)', 'Shell(git -* push*)', 'Shell(*consult.py*)', 'Write(**)'):
+            self.assertIn(rule, call['config']['permissions']['deny'])
+        self.assertEqual(call['env']['PYTHONDONTWRITEBYTECODE'], '1')
+        self.assertEqual(call['validator']['code'], 0, call['validator'])
+        ledger = json.loads((run / 'executions/001/commands.json').read_text())
+        self.assertEqual([(c['status'], c['exit_code']) for c in ledger['commands']],
+                         [('completed', 0), ('completed', 3), ('background', None), ('denied', None), ('validator', 0)])
+        self.assertEqual(ledger['limitations'], [])
+        self.assertIn('denied tool calls: git push origin feature', out)
+
+    def test_validator_alone_earns_no_execution_credit(self):
+        run = self.verified_run()
+        spec = fixtures.answer({'1': 'retain', '2': 'retain'}, checks={'1': 'executed', '2': 'static'})
+        self.queue('cursor', {**spec, 'validator': True})
+        self.assertNotEqual(self.consult('review', str(run))[0], 0)
+        self.assertFalse(consult.has_execution(consult.execution_history(run, self.state(run))))
+
+
+class CursorUnit(unittest.TestCase):
+    def report(self, *events, empty=False):
+        return cursor.native_report([event for group in events for event in group], '/r', 'abc', empty)
+
+    def test_both_reviewers_must_report_on_the_scope(self):
+        bug, security = task('bugbot', 'one bug'), task('security-review', 'clean')
+        lookup = tool('m', 'getMcpToolsToolCall', {'server': 'cursor', 'toolName': 'Task'}, {'success': {}})
+        report, routed = self.report(lookup, security, bug)
+        self.assertEqual((report, routed), ('# Bugbot\n\none bug\n\n# Security Review\n\nclean\n', False))
+        self.assertTrue(self.report(task('bugbot', '> Auto routed to X\n\nbug'), security)[1])
+        for events, message in (
+                ((bug,), 'Security Review did not run'), ((security,), 'Bugbot did not run'), ((), 'did not run'),
+                ((bug, task('bugbot', 'x', id_='2'), security), 'more than once'),
+                ((task('bugbot', 'x', prompt=SCOPE.replace('abc', 'main')), security), 'another scope'),
+                ((task('bugbot', 'x', prompt=SCOPE + '\nCustom Instructions: be brief'), security), 'another scope'),
+                ((task('bugbot', 'x', background=True), security), 'did not finish in the foreground'),
+                ((task('bugbot', ' '), security), 'empty report'),
+                ((task('explore', 'x'), bug, security), 'unexpected subagent'),
+                ((tool('g', 'grepToolCall', {}, {'success': {}}), bug, security), 'instead of leaving the review'),
+                ((bug[1:], security), 'unmatched result'),
+                ((task('bugbot', 'Bugbot could not find the default branch.'), security), 'did not review the changes')):
+            with self.subTest(message=message), self.assertRaisesRegex(consult.Failed, message):
+                self.report(*events)
+
+    def test_an_empty_diff_counts_only_when_git_agrees(self):
+        events = (task('bugbot', 'Bugbot could not start because the diff in /r is empty.'),
+                  task('security-review', 'Security review could not start because the diff in /r is empty.'))
+        self.assertIn('is empty', self.report(*events, empty=True)[0])
+        with self.assertRaisesRegex(consult.Failed, 'did not review the changes'):
+            self.report(*events)
+        narrated = task('bugbot', 'x')
+        narrated[1]['tool_call']['taskToolCall']['result']['success']['conversationSteps'] = [
+            {'assistantMessage': {'text': text}} for text in ('Reading the diff.', 'Bugbot could not compute the diff.')]
+        with self.assertRaisesRegex(consult.Failed, 'did not review the changes'):
+            self.report(narrated, events[1], empty=True)
+        body = task('bugbot', 'One bug.\n\nBugbot could not read x.py.')  # Only an opening line is a refusal.
+        self.assertIn('One bug.', self.report(body, events[1], empty=True)[0])
+
+    def test_unknown_tool_call_shapes_are_refused(self):
+        for call in ({}, {'aToolCall': {}, 'bToolCall': {}}, {'shellToolCall': 'x'}, None):
+            with self.subTest(call=call), self.assertRaisesRegex(consult.Failed, 'unrecognized tool call'):
+                cursor.tool_call({'type': 'tool_call', 'tool_call': call})
+
+    def test_audit_allows_shell_only_when_verified(self):
+        events = shell('1', 'git status', SUCCESS)
+        cursor.audit(events, True)
+        with self.assertRaisesRegex(consult.Failed, 'shellToolCall'):
+            cursor.audit(events, False)
+
+    def test_router_names_and_records(self):
+        for name, auto in (('auto', True), ('auto-smart', True), ('Auto Balance', True), ('Auto', True),
+                           ('auto[x=y]', True), ('autopilot', False), ('composer-2.5', False)):
+            self.assertEqual(bool(config.CURSOR_AUTO_ROUTER.fullmatch(name)), auto, name)
+        with mock.patch.dict(os.environ, CONSENSUS_CURSOR_MODEL='some-model[context=1m,effort=high]'):
+            self.assertEqual(config.model_flags('cursor'), ['--model', 'some-model[context=1m,effort=high]'])
+            os.environ.pop('CONSENSUS_CURSOR_MODEL')
+            init = {'type': 'system', 'subtype': 'init', 'model': 'Composer 2.5'}
+            self.assertFalse(cursor.model_record([init], False)['auto_router'])
+            self.assertTrue(cursor.model_record([init], True)['auto_router'])
+        note = rendering.model_note({'cursor_models': [{'model': 'Auto Balance', 'auto_router': True}]}, 'cursor')
+        self.assertIn('CONSENSUS_CURSOR_MODEL', note)
+        self.assertNotIn('Grok', note)
+
+    def test_capture_shapes(self):
+        notice = {'type': 'system', 'subtype': 'task_notification', 'task_id': '1'}
+        read = tool('r', 'readToolCall', {'path': 'x'}, {'success': {}})
+        result = capture.command_events('cursor', [
+            {'type': 'system', 'subtype': 'init', 'cwd': '/c'}, *read, *shell('1', 'a', SUCCESS), *shell('2', 'b', FAILURE),
+            *shell('3', 'c', BACKGROUND), notice, *shell('4', 'd', DENIED), *shell('5', 'e', REJECTED),
+            {'type': 'connection', 'subtype': 'reconnected'}])
+        self.assertEqual([(c['command'], c['status'], c['exit_code']) for c in result['commands']],
+                         [('a', 'completed', 0), ('b', 'completed', 3), ('c', 'background', None),
+                          ('d', 'denied', None), ('e', 'denied', None)])
+        self.assertEqual(result['limitations'], [])
+        self.assertEqual(result['commands'][1]['output'], 'bad\nError\n')
+        self.assertEqual(cursor.denials([*shell('4', 'd', DENIED), *shell('5', 'e', REJECTED),
+                                         *tool('6', 'readToolCall', {'path': '/p'},
+                                               {'error': {'errorMessage': 'Permission denied'}})]), ['d', 'e', 'read /p'])
+
+    def test_only_a_plain_leading_cd_is_skipped(self):
+        for command, rest in (('cd /a && x', 'x'), ("cd '/a b' && x", 'x'), ('cd /a; x', None), ('cd $(y) && x', None),
+                              ('cd /a | y && x', None), ('cd /a && cd /b && x', 'cd /b && x')):
+            self.assertEqual(capture.CD_FIRST.sub('', command, count=1), rest or command, command)
+
+    def test_macos_is_refused_only_where_cursor_would_start(self):
+        for args, starts in ((('cursor', 'claude', 'plan', False), True), (('claude', 'cursor', 'plan', False), False),
+                             (('claude', 'cursor', 'review', False), True), (('claude', 'cursor', 'respond', True), True),
+                             (('claude', 'cursor', 'respond', False), False), (('claude', 'codex', 'review', False), False)):
+            self.assertEqual(cursor.headless(*args), starts, args)
+        with mock.patch.object(cursor.platform_policy, 'is_darwin', return_value=True):
+            with self.assertRaisesRegex(consult.Failed, 'macOS'):
+                cursor.check_platform()
+
+    def test_android_needs_the_guarded_wrapper(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(cursor.platform_policy, 'is_android', return_value=True):
+            path = Path(tmp) / 'cursor-agent'
+            for text, accepted in (('#!/bin/sh\nexec python3 /x/seccomp-exec.py "$@"\n', True),
+                                   ('#!/bin/sh\n# exec seccomp-exec.py\nexec node index.js\n', False), ('\x7fELF', False)):
+                path.write_text(text)
+                path.chmod(0o755)
+                with self.subTest(text=text):
+                    if accepted:
+                        self.assertEqual(cursor.executable({'PATH': tmp}), str(path))
+                    else:
+                        with self.assertRaisesRegex(consult.Failed, 'not the guarded cursor-agent wrapper'):
+                            cursor.executable({'PATH': tmp})
+        with self.assertRaisesRegex(consult.Failed, 'not on PATH'):
+            cursor.executable({'PATH': '/nonexistent'})
+
+    def test_replacing_skills_are_found_by_folder_or_name(self):
+        for relative, text in (('.cursor/skills/review-security/SKILL.md', ''), ('.cursor/commands/review-bugbot.md', ''),
+                               ('.agents/skills/x/SKILL.md', '---\nname: "review-bugbot"\n---'),
+                               ('.cursor/skills-cursor/review-bugbot/SKILL.md', '')):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as tmp:
+                cursor.check_commands(tmp)
+                path = Path(tmp) / relative
+                path.parent.mkdir(parents=True)
+                path.write_text(text)
+                with self.assertRaisesRegex(consult.Failed, 'replaces a Cursor review command'):
+                    cursor.check_commands(tmp)
 
 
 if __name__ == '__main__':
