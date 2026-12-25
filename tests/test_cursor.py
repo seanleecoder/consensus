@@ -3,6 +3,8 @@ back the stream shapes recorded from cursor-agent 2026.12.23 on Termux."""
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -13,13 +15,11 @@ from tests import test_consensus as fixtures
 
 consult = fixtures.consult
 from consensus_core import cursor, rendering, reports  # noqa: E402 (loaded by the fixture's consult.py)
+from consensus_core.errors import Cancelled  # noqa: E402
 capture, config, grok = consult.capture, consult.config, consult.grok
 DARWIN = consult.platform_policy.is_darwin()
 
-CURSOR_FAKE = r"""'''
-exec guard seccomp-exec.py (what the real Termux wrapper does; consensus looks for this line)
-'''
-import hashlib, json, os, re, shlex, subprocess, sys, time
+CURSOR_FAKE = r"""import hashlib, json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
 home, config = Path(os.environ['HOME']), Path(os.environ['CURSOR_CONFIG_DIR'])
 fake = home / 'fake'
@@ -178,7 +178,10 @@ class CursorFixture(fixtures.ConsultFixture):
     def setUp(self):
         super().setUp()
         bin_ = self.home / 'bin' / 'cursor-agent'
-        bin_.write_text(f'#!{sys.executable}\n' + CURSOR_FAKE)
+        # Like the real Termux wrapper: a script that ends by exec'ing the guard, here the fake itself.
+        guard = bin_.with_name('seccomp-exec.py')
+        guard.write_text(CURSOR_FAKE)
+        bin_.write_text(f'#!{shutil.which("sh")}\nexec {shlex.quote(sys.executable)} {shlex.quote(str(guard))} "$@"\n')
         bin_.chmod(0o755)
         self.env.pop('CONSENSUS_CURSOR_MODEL', None)
 
@@ -425,6 +428,33 @@ class CursorUnit(unittest.TestCase):
         body = task('bugbot', 'One bug.\n\nBugbot could not read x.py.')  # Only an opening line is a refusal.
         self.assertIn('One bug.', self.report(body, events[1], empty=True)[0])
 
+    def test_malformed_reviewer_events_are_refused(self):
+        security = task('security-review', 'clean')
+        for change in ({'subtype': 'cancelled'}, {'call_id': None}, {'call_id': 'security-review'}):
+            bug = [{**event, **change} if 'subtype' not in change or event['subtype'] == 'completed' else event
+                   for event in task('bugbot', 'one bug')]
+            with self.subTest(change=change), self.assertRaises(consult.Failed):
+                self.report(security, bug)
+
+    def test_home_links_are_removed_when_linking_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, run = Path(tmp) / 'home', Path(tmp) / 'run'
+            home.mkdir()
+            run.mkdir()
+            for name in 'ab':
+                (home / name).write_text('')
+            layout, real, made = cursor.Layout(run, 'counterpart'), Path.symlink_to, []
+
+            def second_fails(path, target):
+                if made:
+                    raise Cancelled('SIGTERM')
+                made.append(path)
+                real(path, target)
+            with mock.patch.dict(os.environ, HOME=str(home)), mock.patch.object(Path, 'symlink_to', second_fails):
+                with self.assertRaises(Cancelled):
+                    cursor.launch([], '', layout, {}, None, None)
+            self.assertEqual((len(made), list(layout.home.iterdir())), (1, []))
+
     def test_unknown_tool_call_shapes_are_refused(self):
         for call in ({}, {'aToolCall': {}, 'bToolCall': {}}, {'shellToolCall': 'x'}, None):
             with self.subTest(call=call), self.assertRaisesRegex(consult.Failed, 'unrecognized tool call'):
@@ -467,9 +497,19 @@ class CursorUnit(unittest.TestCase):
                                                {'error': {'errorMessage': 'Permission denied'}})]), ['d', 'e', 'read /p'])
 
     def test_only_a_plain_leading_cd_is_skipped(self):
-        for command, rest in (('cd /a && x', 'x'), ("cd '/a b' && x", 'x'), ('cd /a; x', None), ('cd $(y) && x', None),
+        for command, rest in (('cd /a && x', 'x'), ("cd '/a b' && x", 'x'),
+                              (f'cd {shlex.quote("/u/it" + chr(39) + "s/repo")} && x', 'x'),
+                              ('cd /a; x', None), ('cd $(y) && x', None),
                               ('cd /a | y && x', None), ('cd /a && cd /b && x', 'cd /b && x')):
             self.assertEqual(capture.CD_FIRST.sub('', command, count=1), rest or command, command)
+
+    def test_the_validator_after_a_quoted_cd_earns_no_credit(self):
+        validator = ('/c/grok_check.py', '/s/answer-spec.json')
+        command = (f'cd {shlex.quote("/u/it" + chr(39) + "s/repo")} && '
+                   f'python3 -I -B {validator[0]} {validator[1]} <<\'JSON\'\n{{}}\nJSON')
+        result = capture.command_events('cursor', shell('1', command, SUCCESS), validator=validator)
+        self.assertEqual([c['status'] for c in result['commands']], ['validator'])
+        self.assertFalse(capture.has_execution([result]))
 
     def test_macos_is_refused_only_where_cursor_would_start(self):
         for args, starts in ((('cursor', 'claude', 'plan', False), True), (('claude', 'cursor', 'plan', False), False),
@@ -485,7 +525,12 @@ class CursorUnit(unittest.TestCase):
                 mock.patch.object(cursor.platform_policy, 'is_android', return_value=True):
             path = Path(tmp) / 'cursor-agent'
             for text, accepted in (('#!/bin/sh\nexec python3 /x/seccomp-exec.py "$@"\n', True),
-                                   ('#!/bin/sh\n# exec seccomp-exec.py\nexec node index.js\n', False), ('\x7fELF', False)):
+                                   ('#!/bin/sh\n# exec seccomp-exec.py\nexec node index.js\n', False),
+                                   ('#!/bin/sh\nexec node x.js "$@"\nexec python3 /x/seccomp-exec.py "$@"\n', False),
+                                   ('#!/bin/sh\nexec node index.js /x/seccomp-exec.py\n', False),
+                                   ('#!/bin/sh\nif false; then\nexec python3 /x/seccomp-exec.py\nfi\nnode x.js\n', False),
+                                   ('#!/bin/sh\nexec python3 /x/seccomp-exec.py -- \\\n  node index.js "$@"\n', True),
+                                   ('\x7fELF', False)):
                 path.write_text(text)
                 path.chmod(0o755)
                 with self.subTest(text=text):

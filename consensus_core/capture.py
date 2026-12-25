@@ -97,7 +97,7 @@ def grok_validator(command, validator):
 
 
 # One plain `cd DIR && ` in front: Cursor's shell starts in an empty directory.
-CD_FIRST = re.compile(r"""\Acd (?:'[^'\n]*'|"[^"\n$`\\]*"|[^\s;&|<>()$`'"\\]+) && """)
+CD_FIRST = re.compile(r"""\Acd (?:'[^'\n]*'|"[^"\n$`\\]*"|[^\s;&|<>()$`'"\\])+ && """)
 
 
 def shell_events(provider, events, validator=None):

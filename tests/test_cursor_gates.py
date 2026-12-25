@@ -164,8 +164,8 @@ class CursorGates(unittest.TestCase):
         env = harness_config.base_env(HOME=str(layout.home), CURSOR_CONFIG_DIR=str(layout.config))
         argv = [cursor.executable(env), *cursor.CURSOR_FLAGS, '--force', '--add-dir', str(self.repo),
                 '--model', PINNED_MODEL, '--allowed-tools', cursor.CURSOR_VERIFY_TOOLS]
-        layout.link_home()
         try:
+            layout.link_home()
             result = subprocess.run(argv, input=f'Run exactly this shell command once, then stop:\n{command}\n',
                                     text=True, capture_output=True, cwd=layout.cwd, env=env, timeout=300)
         finally:

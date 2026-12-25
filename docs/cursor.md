@@ -75,9 +75,10 @@ that moves to the background, for example at its timeout, earns no credit.
 
 ## Termux
 
-`cursor-agent` on `PATH` must be a wrapper script that execs through `seccomp-exec.py`. Cursor's own launcher
-is a script too, but without that guard its Landlock sandbox can reboot the phone. Consensus refuses
-anything else on Android.
+`cursor-agent` on `PATH` must be a wrapper script whose last command is `exec INTERPRETER … seccomp-exec.py …`,
+with no other `exec` and no `index.js` before it. Cursor's own launcher is a script too, but without that
+guard its Landlock sandbox can reboot the phone. Consensus refuses anything else on Android. The check
+catches mistakes; it does not prove that a script is safe.
 
 ### Resume on Termux
 

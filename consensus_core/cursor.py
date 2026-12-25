@@ -36,6 +36,8 @@ ROUTED = re.compile(r'\A\s*> Auto routed to [^\n]*(?:\n+|\Z)')
 REFUSED = re.compile(r'\A(?:Bugbot|Security review) could(?: not|n[\'’]t) ', re.IGNORECASE)
 EMPTY_DIFF = re.compile(r'\A(?:Bugbot|Security review) could not start because the diff in .+ is empty\.?\Z',
                         re.IGNORECASE)
+# The guard as the script that an interpreter runs, not as an argument of something else.
+GUARD = re.compile(r'exec[ \t]+"?[^\s"]+"?(?:[ \t]+-[A-Za-z]+)*[ \t]+"?[^\s"]*seccomp-exec\.py"?(?:[ \t]|\Z)')
 CALL_FIELDS = frozenset({'startedAtMs', 'completedAtMs', 'toolCallId', 'hookAdditionalContexts'})
 READS = frozenset({'readToolCall', 'grepToolCall', 'globToolCall'})
 
@@ -61,6 +63,15 @@ def check_location(repo, state_root):
                          'run; set XDG_STATE_HOME to a directory outside any checkout')
 
 
+def guarded(text):
+    """Whether a wrapper script ends by exec'ing the guard and starts Cursor no other way.
+    A check against mistakes, not a shell parser."""
+    lines = text.replace('\\\n', ' ').splitlines()
+    commands = [line for line in lines if line.strip() and not line.lstrip().startswith('#')]
+    return (text.startswith('#!') and bool(commands) and bool(GUARD.match(commands[-1]))
+            and not any(re.search(r'(?<![\w-])exec(?![\w-])|index\.js', line) for line in commands[:-1]))
+
+
 def executable(env):
     """cursor-agent on PATH. On Android only the guarded wrapper: Cursor's own launcher is a script too,
     and without the seccomp guard its Landlock sandbox can reboot this vendor kernel."""
@@ -71,10 +82,10 @@ def executable(env):
     if platform_policy.is_android():
         try:
             with open(path, 'rb') as file:
-                text = file.read(16384)
+                text = file.read()
         except OSError as error:
             raise Failed(f'cannot inspect {path}: {error.strerror or error}') from None
-        if not text.startswith(b'#!') or not re.search(rb'^[ \t]*exec[ \t][^\n#]*seccomp-exec\.py', text, re.M):
+        if not guarded(text.decode(errors='replace')):
             raise Failed(f'{path} is not the guarded cursor-agent wrapper (see docs/cursor.md); on Android consensus '
                          'never starts an unguarded Cursor')
     return path
@@ -206,6 +217,9 @@ def native_report(events, repo, base_sha, empty_scope):
         if event.get('type') != 'tool_call':
             continue
         kind, body = tool_call(event)
+        if event.get('subtype') not in ('started', 'completed') \
+                or not isinstance(event.get('call_id'), str) or not event['call_id']:
+            raise Failed(f'cursor returned a malformed {kind} event; review refused')
         args = body.get('args') if isinstance(body.get('args'), dict) else {}
         if kind == 'getMcpToolsToolCall' and (args.get('server'), args.get('toolName')) == ('cursor', 'Task'):
             continue  # The auto router looks up the Task tool before using it.
@@ -222,11 +236,11 @@ def native_report(events, repo, base_sha, empty_scope):
         if lines != expected:
             raise Failed(f'{label} was started on another scope than this run\'s; review refused: {lines[:4]}')
         if event.get('subtype') == 'started':
-            if name in started:
+            if name in started or event['call_id'] in started.values():
                 raise Failed(f'{label} was started more than once; review refused')
-            started[name] = event.get('call_id')
+            started[name] = event['call_id']
             continue
-        if name not in started or started[name] != event.get('call_id') or name in reports:
+        if name not in started or started[name] != event['call_id'] or name in reports:
             raise Failed(f'{label} has an unmatched result; review refused')
         result = body.get('result')
         success = result.get('success') if isinstance(result, dict) else None
@@ -285,8 +299,8 @@ def denials(events):
 
 def launch(argv, prompt, layout, env, raw, session):
     """The stream of one cursor-agent process; the home links exist only while it runs."""
-    layout.link_home()
     try:
+        layout.link_home()
         return bounded_result(argv, prompt, str(layout.cwd), env, raw=raw)
     except Exited as failure:
         detail = grok.error_message(lenient_events(failure.stdout or '')) or failure.stderr.strip()[-600:]
