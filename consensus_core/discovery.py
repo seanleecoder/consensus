@@ -66,6 +66,8 @@ def native_discovery(state):
 
 def inheritance_boundary(state):
     """Return whether this run replaces earlier coverage and its native anchor, if any."""
+    if state.get('mode') == 'respond' and state.get('format') == 13:
+        return True, None  # An old static-only follow-up ran no checks: earlier native coverage ends here.
     if not (ran_discovery(state) and state.get('base_sha')):
         return False, None
     if not native_discovery(state):

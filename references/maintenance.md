@@ -51,9 +51,8 @@ Replay takes the existing lock read-only, validates all registry, source and exe
 pins, and refuses a busy run, a missing lock or an unsupported in-flight format. It never
 rewrites an archive. A run can move to another parent directory while keeping its
 generated name. Successful JSON goes to stdout and diagnostics to stderr with exit 1.
-Corpus acceptance cannot accept a round containing additions. Respond corpus cases may
-provide `findings_history` in the item shape of `sources/history.json`; it is separate
-from `history`, the command-execution evidence, and defaults to `[]`.
+Corpus acceptance cannot accept a round containing additions. In a corpus case, `history`
+is the command-execution evidence and defaults to `[]`.
 
 ## Measurements
 
