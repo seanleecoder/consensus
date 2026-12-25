@@ -3,7 +3,7 @@ import json
 import textwrap
 
 from .config import (
-    GROK_AUTO_ROUTER, PROMPTED_PROVIDERS, RELATION_KEYS, SIDES,
+    CURSOR_AUTO_ROUTER, GROK_AUTO_ROUTER, PROMPTED_PROVIDERS, RELATION_KEYS, SIDES,
 )
 from .protocol import decisions
 
@@ -61,10 +61,11 @@ def review_coverage_note(state, limits=None, side=None):
     return ' '.join(notes)
 
 
-def grok_model_note(state):
-    """The warning for Grok turns that ran on an auto router, which picks the model per request
-    (possibly not a Grok model), or on an unrecorded model without an explicit non-auto choice."""
-    models = state.get('grok_models')
+def model_note(state, provider):
+    """The warning for Grok or Cursor turns that ran on an auto router, which picks the model per
+    request, or on an unrecorded model without an explicit non-auto choice."""
+    router = CURSOR_AUTO_ROUTER if provider == 'cursor' else GROK_AUTO_ROUTER
+    models = state.get(f'{provider}_models')
     if not isinstance(models, list):
         return ''
     flagged = []
@@ -73,14 +74,15 @@ def grok_model_note(state):
             continue
         model, explicit = record.get('model'), record.get('explicit')
         unknown = model == 'unknown' and not (isinstance(explicit, str) and explicit
-                                               and not GROK_AUTO_ROUTER.fullmatch(explicit))
+                                               and not router.fullmatch(explicit))
         if record.get('auto_router') is True or unknown:
             flagged.append(str(model))
     if not flagged:
         return ''
-    return (f'Grok ran on an auto-routing model ({", ".join(dict.fromkeys(flagged))}): the router picks the model per '
-            'request, which may not be a Grok model, and only the router name is recorded. Set '
-            'CONSENSUS_GROK_MODEL to a specific model for reproducible runs.')
+    other = '' if provider == 'cursor' else ', which may not be a Grok model,'
+    return (f'{provider.capitalize()} ran on an auto-routing model ({", ".join(dict.fromkeys(flagged))}): the router '
+            f'picks the model per request{other} and only the router name is recorded. Set '
+            f'CONSENSUS_{provider.upper()}_MODEL to a specific model for reproducible runs.')
 
 
 def run_notes(state):
@@ -98,7 +100,8 @@ def run_notes(state):
                        'and single-process unittest probes.')
     else:
         runner_note = ''
-    notes = [review_provenance(state), review_coverage_note(state), runner_note, grok_model_note(state)]
+    notes = [review_provenance(state), review_coverage_note(state), runner_note,
+             *(model_note(state, provider) for provider in ('grok', 'cursor'))]
     return [note for note in notes if note]
 
 
@@ -124,7 +127,7 @@ def outcome(run, state, plan, verdict, headline):
     parts = [f'# {headline}\n', f'{state["title"]} — {state["mode"]}, counterpart {state["with"]}, '
              f'{state["rounds"]} round(s), plan sha256 {state["plan_sha"][:12]}, '
              f'HEAD {(state["head"] or "none")[:12]}\n']
-    if warning := grok_model_note(state):
+    if warning := ' '.join(filter(None, (model_note(state, provider) for provider in ('grok', 'cursor')))):
         parts.append(f'**Warning:** {warning}\n')
     if open_items:
         parts.append('## Still disputed\n\n' + '\n'.join(

@@ -131,7 +131,7 @@ movement ends the run as `stalled`.
   its run directory, so `new` and mutating commands refuse paths covered by the
   checkout snapshots, including Git directories outside the working tree.
   Plan, investigate and unverified review can use a directory Git ignores as a whole,
-  with no overlapping tracked paths. Verification, Antigravity and Grok (either
+  with no overlapping tracked paths. Verification, Antigravity, Grok and a headless Cursor (either
   side) require an external run directory. Mutating commands recheck the location before creating
   a missing lock. Read-only status, list and replay remain available.
 - One counterpart per run, one counterpart thread per run: every turn resumes the same
@@ -158,5 +158,12 @@ movement ends the run as `stalled`.
   explicit value) or did not report its model without an explicit non-auto
   `CONSENSUS_GROK_MODEL`, so which model answered is unknown. Leaving the
   variable unset does not warn when Grok's configured default is a specific model.
+
+- Cursor ([adapter](../docs/cursor.md)): `is not stored for this run directory` means that Cursor would
+  silently start an empty chat, for example because the run directory was moved; start a new run.
+  `Bugbot did not run` or `was started on another scope` means that Cursor did not carry out its review
+  commands as asked; run `findings` again. `replaces a Cursor review command` names a skill or command in the
+  checkout; use another harness for that review. An error that names `/tmp` on Termux is explained under
+  [Resume on Termux](../docs/cursor.md#resume-on-termux).
 
 See [maintenance](maintenance.md) for extraction boundaries, replay, acceptance and deferred experiments.

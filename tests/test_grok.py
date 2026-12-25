@@ -525,7 +525,7 @@ class GrokUnit(unittest.TestCase):
         self.assertEqual(record(7)['model'], 'unknown')
 
     def test_model_note(self):
-        note = rendering.grok_model_note
+        note = lambda state: rendering.model_note(state, "grok")
         self.assertEqual(note({}), '')
         self.assertIn('auto-routing', note({'grok_models': [{'model': 'auto-smart', 'auto_router': True}]}))
         self.assertEqual(note({'grok_models': [{'model': 'grok-4.6', 'explicit': None, 'auto_router': False}]}), '')
@@ -585,7 +585,6 @@ class GrokUnit(unittest.TestCase):
                 found = capture.command_events('grok', [event, *shell_call('1', 'git status', SUCCESS)])
                 self.assertEqual(found['limitations'], [f'unsupported Grok event: {kind}'])
                 self.assertFalse(capture.has_execution([found]))
-        self.assertEqual(config.GROK_PLAIN_EVENTS, config.GROK_EVENTS - {'system', 'tool_call'})
         self.assertIs(grok.EVENTS, config.GROK_EVENTS)
 
     def test_validator_calls_earn_no_credit(self):
@@ -873,7 +872,7 @@ class GrokConsult(GrokFixture, unittest.TestCase):
                 self.assertIsNone(state['thread'])
                 self.assertEqual(state['status'], 'open')
                 self.assertNotIn('grok_models', state)
-                self.assertNotIn('grok_turn_model', state)
+                self.assertNotIn('turn_model', state)
 
     def test_driver_marker_and_explicit_counterpart(self):
         env = {k: v for k, v in self.env.items() if k not in ('CLAUDECODE', 'CODEX_THREAD_ID')}
@@ -1135,7 +1134,7 @@ class GrokVerification(GrokFixture, unittest.TestCase):
         self.assertIn('Read(' + str(run.parent) + '/**)', argv)
         self.assertEqual(call['env']['PYTHONDONTWRITEBYTECODE'], '1')
         self.assertIn('Begin a new verification phase', prompt)
-        self.assertIn('Claude and Grok receive only HARNESS_ENV', prompt)
+        self.assertIn('Claude, Grok and Cursor receive only HARNESS_ENV', prompt)
         self.assertEqual(call['validator']['code'], 0, call['validator'])
         self.assertIn('answer-spec.json', call['staged'])
         spec_ = json.loads(call['staged']['answer-spec.json'])

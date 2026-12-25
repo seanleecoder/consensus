@@ -293,7 +293,7 @@ class GrokLiveGates(unittest.TestCase):
                 code, out, err = self.consult('review', str(run), env=env)
                 self.assertIn(code, (0, 4), out + err)
                 recorded = self.state(run)['grok_models'][-1]
-                warned = consult.grok_model_note(self.state(run))
+                warned = consult.model_note(self.state(run), 'grok')
                 if model == 'auto-smart':
                     self.assertTrue(recorded['auto_router'], recorded)
                 if model == PINNED_MODEL:
@@ -390,7 +390,7 @@ class GrokLiveGates(unittest.TestCase):
             and 'permission policy' in str(c.get('output') or '').lower()
         ]
         self.assertTrue(consult_denials, text)
-        self.assertEqual(state['grok_turn_model']['model'], PINNED_MODEL)
+        self.assertEqual(state['turn_model']['model'], PINNED_MODEL)
 
     def test_read_tool_denials_by_resolved_path(self):
         # A read-only turn: read_file and grep on denied paths, with the home rules built from a
@@ -461,7 +461,7 @@ class GrokLiveGates(unittest.TestCase):
                              else 'error' if 'error' in (result or {}) else 'success')
                             for tool, path, pattern, result in tool_results(events)]))
         check_read_denials(events, (out, err, text), reads, greps, permitted, token, str(self.repo), canaries)
-        self.assertEqual(state['grok_turn_model']['model'], PINNED_MODEL)
+        self.assertEqual(state['turn_model']['model'], PINNED_MODEL)
 
     def test_grok_drives_consult(self):
         for counterpart in ('claude', 'codex', 'antigravity'):

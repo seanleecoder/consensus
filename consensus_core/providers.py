@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 
-from . import antigravity, discovery, grok, harness_config, platform_policy
+from . import antigravity, cursor, discovery, grok, harness_config, platform_policy
 from .capture import claude_denials, command_events, lenient_events, stream_events
 from .config import (
     CLAUDE_REVIEW_ALLOWED, CLAUDE_REVIEW_TOOLS, CLAUDE_TOOLS, CLAUDE_VERIFY_TOOLS,
@@ -197,7 +197,7 @@ def claude_turn(run, state, session, prompt, schema, scope, capture=None):
 
 
 TURN = {'codex': codex_turn, 'claude': claude_turn, 'antigravity': antigravity.antigravity_turn,
-        'grok': grok.grok_turn}
+        'grok': grok.grok_turn, 'cursor': cursor.cursor_turn}
 
 
 def side_of(state, side):

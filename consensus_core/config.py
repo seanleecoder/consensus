@@ -34,13 +34,15 @@ TIMEOUT = _timeout(os.environ.get('CONSENSUS_TIMEOUT'))
 
 # Opt-in per-provider model and effort overrides, read at each call: without one the
 # provider CLI's own default is used. Meant for cheaper live gates, or by choice.
-# Antigravity encodes effort in its model names. Grok's own default may be an auto router
+# Antigravity and Cursor encode effort in their model names. Grok's own default may be an auto router
 # (auto-smart), which picks a model per request; GROK_AUTO_ROUTER names those.
 MODEL_ENV = {'claude': 'CONSENSUS_CLAUDE_MODEL', 'codex': 'CONSENSUS_CODEX_MODEL',
-             'antigravity': 'CONSENSUS_AGY_MODEL', 'grok': 'CONSENSUS_GROK_MODEL'}
+             'antigravity': 'CONSENSUS_AGY_MODEL', 'grok': 'CONSENSUS_GROK_MODEL',
+             'cursor': 'CONSENSUS_CURSOR_MODEL'}
 EFFORT_ENV = {'claude': 'CONSENSUS_CLAUDE_EFFORT', 'codex': 'CONSENSUS_CODEX_EFFORT',
               'grok': 'CONSENSUS_GROK_EFFORT'}
 GROK_AUTO_ROUTER = re.compile(r'auto(?:[-:\[].*)?', re.IGNORECASE | re.DOTALL)  # Matched with fullmatch.
+CURSOR_AUTO_ROUTER = re.compile(r'auto(?:[-:\[\s].*)?', re.IGNORECASE | re.DOTALL)  # Also "Auto Balance".
 
 
 def _setting(name, pattern, what):
@@ -51,8 +53,8 @@ def _setting(name, pattern, what):
 
 
 def model_flags(provider):
-    model = _setting(MODEL_ENV[provider], r'[A-Za-z0-9][A-Za-z0-9._:/@\[\]=-]{0,127}',
-                     'a model name (letters, digits and ._:/@[]=-)')
+    model = _setting(MODEL_ENV[provider], r'[A-Za-z0-9][A-Za-z0-9._:/@\[\]=,-]{0,127}',
+                     'a model name (letters, digits and ._:/@[]=,-)')
     effort = _setting(EFFORT_ENV[provider], r'[a-z]{1,16}', 'an effort level such as low, medium or high') \
         if provider in EFFORT_ENV else ''
     flags = ['--model', model] if model else []
@@ -89,7 +91,7 @@ DEFAULT_WITH = {'claude': 'codex', 'codex': 'claude'}  # The other harnesses dri
 
 DRIVERS = ('claude', 'codex', 'grok', 'antigravity', 'cursor')
 
-PROVIDERS = ('claude', 'codex', 'antigravity', 'grok')
+PROVIDERS = ('claude', 'codex', 'antigravity', 'grok', 'cursor')
 
 PROMPTED_PROVIDERS = ('antigravity', 'grok')  # No native review command: blind reviews are prompted.
 
@@ -261,7 +263,6 @@ GROK_DISALLOWED_TOOLS = 'search_tool,use_tool'
 # 5xx, a dropped or refused connection or an empty or idle reply (grok 2.0.13 headless docs). The plain
 # kinds carry no tool call: capture skips them, and handles system/init and tool_call itself.
 GROK_EVENTS = frozenset({'system', 'user', 'thinking', 'assistant', 'tool_call', 'retry', 'result'})
-GROK_PLAIN_EVENTS = GROK_EVENTS - {'system', 'tool_call'}
 GROK_FLAGS = ('--output-format', 'stream-json', '--no-wait-for-background', '--no-subagents', '--no-plan',
               '--disable-web-search')
 GROK_DENY = ('Bash(git push*)', 'Bash(git remote*)', 'Bash(git fetch*)', 'Bash(*consult.py*)', 'MCPTool(*)')
@@ -274,6 +275,23 @@ GROK_ISOLATION = {'GROK_SANDBOX': 'off', 'GROK_MEMORY': '0', 'GROK_WORKFLOWS': '
                   'GROK_TELEMETRY_ENABLED': '0',
                   **{f'GROK_{source}_{kind}_ENABLED': 'false' for source in ('CLAUDE', 'CURSOR')
                      for kind in ('SKILLS', 'HOOKS', 'RULES', 'MCPS', 'AGENTS')}}
+
+# The legacy Cursor CLI (cursor.py). --force lets verified turns redirect input and output, which Cursor
+# otherwise refuses headless; deny rules still win. Like Grok's, they match command text only.
+CURSOR_FLAGS = ('-p', '--output-format', 'stream-json', '--trust', '--sandbox', 'disabled', '--single-turn',
+                '--disable-project-configs', '--disable-indexing')
+CURSOR_TOOLS = 'read_tool_call,grep_tool_call,glob_tool_call'
+CURSOR_VERIFY_TOOLS = CURSOR_TOOLS + ',shell_tool_call'
+CURSOR_REVIEW_TOOLS = CURSOR_TOOLS + ',task_tool_call,get_mcp_tools_tool_call'
+CURSOR_DENY = ('Write(**)', 'Mcp(*:*)')
+CURSOR_VERIFY_DENY = (*(f'Shell(git {at}{verb}*)' for verb in ('push', 'remote', 'fetch') for at in ('', '-* ')),
+                      'Shell(*consult.py*)')
+CURSOR_EVENTS = GROK_EVENTS | {'connection'}
+# Grok's list, plus the other harnesses' logins.
+CURSOR_DENIED_HOME = (*GROK_DENIED_HOME, '.claude/.credentials.json', '.claude.json', '.codex/auth*',
+                      '.gemini/antigravity-cli/**')
+# Top-level entries of the real home that a headless Cursor must not see: hooks, rules, skills and MCP servers.
+CURSOR_HOME_EXCLUDED = frozenset({'.claude', '.claude.json', '.cursor', '.agents', '.codex', '.grok'})
 
 CODEX_DISABLED = ('apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_use_external', 'computer_use',
                   'in_app_browser', 'multi_agent', 'hooks')
@@ -551,8 +569,8 @@ A blocked item can agree ONLY if both retain it, the driver uses a discuss threa
 you approve wording that explains the limitation. Blocked withdrawal is incomplete;
 duplicate/out-of-scope withdrawals need independent static evidence and check=static.
 
-Claude and Grok receive only HARNESS_ENV ({environment}), plus protocol settings; Codex inherits
-the driver's environment. Claude and Grok may lack project variables or toolchain setup. Do not
+Claude, Grok and Cursor receive only HARNESS_ENV ({environment}), plus protocol settings; Codex
+inherits the driver's environment. The others may lack project variables or toolchain setup. Do not
 copy credentials or BUN_OPTIONS into it. PYTHONDONTWRITEBYTECODE=1 is set for this turn.
 Pass -B explicitly on Python probes, including with -I/-E: isolated/ignore-environment
 mode ignores PYTHONDONTWRITEBYTECODE and otherwise writes __pycache__ into the tree.
@@ -733,6 +751,12 @@ execution credit and reads no run state):
 JSON
 It exits 0 when the draft passes, or names what to fix. Fix every problem and check again.
 """
+
+CURSOR_REVIEW = '/review-bugbot and /review-security: run both reviews on {scope}.'
+CURSOR_SCOPES = {'base': 'the branch changes in the repository at {repo}, with commit {base} as the base branch',
+                 'worktree': 'only the uncommitted changes in the repository at {repo}'}
+CURSOR_VERIFY_NOTE = ('Start shell commands with `cd {repo} &&`. Give each check a timeout that is long enough: a command '
+                      'that moves to the background earns no execution credit.\n')
 
 ITEM = re.compile(r'^(\d+)\.\s', re.M)
 

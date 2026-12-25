@@ -15,7 +15,7 @@ import check_env
 
 # Tests and copied-package fixtures also access the imported modules here.
 from . import (
-    antigravity, capture, config, darwin_probes, discovery, grok, integrity, metrics,
+    antigravity, capture, config, cursor, darwin_probes, discovery, grok, integrity, metrics,
     platform_policy, process, projections, protocol, providers, readiness, registry, sources,
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
@@ -51,7 +51,7 @@ from .registry import (
     pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    compact_decisions, driver_note, earlier_note, grok_model_note, listed, outcome, prompted_review, render,
+    compact_decisions, driver_note, earlier_note, listed, model_note, outcome, prompted_review, render,
     render_proposal, round_table, run_notes, suggested, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
@@ -286,8 +286,8 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         root = (Path(run) / 'executions' / f'{state["execution_attempts"]:03}').resolve()
         root.mkdir(parents=True)
         (root / 'raw.ndjson').touch()
-        scratch = (grok.scratch_outside(repo, Path(run).resolve().parent) if harness == 'grok'
-                   else verification_scratch(repo))
+        scratch = (grok.scratch_outside(repo, Path(run).resolve().parent, harness.capitalize())
+                   if harness in ('grok', 'cursor') else verification_scratch(repo))
         capture = {'raw': root / 'raw.ndjson', 'scratch': scratch.name}
         ledger_note = projections.execution_manifest(run, state, history)
         if harness == 'antigravity':
@@ -341,7 +341,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         if candidate_mode(state):
             in_scope(state)
         options = {}
-        if harness == 'grok':
+        if harness in ('grok', 'cursor'):
             options.update(side=side, **grok_inputs(run, state, prompt, schema, capture))
         elif harness == 'antigravity':
             options['side'] = side
@@ -374,7 +374,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
             cancelled = not isinstance(error, Failed)
         raise
     finally:  # A turn that failed, timed out or was cancelled may still have written.
-        observed_model = state.pop('grok_turn_model', None)
+        observed_model = state.pop('turn_model', None)
         cleanup_warning = None
         if scratch:
             try:
@@ -416,7 +416,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                     holder[key] = answered
                     holder['briefed'] = holder['briefed'] or briefing
                     if observed_model is not None:
-                        state.setdefault('grok_models', []).append({**observed_model, 'side': side, 'phase': phase})
+                        state.setdefault(f'{harness}_models', []).append({**observed_model, 'side': side, 'phase': phase})
                     if capture is not None:
                         ledger = {'turn': state['execution_attempts'], 'phase': phase, 'provider': harness,
                                   'session': answered, 'scope': state['scope'],
@@ -432,7 +432,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                                                     'raw_sha': sha256(root / 'raw.ndjson')})
                 save(run, state)
                 if observed_model is not None and answered:
-                    warn_grok_model(run, state)
+                    warn_model(run, state, harness)
         finally:
             if cleanup_warning:
                 print(f'consult: {cleanup_warning}', file=sys.stderr)
@@ -440,7 +440,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
 
 
 def grok_inputs(run, state, prompt, schema, capture):
-    """What a Grok turn may read and check, from the registry the engine holds: the pinned
+    """What a Grok or Cursor turn may read and check, from the registry the engine holds: the pinned
     sources a respond phase names (staged as read-only copies), and on verified turns the
     facts its draft check needs."""
     sources, facts = [], None
@@ -451,13 +451,13 @@ def grok_inputs(run, state, prompt, schema, capture):
     return {'sources': sources, 'facts': facts}
 
 
-def warn_grok_model(run, state):
+def warn_model(run, state, harness):
     """The auto-router warning, once per run: on stderr, keeping stdout clean, and in the transcript."""
-    note = grok_model_note(state)
-    if note and not state.get('grok_model_warned'):
+    note = model_note(state, harness)
+    if note and not state.get(f'{harness}_model_warned'):
         print(f'consult: warning: {note}', file=sys.stderr)
-        log(run, 'warning: Grok model', note)
-        state['grok_model_warned'] = True
+        log(run, f'warning: {harness.capitalize()} model', note)
+        state[f'{harness}_model_warned'] = True
         save(run, state)
 
 
@@ -514,6 +514,8 @@ def cmd_new(args):
         if args.verify and agy_counterpart:
             antigravity.require_verification()
             counterpart_state['antigravity_runner'] = darwin_probes.identity()
+    if cursor.headless(args.counterpart, args.driver, args.mode, args.discover):
+        cursor.check_platform()
     # After Antigravity's own, more specific repository refusals; before anything is created.
     check_run_location(STATE_ROOT, repo, args.verify, args.counterpart, args.driver,
                        new=True, mode=args.mode, discover=args.discover)
@@ -599,8 +601,9 @@ def check_run_location(run, repo, verify, counterpart, driver=None, *, new, mode
         repo_path = platform_policy.canonical_path(repo)
         in_checkout = platform_policy.path_within(path, repo_path, conservative=True)
         agy_driver_discovery = driver == 'antigravity' and (mode == 'review' or bool(discover))
+        cursor_headless = cursor.headless(counterpart, driver, mode, discover)
         may_ignore = (not verify and counterpart not in PROMPTED_PROVIDERS and driver != 'grok'
-                      and not agy_driver_discovery)
+                      and not agy_driver_discovery and not cursor_headless)
         allowed = (not in_checkout or may_ignore) and not any(
             platform_policy.path_within(path, directory, conservative=True)
             for directory in integrity.git_directories(repo_path))
@@ -612,6 +615,8 @@ def check_run_location(run, repo, verify, counterpart, driver=None, *, new, mode
         raise Failed(INSIDE_REPO)
     if 'grok' in (counterpart, driver):
         grok.check_checkout(repo_path, path if new else path.parent)
+    if cursor_headless:
+        cursor.check_location(repo_path, path if new else path.parent)
 
 
 @contextmanager
@@ -1438,9 +1443,6 @@ def main(argv=None):
                 parser.error('driver and counterpart must be different harnesses')
             if args.driver == 'antigravity' and args.mode not in AGY_DRIVER_MODES:
                 parser.error(f'antigravity driver supports {", ".join(AGY_DRIVER_MODES)}')
-            if args.driver == 'cursor' and (args.mode == 'review' or args.discover):
-                parser.error('a cursor driver supports plan, investigate and respond without --discover: '
-                             'consensus cannot run its own code review yet')
             if args.mode == 'respond':
                 args.verify = True
             if args.read and args.counterpart != 'antigravity':
