@@ -33,9 +33,10 @@ def _timeout(raw):
 TIMEOUT = _timeout(os.environ.get('CONSENSUS_TIMEOUT'))
 
 # Opt-in per-provider model and effort overrides, read at each call: without one the
-# provider CLI's own default is used. Meant for cheaper live gates, or by choice.
-# Antigravity and Cursor encode effort in their model names. Grok's own default may be an auto router
-# (auto-smart), which picks a model per request; GROK_AUTO_ROUTER names those.
+# provider CLI's own default is used; for Cursor, the model and effort selected in it (cursor.read_selection).
+# Meant for cheaper live gates, or by choice. Antigravity and Cursor encode effort in their model names.
+# Grok's own default may be an auto router (auto-smart), which picks a model per request; GROK_AUTO_ROUTER
+# names those.
 MODEL_ENV = {'claude': 'CONSENSUS_CLAUDE_MODEL', 'codex': 'CONSENSUS_CODEX_MODEL',
              'antigravity': 'CONSENSUS_AGY_MODEL', 'grok': 'CONSENSUS_GROK_MODEL',
              'cursor': 'CONSENSUS_CURSOR_MODEL'}

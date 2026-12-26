@@ -61,28 +61,60 @@ def review_coverage_note(state, limits=None, side=None):
     return ' '.join(notes)
 
 
-def model_note(state, provider):
-    """The warning for Grok or Cursor turns that ran on an auto router, which picks the model per
-    request, or on an unrecorded model without an explicit non-auto choice."""
+def selection_text(selection):
+    """The model selected in Cursor, from a record that may be damaged."""
+    selection = selection if isinstance(selection, dict) else {}
+    model, parameters, max_mode = (selection.get(key) for key in ('modelId', 'parameters', 'maxMode'))
+    if not isinstance(model, str) or not model:
+        return 'an unrecorded model'
+    values = [f'{item["id"]}={item["value"]}' for item in (parameters if isinstance(parameters, list) else ())
+              if isinstance(item, dict) and all(isinstance(item.get(key), str) for key in ('id', 'value'))]
+    if isinstance(max_mode, bool):
+        values.append(f'max mode={"on" if max_mode else "off"}')
+    return f'the selected {model}' + (f' ({", ".join(values)})' if values else '')
+
+
+def model_parts(state, provider):
+    """The warnings by kind: 'router' for Grok or Cursor turns on an auto router, which picks the model per
+    request, or on an unrecorded model without an explicit non-auto choice; 'replaced' for Cursor turns that
+    did not run the model selected in Cursor."""
     router = CURSOR_AUTO_ROUTER if provider == 'cursor' else GROK_AUTO_ROUTER
     models = state.get(f'{provider}_models')
     if not isinstance(models, list):
-        return ''
-    flagged = []
+        return {}
+    flagged, replaced = [], []
     for record in models:
         if not isinstance(record, dict):
             continue
+        if provider == 'cursor' and record.get('replaced') is True:
+            replaced.append(f'Cursor ran {record.get("model")} instead of {selection_text(record.get("selection"))}, '
+                            'which it did not accept.')
         model, explicit = record.get('model'), record.get('explicit')
         unknown = model == 'unknown' and not (isinstance(explicit, str) and explicit
                                                and not router.fullmatch(explicit))
         if record.get('auto_router') is True or unknown:
             flagged.append(str(model))
-    if not flagged:
+    parts = {'replaced': ' '.join(dict.fromkeys(replaced))} if replaced else {}
+    if flagged:
+        other = '' if provider == 'cursor' else ', which may not be a Grok model,'
+        parts['router'] = (f'{provider.capitalize()} ran on an auto-routing model ({", ".join(dict.fromkeys(flagged))}): '
+                           f'the router picks the model per request{other} and only the router name is recorded.')
+    return parts
+
+
+def join_model_parts(parts, provider):
+    """The warnings with what to do about them."""
+    if not parts:
         return ''
-    other = '' if provider == 'cursor' else ', which may not be a Grok model,'
-    return (f'{provider.capitalize()} ran on an auto-routing model ({", ".join(dict.fromkeys(flagged))}): the router '
-            f'picks the model per request{other} and only the router name is recorded. Set '
-            f'CONSENSUS_{provider.upper()}_MODEL to a specific model for reproducible runs.')
+    variable = f'CONSENSUS_{provider.upper()}_MODEL'
+    hint = (f'For the next run, select an available, specific model in Cursor or set {variable}.'
+            if provider == 'cursor' else f'Set {variable} to a specific model for reproducible runs.')
+    return ' '.join((*parts.values(), hint))
+
+
+def model_note(state, provider):
+    """Every model warning of the run, for the report surfaces."""
+    return join_model_parts(model_parts(state, provider), provider)
 
 
 def run_notes(state):

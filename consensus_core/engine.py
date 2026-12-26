@@ -51,7 +51,7 @@ from .registry import (
     pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    compact_decisions, driver_note, earlier_note, listed, model_note, outcome, prompted_review, render,
+    compact_decisions, driver_note, earlier_note, join_model_parts, listed, model_parts, outcome, prompted_review, render,
     render_proposal, round_table, run_notes, suggested, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
@@ -363,14 +363,15 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         answered = thread
     except Aborted as error:  # The provider says this session must not be resumed.
         boundary = str(error)
+        if capture is not None and in_call(error.__cause__):  # The next branch says why this matters.
+            interrupted = interruption(error.__cause__)
         raise
     except BaseException as error:
         # A shell-capable verification turn interrupted inside the launch call may have
         # left commands outside the guarded process group (procgroup only reaches the
         # group): they can write after the snapshot below, so the run cannot be reopened.
         if capture is not None and in_call(error):
-            interrupted = f'timed out ({error})' if isinstance(error, Failed) else \
-                f'was cancelled ({error or "SIGINT"})'
+            interrupted = interruption(error)
             cancelled = not isinstance(error, Failed)
         raise
     finally:  # A turn that failed, timed out or was cancelled may still have written.
@@ -439,6 +440,11 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
     return text, notes
 
 
+def interruption(error):
+    """How a timeout or cancellation ended a verification turn, for the note that retires its run."""
+    return f'timed out ({error})' if isinstance(error, Failed) else f'was cancelled ({error or "SIGINT"})'
+
+
 def grok_inputs(run, state, prompt, schema, capture):
     """What a Grok or Cursor turn may read and check, from the registry the engine holds: the pinned
     sources a respond phase names (staged as read-only copies), and on verified turns the
@@ -452,12 +458,14 @@ def grok_inputs(run, state, prompt, schema, capture):
 
 
 def warn_model(run, state, harness):
-    """The auto-router warning, once per run: on stderr, keeping stdout clean, and in the transcript."""
-    note = model_note(state, harness)
-    if note and not state.get(f'{harness}_model_warned'):
+    """Each kind of model warning, once per run: on stderr, keeping stdout clean, and in the transcript."""
+    flags = {'replaced': 'cursor_selection_warned', 'router': f'{harness}_model_warned'}
+    new = {kind: text for kind, text in model_parts(state, harness).items() if not state.get(flags[kind])}
+    if new:
+        note = join_model_parts(new, harness)
         print(f'consult: warning: {note}', file=sys.stderr)
         log(run, f'warning: {harness.capitalize()} model', note)
-        state[f'{harness}_model_warned'] = True
+        state.update({flags[kind]: True for kind in new})
         save(run, state)
 
 

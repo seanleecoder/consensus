@@ -3,7 +3,8 @@
 Run with CONSENSUS_CURSOR=1 through agent-check, on the installed `cursor-agent` (on Android, the
 guarded wrapper) and its login. Disposable repositories and state roots only; the user's own Cursor
 files must keep their digests. The model is pinned to CONSENSUS_CURSOR_GATE_MODEL (default
-composer-2.5), so that an auto router cannot silently measure another one.
+composer-2.5), so that an auto router cannot silently measure another one. Only the selection test runs on
+the model selected in Cursor.
 """
 import hashlib
 import json
@@ -26,7 +27,7 @@ CURSOR_FILES = ('.cursor/cli-config.json', '.cursor/mcp.json', '.cursor/hooks.js
 
 def digests():
     return {name: hashlib.sha256((Path.home() / name).read_bytes()).hexdigest() if (Path.home() / name).exists()
-            else None for name in CURSOR_FILES}
+            else None for name in (*CURSOR_FILES, str(cursor.user_config()))}
 
 
 @unittest.skipUnless(os.environ.get('CONSENSUS_CURSOR') == '1', 'set CONSENSUS_CURSOR=1 for billed Cursor gates')
@@ -79,6 +80,21 @@ class CursorGates(unittest.TestCase):
         code, out, err = self.consult('review', str(run))
         self.assertIn(code, (0, 3, 4), out + err)
         self.assertEqual(self.state(run)['rounds'], 1)
+
+    def test_the_model_selected_in_cursor_and_its_effort(self):
+        selected = cursor.read_selection(cursor.user_config())
+        name = selected.get('model', {}).get('displayName')
+        if not cursor.choice(selected) or not name or cursor.CURSOR_AUTO_ROUTER.fullmatch(name):
+            self.fail('BLOCKED: select a specific model in Cursor first')
+        del self.env['CONSENSUS_CURSOR_MODEL']
+        run = self.new('plan')
+        for _ in range(2):
+            code, out, err = self.consult('ask', str(run), stdin='Reply only OK.')
+            self.assertEqual(code, 0, out + err)
+        records = self.state(run)['cursor_models']
+        print(f'\nselection gate: {[record["model"] for record in records]}')
+        self.assertEqual([record['model'] for record in records], [name] * 2)
+        self.assertFalse([record for record in records if 'replaced' in record], records)
 
     def review(self, *extra):
         run = self.new('review', *extra)
