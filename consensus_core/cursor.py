@@ -176,17 +176,32 @@ def choice(selection):
     return None
 
 
+def max_modes(selection):
+    """Both places where Cursor keeps max mode; None where it is absent."""
+    return selection.get('maxMode'), selection.get('model', {}).get('maxMode')
+
+
+def max_mode_changed(before, after):
+    """Whether Cursor changed max mode. Adding or dropping a false field changes nothing."""
+    old, new = max_modes(before), max_modes(after)
+    return any(None not in pair and pair[0] != pair[1] for pair in zip(old, new)) or any(old) != any(new)
+
+
 def was_replaced(before, after):
     """Whether Cursor ran something else than the choice, which it does silently for a model it no longer offers."""
     chosen = choice(before)
     if chosen is None:
         return False
+    if max_mode_changed(before, after):
+        return True
     old, new = (selection.get('model', {}).get('modelId') for selection in (before, after))
     if 'selectedModel' not in before:  # Its fallback resets the flag; moving the choice to selectedModel does not.
         return not after.get('hasChangedDefaultModel') and new != old
     used = after.get('selectedModel') or {'modelId': new}
     kept = {item['id']: item['value'] for item in used.get('parameters', ())}
-    return (used['modelId'] != chosen['modelId'] or new not in (None, old, chosen['modelId'])
+    # Without an earlier ID to compare, a variant such as some-model-high is Cursor's name for the choice.
+    variant = old is None and new is not None and new.startswith(chosen['modelId'] + '-')
+    return (used['modelId'] != chosen['modelId'] or not (variant or new in (None, old, chosen['modelId']))
             or any(kept.get(item['id']) != item['value'] for item in chosen['parameters']))
 
 
@@ -319,9 +334,9 @@ def native_report(events, repo, base_sha, empty_scope):
         if event.get('subtype') not in ('started', 'completed') \
                 or not isinstance(event.get('call_id'), str) or not event['call_id']:
             raise Failed(f'cursor returned a malformed {kind} event; review refused')
+        if kind in READS or kind == 'getMcpToolsToolCall':
+            continue  # The main agent may read, and look up tools: neither reaches the reviewers or their reports.
         args = body.get('args') if isinstance(body.get('args'), dict) else {}
-        if kind == 'getMcpToolsToolCall' and (args.get('server'), args.get('toolName')) == ('cursor', 'Task'):
-            continue  # The auto router looks up the Task tool before using it.
         if kind != 'taskToolCall':
             raise Failed(f'cursor called {kind} instead of leaving the review to Bugbot and Security Review; '
                          'review refused')
@@ -369,16 +384,25 @@ def scope_is_empty(state, scope):
         extra_env=LOCAL_OBJECTS).strip())
 
 
-def model_record(events, routed, selection=None, replaced=False):
+def saved_settings(state, side):
+    """The model keys of the side's first completed turn without CONSENSUS_CURSOR_MODEL, or None."""
+    records = state.get('cursor_models')
+    return next((record['settings'] for record in (records if isinstance(records, list) else ())
+                 if isinstance(record, dict) and record.get('side') == side
+                 and isinstance(record.get('settings'), dict)), None)
+
+
+def model_record(events, routed, selection=None, replaced=False, settings=None):
     """{model, explicit, auto_router, selection}: a router reports only its own name, or prefixes its answers.
-    replaced is there only when Cursor did not run the selection."""
+    replaced is there only when Cursor did not run the selection, and settings, the model keys that the turn
+    started with, only without CONSENSUS_CURSOR_MODEL."""
     init = next((e for e in events if e.get('type') == 'system' and e.get('subtype') == 'init'), {})
     model = init.get('model')
     model = model if isinstance(model, str) and model else 'unknown'
     explicit = os.environ.get(MODEL_ENV['cursor']) or None
     auto = routed or any(name and CURSOR_AUTO_ROUTER.fullmatch(name) for name in (explicit, model))
     return {'model': model, 'explicit': explicit, 'auto_router': bool(auto), 'selection': selection,
-            **({'replaced': True} if replaced else {})}
+            **({'replaced': True} if replaced else {}), **({} if settings is None else {'settings': settings})}
 
 
 def denials(events):
@@ -432,8 +456,10 @@ def cursor_turn(run, state, session, prompt, schema, scope, capture=None, *, sid
         **({'PYTHONDONTWRITEBYTECODE': '1'} if verified else {}))
     path = executable(env)
     named = model_flags('cursor')
-    # The first completed turn fixes the side's model; the private config then holds it, with its effort.
-    selection = {} if named else read_selection(layout.settings if session or side in chats else user_config())
+    # The first completed turn fixes the side's model: the engine records only accepted answers.
+    selection = {} if named else saved_settings(state, side)
+    if selection is None:
+        selection = read_selection(user_config())
     layout.configure(state_root, verified, selection)
     base_sha = scope.split('...')[0] if native and scope else None
     tools = CURSOR_REVIEW_TOOLS if native else CURSOR_VERIFY_TOOLS if verified else CURSOR_TOOLS
@@ -449,10 +475,16 @@ def cursor_turn(run, state, session, prompt, schema, scope, capture=None, *, sid
             text = turn_prompt(run, state, prompt, schema, scope, staging, side=side, sources=sources, facts=facts,
                                verified=verified, caller_run=caller_run)
         staging.seal()
-        out, err = launch(argv, text, layout, env, capture['raw'] if verified else None, session)
+        rejection = (f'Cursor rejected its configuration in {layout.config} and ran without the permissions of '
+                     'this run')
+        try:
+            out, err = launch(argv, text, layout, env, capture['raw'] if verified else None, session)
+        except BaseException as error:  # Also a timeout or cancellation: the run must not continue.
+            if not layout.rejected():
+                raise
+            raise Aborted(f'{rejection}. Also: {str(error) or type(error).__name__}') from error
         if layout.rejected():
-            raise Aborted(f'Cursor rejected its configuration in {layout.config} and ran without the permissions of '
-                          'this run')
+            raise Aborted(rejection)
         expected = session or new_session
         events = grok.accepted(out, err, expected, 'cursor', CURSOR_EVENTS)
         if native:
@@ -468,9 +500,13 @@ def cursor_turn(run, state, session, prompt, schema, scope, capture=None, *, sid
         keys = layout.chats(expected)
         if len(keys) != 1 or (session and keys != [chats[side]['chat']]):
             raise Failed('Cursor did not store this session where the next turn would look for it')
+        after = read_selection(layout.settings) if selection else {}
         chats[side] = {'cwd': str(layout.cwd), 'chat': keys[0]}
-        replaced = bool(selection) and was_replaced(selection, read_selection(layout.settings))
-        state['turn_model'] = model_record(events, routed, choice(selection), replaced)
+        chosen = choice(selection)
+        if chosen and max_mode_changed(selection, after):  # Otherwise the warning could name no difference.
+            chosen = {**chosen, 'maxMode': any(max_modes(selection))}
+        state['turn_model'] = model_record(events, routed, chosen, was_replaced(selection, after),
+                                           None if named else selection)
     finally:
         staging.cleanup()
     return expected, grok.answer_json(answer) if schema else answer, denied_note([] if native else denials(events))

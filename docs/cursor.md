@@ -32,7 +32,16 @@ the event stream proves that
 - Bugbot and Security Review each ran exactly once, in the foreground, on exactly this repository and base;
 - both returned a report, and neither opened with "could not …". "The diff is empty" is accepted only when
   local Git agrees that there is nothing to review;
-- the main agent did nothing else.
+- the main agent changed neither reviewer's prompt, and besides starting them only read, searched or looked up
+  tools.
+
+An added `Custom Instructions:` line is refused even when it sounds harmless: recorded ones told Security Review
+not to look for vulnerabilities.
+
+The selected model starts the reviewers, and some models avoid Security Review. GPT-6.3 Astra High added such
+a line in three of five recorded reviews. When the prompt asked it not to, it did not start Security Review in any
+of eight. Consensus refuses these reviews, so select another model for a native review; Auto Intelligence
+completed one.
 
 `sources/<side>-review.md` holds both full reports, not the main agent's summary. The
 wording matters. A prompt with `Full Repository Path:` or `Diff:` lines makes `/review-bugbot` take itself
@@ -49,15 +58,17 @@ selection there, Cursor uses the account's default.
 - The first completed turn fixes the choice for its side of the run. A selection changed later applies to the
   next run.
 - `CONSENSUS_CURSOR_MODEL` replaces the selection, and nothing of it is copied. Effort is part of Cursor's
-  model names, so there is no effort variable.
+  model names, so there is no effort variable. A turn with the variable does not change the side's saved
+  selection: a later turn without it uses that one again.
 - A file that is damaged or has another shape than expected stops the turn before it starts Cursor.
 - Cursor silently runs its default when it no longer offers the selected model. The run then warns, with the
-  selection and the model that ran.
+  selection and the model that ran. A max mode that Cursor changed counts as replaced too.
 - The selection can be an auto router, which picks a model per request. The run then warns once, as
   [for Grok](grok.md#model-selection).
 
 `state.json` records for every turn in `cursor_models` the `model` that Cursor reported, the `selection` it was
-given, and `replaced` when it did not use that selection. Bugbot and Security Review can use other models
+given, and `replaced` when it did not use that selection. Turns without the variable also record `settings`, the
+copied keys, from which later turns take the side's selection. Bugbot and Security Review can use other models
 inside; Cursor decides that and does not report it.
 
 ## Isolation
@@ -69,7 +80,8 @@ inside; Cursor decides that and does not report it.
   rules do not load. The consensus state root must be outside every Git checkout.
 - **Private configuration.** It holds the run's permissions and, from the user's `cli-config.json`, only the
   model selection. Cursor replaces a configuration that it cannot load by its defaults, without the run's
-  permissions. So the copied values are checked first, and a run where this happened is retired.
+  permissions. So the copied values are checked first, and a run where this happened is retired, also
+  when that turn failed, timed out or was cancelled.
 - **Private home.** Headless Cursor runs the user's Cursor and Claude Code hooks. During a turn `HOME`
   holds links to everything in the real home except `.claude`, `.claude.json`, `.cursor`, `.agents`,
   `.codex` and `.grok`. The links are removed when the turn ends.

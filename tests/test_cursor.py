@@ -5,9 +5,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -524,6 +527,141 @@ class CursorSelection(CursorFixture, unittest.TestCase):
         self.assertIn('rejected its configuration', err)
         self.assertEqual(len(self.calls('cursor')), 1)
 
+    def assert_retired(self, run, code, err, detail):
+        self.assertEqual(code, 1, err)
+        for text in ('run aborted: Cursor rejected its configuration', 'without the permissions of this run', detail):
+            self.assertIn(text, err)
+        self.assertEqual(self.state(run)['status'], 'aborted')
+        self.assertIs(json.loads((run / 'failures.jsonl').read_text().splitlines()[-1])['cancelled'], False)
+
+    def test_a_rejected_configuration_retires_a_failed_turn_too(self):
+        for spec, seconds, detail in (({'exit': 1, 'stderr': 'boom'}, '60', 'cursor-agent exited 1: boom'),
+                                      ({'sleep': 20}, '3', 'timed out')):
+            with self.subTest(spec=spec), mock.patch.dict(self.env, CONSENSUS_TIMEOUT=seconds):
+                run = self.new()
+                code, _, err = self.ask(run, reject_config=True, **spec)
+                self.assert_retired(run, code, err, detail)
+                self.assertNotIn('process group', err)  # It had no shell.
+
+    def test_a_rejected_configuration_retires_a_cancelled_turn_too(self):
+        run = self.new()
+        self.queue('cursor', {'text': 'answer', 'reject_config': True, 'sleep': 20})
+        proc = subprocess.Popen([sys.executable, '-I', '-B', str(self.entry), 'review', str(run)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                cwd=self.repo, env=self.env)
+        rejected, deadline = run / 'cursor/counterpart/config/cli-config.json.bad', time.time() + 20
+        while not rejected.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=30)
+        self.assertTrue(rejected.exists(), err)
+        self.assert_retired(run, proc.returncode, err, 'SIGTERM')
+
+    def test_a_rejected_configuration_in_a_verified_turn_names_both_reasons(self):
+        self.branch()
+        run = self.review_new(extra=('--verify',))
+        self.collect(run)
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        self.queue('cursor', {'text': 'answer', 'reject_config': True, 'sleep': 20})
+        with mock.patch.dict(self.env, CONSENSUS_TIMEOUT='3'):
+            code, _, err = self.consult('review', str(run))
+        self.assert_retired(run, code, err, 'may have left the guarded process group')
+
+    def test_a_first_turn_that_is_not_accepted_does_not_fix_the_selection(self):
+        for spec, why in (({'text': ' '}, 'empty answer'), ({'settings': {'selectedModel': 'broken'}}, 'selectedModel')):
+            with self.subTest(why=why):
+                self.select(chosen())
+                run = self.new()
+                code, _, err = self.ask(run, **spec)
+                self.assertEqual(code, 1)
+                self.assertIn(why, err)
+                self.select(chosen('changed-model'))
+                code, _, err = self.ask(run)
+                self.assertEqual((code, err), (0, ''))
+                self.assertEqual(self.seeded(), chosen('changed-model'))
+
+    def test_a_turn_with_the_variable_leaves_the_saved_selection_alone(self):
+        explicit = mock.patch.dict(self.env, CONSENSUS_CURSOR_MODEL='composer-2.5')
+        self.select(chosen())
+        run = self.new()
+        self.assertEqual(self.ask(run)[0], 0)
+        with explicit:
+            self.assertEqual(self.ask(run)[0], 0)
+        self.assertEqual(self.seeded(), {})
+        self.select(chosen('later-model'))
+        self.assertEqual(self.ask(run)[0], 0)
+        self.assertEqual(self.seeded(), chosen())
+        self.assertEqual([record.get('settings') for record in self.records(run)], [chosen(), None, chosen()])
+        run = self.new()
+        with explicit:
+            self.assertEqual(self.ask(run)[0], 0)
+        self.assertEqual(self.ask(run)[0], 0)
+        self.assertEqual(self.seeded(), chosen('later-model'))
+
+    def test_a_variant_id_without_an_earlier_one_is_not_a_replacement(self):
+        before = {'selectedModel': chosen()['selectedModel']}
+        for name, replaced in (('some-model', False), ('some-model-high', False), ('some-models', True), ('other', True)):
+            with self.subTest(name=name):
+                self.assertIs(cursor.was_replaced(before, {**before, 'model': {'modelId': name}}), replaced)
+        known = {**before, 'model': {'modelId': 'some-model'}}
+        self.assertTrue(cursor.was_replaced(known, {**before, 'model': {'modelId': 'some-model-high'}}))
+
+    def test_a_changed_max_mode_is_reported(self):
+        real = {key: value for key, value in chosen().items() if key != 'maxMode'}  # As Cursor writes it.
+        on = {**real['model'], 'maxMode': True}
+        old_form = {'model': on, 'hasChangedDefaultModel': True}
+        for before, after, wanted in (
+                ({**chosen(), 'maxMode': True}, {'maxMode': False}, 'on'), ({**real, 'model': on}, {'model': real['model']}, 'on'),
+                (old_form, {'model': real['model']}, 'on'), (real, {'model': on}, 'off'), (real, {'maxMode': True}, 'off'),
+                (real, {}, None), (real, {'maxMode': False}, None), ({**real, 'model': on}, {'maxMode': True}, None)):
+            with self.subTest(before=before, after=after):
+                self.select(before)
+                run = self.new()
+                code, _, err = self.ask(run, model='Same Name', settings=after)
+                self.assertEqual(code, 0, err)
+                record, = self.records(run)
+                if wanted:
+                    self.assertRegex(err, rf'Cursor ran Same Name instead of the selected some-model \(.*max mode={wanted}\)')
+                    self.assertEqual((record['replaced'], record['selection']['maxMode']), (True, wanted == 'on'))
+                else:
+                    self.assertEqual((err, record['selection']), ('', real['selectedModel']))
+                    self.assertNotIn('replaced', record)
+
+    def test_status_survives_a_damaged_selection_record(self):
+        self.select(chosen())
+        run = self.new()
+        self.assertEqual(self.ask(run, model='Other', settings=chosen('other'))[0], 0)
+        state = self.state(run)
+        for selection, name in ((None, 'an unrecorded model,'), ('x', 'an unrecorded model,'), ({}, 'an unrecorded model,'),
+                                ({'modelId': 7, 'parameters': 7}, 'an unrecorded model,'), ({'modelId': 'm'}, 'the selected m,'),
+                                ({'modelId': 'm', 'parameters': [1, {'id': 'a'}, {'id': 'b', 'value': 'c'}], 'maxMode': 1},
+                                 'the selected m (b=c),')):
+            with self.subTest(selection=selection):
+                state['cursor_models'][0]['selection'] = selection
+                (run / 'state.json').write_text(json.dumps(state))
+                code, out, err = self.consult('status', str(run))
+                self.assertEqual(code, 0, err)
+                self.assertIn(f'Cursor ran Other instead of {name}', out)
+
+    def test_each_kind_of_model_warning_is_given_once(self):
+        router = {'model': 'Auto Balance'}, 'auto-routing model'
+        replaced = {'model': 'Other', 'settings': chosen('other')}, 'instead of the selected'
+        for order in ((router, replaced), (replaced, router)):
+            with self.subTest(first=order[0][1]):
+                self.select(chosen())
+                run = self.new()
+                for (spec, text), (_, other) in (order, order[::-1]):
+                    code, _, err = self.ask(run, **spec)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn(text, err)
+                    self.assertNotIn(other, err)
+                    self.assertIn('CONSENSUS_CURSOR_MODEL', err)
+                code, _, err = self.ask(run, **{**replaced[0], **router[0]})
+                self.assertEqual((code, err), (0, ''))
+                self.assertEqual(self.seeded(), chosen())  # Each turn asks for the user's choice again.
+                transcript = (run / 'transcript.md').read_text()
+                self.assertEqual([transcript.count(text) for _, text in order], [1, 1])
+
 
 @unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
 class CursorReview(CursorFixture, unittest.TestCase):
@@ -628,11 +766,23 @@ class CursorUnit(unittest.TestCase):
                 ((task('bugbot', 'x', background=True), security), 'did not finish in the foreground'),
                 ((task('bugbot', ' '), security), 'empty report'),
                 ((task('explore', 'x'), bug, security), 'unexpected subagent'),
-                ((tool('g', 'grepToolCall', {}, {'success': {}}), bug, security), 'instead of leaving the review'),
+                ((tool('e', 'editToolCall', {}, {'success': {}}), bug, security), 'instead of leaving the review'),
                 ((bug[1:], security), 'unmatched result'),
                 ((task('bugbot', 'Bugbot could not find the default branch.'), security), 'did not review the changes')):
             with self.subTest(message=message), self.assertRaisesRegex(consult.Failed, message):
                 self.report(*events)
+
+    def test_the_main_agent_may_read_around_the_reviews(self):
+        def reads(at):
+            return [event for number, (kind, args) in enumerate((
+                ('readToolCall', {'path': '/home/.cursor/skills-cursor/review-bugbot/SKILL.md'}),
+                ('readToolCall', {'path': '/r/a.py'}), ('grepToolCall', {'pattern': 'x', 'path': '/r'}),
+                ('globToolCall', {'globPattern': '*.py', 'targetDirectory': '/r'}),
+                ('getMcpToolsToolCall', {'pattern': 'shell|terminal'}), ('getMcpToolsToolCall', {})))
+                    for event in tool(f'{at}-{number}', kind, args, {'success': {'content': 'not a report'}})]
+        report, _ = self.report(reads('before'), task('bugbot', 'one bug'), reads('between'),
+                                task('security-review', 'clean'), reads('after'))
+        self.assertEqual(report, '# Bugbot\n\none bug\n\n# Security Review\n\nclean\n')
 
     def test_an_empty_diff_counts_only_when_git_agrees(self):
         events = (task('bugbot', 'Bugbot could not start because the diff in /r is empty.'),

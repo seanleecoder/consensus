@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 from tests.test_consensus import CONSULT, consult, make_repo, run_git  # noqa: E402
-from consensus_core import config, harness_config  # noqa: E402
+from consensus_core import config, harness_config, rendering  # noqa: E402
 
 grok = consult.grok
 PINNED_MODEL = os.environ.get('CONSENSUS_GROK_GATE_MODEL', 'grok-4.6')
@@ -293,7 +293,7 @@ class GrokLiveGates(unittest.TestCase):
                 code, out, err = self.consult('review', str(run), env=env)
                 self.assertIn(code, (0, 4), out + err)
                 recorded = self.state(run)['grok_models'][-1]
-                warned = consult.model_note(self.state(run), 'grok')
+                warned = rendering.model_note(self.state(run), 'grok')
                 if model == 'auto-smart':
                     self.assertTrue(recorded['auto_router'], recorded)
                 if model == PINNED_MODEL:
