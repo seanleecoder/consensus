@@ -43,6 +43,7 @@ READS = frozenset({'readToolCall', 'grepToolCall', 'globToolCall'})
 MODEL_FIELDS = {'modelId': str, 'displayModelId': str, 'displayName': str, 'displayNameShort': str, 'aliases': list,
                 'maxMode': bool}
 CONFIG_LIMIT = 1 << 20
+SCOPE_LABELS = ('Full Repository Path:', 'Diff:', 'Base Branch:')
 
 
 def headless(counterpart, driver, mode, discover):
@@ -109,13 +110,10 @@ def user_config():
     return directory / 'cli-config.json'
 
 
-def read_selection(path):
-    """The model keys of a cli-config.json; {} without the file or a model. Only these keys, and only with
-    the types of Cursor's schema: a config it cannot validate is replaced by defaults without our deny rules."""
-    def wrong(why):
-        return Failed(f'cannot take the selected Cursor model from {path}: {why}. Repair the file, or set '
-                      f'{MODEL_ENV["cursor"]} to name a model')
-
+def model_settings(data, wrong):
+    """The model keys of a decoded cli-config.json or saved copy of one; {} without a model. Only these keys, and
+    only with the types of Cursor's schema: a config it cannot validate is replaced by defaults without our deny
+    rules. wrong turns a reason, which never quotes a value, into the error to raise."""
     def typed(value, kind, key):
         if type(value) is not kind or (key.endswith('modelId') and not value):
             raise wrong(f'{key} is not as expected')
@@ -124,6 +122,35 @@ def read_selection(path):
     def parameters(value, key):
         return [{name: typed(typed(item, dict, key).get(name), str, key) for name in ('id', 'value')}
                 for item in typed(value, list, key)]
+
+    typed(data, dict, 'the content')
+    found, options = {}, {}
+    if 'selectedModel' in data:
+        chosen = typed(data['selectedModel'], dict, 'selectedModel')
+        found['selectedModel'] = {'modelId': typed(chosen.get('modelId'), str, 'selectedModel.modelId'),
+                                  'parameters': parameters(chosen.get('parameters'), 'selectedModel.parameters')}
+    if 'model' in data:
+        model = typed(data['model'], dict, 'model')
+        typed(model.get('modelId'), str, 'model.modelId')
+        found['model'] = {name: typed(model[name], kind, f'model.{name}') for name, kind in MODEL_FIELDS.items()
+                          if name in model}
+        for alias in found['model'].get('aliases', ()):
+            typed(alias, str, 'model.aliases')
+    if 'modelParameters' in data:
+        saved = typed(data['modelParameters'], dict, 'modelParameters')
+        options['modelParameters'] = {name: parameters(saved[name], 'modelParameters') for name in
+                                      dict.fromkeys(entry['modelId'] for entry in found.values()) if name in saved}
+    for name in ('hasChangedDefaultModel', 'maxMode'):
+        if name in data:
+            options[name] = typed(data[name], bool, name)
+    return {**found, **options} if found else {}
+
+
+def read_selection(path):
+    """The model keys of a cli-config.json; {} without the file or a model."""
+    def wrong(why):
+        return Failed(f'cannot take the selected Cursor model from {path}: {why}. Repair the file, or set '
+                      f'{MODEL_ENV["cursor"]} to name a model')
 
     try:
         if not stat.S_ISREG(path.stat().st_mode):
@@ -142,29 +169,7 @@ def read_selection(path):
         data = json.loads(raw)
     except (ValueError, RecursionError):
         raise wrong('it is not valid JSON') from None
-    typed(data, dict, 'the content')
-    found = {}
-    if 'selectedModel' in data:
-        chosen = typed(data['selectedModel'], dict, 'selectedModel')
-        found['selectedModel'] = {'modelId': typed(chosen.get('modelId'), str, 'selectedModel.modelId'),
-                                  'parameters': parameters(chosen.get('parameters'), 'selectedModel.parameters')}
-    if 'model' in data:
-        model = typed(data['model'], dict, 'model')
-        typed(model.get('modelId'), str, 'model.modelId')
-        found['model'] = {name: typed(model[name], kind, f'model.{name}') for name, kind in MODEL_FIELDS.items()
-                          if name in model}
-        for alias in found['model'].get('aliases', ()):
-            typed(alias, str, 'model.aliases')
-    if not found:
-        return {}
-    if 'modelParameters' in data:
-        saved = typed(data['modelParameters'], dict, 'modelParameters')
-        found['modelParameters'] = {name: parameters(saved[name], 'modelParameters') for name in
-                                    dict.fromkeys(entry['modelId'] for entry in found.values()) if name in saved}
-    for name in ('hasChangedDefaultModel', 'maxMode'):
-        if name in data:
-            found[name] = typed(data[name], bool, name)
-    return found
+    return model_settings(data, wrong)
 
 
 def choice(selection):
@@ -234,9 +239,13 @@ class Layout:
         deny = [f'Read({root}/**)' for root in roots]
         deny += [f'Read({home}/{relative})' for home in homes for relative in CURSOR_DENIED_HOME]
         deny += [*CURSOR_DENY, *(CURSOR_VERIFY_DENY if verified else ('Shell(*)',))]
-        atomic(self.settings, json.dumps({
+        content = json.dumps({
             **(selection or {}), 'version': 1, 'channel': 'static',
-            'permissions': {'allow': ['Shell(*)'] if verified else [], 'deny': deny}}, indent=1))
+            'permissions': {'allow': ['Shell(*)'] if verified else [], 'deny': deny}}, indent=1).encode()
+        if len(content) > CONFIG_LIMIT:  # read_selection would refuse it after the paid turn.
+            raise Failed('the configuration that consensus generates for Cursor from the selected model\'s settings '
+                         f'would be larger than 1 MiB. Set {MODEL_ENV["cursor"]} to name a model')
+        atomic(self.settings, content)
         opt_out = self.config / 'grok-switch-opt-out.json'
         if not opt_out.exists():
             atomic(opt_out, json.dumps({'schema': 1, 'optedOutAt': '2026-01-01T00:00:00.000Z'}))
@@ -322,6 +331,21 @@ def unrouted(text):
     return stripped, stripped != text
 
 
+def reported_model(events):
+    """The model name in Cursor's init event, or None."""
+    init = next((e for e in events if e.get('type') == 'system' and e.get('subtype') == 'init'), {})
+    model = init.get('model')
+    return model if isinstance(model, str) and model else None
+
+
+def model_refusal(events, why):
+    """A native review that the main agent's model did not start as asked: another model can, in the same run."""
+    model = reported_model(events)
+    return Failed(f'{why}; review refused. This depends on the model that starts the reviewers'
+                  f'{f", here {model}" if model else ""}. Select another model in Cursor, or set '
+                  f'{MODEL_ENV["cursor"]} for this one command, and run the same findings command again')
+
+
 def native_report(events, repo, base_sha, empty_scope):
     """Both reviewers' full reports, once the stream proves that each ran exactly once on this scope."""
     expected = [f'Full Repository Path: {repo}',
@@ -348,6 +372,9 @@ def native_report(events, repo, base_sha, empty_scope):
         label, prompt = REVIEWERS[name], args.get('prompt')
         lines = [line.strip() for line in prompt.splitlines() if line.strip()] if isinstance(prompt, str) else []
         if lines != expected:
+            if [line for line in lines if line.startswith(SCOPE_LABELS)] == expected:
+                added = ' '.join(line for line in lines if line not in expected)
+                raise model_refusal(events, f'{label} was given instructions beside its scope: {added[:300]}')
             raise Failed(f'{label} was started on another scope than this run\'s; review refused: {lines[:4]}')
         if event.get('subtype') == 'started':
             if name in started or event['call_id'] in started.values():
@@ -373,7 +400,7 @@ def native_report(events, repo, base_sha, empty_scope):
                 raise Failed(f'{label} did not review the changes: {text.strip()[:300]}')
         reports[name] = report
     if missing := [label for name, label in REVIEWERS.items() if name not in reports]:
-        raise Failed(f'{" and ".join(missing)} did not run; review refused')
+        raise model_refusal(events, f'{" and ".join(missing)} did not run')
     return '\n\n'.join(f'# {label}\n\n{reports[name]}' for name, label in REVIEWERS.items()) + '\n', routed
 
 
@@ -385,20 +412,28 @@ def scope_is_empty(state, scope):
 
 
 def saved_settings(state, side):
-    """The model keys of the side's first completed turn without CONSENSUS_CURSOR_MODEL, or None."""
+    """The model keys for the side's turns without CONSENSUS_CURSOR_MODEL, or None before its first such turn."""
+    def wrong(why):
+        return Failed(f'cannot use the Cursor model settings saved for the {side} side of this run: {why}. Set '
+                      f'{MODEL_ENV["cursor"]} to name a model for this turn, or start a new run')
+
     records = state.get('cursor_models')
-    return next((record['settings'] for record in (records if isinstance(records, list) else ())
-                 if isinstance(record, dict) and record.get('side') == side
-                 and isinstance(record.get('settings'), dict)), None)
+    records = [record for record in (records if isinstance(records, list) else ())
+               if isinstance(record, dict) and record.get('side') == side]
+    for record in records:
+        if 'settings' in record:
+            return model_settings(record['settings'], wrong)
+    # Before consensus read the selection, turns ran on the account's default and recorded neither key.
+    if any('explicit' in record and record['explicit'] is None and 'selection' not in record for record in records):
+        return {}
+    return None
 
 
 def model_record(events, routed, selection=None, replaced=False, settings=None):
     """{model, explicit, auto_router, selection}: a router reports only its own name, or prefixes its answers.
     replaced is there only when Cursor did not run the selection, and settings, the model keys that the turn
     started with, only without CONSENSUS_CURSOR_MODEL."""
-    init = next((e for e in events if e.get('type') == 'system' and e.get('subtype') == 'init'), {})
-    model = init.get('model')
-    model = model if isinstance(model, str) and model else 'unknown'
+    model = reported_model(events) or 'unknown'
     explicit = os.environ.get(MODEL_ENV['cursor']) or None
     auto = routed or any(name and CURSOR_AUTO_ROUTER.fullmatch(name) for name in (explicit, model))
     return {'model': model, 'explicit': explicit, 'auto_router': bool(auto), 'selection': selection,

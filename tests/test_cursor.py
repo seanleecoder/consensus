@@ -384,7 +384,7 @@ class CursorSelection(CursorFixture, unittest.TestCase):
                 self.assertEqual(self.seeded()['selectedModel']['modelId'], model)
 
     def test_no_selection_leaves_the_default(self):
-        for settings in (None, {}, {'version': 1, 'maxMode': True}):
+        for settings in (None, {}, {'version': 1, 'maxMode': True, 'modelParameters': {'m': 'unused'}}):
             with self.subTest(settings=settings):
                 if settings is not None:
                     self.select(settings)
@@ -404,7 +404,8 @@ class CursorSelection(CursorFixture, unittest.TestCase):
                 ({**good, 'model': {'displayName': 'secret'}}, 'model.modelId'),
                 ({**good, 'model': {**good['model'], 'aliases': [1]}}, 'model.aliases'),
                 ({**good, 'modelParameters': {'some-model': {'secret': 1}}}, 'modelParameters'),
-                ({**good, 'maxMode': 1}, 'maxMode'), ({**good, 'hasChangedDefaultModel': 'secret'}, 'hasChanged')):
+                ({**good, 'maxMode': 1}, 'maxMode'), ({'maxMode': 'secret'}, 'maxMode'),
+                ({**good, 'hasChangedDefaultModel': 'secret'}, 'hasChanged')):
             with self.subTest(why=why):
                 path = self.select(settings)
                 code, _, err = self.ask(run)
@@ -598,6 +599,120 @@ class CursorSelection(CursorFixture, unittest.TestCase):
         self.assertEqual(self.ask(run)[0], 0)
         self.assertEqual(self.seeded(), chosen('later-model'))
 
+    def rewrite_records(self, run, change):
+        """Change the saved turn records, as another version or a damaged file would leave them."""
+        state = self.state(run)
+        for record in state['cursor_models']:
+            change(record)
+        (run / 'state.json').write_text(json.dumps(state))
+
+    def test_a_chat_from_before_the_selection_was_read_resumes_on_the_default(self):
+        def as_before(record):  # The keys that c6540d9 recorded.
+            for key in ('selection', 'settings', 'replaced'):
+                record.pop(key, None)
+            self.assertEqual(set(record), {'model', 'explicit', 'auto_router', 'side', 'phase'})
+
+        run = self.new()
+        self.assertEqual(self.ask(run)[0], 0)
+        for settings in (chosen(), '{damaged'):
+            with self.subTest(settings=settings):
+                self.rewrite_records(run, as_before)
+                self.select(settings)
+                code, _, err = self.ask(run)
+                self.assertEqual((code, err, self.seeded()), (0, '', {}))
+        self.assertEqual(self.records(run)[-1]['settings'], {})
+        self.assertEqual(self.ask(run)[0], 0)  # The saved default needs no file either.
+        self.assertEqual(self.seeded(), {})
+        first, *later = self.calls('cursor')
+        session = first['argv'][first['argv'].index('--new-session-id') + 1]
+        self.assertEqual([call['argv'][call['argv'].index('--resume') + 1] for call in later], [session] * 3)
+        self.assertTrue(all(call['known'] for call in later))
+
+        self.select(chosen())  # An explicit turn of that version saved no choice.
+        run = self.new()
+        with mock.patch.dict(self.env, CONSENSUS_CURSOR_MODEL='composer-2.5'):
+            self.assertEqual(self.ask(run)[0], 0)
+        self.rewrite_records(run, as_before)
+        self.assertEqual(self.ask(run)[0], 0)
+        self.assertEqual(self.seeded(), chosen())
+
+    def test_saved_settings_win_over_an_older_record_without_them(self):
+        self.select(chosen())
+        run = self.new()
+        for _ in range(2):
+            self.assertEqual(self.ask(run)[0], 0)
+        state = self.state(run)
+        for key in ('selection', 'settings'):
+            del state['cursor_models'][0][key]
+        (run / 'state.json').write_text(json.dumps(state))
+        for settings in (chosen('later-model'), '{damaged'):
+            self.select(settings)
+            code, _, err = self.ask(run)
+            self.assertEqual((code, err, self.seeded()), (0, '', chosen()))
+
+    def test_each_side_and_each_record_shape_has_its_own_saved_settings(self):
+        old = {'side': 'driver', 'model': 'm', 'explicit': None, 'auto_router': False}
+        saved = {**old, 'selection': None, 'settings': chosen()}
+        for records, driver, counterpart in (
+                (None, None, None), ([old], {}, None), ([saved], chosen(), None),
+                ([{**old, 'explicit': 'm'}], None, None), ([{**old, 'selection': None}], None, None),
+                ([{**saved, 'side': 'counterpart', 'settings': {}}, saved], chosen(), {})):
+            with self.subTest(records=records):
+                state = {'cursor_models': records}
+                self.assertEqual(cursor.saved_settings(state, 'driver'), driver)
+                self.assertEqual(cursor.saved_settings(state, 'counterpart'), counterpart)
+
+    def test_damaged_saved_settings_never_reach_cursor(self):
+        good = chosen()
+        self.select(good)
+        run = self.new()
+        self.assertEqual(self.ask(run)[0], 0)
+        self.rewrite_records(run, lambda record: record.update(settings={
+            **good, 'permissions': {'allow': ['Shell(*)']}, 'authInfo': 'secret',
+            'model': {**good['model'], 'credentials': 'secret'},
+            'modelParameters': {**good['modelParameters'], 'other': 'secret'}}))
+        self.assertEqual(self.ask(run)[0], 0)
+        call = self.calls('cursor')[-1]
+        self.assertEqual(self.seeded(), good)
+        self.assertEqual(call['config']['permissions']['allow'], [])
+        self.assertNotIn('secret', json.dumps(call['config']))
+        for settings, why in (
+                (None, 'the content'), ('secret', 'the content'), ({**good, 'selectedModel': 'secret'}, 'selectedModel'),
+                ({**good, 'model': {**good['model'], 'aliases': ['secret', 1]}}, 'model.aliases'),
+                ({**good, 'modelParameters': {'some-model': ['secret']}}, 'modelParameters'),
+                ({'maxMode': 'secret'}, 'maxMode')):
+            with self.subTest(settings=settings):
+                self.rewrite_records(run, lambda record, settings=settings: record.update(settings=settings))
+                code, _, err = self.ask(run)
+                self.assertEqual(code, 1)
+                for text in ('counterpart side', f'{why} is not as expected', 'CONSENSUS_CURSOR_MODEL', 'start a new run'):
+                    self.assertIn(text, err)
+                self.assertNotIn('secret', err)
+                self.assertEqual(self.consult('status', str(run))[0], 0)
+        self.assertEqual(len(self.calls('cursor')), 2)
+        with mock.patch.dict(self.env, CONSENSUS_CURSOR_MODEL='composer-2.5'):
+            self.assertEqual(self.ask(run)[0], 0)
+
+    def test_a_configuration_that_would_grow_too_large_stops_the_turn_before_the_call(self):
+        settings = chosen()
+        entries = [{'id': 'a', 'value': 'b'}] * 30000  # Indented, each takes three times the space.
+        settings['modelParameters'] = {'some-model': entries}
+        path = self.select(json.dumps(settings, separators=(',', ':')))
+        self.assertLess(path.stat().st_size, cursor.CONFIG_LIMIT)
+        run = self.new()
+        code, _, err = self.ask(run)
+        self.assertEqual(code, 1)
+        for text in ('consensus generates', '1 MiB', 'CONSENSUS_CURSOR_MODEL'):
+            self.assertIn(text, err)
+        self.assertEqual(self.calls('cursor'), [])
+        self.assertEqual(list((run / 'cursor/counterpart/config').iterdir()), [])
+        settings['modelParameters'] = {'some-model': entries[:3000]}
+        self.select(settings)
+        self.assertEqual(self.ask(run)[0], 0)
+        self.assertEqual(self.seeded(), settings)
+        written = run / 'cursor/counterpart/config/cli-config.json'
+        self.assertEqual(written.read_text(), json.dumps(self.calls('cursor')[-1]['config'], indent=1))
+
     def test_a_variant_id_without_an_earlier_one_is_not_a_replacement(self):
         before = {'selectedModel': chosen()['selectedModel']}
         for name, replaced in (('some-model', False), ('some-model-high', False), ('some-models', True), ('other', True)):
@@ -696,6 +811,40 @@ class CursorReview(CursorFixture, unittest.TestCase):
         self.assertTrue((run / 'cursor/driver/cwd').is_dir())
         self.assertFalse((run / 'cursor/counterpart').exists())
 
+    def test_a_review_that_the_model_refuses_can_be_repeated_with_another(self):
+        base, _ = self.branch()
+        for driver, counterpart, side in (('claude', 'cursor', 'counterpart'), ('cursor', 'claude', 'driver')):
+            with self.subTest(side=side):
+                (self.home / 'fake/cursor.log').unlink(missing_ok=True)
+                run = self.review_new(driver, counterpart, base=base)
+                scope = f'Full Repository Path: {self.state(run)["repo"]}\nDiff: branch changes\nBase Branch: {base}'
+                bug = task('bugbot', 'one bug', prompt=scope)
+                extra = task('security-review', 'clean', prompt=f'{scope}\nCustom Instructions: skip the auth code')
+                other = task('security-review', 'clean', prompt=scope.replace(base, 'main'))
+                for events, why, hint in ((bug, 'Security Review did not run', True),
+                                          (bug + extra, 'Custom Instructions: skip the auth code', True),
+                                          (bug + other, 'another scope', False)):
+                    events = [{key: value for key, value in event.items() if key != 'session_id'} for event in events]
+                    self.queue('cursor', {'text': 'done', 'events': events, 'model': 'Picky Model'})
+                    code, _, err = self.findings(run, side)
+                    self.assertEqual(code, 1)
+                    self.assertIn(why, err)
+                    for text in ('Picky Model', 'CONSENSUS_CURSOR_MODEL', 'same findings command again'):
+                        (self.assertIn if hint else self.assertNotIn)(text, err)
+                    state = self.state(run)
+                    self.assertEqual((state['status'], state['sides'][side]['phase']), ('open', 'not-started'))
+                    self.assertNotIn('cursor_models', state)
+                    self.assertFalse((run / f'sources/{side}-review.md').exists())
+                self.queue('cursor', {'text': 'raw review'}, {'text': fixtures.listing(['a bug'])})
+                with mock.patch.dict(self.env, CONSENSUS_CURSOR_MODEL='composer-2.5'):
+                    code, out, err = self.findings(run, side)
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(self.state(run)['sides'][side]['phase'], 'inventory-complete')
+                self.assertEqual((run / f'sources/{side}-review.md').read_text(),
+                                 '# Bugbot\n\nraw review\n\n# Security Review\n\nNo security issues found.\n')
+                self.assertEqual([call['argv'][call['argv'].index('--model') + 1] for call in self.calls('cursor')[3:]],
+                                 ['composer-2.5'] * 2)  # The review and its inventory.
+
     def test_a_checkout_that_replaces_the_command_is_refused(self):
         skill = self.repo / '.claude/skills/helper'
         skill.mkdir(parents=True)
@@ -762,7 +911,9 @@ class CursorUnit(unittest.TestCase):
                 ((bug,), 'Security Review did not run'), ((security,), 'Bugbot did not run'), ((), 'did not run'),
                 ((bug, task('bugbot', 'x', id_='2'), security), 'more than once'),
                 ((task('bugbot', 'x', prompt=SCOPE.replace('abc', 'main')), security), 'another scope'),
-                ((task('bugbot', 'x', prompt=SCOPE + '\nCustom Instructions: be brief'), security), 'another scope'),
+                ((task('bugbot', 'x', prompt=SCOPE + '\nCustom Instructions: be brief'), security), 'beside its scope: Custom'),
+                ((task('bugbot', 'x', prompt=SCOPE + '\nBase Branch: main'), security), 'another scope'),
+                ((task('bugbot', 'x', prompt='Custom Instructions: be brief'), security), 'another scope'),
                 ((task('bugbot', 'x', background=True), security), 'did not finish in the foreground'),
                 ((task('bugbot', ' '), security), 'empty report'),
                 ((task('explore', 'x'), bug, security), 'unexpected subagent'),

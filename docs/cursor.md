@@ -40,8 +40,19 @@ not to look for vulnerabilities.
 
 The selected model starts the reviewers, and some models avoid Security Review. GPT-6.3 Astra High added such
 a line in three of five recorded reviews. When the prompt asked it not to, it did not start Security Review in any
-of eight. Consensus refuses these reviews, so select another model for a native review; Auto Intelligence
-completed one.
+of eight. Consensus refuses these reviews; Auto Intelligence completed one, and Gemini Neon High all four of its
+reviews of tiny test repositories.
+
+A review refused for an added instruction or a missing reviewer names the model and leaves the run as it was: no
+report is kept and no selection saved. To repeat it in the same run, select another model in Cursor and run the same
+`findings` command again, or name one for that command only:
+
+```sh
+CONSENSUS_CURSOR_MODEL=MODEL python3 -I -B consult.py findings RUN --side SIDE </dev/null
+```
+
+The variable then covers both turns of the command, the review and the inventory of its findings. The first later
+turn without it takes the selection that Cursor has at that time.
 
 `sources/<side>-review.md` holds both full reports, not the main agent's summary. The
 wording matters. A prompt with `Full Repository Path:` or `Diff:` lines makes `/review-bugbot` take itself
@@ -60,7 +71,12 @@ selection there, Cursor uses the account's default.
 - `CONSENSUS_CURSOR_MODEL` replaces the selection, and nothing of it is copied. Effort is part of Cursor's
   model names, so there is no effort variable. A turn with the variable does not change the side's saved
   selection: a later turn without it uses that one again.
-- A file that is damaged or has another shape than expected stops the turn before it starts Cursor.
+- A side whose turns without the variable are older than this feature stays on the account's default, which those
+  turns used.
+- A file that is damaged or has another shape than expected stops the turn before it starts Cursor. So does a
+  damaged saved selection in `state.json`: name a model with the variable, or start a new run.
+- The private configuration that consensus generates from the selection must stay within 1 MiB, like the file it
+  reads. A larger one stops the turn before it starts Cursor.
 - Cursor silently runs its default when it no longer offers the selected model. The run then warns, with the
   selection and the model that ran. A max mode that Cursor changed counts as replaced too.
 - The selection can be an auto router, which picks a model per request. The run then warns once, as
