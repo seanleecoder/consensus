@@ -1184,16 +1184,15 @@ def mark_changes(rows, earlier, round_):
 def suggested_thread(row, repo, what):
     """The counterpart's suggested thread, with the path proposal.json would need."""
     thread = row['suggestion']
-    if not isinstance(thread, dict):
-        raise Failed(f'{what}: this round was answered before suggestions were complete threads')
     if not thread['body'].strip():  # A valid thread, but here most likely a field left out.
         raise Failed(f'{what}: the suggested body is blank')
     return {**thread, 'path': located(repo, thread['path'], thread['line'], f'{what} suggestion')}
 
 
 def acceptable(run, state, registry):
-    """(proposal, judged rows, IDs) with the counterpart's suggested threads in place of those it
-    objects to in the last round. Raises Failed unless that alone makes every candidate agreed."""
+    """(proposal, judged rows, IDs, the round's answer) with the counterpart's suggested threads in
+    place of those it objects to in the last round. Raises Failed unless that alone makes every
+    candidate agreed."""
     if not state['rounds']:
         raise Failed('there is no review round yet')
     collected(state)
@@ -1210,6 +1209,20 @@ def acceptable(run, state, registry):
     ids = [id_ for id_, row in rows.items() if wording_objected(row)]
     if not ids:
         raise Failed('the counterpart objects to no wording')
+    for id_ in ids:
+        if not isinstance(rows[id_]['suggestion'], dict):
+            raise Failed(f'ID {id_}: this round was answered before suggestions were complete threads')
+    observed = False
+    if state['verify']:  # Only what had run by this round: a later ask or invalid review cannot support its answer.
+        history, ledger = execution_history(run, state), last.get('execution')
+        if ledger not in history or ledger['phase'] != 'review':
+            raise Failed(f'the commands recorded for round {round_} are missing or differ')
+        observed = has_execution(history[:history.index(ledger) + 1])
+    answer = last['answer']
+    check_review_answer(answer, state, [c['id'] for c in registry], registry)
+    recorded = {id_: {k: v for k, v in row.items() if k != 'changed'} for id_, row in rows.items()}
+    if answer['additions'] or judge(proposal, answer, checks_required(state), observed) != recorded:
+        raise Failed(f'the answer saved in round {round_} does not give its recorded decisions')
     problems = []
     for item in proposal['items']:
         if item['id'] in ids:
@@ -1224,15 +1237,14 @@ def acceptable(run, state, registry):
         pinned_json(run, 'bundle')['responses'] if state['mode'] == 'respond' else [])
     if problems:
         raise Failed('; '.join(problems))
-    answer = {**last['answer'], 'items': [{**item, 'wording': 'approve'} if item['id'] in ids else item
-                                          for item in last['answer']['items']]}
-    observed = has_execution(execution_history(run, state)) if state['verify'] else False
-    judged = judge(proposal, answer, checks_required(state), observed)
+    approved = {**answer, 'items': [{**item, 'wording': 'approve'} if item['id'] in ids else item
+                                    for item in answer['items']]}
+    judged = judge(proposal, approved, checks_required(state), observed)
     still_open = [f'ID {id_} is {row["status"]}' for id_, row in judged.items() if row['status'] != 'agreed']
     if still_open:
         raise Failed('more than wording is open: ' + ', '.join(still_open))
     mark_changes(judged, rows, round_ + 1)
-    return proposal, judged, ids
+    return proposal, judged, ids, answer
 
 
 def accept_hint(run, state, registry):
@@ -1254,22 +1266,21 @@ def cmd_accept(args):
         if not candidate_mode(state):
             raise Failed('accept applies only to review and respond runs')
         try:
-            proposal, rows, ids = acceptable(run, state, registry)
+            proposal, rows, ids, answer = acceptable(run, state, registry)
         except Failed as error:
             raise Failed(f'nothing was accepted: {error}; use review') from None
         require_base(state)
         with local_scope(run, state):  # Only the check: nothing is written before it has passed.
             pass
-        return accept(run, state, registry, proposal, rows, ids)
+        return accept(run, state, registry, proposal, rows, ids, answer)
 
 
-def accept(run, state, registry, proposal, rows, ids):
+def accept(run, state, registry, proposal, rows, ids, answer):
     """End the run on the counterpart's own text. The final round is recorded like any other, so that
     archives and follow-ups read it the same way. Killed half-way, the run stays in-progress."""
     state['status'] = 'in-progress'
     save(run, state)
     answered, pins = state['rounds'], source_pins(state)
-    last = json.loads((run / 'rounds' / f'{answered:03}.json').read_text())
     plan = render_proposal(proposal, registry)
     revise(run, state, plan_digest(proposal, state['registry_sha'], pins, state['scope']),
            {'proposal.r{}.json': dumps(proposal), 'plan.r{}.md': plan})
@@ -1280,7 +1291,7 @@ def accept(run, state, registry, proposal, rows, ids):
     atomic(run / 'rounds' / f'{state["rounds"]:03}.json', json.dumps({
         'round': state['rounds'], 'revision': state['revision'], 'proposal_sha': state['plan_sha'],
         'proposal': proposal, 'registry_sha': state['registry_sha'], 'sources': pins, 'scope': state['scope'],
-        'answer': last['answer'], 'items': rows, 'additions': [], 'progress': True, 'accepted': accepted},
+        'answer': answer, 'items': rows, 'additions': [], 'progress': True, 'accepted': accepted},
         indent=1) + '\n')
     atomic(run / 'proposal.json', dumps(proposal))
     (run / 'plan.md').write_text(plan)

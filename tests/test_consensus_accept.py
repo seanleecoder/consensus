@@ -171,6 +171,19 @@ class Accept(fixtures.ConsultFixture, unittest.TestCase):
             self.refuse(run, 'reviewed code changed', status='aborted')
             (self.repo / 'tracked.txt').write_text('x\n')
 
+    def test_the_saved_answer_must_still_give_the_recorded_decisions(self):
+        run = self.collect(theirs=['a', 'b'])
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        self.round(run, {'1': 'retain', '2': 'withdraw'}, {'1': 'Better text.'})
+        self.refuse(run, 'ID 2 is disputed')
+        path = run / 'rounds/001.json'
+        saved = json.loads(path.read_text())
+        item = next(item for item in saved['answer']['items'] if item['id'] == '2')
+        self.assertEqual((item['disposition'], item['closure']), ('withdraw', 'refuted'))
+        item.update(disposition='retain', closure='')
+        path.write_text(json.dumps(saved))
+        self.refuse(run, 'the answer saved in round 1 does not give its recorded decisions')
+
     def test_unusable_suggestions_are_valid_answers_that_cannot_be_accepted(self):
         for case, thread, message in (
                 ('blank body', fixtures.suggestion(' \n', title='Kept'), 'the suggested body is blank'),
@@ -275,6 +288,29 @@ class AcceptRespond(fixtures.ConsultFixture, unittest.TestCase):
         self.accept(run)
         self.assertEqual(self.state(run)['last']['items']['1']['check'], 'executed')
         self.assertEqual(self.replay(run).returncode, 0)
+
+    def test_a_command_after_the_round_earns_it_no_execution_credit(self):
+        choices = {'1': 'retain', '2': 'withdraw'}
+        events = fixtures.execution_events(self.counterpart)
+        for later in ('ask', 'invalid review'):
+            with self.subTest(later):
+                run = self.create()
+                self.propose(run, choices)
+                self.assertEqual(self.assess(run, choices)[0], 0)
+                result = self.review(run, choices, checks={'2': 'executed'}, wording={'1': 'object'},
+                                     suggestions={'1': 'Better text.'})
+                self.assertEqual(result[0], 3, result)
+                self.refuse(run, 'ID 2 is incomplete')
+                if later == 'ask':
+                    self.queue(self.counterpart, {'text': 'checked', 'events': events})
+                    self.assertEqual(self.consult('ask', str(run), stdin='check')[0], 0)
+                else:
+                    self.queue(self.counterpart, {'text': 'not an answer', 'events': events})
+                    self.assertEqual(self.consult('review', str(run))[0], 1)
+                state = self.state(run)
+                self.assertTrue(consult.has_execution(consult.execution_history(run, state)))
+                self.assertEqual((state['rounds'], state['revision']), (1, 1))
+                self.refuse(run, 'ID 2 is incomplete')
 
     def test_a_follow_up_continues_from_accepted_text(self):
         parent = self.one()
