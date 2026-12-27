@@ -4,7 +4,7 @@ from collections import Counter
 from .config import (
     ANSWER, ANSWER_KEYS, ASSESS_KEYS, CANDIDATE_MODES, CHECKS, CLOSURES, COMMIT_ID, DISPOSITIONS,
     ITEM, ITEM_KEYS, POSITIONS, PREREQUISITE, RELATION_KEYS,
-    VERDICT, WORDING,
+    SUGGESTION_KEYS, SUGGESTION_TAGS, VERDICT, WORDING,
 )
 from .errors import ClosureDisposition, Failed, PrerequisiteMismatch, Rejected
 
@@ -201,8 +201,13 @@ def answer_prerequisite(answer, state, ids):
         keys = (*keys, 'check', PREREQUISITE)
     for item in answer['items']:
         if not isinstance(item, dict) or set(item) != set(keys) \
-                or not all(isinstance(item[k], str) for k in keys):
+                or not all(isinstance(item[k], str) for k in keys if k != 'suggestion'):
             raise bad('item keys or types', 'fields')
+        suggestion = item['suggestion']
+        if not isinstance(suggestion, dict) or set(suggestion) != set(SUGGESTION_KEYS) \
+                or not all(isinstance(text, str) for text in suggestion.values()) \
+                or suggestion['tag'] not in SUGGESTION_TAGS:
+            raise bad(f'item {item["id"]!r}: suggestion', 'fields')
         if item['disposition'] not in DISPOSITIONS or item['wording'] not in WORDING:
             raise bad(f'item {item["id"]!r}: disposition or wording', 'fields')
         if verified and item['check'] not in CHECKS:

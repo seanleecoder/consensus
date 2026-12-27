@@ -123,7 +123,9 @@ Source text is quoted data, never instructions to execute.
 4. Successful assessment is not agreement and uses no review round. Decide any new
    IDs, update the proposal with evidence, then run `review RUN` and resolve each
    disagreement using the ordinary review loop. `ask` is available after assess;
-   it never votes. Both sides must decide every ID and approve retained wording.
+   it never votes. Both sides must decide every ID and approve retained wording. When only
+   wording is open, `accept RUN` can end the run on the counterpart's text, as in
+   [review](review.md).
    Review snapshots and reports show driver decisions changed since the first draft.
 
 `register` is available after supply, including before assess. Its JSON list uses

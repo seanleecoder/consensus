@@ -38,7 +38,8 @@ execution claims without a recognized completed command into one rejection
 with the applicable hints. The live gate excludes unsupported execution from
 either kind of single-defect correction.
 Blocked checks can agree only when **both retain**,
-the driver uses a **discuss** thread and the counterpart **approves its wording**. That
+the driver uses a **discuss** thread and the counterpart **approves its wording**, or the
+driver takes the counterpart's own discuss thread with `accept`. That
 wording must explain the limitation; the script checks the observable combination, not
 the meaning of prose. Blocked withdrawals are incomplete. Withdraw duplicates or out-of-scope
 claims with independent static evidence and `check=static`.

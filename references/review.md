@@ -77,6 +77,14 @@
    - correct → change `proposal.json` (the revision number goes up by itself);
    - wrong → keep your decision and rebut it in the next note **with evidence**.
 
+   When only wording is open, the round says so. Check every suggested thread (tag,
+   location, title, body) against the code first. If all are right, `accept RUN` takes them
+   as written and ends the run as agreed, without another provider call. `outcome.md` and
+   `threads.md` name the accepted IDs. If you would change any of them, edit
+   `proposal.json` and use `review`. `accept` refuses when anything else is open, when
+   `proposal.json` or the registry changed since the round, or when a suggestion is
+   unusable (a blank body or title, a wrong location or tag). Changed code ends the run.
+
    An added candidate is registered with a new ID, and the next `review` is refused
    until your proposal decides it. Never change a decision only because it was
    challenged, and never repeat a rebuttal without new evidence.

@@ -5,7 +5,8 @@ in every proposal and counterpart item. Retain uses empty closure. Withdraw uses
 fixed, refuted, duplicate, out-of-scope or non-blocking: valid, but below the
 [merge-blocking bar](merge-verdict.md). Duplicate names another current ID;
 cycles/self/unknown targets are refused.
-Both agents must agree on closure and duplicate target as well as disposition and wording.
+Both agents must agree on closure and duplicate target as well as disposition and wording
+(`accept` can settle the wording, never the rest).
 An answer whose only resolution problems are dispositions their own closures
 contradict (withdrawn with no closure, or retained with one) is rejected with the
 fixed `closure-disposition` retry hint; any other closure or relationship error

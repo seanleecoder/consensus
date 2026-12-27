@@ -14,7 +14,9 @@ Agreement is decided by the script, not by you. In plan and investigate mode it 
 schema-valid verdict for the revision sent, with every item `agree`. In review mode it
 needs an answer for the revision sent that decides every registered ID, each with a
 reason and evidence, every disposition equal to yours, the wording of every thread you
-both retain approved, and no additions. Both reviews clean (an empty proposal) and
+both retain approved, and no additions. `accept` ends a run in which only wording is open:
+it puts the counterpart's suggested threads into the proposal, applies the same rules to the
+result and records it as one more round, without a provider call. Both reviews clean (an empty proposal) and
 every candidate withdrawn by both are agreements too.
 
 An invalid review-mode answer (not JSON, the wrong revision, an ID missing, repeated or

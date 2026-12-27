@@ -655,10 +655,18 @@ class GrokCheck(unittest.TestCase):
             spec = self.spec(tmp, config.REVIEW_VERIFY_ANSWER, 'review')
             ok = self.run_check(spec, json.dumps({'revision': 2, 'proposal_sha': 'abc', **good}))
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            objecting = fixtures.answer({'1': 'retain'}, {'1': 'object'}, checks={'1': 'static'},
+                                        suggestions={'1': 'Better text.'})['text']
+            ok = self.run_check(spec, json.dumps({'revision': 2, 'proposal_sha': 'abc', **objecting}))
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             for draft, message in ((json.dumps({'revision': 1, 'proposal_sha': 'abc', **good}), 'revision 1'),
                                    (json.dumps({'revision': 2, 'proposal_sha': 'abc', 'items': [], 'additions': []}),
                                     "missing ['1']"),
                                    ('prose {', 'not a single JSON object'),
+                                   (json.dumps({'revision': 2, 'proposal_sha': 'abc', **fixtures.answer(
+                                       {'1': 'retain'}, {'1': 'object'}, checks={'1': 'static'},
+                                       suggestions={'1': {'tag': 'nit', 'body': 'x'}})['text']}),
+                                    "answer.items[0].suggestion is missing ['path', 'line', 'title']"),
                                    (json.dumps({'revision': 2}), 'missing')):
                 with self.subTest(message=message):
                     bad = self.run_check(spec, draft)

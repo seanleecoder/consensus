@@ -45,7 +45,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -144,7 +144,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -193,7 +193,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "check": "blocked",
           "closure": "out-of-scope",
           "duplicate_of": "",
@@ -250,7 +250,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -349,7 +349,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -398,7 +398,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "check": "blocked",
           "closure": "out-of-scope",
           "duplicate_of": "",
@@ -455,7 +455,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -556,7 +556,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -607,7 +607,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "out-of-scope",
           "duplicate_of": "",
           "check": "blocked",
@@ -664,7 +664,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -765,7 +765,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -816,7 +816,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "out-of-scope",
           "duplicate_of": "",
           "check": "blocked",
@@ -867,7 +867,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "NOT_A_CLOSURE",
           "duplicate_of": ""
         }
@@ -922,7 +922,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "fixed",
           "duplicate_of": ""
         }
@@ -984,7 +984,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "duplicate",
           "duplicate_of": "2"
         },
@@ -994,7 +994,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "duplicate",
           "duplicate_of": "1"
         }
@@ -1043,7 +1043,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "NOT_A_CLOSURE",
           "duplicate_of": ""
         }
@@ -1098,7 +1098,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "fixed",
           "duplicate_of": ""
         }
@@ -1160,7 +1160,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "duplicate",
           "duplicate_of": "2"
         },
@@ -1170,7 +1170,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "duplicate",
           "duplicate_of": "1"
         }
@@ -1225,7 +1225,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -1288,7 +1288,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -1347,7 +1347,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -1402,7 +1402,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -1457,7 +1457,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -1520,7 +1520,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -1579,7 +1579,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -1634,7 +1634,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -1689,7 +1689,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -1760,7 +1760,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -1821,7 +1821,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -1878,7 +1878,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -1935,7 +1935,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -2006,7 +2006,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -2067,7 +2067,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -2124,7 +2124,7 @@
           "reason": "confirmed reachable zero",
           "evidence": "boundary.py:2 1 / value",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": "",
           "check": "static",
@@ -2175,7 +2175,7 @@
           "reason": "agreed: outside the stated threat model",
           "evidence": "boundary.py:2 only local callers",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "non-blocking",
           "duplicate_of": ""
         }
@@ -2224,7 +2224,7 @@
           "reason": "agreed: outside the stated threat model",
           "evidence": "boundary.py:2 only local callers",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -2273,7 +2273,7 @@
           "reason": "agreed: outside the stated threat model",
           "evidence": "boundary.py:2 only local callers",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "refuted",
           "duplicate_of": ""
         }
@@ -2322,7 +2322,7 @@
           "reason": "agreed: outside the stated threat model",
           "evidence": "boundary.py:2 only local callers",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "non-blocking",
           "duplicate_of": "",
           "check": "static",
@@ -2373,7 +2373,7 @@
           "reason": "agreed: outside the stated threat model",
           "evidence": "boundary.py:2 only local callers",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "non-blocking",
           "duplicate_of": ""
         }
@@ -2422,7 +2422,7 @@
           "reason": "agreed: outside the stated threat model",
           "evidence": "boundary.py:2 only local callers",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "",
           "duplicate_of": ""
         }
@@ -2471,7 +2471,7 @@
           "reason": "agreed: outside the stated threat model",
           "evidence": "boundary.py:2 only local callers",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "refuted",
           "duplicate_of": ""
         }
@@ -2520,7 +2520,7 @@
           "reason": "agreed: outside the stated threat model",
           "evidence": "boundary.py:2 only local callers",
           "wording": "approve",
-          "suggestion": "",
+          "suggestion": {"tag": "", "path": "", "line": "", "title": "", "body": ""},
           "closure": "non-blocking",
           "duplicate_of": "",
           "check": "static",

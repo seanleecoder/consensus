@@ -133,6 +133,12 @@ def blind_note(state):
             f'{", ".join(names)}{more}. The blind answer describes the earlier state.')
 
 
+def accepted_note(state):
+    accepted = state.get('accepted')
+    return (f'Wording of ID {", ".join(accepted["ids"])} accepted from the counterpart\'s round {accepted["round"]} '
+            'suggestions; no further provider call.') if accepted else ''
+
+
 def run_notes(state):
     """The non-empty provenance, coverage and verification notes every report surface shows."""
     runner = state.get('antigravity_runner')
@@ -148,7 +154,7 @@ def run_notes(state):
                        'and single-process unittest probes.')
     else:
         runner_note = ''
-    notes = [blind_note(state), review_provenance(state), review_coverage_note(state), runner_note,
+    notes = [accepted_note(state), blind_note(state), review_provenance(state), review_coverage_note(state), runner_note,
              *(model_note(state, provider) for provider in ('grok', 'cursor'))]
     return [note for note in notes if note]
 
@@ -307,7 +313,11 @@ def round_table(rows, added):
 
 
 def suggested(row, indent='    '):
-    return textwrap.indent(row['suggestion'].strip() or '(no text given)', indent)
+    text = row['suggestion']
+    if isinstance(text, dict):  # Older runs store one free text.
+        heading = f'[{text["tag"]}] {where(text)}{text["title"]}' if any(text.values()) else ''
+        text = '\n\n'.join(filter(None, (heading, text['body'])))
+    return textwrap.indent(text.strip() or '(no text given)', indent)
 
 
 def wording_objected(row):

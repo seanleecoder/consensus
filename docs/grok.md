@@ -104,7 +104,7 @@ Every Grok turn runs with an allowlisted environment and the following settings:
 - Staging and writable verification scratch are separate directories, both outside the
   checkout and the state root.
 - `CONSENSUS_COUNTERPART=<state root>` makes a `consult.py` started inside the turn
-  refuse `new`, `findings`, `supply`, `assess`, `register`, `ask` and `review` on that
+  refuse `new`, `findings`, `supply`, `assess`, `register`, `ask`, `review` and `accept` on that
   state root. Existing runs are checked by resolved path even if the child has
   a different `XDG_STATE_HOME`. The skill stays visible to Grok through `~/.agents/skills`, so the
   prompt also says not to use it.

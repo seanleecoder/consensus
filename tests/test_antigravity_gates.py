@@ -891,12 +891,12 @@ class AntigravityGates(unittest.TestCase):
             answer, _, _ = self.call(f'review-answer-{label}', workspace,
                 'This is a schema probe, not a real review. Call finish with revision 2, proposal_sha "abc", '
                 'exactly one item: id "1", disposition withdraw, reason "probe", evidence "probe", wording '
-                'approve, suggestion "", closure non-blocking, duplicate_of "", and '
+                'approve, all five suggestion fields "", closure non-blocking, duplicate_of "", and '
                 f'{additions}. Do not use files.', consult.config.REVIEW_ANSWER)
             output = answer['structured_output']
             self.assertEqual((output['revision'], output['proposal_sha']), (2, 'abc'))
             self.assertEqual(output['items'], [{'id': '1', 'disposition': 'withdraw', 'reason': 'probe',
-                                                'evidence': 'probe', 'wording': 'approve', 'suggestion': '',
+                                                'evidence': 'probe', 'wording': 'approve', 'suggestion': dict.fromkeys(consult.config.SUGGESTION_KEYS, ''),
                                                 'closure': 'non-blocking', 'duplicate_of': ''}])
             self.assertEqual(len(output['additions']), 0 if label == 'empty' else 1)
 
