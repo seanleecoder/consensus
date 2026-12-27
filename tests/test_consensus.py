@@ -647,14 +647,70 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         self.assertNotIn('on the same HEAD and files', outcome)
 
     def test_staging_after_the_blind_question_is_not_a_change(self):
+        (self.repo / 'gone.txt').write_text('x\n')
+        run_git(self.repo, 'add', '-A')
+        run_git(self.repo, 'commit', '-qm', 'add gone.txt')
         (self.repo / 'tracked.txt').write_text('changed\n')
+        (self.repo / 'gone.txt').unlink()
         run = self.new(blind=False)
         self.script('codex', {'text': 'view'}, {'text': verdict()})
         self.assertEqual(self.consult('ask', str(run), stdin='task')[0], 0)
-        subprocess.run(['git', 'add', '-A'], cwd=self.repo, env=self.env, check=True)
+        run_git(self.repo, 'add', '-A')
+        staged = subprocess.run(['git', 'diff', '--cached', '--name-status'], cwd=self.repo, env=self.env, text=True,
+                                capture_output=True, check=True).stdout
+        self.assertEqual(staged.split(), ['D', 'gone.txt', 'M', 'tracked.txt'])
         code, _, err = self.consult('review', str(run))
         self.assertEqual(code, 0, err)
         self.assertNotIn('changed after', err)
+        self.assertIn('on the same HEAD and files', (run / 'outcome.md').read_text())
+        run = self.new(blind=False)  # Control: a deletion after the question is a change.
+        self.script('codex', {'text': 'view'}, {'text': verdict()})
+        self.assertEqual(self.consult('ask', str(run), stdin='task')[0], 0)
+        (self.repo / 'tracked.txt').unlink()
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, err)
+        self.assertIn('): tracked.txt. The blind', err)
+
+    def test_an_edit_while_review_reads_its_input_is_named(self):
+        run = self.new()
+        self.script('codex', {'text': verdict()})
+        proc = subprocess.Popen([sys.executable, '-I', '-B', str(self.entry), 'review', str(run)], text=True,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                cwd=self.repo, env=self.env)
+        try:
+            deadline = time.time() + 20
+            while not (run / 'plan.r1.md').exists() and time.time() < deadline:  # Written just before the read.
+                time.sleep(0.05)
+            self.assertTrue((run / 'plan.r1.md').exists(), 'review never reached its input')
+            (self.repo / 'tracked.txt').write_text('changed\n')
+            _, err = proc.communicate('note', timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        self.assertEqual(proc.returncode, 0, err)
+        outcome = (run / 'outcome.md').read_text()
+        for text in (err, outcome):
+            self.assertIn('): tracked.txt. The blind', text)
+        self.assertNotIn('on the same HEAD and files', outcome)
+
+    def test_a_file_named_like_the_head_entry_hides_neither_change(self):
+        literal = self.repo / 'HEAD commit'
+        literal.write_text('x\n')
+        run_git(self.repo, 'add', '-A')
+        run_git(self.repo, 'commit', '-qm', 'add a confusing name')
+        for change, named in ((lambda: run_git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'empty'),
+                               'HEAD commit'),
+                              (lambda: literal.write_text('y\n'), './HEAD commit')):
+            with self.subTest(named=named):
+                run = self.new(blind=False)
+                self.script('codex', {'text': 'view'}, {'text': verdict()})
+                self.assertEqual(self.consult('ask', str(run), stdin='task')[0], 0)
+                change()
+                code, _, err = self.consult('review', str(run))
+                self.assertEqual(code, 0, err)
+                self.assertIn(f'): {named}. The blind', err)
+                self.assertNotIn('on the same HEAD and files', (run / 'outcome.md').read_text())
 
     def test_agreement_without_evidence_is_an_invalid_answer(self):
         run = self.new()
@@ -3112,7 +3168,9 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                 self.assertIn('cannot read the agy version', err)
 
     def test_runtime_drift_and_missing_contract_are_refused(self):
-        for versions in (['1.5.12', '1.5.13'], ['1.5.12', '1.5.12', '1.5.13']):
+        for versions, reason, launched in (
+                (['1.5.12', '1.5.13'], 'antigravity runtime is missing or changed', 0),
+                (['1.5.12', '1.5.12', '1.5.13'], 'antigravity runtime changed during the turn', 1)):
             with self.subTest(versions=versions):
                 (self.home / 'fake/runtime.json').write_text(json.dumps(versions))
                 self.script('agy', {'text': verdict()})
@@ -3120,7 +3178,12 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 run = Path(out.strip())
                 (run / 'plan.md').write_text('1. a\n2. b\n')
-                self.assertEqual(self.consult('review', str(run))[0], 1)
+                pass_blind_round(run)  # Reads no version, so the sequence above still lines up.
+                before = len(self.calls('agy'))
+                code, _, err = self.consult('review', str(run))
+                self.assertEqual(code, 1)
+                self.assertIn(reason, err)
+                self.assertEqual(len(self.calls('agy')) - before, launched)
                 self.assertNotEqual(self.state(run)['status'], 'agreed')
         (self.home / 'fake/runtime.json').unlink()
         run = self.new()

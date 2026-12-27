@@ -251,15 +251,15 @@ def earlier_branch_tip(repo, state, base_sha, current_base):
                                     and discovery.comparison_base(repo, old_base, tip) == current_base)
 
 
-def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, retry=None, tail=''):
+def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, retry=None, tail='', blind=None):
     phase = phase or ('native-review' if prompt is None else 'inventory' if schema == INVENTORY else 'ask')
     with metrics.phase(run, phase=phase, side=side, provider=side_of(state, side)[0], retry_cause=retry):
-        result = _turn(run, state, prompt, schema, side, brief, phase, tail)
+        result = _turn(run, state, prompt, schema, side, brief, phase, tail, blind)
         metrics.answer(result[0])
         return result
 
 
-def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, tail=''):
+def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, tail='', blind=None):
     """One turn of side's harness (the counterpart's, or in review mode the driver's own
     review), bracketed by the repository check, resuming that side's session. A prompt of
     None runs the side's own /review on the run's scope instead of sending it a message;
@@ -270,6 +270,9 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
     retry (its verification scratch is removed). A consult.py killed in between (SIGKILL, OOM, Android's phantom-process
     killer, a second signal mid-check) leaves it so, and unusable() refuses it: the
     next turn's snapshot would otherwise absorb whatever the counterpart wrote.
+
+    blind is the content manifest of a plan or investigate run's blind question. It is compared
+    right after the first snapshot, so no later edit goes unseen: the second one catches it.
     """
     repo = state['repo']
     harness, holder, key = side_of(state, side)
@@ -323,6 +326,10 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
             + (reviewed if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
     try:
         before = snapshot(repo)
+        if blind is not None:
+            state['blind']['changed'] = integrity.content_changes(blind, integrity.content_manifest(repo))
+            if state['blind']['changed']:
+                print(f'consult: warning: {blind_note(state)}', file=sys.stderr)
     except BaseException:
         if scratch:
             try:
@@ -1031,23 +1038,24 @@ def ask(args, state):
     return OK
 
 
-def check_blind_scope(run, state):
-    """Refuse a plan or investigate review before the blind round, and warn when the repository
-    changed since. The order is proved, not that the question was neutral."""
+def blind_manifest(run, state):
+    """What the counterpart could read at the blind question, or None for a run opened before this
+    rule. Refuses a plan or investigate review before the blind round: that proves the order, not
+    that the question was neutral."""
     if 'blind' not in state:
-        return
+        return None
     if state['blind'] is None:
         raise Failed('the blind round comes first: send the task alone, without your conclusions, with '
                      '`ask RUN < question.txt`, then review')
     try:
-        before = json.loads((run / BLIND_SCOPE).read_text())
-        if not isinstance(before, dict):
-            raise ValueError('not an object')
+        manifest = json.loads((run / BLIND_SCOPE).read_text())
+        if (not isinstance(manifest, dict) or set(manifest) != {'heads', 'files'}
+                or not all(isinstance(part, dict) and all(isinstance(value, str) for value in part.values())
+                           for part in manifest.values())):
+            raise ValueError('not a record of HEAD commits and files')
     except (OSError, ValueError) as error:
-        raise Failed(f'cannot read {run / BLIND_SCOPE}: {error}') from None
-    state['blind']['changed'] = changes(before, integrity.content_manifest(state['repo']))
-    if state['blind']['changed']:
-        print(f'consult: warning: {blind_note(state)}', file=sys.stderr)
+        raise Failed(f'cannot use {run / BLIND_SCOPE} ({error}); start a new run with `new`') from None
+    return manifest
 
 
 def cmd_review(args):
@@ -1069,7 +1077,7 @@ def review(args, state, registry):
     if not plan.strip():
         raise Failed(f'{path} is empty: write the plan before asking for a review')
     ids = plan_ids(plan)
-    check_blind_scope(run, state)
+    blind = blind_manifest(run, state)
     sha = sha256_text(plan)
     revise(run, state, sha, {'plan.r{}.md': plan})
     note = read_message().strip()
@@ -1077,7 +1085,7 @@ def review(args, state, registry):
                            note=driver_note(note))
     try:
         text, notes = turn(run, state, prompt, VERDICT, phase='review',
-                           tail=output_checklist('plan') + retry_note(state, 'plan'))
+                           tail=output_checklist('plan') + retry_note(state, 'plan'), blind=blind)
     except Exited as error:
         if remember_exit(state, 'plan', error, None):
             save(run, state)
