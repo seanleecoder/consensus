@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Grok turns are also denied reads of the Claude Code, Codex and Antigravity logins, as Cursor turns already were.
+- The merge-blocking bar now says how to judge a defect that shows only in an unusual case: a lasting loss or
+  wrong record blocks; a wrong result that soon corrects itself, or a visible and recoverable failure, does not.
 - In `plan` and `investigate`, `review` now refuses until an `ask` has completed, so the blind round cannot be
   skipped. An `agree` item without evidence is an invalid answer. Runs that are already open keep the old order.
 - `plan` and `investigate` warn, and `outcome.md` says, when HEAD or files changed after the blind question.

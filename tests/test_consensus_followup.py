@@ -1614,6 +1614,7 @@ registry.append = append
         self.agree(parent, {'1': 'retain', '2': 'retain'})
         first = self.last_prompt()
         self.assertIn('Merge-blocking bar', first)
+        self.assertIn('its effect decides', first)
         self.assertNotIn('This is a follow-up after fixes', first)  # Neither follow-up bar at the root.
         self.assertIn(f'Goal and threat model, as the user stated them: {goal}', first)
         self.assertNotIn('No goal or threat model was stated', first)

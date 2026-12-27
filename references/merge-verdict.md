@@ -39,6 +39,14 @@ text is `MERGE_BAR` in `config.py`.
 | withdraw + `non-blocking` | A valid claim below the bar: inputs or adversaries outside the threat model, hardening beyond the goal, diagnostic imprecision, test style, fallback coverage, wording. The reason says the claim is valid and why it does not block this merge. |
 | retain + `won't fix` | Risk the user explicitly accepted in a pinned response cited by the proposal. Available in respond mode. |
 
+When a defect shows only in an unusual case, its effect decides:
+
+| Effect | Blocks |
+| --- | --- |
+| A lasting loss, or a wrong record that stays | yes |
+| A wrong result that soon corrects itself | no |
+| A visible failure the user can recover from | no |
+
 Security, boundary and data-loss defects within the threat model are never
 `non-blocking`. Both sides must agree on the closure: retain against non-blocking
 is disputed. A blocked check still cannot substantiate a withdrawal.

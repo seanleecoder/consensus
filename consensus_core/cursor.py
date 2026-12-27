@@ -19,10 +19,10 @@ import uuid
 from . import discovery, grok, harness_config, platform_policy
 from .capture import command_events, lenient_events
 from .config import (
-    CURSOR_AUTO_ROUTER, CURSOR_DENIED_HOME, CURSOR_DENY, CURSOR_EVENTS, CURSOR_FLAGS, CURSOR_HOME_EXCLUDED, CURSOR_REVIEW,
+    CURSOR_AUTO_ROUTER, CURSOR_DENY, CURSOR_EVENTS, CURSOR_FLAGS, CURSOR_HOME_EXCLUDED, CURSOR_REVIEW,
     CURSOR_REVIEW_TOOLS, CURSOR_SCOPES, CURSOR_TOOLS, CURSOR_VERIFY_DENY, CURSOR_VERIFY_NOTE,
-    CURSOR_VERIFY_TOOLS, GROK_ANSWER, GROK_NO_RECURSION, GROK_SELF_CHECK, LOCAL_OBJECTS, MODEL_ENV, NO_FILTERS,
-    QUIET_GIT, SUBMODULE_DIFF, model_flags,
+    CURSOR_VERIFY_TOOLS, GROK_ANSWER, GROK_DENIED_HOME, GROK_NO_RECURSION, GROK_SELF_CHECK, LOCAL_OBJECTS, MODEL_ENV,
+    NO_FILTERS, QUIET_GIT, SUBMODULE_DIFF, model_flags,
 )
 from .errors import Aborted, Exited, Failed
 from .integrity import git, write_context
@@ -237,7 +237,7 @@ class Layout:
             raise Failed(f'Cursor rejected its configuration in {self.config} earlier; start a new run')
         roots, homes = grok.denied_roots(state_root, 'Cursor')
         deny = [f'Read({root}/**)' for root in roots]
-        deny += [f'Read({home}/{relative})' for home in homes for relative in CURSOR_DENIED_HOME]
+        deny += [f'Read({home}/{relative})' for home in homes for relative in GROK_DENIED_HOME]
         deny += [*CURSOR_DENY, *(CURSOR_VERIFY_DENY if verified else ('Shell(*)',))]
         content = json.dumps({
             **(selection or {}), 'version': 1, 'channel': 'static',

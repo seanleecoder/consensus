@@ -86,7 +86,10 @@ Every Grok turn runs with an allowlisted environment and the following settings:
   between inspection and launch.
 - `--deny` rules for `Read`, `Grep` and `Glob` on the consensus state root, on
   `~/.grok/auth*`, `~/.grok/agent-host/**`, `~/.grok/sessions/**`, `~/.claude/projects/**`,
-  `~/.codex/sessions/**`, `~/.config/cursor/auth*`, `~/.cursor/chats/**` and `~/.cursor/projects/**`. Shell rules deny `git push`, `git remote`, `git fetch` and
+  `~/.codex/sessions/**`, `~/.config/cursor/auth*`, `~/.cursor/chats/**`, `~/.cursor/projects/**` and the logins of
+  the other harnesses (`~/.claude/.credentials.json`, `~/.claude.json`, `~/.codex/auth*`,
+  `~/.gemini/antigravity-cli/**`). Shell rules deny `git push`, `git remote`,
+  `git fetch` and
   any command containing `consult.py`; `MCPTool(*)` is denied too. A state root or
   home path containing rule syntax (`*?[](),\`) is refused. Rules name resolved
   paths: Grok does not resolve symlinks in rule text, so a rule written through a

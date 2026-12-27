@@ -271,9 +271,10 @@ GROK_FLAGS = ('--output-format', 'stream-json', '--no-wait-for-background', '--n
               '--disable-web-search')
 GROK_DENY = ('Bash(git push*)', 'Bash(git remote*)', 'Bash(git fetch*)', 'Bash(*consult.py*)', 'MCPTool(*)')
 GROK_READ_TOOLS = ('Read', 'Grep', 'Glob')
-# Home-relative paths whose reads every Grok turn denies: credentials and harness transcripts.
+# Home-relative paths whose reads every Grok and Cursor turn denies: harness logins and transcripts.
 GROK_DENIED_HOME = ('.grok/auth*', '.grok/agent-host/**', '.grok/sessions/**', '.claude/projects/**', '.codex/sessions/**',
-                    '.config/cursor/auth*', '.cursor/chats/**', '.cursor/projects/**')
+                    '.config/cursor/auth*', '.cursor/chats/**', '.cursor/projects/**', '.claude/.credentials.json',
+                    '.claude.json', '.codex/auth*', '.gemini/antigravity-cli/**')
 GROK_RULE_SYNTAX = frozenset('*?[](),\\')
 GROK_ISOLATION = {'GROK_SANDBOX': 'off', 'GROK_MEMORY': '0', 'GROK_WORKFLOWS': '0', 'GROK_DISABLE_AUTOUPDATER': '1',
                   'GROK_TELEMETRY_ENABLED': '0',
@@ -291,9 +292,6 @@ CURSOR_DENY = ('Write(**)', 'Mcp(*:*)')
 CURSOR_VERIFY_DENY = (*(f'Shell(git {at}{verb}*)' for verb in ('push', 'remote', 'fetch') for at in ('', '-* ')),
                       'Shell(*consult.py*)')
 CURSOR_EVENTS = GROK_EVENTS | {'connection'}
-# Grok's list, plus the other harnesses' logins.
-CURSOR_DENIED_HOME = (*GROK_DENIED_HOME, '.claude/.credentials.json', '.claude.json', '.codex/auth*',
-                      '.gemini/antigravity-cli/**')
 # Top-level entries of the real home that a headless Cursor must not see: hooks, rules, skills and MCP servers.
 CURSOR_HOME_EXCLUDED = frozenset({'.claude', '.claude.json', '.cursor', '.agents', '.codex', '.grok'})
 
@@ -775,7 +773,10 @@ and that breaks realistic use for the stated goal: primary behaviour broken, a r
 existing behaviour, a silent wrong result or data loss, a security or boundary violation
 reachable within the stated threat model, or a test that falsely passes on core behaviour.
 Retain with a discuss thread such a defect that cannot be verified, or a genuine requirement
-ambiguity that affects the goal. Withdraw a true finding below that bar with closure
+ambiguity that affects the goal. When a defect shows only in an unusual case, its effect decides:
+a lasting loss or a wrong record that stays blocks the merge; a wrong result that soon corrects
+itself, or a visible failure the user can recover from, does not.
+Withdraw a true finding below that bar with closure
 non-blocking; its reason says that the claim is valid and why it does not block this merge.
 Typical non-blocking findings: inputs or adversaries outside the threat model, hardening beyond
 the goal, diagnostic or telemetry imprecision, test style, fallback coverage, wording. Security,

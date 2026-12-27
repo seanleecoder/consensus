@@ -190,11 +190,13 @@ class CursorDriver(fixtures.ConsultFixture, unittest.TestCase):
             action = reports.next_action({'driver': driver, 'with': other, 'discovery_runs': 0}, 'FIX')
             self.assertIn(f'for example {pair} as counterpart', action)
 
-    def test_grok_is_denied_cursor_login_and_records(self):
+    def test_grok_is_denied_other_harnesses_logins_and_records(self):
         rules = consult.grok.deny_rules(Path('/state'))
         home = str(Path.home().resolve())
-        for relative in ('.config/cursor/auth*', '.cursor/chats/**', '.cursor/projects/**'):
-            self.assertIn(f'Read({home}/{relative})', rules)
+        for relative in ('.config/cursor/auth*', '.cursor/chats/**', '.cursor/projects/**', '.codex/auth*',
+                         '.claude/.credentials.json', '.claude.json', '.gemini/antigravity-cli/**'):
+            for tool in ('Read', 'Grep', 'Glob'):
+                self.assertIn(f'{tool}({home}/{relative})', rules)
 
 
 
