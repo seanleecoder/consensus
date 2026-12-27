@@ -74,6 +74,25 @@ def snapshot(repo):
     return walk(repo, False)
 
 
+def content_manifest(repo):
+    """What a reader of the working tree sees: each repository's HEAD commit by its prefix, and
+    the hash of every existing file snapshot() covers. The index is left out, and so are tracked
+    files that are already deleted, which staging drops from the listing."""
+    manifest = walk(repo, True)
+    return {'heads': {key[0]: value for key, value in manifest.items() if isinstance(key, tuple) and key[1] == 'HEAD'},
+            'files': {key: value for key, value in manifest.items() if isinstance(key, str) and value != 'missing'}}
+
+
+def content_changes(before, after):
+    """The names that differ between two content manifests: `HEAD commit` after a repository's
+    prefix, and paths, with a leading ./ on one that reads like such a label."""
+    heads, files = ({key for key in before[kind].keys() | after[kind].keys()
+                     if before[kind].get(key) != after[kind].get(key)} for kind in ('heads', 'files'))
+    labels = {f'{prefix}HEAD commit' for prefix in before['heads'].keys() | after['heads'].keys()}
+    return sorted([*(f'{prefix}HEAD commit' for prefix in heads),
+                   *(f'./{path}' if path in labels else path for path in files)])
+
+
 def scope_digest(state):
     """Pin the reviewed trees, index, working files and version-specific Git inputs."""
     return scope_fingerprint(state)[0]

@@ -19,7 +19,7 @@ import time
 import unittest
 from unittest import mock
 
-from tests.test_consensus import CONSULT, consult, make_repo, run_git  # noqa: E402
+from tests.test_consensus import CONSULT, consult, make_repo, pass_blind_round, run_git  # noqa: E402
 from consensus_core import config, harness_config, rendering  # noqa: E402
 
 grok = consult.grok
@@ -277,6 +277,7 @@ class GrokLiveGates(unittest.TestCase):
         self.assertEqual(code, 0, err)
         run = Path(out.strip())
         (run / 'plan.md').write_text(plan)
+        pass_blind_round(run)  # These gates measure the verdict turn; no billed blind question.
         return run
 
     def state(self, run):

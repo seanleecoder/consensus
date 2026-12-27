@@ -117,6 +117,22 @@ def model_note(state, provider):
     return join_model_parts(model_parts(state, provider), provider)
 
 
+NAMED_CHANGES = 10
+
+
+def blind_note(state):
+    """Plan and investigate: what changed between the blind question and the latest review."""
+    blind = state.get('blind')
+    changed = blind.get('changed') if isinstance(blind, dict) else None
+    if not isinstance(changed, list) or not changed:
+        return ''
+    # A file name can hold line breaks, backquotes or bytes that are not UTF-8.
+    names = [cell(str(name).encode('utf-8', 'backslashreplace').decode()) for name in changed[:NAMED_CHANGES]]
+    more = f' and {len(changed) - NAMED_CHANGES} more' if len(changed) > NAMED_CHANGES else ''
+    return (f'The repository changed after the blind question (HEAD {str(blind.get("head") or "none")[:12]}): '
+            f'{", ".join(names)}{more}. The blind answer describes the earlier state.')
+
+
 def run_notes(state):
     """The non-empty provenance, coverage and verification notes every report surface shows."""
     runner = state.get('antigravity_runner')
@@ -132,7 +148,7 @@ def run_notes(state):
                        'and single-process unittest probes.')
     else:
         runner_note = ''
-    notes = [review_provenance(state), review_coverage_note(state), runner_note,
+    notes = [blind_note(state), review_provenance(state), review_coverage_note(state), runner_note,
              *(model_note(state, provider) for provider in ('grok', 'cursor'))]
     return [note for note in notes if note]
 
@@ -161,6 +177,10 @@ def outcome(run, state, plan, verdict, headline):
              f'HEAD {(state["head"] or "none")[:12]}\n']
     if warning := ' '.join(filter(None, (model_note(state, provider) for provider in ('grok', 'cursor')))):
         parts.append(f'**Warning:** {warning}\n')
+    if state.get('blind'):
+        changed = blind_note(state)
+        parts.append(f'**Warning:** {changed}\n' if changed else
+                     'Blind question answered before the first review, on the same HEAD and files as the last one.\n')
     if open_items:
         parts.append('## Still disputed\n\n' + '\n'.join(
             f'- **{i["id"]}** ({i["position"]}): {i["comment"]}\n  evidence: {i["evidence"]}'

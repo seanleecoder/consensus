@@ -152,7 +152,8 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
 
 - Form independent views. Review collects both headless native reviews before
   discussion; audit both raw reports against the inventories, weak claims included.
-  Plan/investigate first sends a blind task, without the driver's conclusions.
+  Plan/investigate first sends a blind task, without the driver's conclusions;
+  `review` refuses until that `ask` has completed.
 - Respond supplies frozen sources, then the driver investigates and pins an initial
   draft. Independent `assess` does not see that draft. Discovery, when selected,
   must complete both independent reviews and inventories before assessment.

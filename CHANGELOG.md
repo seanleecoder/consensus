@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- In `plan` and `investigate`, `review` now refuses until an `ask` has completed, so the blind round cannot be
+  skipped. An `agree` item without evidence is an invalid answer. Runs that are already open keep the old order.
+- `plan` and `investigate` warn, and `outcome.md` says, when HEAD or files changed after the blind question.
+- The outcome of a `respond` run lists the candidates that the two sides first decided differently, and who moved.
 - The Cursor CLI can be the counterpart or the driver in every mode, with its own Bugbot and Security
   Review as native review ([docs](docs/cursor.md)). Consensus recognizes a driving Cursor by
   `CURSOR_CONVERSATION_ID` and does not start `cursor-agent` on macOS. Support is experimental and temporary.

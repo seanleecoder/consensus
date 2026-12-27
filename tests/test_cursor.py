@@ -178,6 +178,7 @@ class CursorDriver(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual(code, 0, err)
         run = Path(out.strip())
         (run / 'plan.md').write_text('1. do a\n2. do b\n')
+        fixtures.pass_blind_round(run)
         self.script('claude', {'text': fixtures.verdict()})
         code, out, err = self.consult('review', str(run))
         self.assertEqual(code, 0, out + err)

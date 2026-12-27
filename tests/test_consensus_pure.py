@@ -24,7 +24,7 @@ class Protocol(unittest.TestCase):
     def test_verdict_must_cover_every_plan_item_once(self):
         def items(*ids):
             return {'revision': 1, 'verdict': 'agree',
-                    'items': [{'id': i, 'position': 'agree', 'evidence': '', 'comment': ''} for i in ids]}
+                    'items': [{'id': i, 'position': 'agree', 'evidence': 'e', 'comment': ''} for i in ids]}
         cases = {'item 2 unanswered': (items('1'), "missing ['2']"),
                  'no items': (items(), "missing ['1', '2']"),
                  'item 1 twice': (items('1', '1', '2'), "repeated ['1']"),
@@ -35,6 +35,16 @@ class Protocol(unittest.TestCase):
                 consult.validate(answer, 1, ['1', '2'], 'codex')
             self.assertIn(message, str(raised.exception))
         consult.validate(items('2', '1'), 1, ['1', '2'], 'codex')  # Order does not matter.
+
+    def test_only_agreement_needs_evidence(self):
+        def check(position, evidence):
+            consult.validate({'revision': 1, 'verdict': 'object', 'items': [
+                {'id': '1', 'position': position, 'evidence': evidence, 'comment': 'c'}]}, 1, ['1'], 'codex')
+        check('agree', 'app.py:3')
+        check('object', '')
+        with self.assertRaises(consult.Failed) as raised:
+            check('agree', ' \n')
+        self.assertEqual(consult.hint_codes(raised.exception), ['evidence'])
 
 
     def test_proposal_problems(self):

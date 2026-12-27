@@ -20,7 +20,7 @@ from . import (
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
-    AGREED, AGY_DRIVER_MODES, ASSESS, ASSESSMENT, BOTH_PROMPTED_GUIDANCE, BRANCH_RESPOND_GUIDANCE, CANDIDATES,
+    AGREED, AGY_DRIVER_MODES, ASSESS, ASSESSMENT, BLIND_SCOPE, BOTH_PROMPTED_GUIDANCE, BRANCH_RESPOND_GUIDANCE, CANDIDATES,
     CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH, DRIVERS, DRIVER_PROMPTED_GUIDANCE, GROK_REVIEWED,
     GROK_REVIEW_GUIDANCE, PROMPTED_DRIVER_REVIEW, PROMPTED_DRIVER_REVIEWED, PROMPTED_PROVIDERS, PROVIDERS,
     DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
@@ -51,7 +51,7 @@ from .registry import (
     pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    compact_decisions, driver_note, earlier_note, join_model_parts, listed, model_parts, outcome, prompted_review, render,
+    blind_note, compact_decisions, driver_note, earlier_note, join_model_parts, listed, model_parts, outcome, prompted_review, render,
     render_proposal, round_table, run_notes, suggested, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
@@ -251,15 +251,17 @@ def earlier_branch_tip(repo, state, base_sha, current_base):
                                     and discovery.comparison_base(repo, old_base, tip) == current_base)
 
 
-def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, retry=None, tail=''):
+def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, retry=None, tail='', blind=None,
+         record_blind=False):
     phase = phase or ('native-review' if prompt is None else 'inventory' if schema == INVENTORY else 'ask')
     with metrics.phase(run, phase=phase, side=side, provider=side_of(state, side)[0], retry_cause=retry):
-        result = _turn(run, state, prompt, schema, side, brief, phase, tail)
+        result = _turn(run, state, prompt, schema, side, brief, phase, tail, blind, record_blind)
         metrics.answer(result[0])
         return result
 
 
-def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, tail=''):
+def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, tail='', blind=None,
+          record_blind=False):
     """One turn of side's harness (the counterpart's, or in review mode the driver's own
     review), bracketed by the repository check, resuming that side's session. A prompt of
     None runs the side's own /review on the run's scope instead of sending it a message;
@@ -270,6 +272,11 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
     retry (its verification scratch is removed). A consult.py killed in between (SIGKILL, OOM, Android's phantom-process
     killer, a second signal mid-check) leaves it so, and unusable() refuses it: the
     next turn's snapshot would otherwise absorb whatever the counterpart wrote.
+
+    record_blind marks the blind question of a plan or investigate run: the content manifest it
+    is asked on is saved with a verified answer, and only then. blind is that manifest in a later
+    review, to compare with. Both read the files, and the HEAD that the prompt names, right after
+    the first snapshot, so an edit that stays goes into the manifest or fails the second one.
     """
     repo = state['repo']
     harness, holder, key = side_of(state, side)
@@ -300,29 +307,36 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
     if prompt is not None and tail:  # Last, after any verification guidance.
         prompt += tail
     frozen = candidate_mode(state) and state['scope'] is not None
-    if not frozen:  # The commit this turn saw; outcome.md and threads.md name the agreeing turn's.
-        state['head'] = head(repo)
-    scope = None
-    if state['base_sha']:
-        if not head(repo, state['base_sha']):
-            raise Failed(f'the pinned base {state["base_sha"]} ({state["base"]}) is no longer in {repo}')
-        scope = f'{state["base_sha"]}...{state["head"]}'
-        if prompt is None and state['mode'] == 'respond':  # Follow-up discovery may be narrowed.
-            scope = discovery.native_scope(run, state)
-        if prompt is not None:
-            prompt = SCOPE.format(base=state['base'], base_sha=state['base_sha'], head_sha=state['head'],
-                                  fixed=FIXED[state['mode']]) + prompt
+    if state['base_sha'] and not head(repo, state['base_sha']):
+        raise Failed(f'the pinned base {state["base_sha"]} ({state["base"]}) is no longer in {repo}')
     briefing = prompt is not None and brief and side == 'counterpart'
-    if briefing and not holder['briefed']:
-        guidance = (review_guidance(state) if state['mode'] == 'review'
-                    else respond_guidance(state) if state['mode'] == 'respond' else GUIDANCE[state['mode']])
-        reviewed = reviewed_note(state)
-        prompt = ROLE.format(mode=state['mode'], guidance=guidance, title=state['title'],
-                             goal=goal_note(state),
-                             result='an answer' if state['mode'] == 'investigate' else 'a plan of action') \
-            + (reviewed if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
+    scope = manifest = None
     try:
         before = snapshot(repo)
+        if record_blind:
+            manifest = integrity.content_manifest(repo)
+        if not frozen:  # The commit this turn saw; outcome.md and threads.md name the agreeing turn's.
+            commit = manifest['heads'][''] if manifest else head(repo)
+            state['head'] = None if commit == 'unborn' else commit
+        if state['base_sha']:
+            scope = f'{state["base_sha"]}...{state["head"]}'
+            if prompt is None and state['mode'] == 'respond':  # Follow-up discovery may be narrowed.
+                scope = discovery.native_scope(run, state)
+            if prompt is not None:
+                prompt = SCOPE.format(base=state['base'], base_sha=state['base_sha'], head_sha=state['head'],
+                                      fixed=FIXED[state['mode']]) + prompt
+        if briefing and not holder['briefed']:
+            guidance = (review_guidance(state) if state['mode'] == 'review'
+                        else respond_guidance(state) if state['mode'] == 'respond' else GUIDANCE[state['mode']])
+            reviewed = reviewed_note(state)
+            prompt = ROLE.format(mode=state['mode'], guidance=guidance, title=state['title'],
+                                 goal=goal_note(state),
+                                 result='an answer' if state['mode'] == 'investigate' else 'a plan of action') \
+                + (reviewed if session and (state['mode'] == 'review' or state.get('discover')) else '') + '\n' + prompt
+        if blind is not None:
+            state['blind']['changed'] = integrity.content_changes(blind, integrity.content_manifest(repo))
+            if state['blind']['changed']:
+                print(f'consult: warning: {blind_note(state)}', file=sys.stderr)
     except BaseException:
         if scratch:
             try:
@@ -431,6 +445,9 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
                         atomic(root / 'commands.json', dumps(ledger))
                         state['executions'].append({'turn': ledger['turn'], 'sha': sha256(root / 'commands.json'),
                                                     'raw_sha': sha256(root / 'raw.ndjson')})
+                    if record_blind:
+                        atomic(Path(run) / BLIND_SCOPE, dumps(manifest))
+                        state['blind'] = {'head': state['head'], 'changed': None}
                 save(run, state)
                 if observed_model is not None and answered:
                     warn_model(run, state, harness)
@@ -567,6 +584,8 @@ def cmd_new(args):
             state['sides'] = {'driver': {'phase': 'not-started', 'session': None, 'briefed': False,
                                          'source_sha': None},
                               'counterpart': {'phase': 'not-started', 'source_sha': None}}
+    else:
+        state['blind'] = None  # Set by the first completed ask; review needs it.
     save(run, state)
     metrics.write_runtime(run, Path(__file__).parent.parent)
     warning = earlier_note(state)
@@ -1011,7 +1030,8 @@ def ask(args, state):
     message = read_message()
     if not message.strip():
         raise Failed('ask needs a message on stdin')
-    text, notes = turn(args.run, state, message, None, phase='ask')
+    # Runs opened by an older consult.py (same format) have no 'blind' key and keep their rules.
+    text, notes = turn(args.run, state, message, None, phase='ask', record_blind=state.get('blind', True) is None)
     answer = text + notes
     if state['verify']:
         answer += execution_note(execution_history(args.run, state)[-1:])
@@ -1019,6 +1039,26 @@ def ask(args, state):
     log(args.run, f'{state["with"]} answers', answer)
     print(answer)
     return OK
+
+
+def blind_manifest(run, state):
+    """What the counterpart could read at the blind question, or None for a run opened before this
+    rule. Refuses a plan or investigate review before the blind round: that proves the order, not
+    that the question was neutral."""
+    if 'blind' not in state:
+        return None
+    if state['blind'] is None:
+        raise Failed('the blind round comes first: send the task alone, without your conclusions, with '
+                     '`ask RUN < question.txt`, then review')
+    try:
+        manifest = json.loads((run / BLIND_SCOPE).read_text())
+        if (not isinstance(manifest, dict) or set(manifest) != {'heads', 'files'}
+                or not all(isinstance(part, dict) and all(isinstance(value, str) for value in part.values())
+                           for part in manifest.values())):
+            raise ValueError('not a record of HEAD commits and files')
+    except (OSError, ValueError) as error:
+        raise Failed(f'cannot use {run / BLIND_SCOPE} ({error}); start a new run with `new`') from None
+    return manifest
 
 
 def cmd_review(args):
@@ -1040,6 +1080,7 @@ def review(args, state, registry):
     if not plan.strip():
         raise Failed(f'{path} is empty: write the plan before asking for a review')
     ids = plan_ids(plan)
+    blind = blind_manifest(run, state)
     sha = sha256_text(plan)
     revise(run, state, sha, {'plan.r{}.md': plan})
     note = read_message().strip()
@@ -1047,7 +1088,7 @@ def review(args, state, registry):
                            note=driver_note(note))
     try:
         text, notes = turn(run, state, prompt, VERDICT, phase='review',
-                           tail=output_checklist('plan') + retry_note(state, 'plan'))
+                           tail=output_checklist('plan') + retry_note(state, 'plan'), blind=blind)
     except Exited as error:
         if remember_exit(state, 'plan', error, None):
             save(run, state)
