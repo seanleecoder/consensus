@@ -131,6 +131,9 @@ VERDICT = {
 
 SIDES = ('driver', 'counterpart')
 
+# Plan and investigate: what the counterpart could read when it answered the blind question.
+BLIND_SCOPE = 'blind-scope.json'
+
 LINE = re.compile(r'\d+(?:-\d+)?')
 
 TAGS = ('fix', 'discuss', "won't fix")
@@ -454,7 +457,8 @@ Reply with exactly one item per plan item ({ids}), its id being the number alone
 "add" item, with an id of your choosing, for each material omission. Object to an item or
 add one only for something material: name in "comment" the user requirement, correctness
 issue or experimental inference at stake. Put a non-material suggestion in the "comment"
-of an "agree" item instead; it is recorded and costs no round. "verdict" is "agree" only
+of an "agree" item instead; it is recorded and costs no round. Every "agree" item needs
+nonblank "evidence": what you checked that supports it. "verdict" is "agree" only
 if every item is "agree" and you have nothing material to add. Set "revision" to {revision}."""
 
 MISSING_FILE_GUIDANCE = ('For a file that does not exist yet, name the file in the claim. '
@@ -627,7 +631,7 @@ OUTPUT_SHAPE = {
     'review': 'one JSON object with "revision" and "proposal_sha" copied from this prompt, and "items" and '
               '"additions" as JSON arrays of objects ("additions": [] when nothing is missing)',
     'plan': 'one JSON object {"revision": N, "verdict": "agree"|"object", "items": [...]}, with "items" a '
-            'JSON array of objects, one per plan item plus any "add" items',
+            'JSON array of objects, one per plan item plus any "add" items, each "agree" with nonblank "evidence"',
 }
 PREREQUISITE_RULE = ('Every item has "unresolved_prerequisite": the missing prerequisite that leaves that '
                      'item\'s outcome open, nonblank exactly when "check" is "blocked"; otherwise "".')
@@ -639,6 +643,7 @@ RETRY_HINTS = {
     'shape': 'its top-level shape was wrong; follow the output checklist exactly',
     'fields': 'an item had missing, extra or mistyped fields, or an invalid disposition, position or check',
     'coverage': 'it did not decide every listed ID exactly once',
+    'evidence': 'an "agree" item had blank evidence; name what you checked for every item you agree with',
     'revision': 'it named the wrong revision or digest; copy them from this prompt',
     'closure': 'a closure or duplicate_of was inconsistent with its disposition',
     'closure-disposition': 'an item\'s disposition and closure contradicted each other: a withdrawn item '

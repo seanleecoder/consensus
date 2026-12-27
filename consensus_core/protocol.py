@@ -48,6 +48,9 @@ def validate(verdict, revision, ids, counterpart):
     if missing or extra:
         raise Rejected(f'{counterpart} did not answer each plan item exactly once: missing {missing}, '
                        f'unknown or repeated {extra}', 'coverage')
+    blank = [i['id'] for i in verdict['items'] if i['position'] == 'agree' and not i['evidence'].strip()]
+    if blank:
+        raise Rejected(f'{counterpart} agreed without evidence on items {blank}', 'evidence')
 
 
 def agreed(verdict):

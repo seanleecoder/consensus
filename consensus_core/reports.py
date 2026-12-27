@@ -110,6 +110,42 @@ def validation_index(run, state, registry, archived=False):
     return '\n'.join(lines) + '\n'
 
 
+def exchange_section(run, state):
+    """Respond: where the driver's pinned initial decisions and the counterpart's independent
+    assessment differed before either saw the other's, and who changed since."""
+    def decided(item, prefix='', disposition='disposition'):
+        return tuple(item[key] for key in (disposition, *(prefix + k for k in RELATION_KEYS)))
+
+    def shown(decision):
+        disposition, closure, duplicate = decision
+        return disposition + (f' ({closure}{" of " + duplicate if duplicate else ""})' if closure else '')
+
+    assessed = {i['id']: i for i in pinned_json(run, 'assessment')['answer']['items']}
+    last = last_items(state)
+    rows, both, differed = [], 0, 0
+    for item in pinned_json(run, 'initial')['items']:
+        other, row = assessed.get(item['id']), last.get(item['id'])
+        if not other or not row:
+            continue
+        both += 1
+        before = decided(item), decided(other)
+        after = decided(row, 'driver_', 'driver'), decided(row, '', 'counterpart')
+        differed += before[0] != before[1]
+        moved = [side for side, old, new in zip(SIDES, before, after) if old != new]
+        if before[0] == before[1] and not moved:
+            continue
+        final = shown(after[0]) if after[0] == after[1] else f'{shown(after[0])} / {shown(after[1])}'
+        rows.append(f'| {item["id"]} | {shown(before[0])} | {shown(before[1])} | {final} '
+                    f'| {" and ".join(moved) or "nobody"} |')
+    lines = ['## Before the exchange\n',
+             f'{differed} of {both} candidate(s) that both sides decided independently got different decisions. '
+             'Candidates added later are not counted.']
+    if rows:
+        lines += ['', '| ID | Driver first | Counterpart first | Final (driver / counterpart if different) | Who moved |',
+                  '| --- | --- | --- | --- | --- |', *rows]
+    return '\n'.join(lines) + '\n'
+
+
 def non_blocking(state, registry):
     """Candidates both sides agreed are valid but do not block the merge."""
     last = last_items(state)
@@ -305,7 +341,7 @@ def review_outcome(run, state, registry, plan, headline, proposal):
     if disputed:
         parts.append('## Not agreed\n\n' + '\n'.join(disputed) + '\n')
     if state['mode'] == 'respond':
-        parts.append(validation_index(run, state, registry))
+        parts += [exchange_section(run, state), validation_index(run, state, registry)]
     parts += [f'## Proposal, revision {state["revision"]}\n\n{plan.strip()}\n',
               f'Transcript: {run / "transcript.md"}\n']
     if checks_required(state):

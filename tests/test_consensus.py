@@ -248,6 +248,13 @@ def verdict(revision=1, overall='agree', positions=('agree', 'agree'), adds=0):
     return {'revision': revision, 'verdict': overall, 'items': items}
 
 
+def pass_blind_round(run):
+    """Record a completed blind round as `ask` does, for tests about what follows it."""
+    state = json.loads((run / 'state.json').read_text())
+    (run / consult.config.BLIND_SCOPE).write_text(json.dumps(consult.integrity.content_manifest(state['repo'])))
+    consult.save(run, {**state, 'blind': {'head': consult.head(state['repo']), 'changed': None}})
+
+
 def listing(found):
     """A structuring turn's answer: claims, or whole candidates."""
     candidates = [c if isinstance(c, dict) else {'claim': c, 'path': 'tracked.txt', 'line': '1', 'excerpt': c}
@@ -359,8 +366,10 @@ class ConsultFixture:
         self.assertEqual(before, tree(run) if run.exists() else None)
         return result
 
-    def new(self, counterpart=None, rounds=3, plan='1. do a\n2. do b\n', mode='plan', extra=(), driver=None):
-        """A new run; rounds None takes the mode's default, plan None writes no plan.md."""
+    def new(self, counterpart=None, rounds=3, plan='1. do a\n2. do b\n', mode='plan', extra=(), driver=None,
+            blind=True):
+        """A new run; rounds None takes the mode's default, plan None writes no plan.md. Plan and
+        investigate runs start past the blind round, without a session, unless blind is False."""
         counterpart = counterpart or self.counterpart
         code, out, err = self.consult('new', '--with', counterpart, '--driver',
                                       driver or consult.DEFAULT_WITH.get(counterpart, 'codex'), '--mode', mode, '--title', 'T',
@@ -369,6 +378,8 @@ class ConsultFixture:
         run = Path(out.strip())
         if plan is not None:
             (run / 'plan.md').write_text(plan)
+        if blind and mode in ('plan', 'investigate'):
+            pass_blind_round(run)
         return run
 
     def state(self, run):
@@ -578,6 +589,84 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
             code, out, err = self.consult('review', str(run))
             self.assertEqual(code, 0, err)
             self.assertIn('evidence: e1', out)
+
+    def test_plan_and_investigate_review_needs_a_completed_blind_round(self):
+        for mode in ('plan', 'investigate'):
+            with self.subTest(mode=mode):
+                run = self.new(mode=mode, blind=False)
+                before = len(self.calls('codex'))
+                code, out, err = self.consult('review', str(run))
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn('blind round comes first', err)
+                self.script('codex', {'text': ''})  # An ask that brought no answer does not count.
+                self.assertEqual(self.consult('ask', str(run), stdin='task')[0], 1)
+                self.assertIsNone(self.state(run)['blind'])
+                self.assertEqual(self.consult('review', str(run))[0], 1)
+                self.assertEqual(len(self.calls('codex')), before + 1)
+                self.assertEqual((self.state(run)['rounds'], self.state(run)['revision']), (0, 0))
+                self.script('codex', {'text': 'independent view'}, {'text': verdict()})
+                self.assertEqual(self.consult('ask', str(run), stdin='task')[0], 0)
+                code, _, err = self.consult('review', str(run))
+                self.assertEqual(code, 0, err)
+                self.assertNotIn('warning', err)
+                self.assertIn('on the same HEAD and files', (run / 'outcome.md').read_text())
+
+    def test_an_open_plan_run_from_before_the_blind_gate_keeps_its_rules(self):
+        run = self.new(blind=False)
+        state = self.state(run)
+        del state['blind']
+        consult.save(run, state)
+        self.script('codex', {'text': verdict()})
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('lind question', (run / 'outcome.md').read_text())
+
+    def test_changes_after_the_blind_question_are_named(self):
+        run = self.new(blind=False)
+        self.script('codex', {'text': 'view'}, {'text': 'more'}, {'text': verdict(positions=('object', 'agree'))},
+                    {'text': verdict()})
+        self.assertEqual(self.consult('ask', str(run), stdin='task')[0], 0)
+        (self.repo / 'tracked.txt').write_text('changed\n')
+        (self.repo / 'new\nfile').write_text('x')
+        # A later ask is not the blind one: it does not move the baseline.
+        self.assertEqual(self.consult('ask', str(run), stdin='follow-up')[0], 0)
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 3, err)
+        for text in (err, self.consult('status', str(run))[1]):
+            self.assertIn('changed after the blind question', text)
+            self.assertIn('new file, tracked.txt.', text)
+            self.assertNotIn('HEAD commit', text)
+        subprocess.run(['git', 'add', '-A'], cwd=self.repo, env=self.env, check=True)
+        subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-qm', 'later'],
+                       cwd=self.repo, env=self.env, check=True)
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, err)
+        outcome = (run / 'outcome.md').read_text()
+        self.assertIn('**Warning:** The repository changed after the blind question', outcome)
+        self.assertIn('HEAD commit, new file, tracked.txt.', outcome)
+        self.assertNotIn('on the same HEAD and files', outcome)
+
+    def test_staging_after_the_blind_question_is_not_a_change(self):
+        (self.repo / 'tracked.txt').write_text('changed\n')
+        run = self.new(blind=False)
+        self.script('codex', {'text': 'view'}, {'text': verdict()})
+        self.assertEqual(self.consult('ask', str(run), stdin='task')[0], 0)
+        subprocess.run(['git', 'add', '-A'], cwd=self.repo, env=self.env, check=True)
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('changed after', err)
+
+    def test_agreement_without_evidence_is_an_invalid_answer(self):
+        run = self.new()
+        blank = verdict()
+        blank['items'][1]['evidence'] = ' \n'
+        self.script('codex', {'text': blank}, {'text': verdict()})
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn("agreed without evidence on items ['2']", err)
+        self.assertEqual((self.state(run)['rounds'], self.state(run)['status']), (0, 'open'))
+        self.assertEqual(self.consult('review', str(run))[0], 0)
+        self.assertIn(consult.config.RETRY_HINTS['evidence'], self.calls('codex')[-1]['stdin'])
 
     def test_compact_findings_preserve_raw_reports_and_round_changes(self):
         run = self.review_run()
@@ -3906,6 +3995,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
                                 'antigravity_runner'):
                         self.assertNotIn(key, state)
                     (run / 'plan.md').write_text('1. Step one\n2. Step two\n')
+                    pass_blind_round(run)
                     self.queue(counterpart, {'text': verdict()})
                     code, _, err = self.consult('review', str(run), env=env)
                     self.assertEqual(code, 0, err)

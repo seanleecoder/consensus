@@ -713,6 +713,7 @@ class GrokConsult(GrokFixture, unittest.TestCase):
         self.assertEqual(code, 0, err)
         run = Path(out.strip())
         (run / 'plan.md').write_text('1. do a\n2. do b\n')
+        fixtures.pass_blind_round(run)
         return run
 
     def test_plan_turn_flags_env_prompt_and_staging(self):
@@ -1250,6 +1251,7 @@ class GrokRespond(GrokFixture, unittest.TestCase):
         self.assertEqual((self.state(run)['driver'], self.state(run)['with']), ('antigravity', 'grok'))
         self.assertNotIn('antigravity_runtime', self.state(run))
         (run / 'plan.md').write_text('1. Step one\n2. Step two\n')
+        fixtures.pass_blind_round(run)
         self.queue('grok', {'text': fixtures.verdict()})
         code, out, err = self.consult('review', str(run), env=env)
         self.assertEqual(code, 0, out + err)

@@ -20,7 +20,7 @@ from . import (
 )
 from .capture import execution_history, execution_note, has_execution, verification_scratch
 from .config import (
-    AGREED, AGY_DRIVER_MODES, ASSESS, ASSESSMENT, BOTH_PROMPTED_GUIDANCE, BRANCH_RESPOND_GUIDANCE, CANDIDATES,
+    AGREED, AGY_DRIVER_MODES, ASSESS, ASSESSMENT, BLIND_SCOPE, BOTH_PROMPTED_GUIDANCE, BRANCH_RESPOND_GUIDANCE, CANDIDATES,
     CANDIDATE_MODES, CANDIDATE_TEXT, DEFAULT_WITH, DRIVERS, DRIVER_PROMPTED_GUIDANCE, GROK_REVIEWED,
     GROK_REVIEW_GUIDANCE, PROMPTED_DRIVER_REVIEW, PROMPTED_DRIVER_REVIEWED, PROMPTED_PROVIDERS, PROVIDERS,
     DRIVER_REVIEW, FAILED, FIXED, ID_SPECIFIC_HINTS, OUTPUT_SHAPE, PREREQUISITE_RULE, RETRY_HINTS,
@@ -51,7 +51,7 @@ from .registry import (
     pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
-    compact_decisions, driver_note, earlier_note, join_model_parts, listed, model_parts, outcome, prompted_review, render,
+    blind_note, compact_decisions, driver_note, earlier_note, join_model_parts, listed, model_parts, outcome, prompted_review, render,
     render_proposal, round_table, run_notes, suggested, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
@@ -567,6 +567,8 @@ def cmd_new(args):
             state['sides'] = {'driver': {'phase': 'not-started', 'session': None, 'briefed': False,
                                          'source_sha': None},
                               'counterpart': {'phase': 'not-started', 'source_sha': None}}
+    else:
+        state['blind'] = None  # Set by the first completed ask; review needs it.
     save(run, state)
     metrics.write_runtime(run, Path(__file__).parent.parent)
     warning = earlier_note(state)
@@ -1011,7 +1013,15 @@ def ask(args, state):
     message = read_message()
     if not message.strip():
         raise Failed('ask needs a message on stdin')
+    # Runs opened by an older consult.py (same format) have no 'blind' key and keep their rules.
+    blind = state.get('blind', True) is None
+    if blind:  # Before the turn, whose own check proves that nothing changed while it ran.
+        manifest = integrity.content_manifest(state['repo'])
     text, notes = turn(args.run, state, message, None, phase='ask')
+    if blind:
+        atomic(Path(args.run) / BLIND_SCOPE, dumps(manifest))
+        state['blind'] = {'head': state['head'], 'changed': None}
+        save(args.run, state)
     answer = text + notes
     if state['verify']:
         answer += execution_note(execution_history(args.run, state)[-1:])
@@ -1019,6 +1029,25 @@ def ask(args, state):
     log(args.run, f'{state["with"]} answers', answer)
     print(answer)
     return OK
+
+
+def check_blind_scope(run, state):
+    """Refuse a plan or investigate review before the blind round, and warn when the repository
+    changed since. The order is proved, not that the question was neutral."""
+    if 'blind' not in state:
+        return
+    if state['blind'] is None:
+        raise Failed('the blind round comes first: send the task alone, without your conclusions, with '
+                     '`ask RUN < question.txt`, then review')
+    try:
+        before = json.loads((run / BLIND_SCOPE).read_text())
+        if not isinstance(before, dict):
+            raise ValueError('not an object')
+    except (OSError, ValueError) as error:
+        raise Failed(f'cannot read {run / BLIND_SCOPE}: {error}') from None
+    state['blind']['changed'] = changes(before, integrity.content_manifest(state['repo']))
+    if state['blind']['changed']:
+        print(f'consult: warning: {blind_note(state)}', file=sys.stderr)
 
 
 def cmd_review(args):
@@ -1040,6 +1069,7 @@ def review(args, state, registry):
     if not plan.strip():
         raise Failed(f'{path} is empty: write the plan before asking for a review')
     ids = plan_ids(plan)
+    check_blind_scope(run, state)
     sha = sha256_text(plan)
     revise(run, state, sha, {'plan.r{}.md': plan})
     note = read_message().strip()

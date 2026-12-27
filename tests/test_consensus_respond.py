@@ -170,6 +170,29 @@ class Respond(fixtures.ConsultFixture, unittest.TestCase):
         self.assertEqual({h['session'] for h in history}, {state['thread']})
         self.assertEqual(consult.changes(before, consult.snapshot(self.repo)), [])
 
+    def test_outcome_shows_first_decisions_that_differed_and_who_moved(self):
+        run = self.create()
+        self.propose(run, {'1': 'retain', '2': 'retain'})
+        self.assertEqual(self.assess(run, {'1': 'withdraw', '2': 'withdraw'})[0], 0)
+        self.assertNotIn('Before the exchange', self.consult('status', str(run), '--details')[1])
+        choices = {'1': 'retain', '2': 'withdraw'}
+        self.propose(run, choices)
+        self.assertEqual(self.review(run, choices)[0], 0)
+        section = (run / 'outcome.md').read_text().split('## Before the exchange\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('2 of 2 candidate(s)', section)
+        self.assertIn('| 1 | retain | withdraw (refuted) | retain | counterpart |', section)
+        self.assertIn('| 2 | retain | withdraw (refuted) | withdraw (refuted) | driver |', section)
+
+    def test_outcome_lists_no_rows_when_first_decisions_matched_and_held(self):
+        run = self.create()
+        choices = {'1': 'retain', '2': 'withdraw'}
+        self.propose(run, choices)
+        self.assertEqual(self.assess(run, choices)[0], 0)
+        self.assertEqual(self.review(run, choices)[0], 0)
+        section = (run / 'outcome.md').read_text().split('## Before the exchange\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('0 of 2 candidate(s)', section)
+        self.assertNotIn('Who moved', section)
+
     def test_readiness_and_native_review_refusals(self):
         run = self.create(supplied=False)
         for verb in ('assess', 'ask', 'register', 'review'):

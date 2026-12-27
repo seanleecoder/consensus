@@ -74,6 +74,13 @@ def snapshot(repo):
     return walk(repo, False)
 
 
+def content_manifest(repo):
+    """{name: hash} of HEAD and every file snapshot() covers in the working tree. The index and
+    the rest of Git's own state are left out: staging or fetching changes nothing a reader sees."""
+    return {f'{key[0]}HEAD commit' if isinstance(key, tuple) else key: value
+            for key, value in walk(repo, True).items() if not (isinstance(key, tuple) and key[1] == 'stage')}
+
+
 def scope_digest(state):
     """Pin the reviewed trees, index, working files and version-specific Git inputs."""
     return scope_fingerprint(state)[0]
