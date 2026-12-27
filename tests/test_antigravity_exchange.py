@@ -551,7 +551,7 @@ class VerifiedRespond(fixtures.ConsultFixture, unittest.TestCase):
                                               fixtures.consult.source_pins(state), state['scope'])
         self.script('agy', {'text': {'probes': []}}, {'text': {
             'revision': 1, 'proposal_sha': digest, 'additions': [],
-            'items': [{**judged, 'wording': 'approve', 'suggestion': ''}]}})
+            'items': [{**judged, 'wording': 'approve', 'suggestion': fixtures.suggestion()}]}})
         code, out, err = self.mac('review', str(run))
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.state(run)['status'], 'agreed')

@@ -170,7 +170,11 @@ class Protocol(unittest.TestCase):
                                                             for i in items]},
                  'disposition unknown': {**good, 'items': [{**items[0], 'disposition': 'agree'}, items[1]]},
                  'wording unknown': {**good, 'items': [{**items[0], 'wording': 'fine'}, items[1]]},
-                 'suggestion not a string': {**good, 'items': [{**items[0], 'suggestion': None}, items[1]]},
+                 **{f'suggestion {what}': {**good, 'items': [{**items[0], 'suggestion': value}, items[1]]} for what, value in (
+                     ('missing', None), ('in the old free text', 'text'), ('without a field', {'tag': 'fix'}),
+                     ('with a mistyped field', {**items[0]['suggestion'], 'line': 1}),
+                     ('with an extra field', {**items[0]['suggestion'], 'note': ''}),
+                     ('with an unknown tag', {**items[0]['suggestion'], 'tag': 'nit'}))},
                  'an ID missing': {**good, 'items': items[:1]},
                  'an ID repeated': {**good, 'items': items + items[:1]},
                  'an unknown ID': {**good, 'items': items + [{**items[0], 'id': '3'}]}}
@@ -683,7 +687,7 @@ class Prerequisite(unittest.TestCase):
 
     def items(self, rows, closure=True):
         return [{'id': id_, 'disposition': disposition, 'reason': 'r', 'evidence': 'e', 'wording': 'approve',
-                 'suggestion': '', 'check': check, 'unresolved_prerequisite': prerequisite,
+                 'suggestion': dict.fromkeys(consult.config.SUGGESTION_KEYS, ''), 'check': check, 'unresolved_prerequisite': prerequisite,
                  **({'closure': closing, 'duplicate_of': ''} if closure else {})}
                 for id_, disposition, check, prerequisite, closing in rows]
 

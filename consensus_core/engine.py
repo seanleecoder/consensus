@@ -48,14 +48,14 @@ from .readiness import completed_archive, expected_format, open_or_fail, unusabl
 from .registry import (
     accepted_risk_sources, added_candidate, addition_source, additions, append, bind_provider_key, candidates, collected,
     growth_baseline, history_items, in_scope, inventory, load_parent, local_scope, location_status, next_ids,
-    pin_artifact, pinned_json, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
+    pin_artifact, pinned_json, proposal_check, read_proposal, reviewed_commits, source_candidate, source_note, source_pins,
 )
 from .rendering import (
     blind_note, compact_decisions, driver_note, earlier_note, join_model_parts, listed, model_parts, outcome, prompted_review, render,
     render_proposal, round_table, run_notes, suggested, where, wording_objected,
 )
 from .reports import review_outcome, threads, validation_index
-from .sources import normalize_bundle, reopening, source_map, source_root, validate_responses
+from .sources import located, normalize_bundle, reopening, source_map, source_root, validate_responses
 from .storage import atomic, dumps, load, locked, log, read_message, resolve_run, save, sha256, sha256_text
 
 
@@ -260,6 +260,11 @@ def turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None,
         return result
 
 
+def require_base(state):
+    if state['base_sha'] and not head(state['repo'], state['base_sha']):
+        raise Failed(f'the pinned base {state["base_sha"]} ({state["base"]}) is no longer in {state["repo"]}')
+
+
 def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None, tail='', blind=None,
           record_blind=False):
     """One turn of side's harness (the counterpart's, or in review mode the driver's own
@@ -307,8 +312,7 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
     if prompt is not None and tail:  # Last, after any verification guidance.
         prompt += tail
     frozen = candidate_mode(state) and state['scope'] is not None
-    if state['base_sha'] and not head(repo, state['base_sha']):
-        raise Failed(f'the pinned base {state["base_sha"]} ({state["base"]}) is no longer in {repo}')
+    require_base(state)
     briefing = prompt is not None and brief and side == 'counterpart'
     scope = manifest = None
     try:
@@ -1167,6 +1171,128 @@ def conclude(run, state, code, threads_md=None, verdict=None):
     return code
 
 
+def mark_changes(rows, earlier, round_):
+    """Record in each row the round in which either side's decision on it last changed."""
+    for id_, row in rows.items():
+        before = earlier.get(id_)
+        same = before and all(before.get(k) == row.get(k) for k in (
+            'driver', 'counterpart', 'wording', 'status', *RELATION_KEYS,
+            *('driver_' + k for k in RELATION_KEYS)))
+        row['changed'] = before['changed'] if same else round_
+
+
+def suggested_thread(row, repo, what):
+    """The counterpart's suggested thread, with the path proposal.json would need."""
+    thread = row['suggestion']
+    if not isinstance(thread, dict):
+        raise Failed(f'{what}: this round was answered before suggestions were complete threads')
+    if not thread['body'].strip():  # A valid thread, but here most likely a field left out.
+        raise Failed(f'{what}: the suggested body is blank')
+    return {**thread, 'path': located(repo, thread['path'], thread['line'], f'{what} suggestion')}
+
+
+def acceptable(run, state, registry):
+    """(proposal, judged rows, IDs) with the counterpart's suggested threads in place of those it
+    objects to in the last round. Raises Failed unless that alone makes every candidate agreed."""
+    if not state['rounds']:
+        raise Failed('there is no review round yet')
+    collected(state)
+    round_, pins, rows = state['rounds'], source_pins(state), last_items(state)
+    last = json.loads((run / 'rounds' / f'{round_:03}.json').read_text())
+    if (last['round'], last['revision'], last['proposal_sha'], last['items'], last['sources'], last['scope']) != \
+            (round_, state['revision'], state['plan_sha'], rows, pins, state['scope']):
+        raise Failed(f'round {round_} and the run state disagree')
+    if last['additions'] or last['registry_sha'] != state['registry_sha']:
+        raise Failed('candidates were added that the last proposal does not decide')
+    proposal = read_proposal(run, state, registry)
+    if plan_digest(proposal, state['registry_sha'], pins, state['scope']) != state['plan_sha']:
+        raise Failed(f'proposal.json changed after round {round_}')
+    ids = [id_ for id_, row in rows.items() if wording_objected(row)]
+    if not ids:
+        raise Failed('the counterpart objects to no wording')
+    problems = []
+    for item in proposal['items']:
+        if item['id'] in ids:
+            try:
+                item['thread'] = suggested_thread(rows[item['id']], state['repo'], f'ID {item["id"]}')
+            except Failed as error:
+                problems.append(str(error))
+            if item['thread']['tag'] != "won't fix":
+                item.pop('risk_acceptance', None)
+    problems = problems or proposal_check(
+        proposal, [c['id'] for c in registry], state['repo'], state, registry,
+        pinned_json(run, 'bundle')['responses'] if state['mode'] == 'respond' else [])
+    if problems:
+        raise Failed('; '.join(problems))
+    answer = {**last['answer'], 'items': [{**item, 'wording': 'approve'} if item['id'] in ids else item
+                                          for item in last['answer']['items']]}
+    observed = has_execution(execution_history(run, state)) if state['verify'] else False
+    judged = judge(proposal, answer, checks_required(state), observed)
+    still_open = [f'ID {id_} is {row["status"]}' for id_, row in judged.items() if row['status'] != 'agreed']
+    if still_open:
+        raise Failed('more than wording is open: ' + ', '.join(still_open))
+    mark_changes(judged, rows, round_ + 1)
+    return proposal, judged, ids
+
+
+def accept_hint(run, state, registry):
+    """What a round that left only wording open tells the driver about `accept`."""
+    rows = last_items(state)
+    if len(registry) != len(rows) or not all(row['status'] == 'agreed' or wording_objected(row) for row in rows.values()):
+        return ''
+    try:
+        acceptable(run, state, registry)
+    except Failed as error:
+        return f'\n`accept` cannot end this run: {error}. Revise proposal.json and use `review`.'
+    return ('\nOnly wording is open. Check every suggested thread against the code. If all are right, `accept RUN` '
+            'takes them as written and ends the run without a provider call; otherwise revise and use `review`.')
+
+
+def cmd_accept(args):
+    run = Path(args.run)
+    with active_run(args.run) as (state, registry):
+        if not candidate_mode(state):
+            raise Failed('accept applies only to review and respond runs')
+        try:
+            proposal, rows, ids = acceptable(run, state, registry)
+        except Failed as error:
+            raise Failed(f'nothing was accepted: {error}; use review') from None
+        require_base(state)
+        with local_scope(run, state):  # Only the check: nothing is written before it has passed.
+            pass
+        return accept(run, state, registry, proposal, rows, ids)
+
+
+def accept(run, state, registry, proposal, rows, ids):
+    """End the run on the counterpart's own text. The final round is recorded like any other, so that
+    archives and follow-ups read it the same way. Killed half-way, the run stays in-progress."""
+    state['status'] = 'in-progress'
+    save(run, state)
+    answered, pins = state['rounds'], source_pins(state)
+    last = json.loads((run / 'rounds' / f'{answered:03}.json').read_text())
+    plan = render_proposal(proposal, registry)
+    revise(run, state, plan_digest(proposal, state['registry_sha'], pins, state['scope']),
+           {'proposal.r{}.json': dumps(proposal), 'plan.r{}.md': plan})
+    accepted = {'round': answered, 'ids': ids}
+    state.update(rounds=answered + 1, last={'items': rows, 'registry': len(registry)}, accepted=accepted,
+                 invalid=0, stalls=0)
+    state.pop('retry_hint', None)
+    atomic(run / 'rounds' / f'{state["rounds"]:03}.json', json.dumps({
+        'round': state['rounds'], 'revision': state['revision'], 'proposal_sha': state['plan_sha'],
+        'proposal': proposal, 'registry_sha': state['registry_sha'], 'sources': pins, 'scope': state['scope'],
+        'answer': last['answer'], 'items': rows, 'additions': [], 'progress': True, 'accepted': accepted},
+        indent=1) + '\n')
+    atomic(run / 'proposal.json', dumps(proposal))
+    (run / 'plan.md').write_text(plan)
+    log(run, f'round {state["rounds"]}: driver accepts the wording of ID {", ".join(ids)}',
+        f'Taken as written from {state["with"]}\'s round {answered} suggestions, as revision {state["revision"]}. '
+        'No provider call.')
+    state['status'] = 'agreed'  # In memory: the report needs it. conclude saves it last.
+    verdict = review_outcome(run, state, registry, plan, f'Agreed: revision {state["revision"]}', proposal)
+    print(f'accepted the counterpart\'s wording of ID {", ".join(ids)}; no provider call')
+    return conclude(run, state, AGREED, threads(run, state, proposal, registry), verdict)
+
+
 def review_candidates(run, state, registry, *, compact=False):
     """A review run's round: proposal.json must decide every registered candidate before
     anything is sent, and the answer must decide every one again. Agreement is computed
@@ -1265,12 +1391,7 @@ def review_candidates(run, state, registry, *, compact=False):
     state['rounds'] = round_
     rows = judge(proposal, answer, checks_required(state), has_execution(history))
     previous, earlier = state['last'], last_items(state)
-    for id_, row in rows.items():
-        before = earlier.get(id_)
-        same = before and all(before.get(k) == row.get(k) for k in (
-            'driver', 'counterpart', 'wording', 'status', *RELATION_KEYS,
-            *('driver_' + k for k in RELATION_KEYS)))
-        row['changed'] = before['changed'] if same else round_
+    mark_changes(rows, earlier, round_)
     unresolved = [i for i, row in rows.items() if row['status'] != 'agreed']
     # Progress: the counterpart moved, the open set changed, or the registry grew. The first
     # valid round is the baseline; two rounds in a row without progress end the run.
@@ -1304,6 +1425,8 @@ def review_candidates(run, state, registry, *, compact=False):
         headline = f'Stalled after {round_} rounds: two rounds in a row changed nothing'
     else:
         code = OBJECTIONS
+        if hint := accept_hint(run, state, registry):
+            print(hint)
     if code != OBJECTIONS:
         verdict = review_outcome(run, state, registry, plan, headline, proposal)
         if code == AGREED:
@@ -1409,7 +1532,7 @@ def pending(state, registry, limit=None):
     return '\n'.join(lines)
 
 
-MUTATING = ('new', 'findings', 'supply', 'assess', 'register', 'ask', 'review')
+MUTATING = ('new', 'findings', 'supply', 'assess', 'register', 'ask', 'review', 'accept')
 
 
 def protected_destination(args):
@@ -1450,7 +1573,7 @@ def main(argv=None):
     new.add_argument('--discovery-scope', choices=discovery.REQUESTED,
                      help='with --discover: full (default) reviews base...HEAD; auto narrows native discovery '
                           'to the commits since a completed linear previous review when safe')
-    for verb in ('findings', 'supply', 'assess', 'register', 'ask', 'review', 'status', 'roots'):
+    for verb in ('findings', 'supply', 'assess', 'register', 'ask', 'review', 'accept', 'status', 'roots'):
         sub.add_parser(verb).add_argument('run', help='absolute path or exact 8-character run suffix')
     for verb in ('findings', 'assess', 'review'):
         sub.choices[verb].add_argument('--compact', action='store_true',
@@ -1520,7 +1643,7 @@ def main(argv=None):
     try:
         return {'new': cmd_new, 'findings': cmd_findings, 'supply': cmd_supply, 'assess': cmd_assess,
                 'register': cmd_register, 'ask': cmd_ask,
-                'review': cmd_review, 'status': cmd_status, 'roots': cmd_roots, 'list': cmd_list}[args.verb](args)
+                'review': cmd_review, 'accept': cmd_accept, 'status': cmd_status, 'roots': cmd_roots, 'list': cmd_list}[args.verb](args)
     except Failed as error:
         print(f'consult: {error}', file=sys.stderr)
         return FAILED

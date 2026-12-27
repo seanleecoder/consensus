@@ -251,7 +251,8 @@ the same fields. Example withdrawal:
   must exist, be non-self and form no cycles; do not erase the canonical issue.
 - When a finding fixed earlier has come back, reopen its historical root with `register`.
 
-Both agents must agree on closure/targets, dispositions and retained wording.
+Both agents must agree on closure/targets, dispositions and retained wording; `accept` can
+settle the wording.
 Fixed versus refuted is disputed even when both withdraw. For a claim tied to a
 supplied original commit, read that revision first with a bounded local command
 (`git show <commit>:<path>`); a stale or unavailable location is a reason to check

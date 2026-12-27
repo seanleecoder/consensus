@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New command `accept RUN` for `review` and `respond`. When only the wording of retained threads is open and the
+  driver agrees with the counterpart's text, it takes that text as written and ends the run without another
+  provider call. The report names the accepted IDs.
+- A counterpart that objects to a thread now answers with the complete thread it wants (tag, path, line, title and
+  body) instead of free text. An open run whose last round has the old form needs one more `review`.
 - Grok turns are also denied reads of the Claude Code, Codex and Antigravity logins, as Cursor turns already were.
 - The merge-blocking bar now says how to judge a defect that shows only in an unusual case: a lasting loss or
   wrong record blocks; a wrong result that soon corrects itself, or a visible and recoverable failure, does not.

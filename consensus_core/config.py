@@ -163,13 +163,19 @@ ANSWER_KEYS = ('id', 'disposition', 'reason', 'evidence', 'wording', 'suggestion
 
 ADDITION_KEYS = ('claim', 'path', 'line', 'reason', 'evidence')
 
-ITEM_ENUMS = {'disposition': {'type': 'string', 'enum': list(DISPOSITIONS)},
-              'wording': {'type': 'string', 'enum': list(WORDING)}}
+# The complete thread the counterpart would have instead of the driver's; `accept` copies it as it is.
+SUGGESTION_KEYS = ('tag', 'path', 'line', 'title', 'body')
+SUGGESTION_TAGS = ('', *TAGS)
+SUGGESTION = {'type': 'object', 'additionalProperties': False, 'required': list(SUGGESTION_KEYS),
+              'properties': {**strings(*SUGGESTION_KEYS), 'tag': {'type': 'string', 'enum': list(SUGGESTION_TAGS)}}}
+
+ITEM_FIELDS = {'disposition': {'type': 'string', 'enum': list(DISPOSITIONS)},
+               'wording': {'type': 'string', 'enum': list(WORDING)}, 'suggestion': SUGGESTION}
 
 ANSWER = {
     'type': 'object', 'additionalProperties': False, 'required': ['revision', 'proposal_sha', 'items', 'additions'],
     'properties': {'revision': {'type': 'integer'}, 'proposal_sha': {'type': 'string'},
-                   'items': objects(ANSWER_KEYS, **ITEM_ENUMS), 'additions': objects(ADDITION_KEYS)}}
+                   'items': objects(ANSWER_KEYS, **ITEM_FIELDS), 'additions': objects(ADDITION_KEYS)}}
 
 CHECKS = ('executed', 'static', 'blocked')
 CHECK_ENUM = {'type': 'string', 'enum': list(CHECKS)}
@@ -180,7 +186,7 @@ VERIFY_KEYS = (*ANSWER_KEYS, 'check')
 PREREQUISITE = 'unresolved_prerequisite'
 
 VERIFY_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'], 'items': objects(
-    (*VERIFY_KEYS, PREREQUISITE), **ITEM_ENUMS, check=CHECK_ENUM)}}
+    (*VERIFY_KEYS, PREREQUISITE), **ITEM_FIELDS, check=CHECK_ENUM)}}
 
 REGISTER_KEYS = {'claim', 'path', 'line', 'reason'}
 
@@ -211,20 +217,20 @@ ASSESS_KEYS = ('id', 'disposition', 'reason', 'evidence', 'check', *RELATION_KEY
 
 ASSESSMENT = {
     'type': 'object', 'additionalProperties': False, 'required': ['items', 'additions'],
-    'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_ENUMS['disposition'],
+    'properties': {'items': objects((*ASSESS_KEYS, PREREQUISITE), disposition=ITEM_FIELDS['disposition'],
                                     check=CHECK_ENUM),
                    'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 RESPOND_ANSWER = {**VERIFY_ANSWER, 'properties': {
     **VERIFY_ANSWER['properties'],
-    'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_ENUMS, check=CHECK_ENUM),
+    'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_FIELDS, check=CHECK_ENUM),
     'additions': objects(RESPOND_ADDITION_KEYS)}}
 
 REVIEW_ANSWER = {**ANSWER, 'properties': {**ANSWER['properties'],
-    'items': objects((*ANSWER_KEYS, *RELATION_KEYS), **ITEM_ENUMS)}}
+    'items': objects((*ANSWER_KEYS, *RELATION_KEYS), **ITEM_FIELDS)}}
 
 REVIEW_VERIFY_ANSWER = {**VERIFY_ANSWER, 'properties': {**VERIFY_ANSWER['properties'],
-    'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_ENUMS,
+    'items': objects((*VERIFY_KEYS, *RELATION_KEYS, PREREQUISITE), **ITEM_FIELDS,
                      check=CHECK_ENUM)}}
 
 CANDIDATE_MODES = ('review', 'respond')
@@ -495,8 +501,11 @@ Answer every registered ID ({ids}) exactly once, with your own decision, not the
 - "disposition": {disposition_guidance}
 - "reason" and "evidence" (file:line, command output, a concrete failing case): never blank.
 - "wording": when you and the driver both retain, "approve" only if the proposed text is right
-  {wording_guidance}, otherwise "object" with your text in
-  "suggestion". When either of you withdraws: "approve" and an empty "suggestion".
+  {wording_guidance}, otherwise "object".
+- "suggestion": with "object", the complete thread as you would have it: "tag", repository-relative
+  "path", "line", "title" and "body". The driver can accept it exactly as written, which ends the
+  exchange: fill in the fields you keep too, and put remarks about the change in "reason". All five
+  are "" when you approve and when either of you withdraws.
 - "additions": {addition_guidance}
   A change to a registered candidate is an "object" on its ID, never an addition.
   A path names an existing entry. """ + MISSING_FILE_GUIDANCE + """
@@ -639,7 +648,8 @@ PREREQUISITE_RULE = ('Every item has "unresolved_prerequisite": the missing prer
 RETRY_HINTS = {
     'not-json': 'it was not a single JSON object; reply with the JSON object only',
     'shape': 'its top-level shape was wrong; follow the output checklist exactly',
-    'fields': 'an item had missing, extra or mistyped fields, or an invalid disposition, position or check',
+    'fields': 'an item had missing, extra or mistyped fields, an invalid disposition, position or check, or a '
+              '"suggestion" that was not an object with its five string fields and a valid tag',
     'coverage': 'it did not decide every listed ID exactly once',
     'evidence': 'an "agree" item had blank evidence; name what you checked for every item you agree with',
     'revision': 'it named the wrong revision or digest; copy them from this prompt',

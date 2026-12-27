@@ -58,6 +58,7 @@ python3 -I -B consult.py register RUN < candidates.json
 python3 -I -B consult.py assess RUN </dev/null
 python3 -I -B consult.py ask RUN < question.txt
 python3 -I -B consult.py review RUN < note.txt
+python3 -I -B consult.py accept RUN </dev/null
 python3 -I -B consult.py status RUN </dev/null
 python3 -I -B consult.py status RUN --timing </dev/null
 python3 -I -B consult.py list </dev/null
@@ -159,7 +160,8 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
   must complete both independent reviews and inventories before assessment.
 - Decide EVERY registered ID exactly once in every proposal and answer. Never
   delete duplicates or omit withdrawals: include reason/evidence and, in respond,
-  closure and relationships. Retained wording must be approved verbatim.
+  closure and relationships. Retained wording must be approved verbatim,
+  or be the counterpart's own suggestion that you take with `accept`.
 - Inspect callers, reachable inputs, baseline causation, intent and requirements.
   A specific unusual input can be a real bug; candidate volume/agreement rate is
   not a quality measure. Reconcile omitted source claims and new findings too.
@@ -190,7 +192,7 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
 | Code | Meaning and next action |
 | --- | --- |
 | 0 | Agreement on this revision: stop and report |
-| 3 | Objections/additions: investigate, revise or rebut with new evidence, review again |
+| 3 | Objections/additions: investigate, revise or rebut with new evidence, review again. If only wording is open, check each suggested thread against the code; `accept` when all are right |
 | 4 | Round cap or stalled: stop; report unresolved cases and both sides' evidence |
 | 1 | Failure: report the message verbatim; never infer agreement |
 | 2 | Usage error: correct the invocation |

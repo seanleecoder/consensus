@@ -271,13 +271,23 @@ def prerequisite_for(check, id_, prerequisites=None):
     return 'fixture-tool is not installed' if check == 'blocked' else ''
 
 
+def suggestion(text='', id_='1', **fields):
+    """A complete suggested thread at propose()'s location, or the empty one that approval needs."""
+    if not text and not fields:
+        return dict.fromkeys(consult.config.SUGGESTION_KEYS, '')
+    return {'tag': 'fix', 'path': 'tracked.txt', 'line': '1', 'title': f'Title {id_}', 'body': text, **fields}
+
+
 def answer(decisions, wording=None, blank=(), additions=(), suggestions=None, checks=None, structured=True, closures=None,
            relations=None, prerequisites=None, **text):
     """A review-mode answer: {id: disposition}; the fake fills in the revision it was sent.
-    With checks ({id: check}), a verify-mode answer, with unresolved_prerequisite."""
+    With checks ({id: check}), a verify-mode answer, with unresolved_prerequisite.
+    suggestions: {id: body text, or the value to send as it is}."""
+    suggested = {id_: suggestion(value, id_) if isinstance(value, str) else value
+                 for id_, value in (suggestions or {}).items()}
     items = [{'id': id_, 'disposition': disposition, 'reason': '' if id_ in blank else f'r{id_}',
               'evidence': ' ' if id_ in blank else f'e{id_}', 'wording': (wording or {}).get(id_, 'approve'),
-              'suggestion': (suggestions or {}).get(id_, ''), **({'check': checks[id_]} if checks else {}),
+              'suggestion': suggested.get(id_, suggestion()), **({'check': checks[id_]} if checks else {}),
               **({'unresolved_prerequisite': prerequisite_for(checks[id_], id_, prerequisites)}
                  if checks else {})}
              for id_, disposition in decisions.items()]
@@ -1254,10 +1264,10 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn('retain (wording: object)', out)
         # The driver must see the requested text, line breaks kept, wherever it reads the round.
-        shown = '\n1:\n    Say why.\n\n    And how.'
+        shown = '\n1:\n    [fix] `tracked.txt:1` Title 1\n\n    Say why.\n\n    And how.'
         self.assertIn(shown, out)
         self.assertIn(shown, (run / 'transcript.md').read_text())
-        self.assertIn('suggested text:\n    Say why.\n\n    And how.', self.consult('status', str(run))[1])
+        self.assertIn('suggested text:\n    [fix] `tracked.txt:1` Title 1\n\n    Say why.\n\n    And how.', self.consult('status', str(run))[1])
         # Approval of a later revision's text agrees; the objected text never does.
         self.propose(run, {'1': 'retain'}, **{'1': {'thread': {'tag': 'fix', 'path': 'tracked.txt', 'line': '1',
                                                              'title': 'Title 1', 'body': 'Say why.'}}})
@@ -4165,7 +4175,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
         replied = {
             'revision': 1, 'proposal_sha': 'AUTO', 'items': [{
                 'id': '1', 'disposition': 'withdraw', 'reason': 'agreed', 'evidence': 'tracked.txt:1',
-                'wording': 'approve', 'suggestion': '', 'check': 'static', 'unresolved_prerequisite': '',
+                'wording': 'approve', 'suggestion': suggestion(), 'check': 'static', 'unresolved_prerequisite': '',
                 'closure': 'refuted', 'duplicate_of': '',
             }], 'additions': [],
         }
@@ -4334,7 +4344,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
                 proposal, dstate['registry_sha'], consult.source_pins(dstate), dstate['scope']),
             'items': [{
                 'id': '1', 'disposition': 'withdraw', 'reason': 'agreed', 'evidence': 'feature.py:1',
-                'wording': 'approve', 'suggestion': '', 'check': 'static', 'unresolved_prerequisite': '',
+                'wording': 'approve', 'suggestion': suggestion(), 'check': 'static', 'unresolved_prerequisite': '',
                 'closure': 'refuted', 'duplicate_of': '',
             }],
             'additions': [],
