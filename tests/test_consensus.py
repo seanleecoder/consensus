@@ -5,6 +5,7 @@ Agreement must be unreachable from every failure: each case that ends anywhere b
 Every snapshot escape below was first reproduced by a Codex counterpart reviewing
 this skill; each subtest edits the repository one way the snapshot once missed.
 """
+import contextlib
 import hashlib
 import http.server
 import importlib.util
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import uuid
 from unittest import mock
@@ -693,6 +695,58 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
         for text in (err, outcome):
             self.assertIn('): tracked.txt. The blind', text)
         self.assertNotIn('on the same HEAD and files', outcome)
+
+    def test_an_edit_while_the_blind_baseline_is_taken_is_recorded_or_refused(self):
+        tracked, original = self.repo / 'tracked.txt', (self.repo / 'tracked.txt').read_text()
+
+        def saving(real, content, first):
+            """real, with one save of tracked.txt just before or just after its first call."""
+            pending = [content]
+
+            def call(*args):
+                if first and pending:
+                    tracked.write_text(pending.pop())
+                result = real(*args)
+                if pending:
+                    tracked.write_text(pending.pop())
+                return result
+            return call
+
+        def ask(run, target, name, first):
+            seen = []
+
+            def provider(*args, **options):
+                seen.append(tracked.read_text())
+                return 't-1', 'independent view', ''
+            with mock.patch.object(target, name, saving(getattr(target, name), 'edited\n', first)), \
+                    mock.patch.object(consult, 'read_message', return_value='task'), \
+                    mock.patch.dict(consult.TURN, {'codex': provider}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    consult.cmd_ask(types.SimpleNamespace(run=str(run)))
+                finally:
+                    self.assertEqual(seen, ['edited\n'])
+
+        with self.subTest('before the first snapshot'):
+            run = self.new(blind=False)
+            ask(run, consult, 'snapshot', True)
+            baseline = json.loads((run / consult.config.BLIND_SCOPE).read_text())
+            self.assertEqual(baseline['files']['tracked.txt'], consult.integrity.fingerprint(tracked))
+            self.assertEqual(self.state(run)['blind'], {'head': baseline['heads'][''], 'changed': None})
+            self.script('codex', {'text': verdict(), 'thread': 't-1'})
+            code, _, err = self.consult('review', str(run))
+            self.assertEqual(code, 0, err)
+            self.assertNotIn('changed after', err)
+        tracked.write_text(original)
+        with self.subTest('after the baseline was read'):
+            run = self.new(blind=False)
+            with self.assertRaises(consult.Failed) as raised:
+                ask(run, consult.integrity, 'content_manifest', False)
+            self.assertIn('changed the repository', str(raised.exception))
+            self.assertIn('tracked.txt', str(raised.exception))
+            state = self.state(run)
+            self.assertEqual((state['status'], state['blind']), ('aborted', None))
+            self.assertFalse((run / consult.config.BLIND_SCOPE).exists())
 
     def test_a_file_named_like_the_head_entry_hides_neither_change(self):
         literal = self.repo / 'HEAD commit'
@@ -3191,13 +3245,17 @@ class Antigravity(ConsultFixture, Guards, unittest.TestCase):
         del state['antigravity_runtime']
         (run / 'state.json').write_text(json.dumps(state))
         before = len(self.calls('agy'))
-        self.assertEqual(self.consult('review', str(run))[0], 1)
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('antigravity runtime is missing or changed', err)
         self.assertEqual(len(self.calls('agy')), before)
         run = self.new()
         with (self.home / 'bin/agy').open('a') as file:
             file.write('\n# replaced executable\n')
         before = len(self.calls('agy'))
-        self.assertEqual(self.consult('review', str(run))[0], 1)
+        code, _, err = self.consult('review', str(run))
+        self.assertEqual(code, 1)
+        self.assertIn('antigravity runtime is missing or changed', err)
         self.assertEqual(len(self.calls('agy')), before, 'a replaced executable was still called')
         # No pin: a new run accepts the replacement and records it.
         self.assertEqual(self.consult(*self.NEW)[0], 0)
