@@ -144,6 +144,10 @@ historical name kept so existing archives stay in place; nothing else from
 agent-config is needed. Completed runs are never rewritten;
 `consult.py list` summarises them. Runs from older formats stay as plain files. Delete a run directory to discard it.
 
+On a phone, use [the mobile prompt reference](docs/mobile.md) and run
+`python3 -I -B tools/dashboard.py` for a narrow snapshot of recent runs.
+It omits titles, paths and failure messages that can appear in `list`.
+
 These read-only tools make no model calls.
 
 ```bash
