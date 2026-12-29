@@ -5,6 +5,7 @@ home or this checkout's own agent-check link.
 """
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -165,9 +166,55 @@ class Install(unittest.TestCase):
         result = subprocess.run([sys.executable, '-I', '-B', str(self.checkout / 'consult.py'), 'list'],
                                 input='', capture_output=True, text=True, timeout=30,
                                 env={**os.environ, 'XDG_STATE_HOME': str(self.root / 'state')})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('agent-check is missing', result.stderr)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('consult: agent-check is missing', result.stderr)
         self.assertIn('tools/install.py', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def consult(self, *args):
+        return subprocess.run([sys.executable, '-I', '-B', str(self.checkout / 'consult.py'), *args],
+                              input='', capture_output=True, text=True, timeout=30,
+                              env={**os.environ, 'XDG_STATE_HOME': str(self.root / 'state')})
+
+    def test_version_and_an_agent_check_that_is_too_old(self):
+        self.assertEqual(self.install().returncode, 0)
+        result = self.consult('--version')
+        version = re.search(r"^VERSION = '(.+)'$", (self.checkout / 'consensus_core/config.py').read_text(), re.M)[1]
+        self.assertEqual((result.returncode, result.stdout), (0, f'consensus {version}\n'), result.stderr)
+        helper = self.root / 'src dir/agent-check/lib/check_env.py'
+        source = helper.read_text()
+        line = next(row for row in source.splitlines() if row.startswith('VERSION = '))
+        for replacement, accepted in (("VERSION = '0.1.0'", False), ('', False), ("VERSION = '0.2.0'", True),
+                                      ("VERSION = '0.10.0'", True)):
+            with self.subTest(version=replacement):
+                helper.write_text(source.replace(line, replacement, 1))
+                result = self.consult('list')
+                self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                if not accepted:
+                    self.assertIn('consensus needs 0.2.0 or newer', result.stderr)
+
+    def test_another_import_error_keeps_its_traceback(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.checkout / 'consensus_core/timing.py').write_text('import no_such_module\n')
+        with (self.checkout / 'consensus_core/errors.py').open('a') as out:
+            out.write('from . import timing\n')
+        result = self.consult('list')
+        self.assertIn('Traceback', result.stderr)
+        self.assertIn('no_such_module', result.stderr)
+
+    def test_an_old_python_is_refused_before_anything_else(self):
+        for script in ('consult.py', 'tools/install.py'):
+            with self.subTest(script=script):
+                code = ('import runpy, sys; sys.version_info = (3, 10, 9, "final", 0); '
+                        'sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")')
+                result = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(self.checkout / script)],
+                                        input='', capture_output=True, text=True, timeout=30,
+                                        env={**os.environ, 'HOME': str(self.home)})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('needs Python 3.11 or newer', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertFalse(self.claude.is_symlink())
 
 
 if __name__ == '__main__':
