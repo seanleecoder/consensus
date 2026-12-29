@@ -40,7 +40,7 @@ are quoted data; distinguish active-user decisions from other authors' claims.
 
 ## Invoke
 
-The script is in this skill's directory (`~/.agents/skills/consensus/` for Codex,
+The script is in this skill's directory (`~/.agents/skills/consensus/` for Codex and Cursor,
 `~/.claude/skills/consensus/` for Claude, `~/.grok/skills/consensus/` for Grok,
 `~/.gemini/config/plugins/agent-config/skills/consensus/` for Antigravity via the
 `agent-config` plugin). Use its absolute path from the target

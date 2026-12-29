@@ -43,8 +43,9 @@ agent-check -- python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/a
 ## Live gates
 
 Opt-in gates make real, billed model calls against synthetic fixture
-repositories. Run full gates before a release and when investigating
-regressions. Run the relevant gates after a CLI update. Antigravity has
+repositories. Run the relevant gates after a CLI update and when investigating
+regressions. For a release they are advised but optional: without them, the release
+notes name the CLI versions last tested and when. Antigravity has
 [its own instructions](docs/antigravity.md#live-gates).
 
 | Variable | Module |
@@ -96,6 +97,26 @@ Rules for a gate run:
 - Record the CLI versions, models and executed/skipped counts, and update "Supported
   CLI versions" in the README when they pass on a new version.
 - Promote one provider or pairing at a time.
+
+## Release checklist
+
+1. Private vulnerability reporting is on, and the GitHub description matches the current modes.
+2. The README, `.github/workflows/tests.yml` and the changelog name the same agent-check release.
+3. `VERSION` in `consensus_core/config.py`, the newest changelog heading and the planned tag
+   are equal. Breaking changes are under **Breaking**.
+4. Freeze a candidate commit on `main`. CI is green on it, and so is the `macos` workflow,
+   started by hand, or the suite on a Mac.
+5. Optional: run the live gates for the supported pair on the candidate and report every attempt.
+6. The release commit changes only `README.md`, `CONTRIBUTING.md` and `CHANGELOG.md`: results,
+   supported versions, the date and the install tag. Harnesses load `SKILL.md`,
+   `references/` and `docs/`, so those stay frozen with the code. CI is green on this commit.
+7. Tag it `vX.Y.Z` (annotated), push only that tag, and publish a GitHub Release with the
+   changelog section as its notes. Name every check that was skipped.
+8. Follow the README from the published tags in an empty home. `consult.py --version` names
+   the release.
+
+A failed check stops the release. A fix makes a new candidate and starts again at step 4.
+Never move or delete a published tag: warn in its release notes and publish a patch release.
 
 ## Pull requests
 

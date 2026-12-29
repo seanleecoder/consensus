@@ -35,8 +35,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: seanleecoder/agent-check
-          # The agent-check commit this revision was tested against (v0.2.0).
-          ref: 8f019f9899b66f61c3bb628bd7ebb70ca0c77e83
+          # The agent-check release named in the README (v0.3.0).
+          ref: d06c84122709ba32acce08b74a21d16b29979177
           path: agent-check
           persist-credentials: false
       - name: Record the dependency commit

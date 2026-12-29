@@ -11,8 +11,9 @@ and costs" in the [README](README.md) and
 Please report suspected vulnerabilities privately through GitHub's
 **Report a vulnerability** button on this repository's Security tab
 (private vulnerability reporting). Do not open a public issue for them.
-Include the consensus and agent-check commits, the CLI versions involved
-(`claude --version`, `codex --version`, `agy --version`), the platform, and
+Include the output of `consult.py --version`, the consensus and agent-check commits,
+the versions of the CLIs involved (`claude`, `codex`, `agy`, `grok` or `cursor-agent`,
+each with `--version`), the platform, and
 the smallest reproduction you have. Redact credentials and private code.
 
 This is a personal project maintained on a best-effort basis. Fixes land on

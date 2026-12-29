@@ -61,13 +61,14 @@ ends in a report. Decide separately whether to implement or publish anything.
 
 | Current agent | Plan, investigate, plain review | Verified review or respond |
 | --- | --- | --- |
-| Claude | Codex, agy, Grok | Codex, Grok |
-| Codex | Claude, agy, Grok | Claude, Grok |
+| Claude | Codex, agy, Grok, Cursor | Codex, Grok, Cursor |
+| Codex | Claude, agy, Grok, Cursor | Claude, Grok, Cursor |
 | agy | Claude, Codex, Grok | Claude, Codex, Grok |
 | Grok | Claude, Codex, agy | Claude, Codex |
+| Cursor | Claude, Codex, agy, Grok | Claude, Codex, Grok |
 
 For [agy](antigravity.md) as driver, specify `--driver antigravity` and
-`--with` when calling the CLI. [Grok](grok.md) also needs an explicit counterpart.
+`--with` when calling the CLI. [Grok](grok.md) and [Cursor](cursor.md) also need an explicit counterpart.
 On Termux use only the guarded Grok wrapper on PATH with `GROK_SANDBOX=off`.
 Never launch the raw binary or pass `--sandbox`. Grok retains conversations.
 Keep sensitive work out of it and do not attach send-capable MCP servers.
