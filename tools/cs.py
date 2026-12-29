@@ -6,7 +6,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import dashboard  # noqa: E402
-from consensus_core import config, engine, readiness, replay, storage  # noqa: E402
+from consensus_core import (  # noqa: E402
+    chain_view, config, discovery, engine, readiness, registry, replay, reports, storage,
+)
 from consensus_core.errors import Failed  # noqa: E402
 
 HELP = """cs [1-50]     Recent runs (default 10)
@@ -14,17 +16,27 @@ cs show ID    Saved outcome
 cs time ID    Provider timing
 cs chat ID    Saved transcript
 cs chain ID   Completed review or respond chain
+cs next ID    Prompt for the follow-up review
 cs prompts    Reusable prompts
 
 Use the eight-character ID shown by cs.
-Show, chat and chain can reveal private details."""
+Show, chat, chain and next can reveal private details."""
 FILES = {'show': 'outcome.md', 'chat': 'transcript.md'}
 VIEWS = {'time': '--timing', 'chain': '--chain'}
+NAMES = {'claude': 'Claude', 'codex': 'Codex', 'cursor': 'Cursor'}
+REFUSED = {
+    'READY': 'no follow-up is needed',
+    'READY_DIRTY': 'commit and push the reviewed changes, no follow-up is needed',
+    'SCOPED': 'the checked scope has no open blockers',
+    'UNRESOLVED': 'you decide the open items first, see cs show',
+    'CHAIN': 'the chain is at its limit and you decide, see cs show',
+}
 
 
 def prompts():
     guide = (ROOT / 'docs/mobile.md').read_text(encoding='utf-8')
-    rows = re.findall(r'^\| `([a-z]+)` \| (Consensus .+?) \|$', guide, re.MULTILINE)
+    section = re.search(r'^## Save the prompts you repeat\n(.*?)(?=^## |\Z)', guide, re.MULTILINE | re.DOTALL)
+    rows = re.findall(r'^\| `([a-z]+)` \| ([^|\n]+?) \|$', section[1], re.MULTILINE) if section else []
     if not rows:
         raise Failed('no prompt templates found in docs/mobile.md')
     for key, text in rows:
@@ -41,6 +53,59 @@ def document(action, run):
     text = replay.read(path)
     # Archived model output is untrusted terminal text.
     sys.stdout.write(''.join(c if c.isprintable() or c in '\n\t' else ascii(c)[1:-1] for c in text))
+
+
+def next_pair(driver, other):
+    """(driver, counterpart) for the follow-up, as reports.next_action recommends. Never an
+    Antigravity counterpart, which can run respond only on macOS."""
+    native = config.DEFAULT_WITH
+    if {driver, other} <= {*native, 'cursor'}:
+        return other, driver
+    if driver in native:
+        return native[driver], driver
+    if other in native:
+        return other, native[other]
+    return 'claude', native['claude']
+
+
+def next_base(state):
+    """The recorded base, or its commit when the name is unusual or moves with the reviewed branch."""
+    base, sha = state.get('base'), state.get('base_sha')
+    if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', sha):
+        raise Failed('this run has no comparison base, choose one and write the prompt yourself')
+    branch = str(state.get('branch') or '')
+    moving = {'HEAD', branch, branch.removeprefix('refs/'), branch.removeprefix('refs/heads/')}
+    if not isinstance(base, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._/-]*', base) or base in moving:
+        return sha
+    return base
+
+
+def follow_up(run, identifier):
+    state = storage.load(run)
+    if state.get('mode') not in config.CANDIDATE_MODES:
+        raise Failed('only review and respond runs have a follow-up')
+    if not readiness.completed_archive(state):
+        raise Failed('this run is unfinished or has an unsupported format')
+    try:
+        with registry.archive_snapshot(run) as (saved, files):
+            chain = chain_view.pinned_chain(run, saved, files)
+        tip = chain[-1][1]
+        discoveries = sum(bool(discovery.ran_discovery(snapshot['state'])) for _, snapshot, *_ in chain)
+        state = {**tip['state'], 'chain_depth': len(chain), 'discovery_runs': discoveries}
+        kind, verdict, _ = reports.merge_verdict(state, tip['registry'], tip['proposal'])
+    except chain_view.UNREADABLE:
+        # The cause can quote paths or claims from the archive.
+        raise Failed('the saved chain cannot be verified, see cs chain') from None
+    if kind != 'FIX':
+        raise Failed(f'{verdict}: {REFUSED[kind]}')
+    driver, other = (NAMES[name] for name in next_pair(state.get('driver'), state.get('with')))
+    fresh = discoveries < config.MAX_DISCOVERY_RUNS
+    task = (f'Discover regressions across the full branch against {next_base(state)}.' if fresh else
+            'Check only the existing candidates, without fresh discovery.')
+    print(f'Consensus respond, driven by {driver} with {other}, to {identifier}. {task} '
+          'Report the merge verdict first, then stop. Do not edit, commit or push.')
+    print(f'Paste into {driver}, in the reviewed checkout, after the fixes are committed.'
+          + ('' if fresh else ' Another discovery needs your explicit authorization.'), file=sys.stderr)
 
 
 def main(args):
@@ -61,6 +126,9 @@ def main(args):
             return engine.main(['status', identifier, VIEWS[action]])
         if action in FILES:
             document(action, Path(storage.resolve_run(identifier, config.STATE_ROOT)))
+            return 0
+        if action == 'next':
+            follow_up(Path(storage.resolve_run(identifier, config.STATE_ROOT)), identifier)
             return 0
     print(HELP, file=sys.stderr)
     return 2

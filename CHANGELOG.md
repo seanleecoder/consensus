@@ -6,6 +6,12 @@ release may change commands, options, modes and run formats; every such change i
 
 ## Unreleased
 
+### Added
+
+- `cs next ID` prints a one-line prompt for the follow-up of a review, to paste into the agent that drives it. It
+  follows the chain budget, also after the fixes are committed, and starts nothing.
+- `cs prompts` also lists templates for planning the fixes of a review and for implementing an agreed plan.
+
 ### Changed
 
 - Consensus now starts the Cursor CLI on macOS too, as counterpart and for its own reviews as driver. The live gates
