@@ -21,6 +21,9 @@ import os
 from pathlib import Path
 import sys
 
+if sys.version_info < (3, 11):
+    sys.exit('install: needs Python 3.11 or newer, not ' + sys.version.split()[0])
+
 REPO = Path(__file__).resolve().parents[1]
 
 

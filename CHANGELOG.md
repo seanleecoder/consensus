@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `consult.py --version` names the release. `runtime.json` of a new run also records it, with the agent-check version.
+- `consult.py` refuses agent-check older than 0.2.0. A missing or old agent-check, or a Python older than 3.11, is
+  now one line with the remedy instead of a traceback. `tools/install.py` also refuses an old Python.
 - New command `accept RUN` for `review` and `respond`. When only the wording of retained threads is open and the
   driver agrees with the counterpart's text, it takes that text as written and ends the run without another
   provider call. The report names the accepted IDs.

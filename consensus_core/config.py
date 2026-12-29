@@ -8,6 +8,10 @@ from . import harness_config
 from .errors import Failed
 
 
+# The release, kept equal to the newest CHANGELOG.md heading and the release tag.
+VERSION = '0.2.0'
+
+
 def state_home():
     """The XDG state base, read at call time so callers see the current environment."""
     return Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')

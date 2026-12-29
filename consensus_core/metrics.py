@@ -13,6 +13,7 @@ import uuid
 import check_env
 
 from .capture import lenient_events
+from .config import VERSION
 from .storage import atomic, dumps, record
 
 _CURRENT = ContextVar('consensus_metrics', default=None)
@@ -62,7 +63,8 @@ def runtime(root):
     for name, path in sorted(shared.items()):
         shared_hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
         record(digest, 'shared', name, shared_hashes[name])
-    return {'source_sha256': digest.hexdigest(), 'shared_sources_sha256': shared_hashes,
+    return {'version': VERSION, 'agent_check_version': check_env.VERSION,
+            'source_sha256': digest.hexdigest(), 'shared_sources_sha256': shared_hashes,
             'python': sys.version,
             'executable': sys.executable, 'platform': platform.platform()}
 

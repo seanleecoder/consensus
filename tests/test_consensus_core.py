@@ -32,7 +32,10 @@ class Lifecycle(fixtures.ConsultFixture,unittest.TestCase):
         def runtime():
             return json.loads((self.new(plan=None) / 'runtime.json').read_text())
 
-        original = runtime()['source_sha256']
+        first = runtime()
+        original = first['source_sha256']
+        self.assertEqual(first['version'], fixtures.consult.config.VERSION)
+        self.assertEqual(first['agent_check_version'], fixtures.consult.check_env.VERSION)
         for relative in ('lib/check_env.py', 'lib/procgroup.py', 'check-guidance.md.in'):
             with self.subTest(source=relative):
                 path = implementation / 'agent-check' / relative

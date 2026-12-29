@@ -1562,6 +1562,7 @@ def protected_destination(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('--version', action='version', version=f'consensus {config.VERSION}')
     sub = parser.add_subparsers(dest='verb', required=True)
     new = sub.add_parser('new')
     new.add_argument('--with', dest='counterpart', choices=sorted(TURN),
