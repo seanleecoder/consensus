@@ -39,7 +39,7 @@ Clone both repositories side by side, in any directory you like:
 
 ```bash
 git clone --branch v0.3.0 https://github.com/seanleecoder/agent-check.git
-git clone https://github.com/seanleecoder/consensus.git
+git clone --branch v0.2.0 https://github.com/seanleecoder/consensus.git
 python3 -B agent-check/install-checks.py    # installs the agent-check command in ~/.local/bin
 python3 -B consensus/tools/install.py       # links agent-check into consensus, then the skill
 ```
@@ -56,7 +56,8 @@ python3 -B consensus/tools/install.py       # links agent-check into consensus, 
 | Antigravity, when agent-config's plugin is registered | `~/.gemini/config/plugins/agent-config/skills/consensus` |
 
 It refuses to replace any existing entry it does not recognise, before changing
-anything. Links run the checkout in place, so an update needs no reinstall.
+anything. Links run the checkout in place, so an update needs no reinstall: read the
+[changelog](CHANGELOG.md), then run `git -C consensus fetch --tags` and check out the new tag.
 
 CI tests consensus against the agent-check release named above, pinned in
 `.github/workflows/tests.yml`. Consensus refuses an agent-check older than 0.2.0. When the
@@ -166,7 +167,8 @@ python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
 
 The adapters depend on specific CLI flags and JSON event shapes (for example
 `claude --json-schema`, `codex exec --output-schema`, `codex exec review --base`,
-`agy --json-schema`). Developed and tested against:
+`agy --json-schema`). These are the versions last tested; the live gates were not
+run again for v0.2.0:
 
 | CLI | Version |
 |---|---|

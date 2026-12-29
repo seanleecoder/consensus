@@ -4,9 +4,10 @@ consensus follows [Semantic Versioning](https://semver.org). While the version i
 release may change commands, options, modes and run formats; every such change is listed under
 **Breaking**.
 
-## Unreleased
+## v0.2.0 — 2026-12-29
 
-Tested with agent-check v0.3.0.
+Tested with agent-check v0.3.0 by the offline suite on Linux. The live gates and the macOS suite were not run for this
+release. The README lists the [CLI versions last tested](README.md#supported-cli-versions).
 
 ### Breaking
 
