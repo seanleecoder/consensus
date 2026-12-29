@@ -16,7 +16,7 @@ tools; `tests/` the offline suite and opt-in live gates.
 3. **Completed archives are never rewritten.** Tools read only the
    current formats (`readiness.expected_format`); older runs stay as plain files. The archive
    path `~/.local/state/agent-config/consensus` is kept on purpose.
-4. **Run the suite before committing** (README → Tests) through agent-check.
+4. **Run the suite before committing** (CONTRIBUTING → Tests) through agent-check.
    Missing prerequisites and empty collections are not passes.
 5. **Every scripted edit asserts its anchor; every "0 hits" result is paired
    with a probe that returns hits.** Mutation helpers in the tests fail when an

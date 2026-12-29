@@ -25,19 +25,20 @@ This repository is the skill directory itself: the harnesses link to its root.
 
 - Python 3.11+ and Git on Linux, macOS or Android (Termux). Development and the
   live gates run on Termux; the offline suite also runs in CI on Linux, and on
-  macOS (Apple Silicon) for Mac-only code and before a release.
+  macOS (Apple Silicon) for changes to Mac-only code.
 - [agent-check](https://github.com/seanleecoder/agent-check), a separate
   repository: its `lib/` provides `check_env` and `procgroup`,
   and its wrapper runs verification commands. It is a dependency, not vendored.
 - The CLIs you pair, installed and logged in: `claude` (Claude Code) and
-  `codex` (Codex CLI); optionally `agy`. See [Supported CLI versions](#supported-cli-versions).
+  `codex` (Codex CLI); optionally `agy` (Antigravity), `grok` (Grok Build) and
+  `cursor-agent` (Cursor CLI). See [Supported CLI versions](#supported-cli-versions).
 
 ## Install
 
 Clone both repositories side by side, in any directory you like:
 
 ```bash
-git clone https://github.com/seanleecoder/agent-check.git
+git clone --branch v0.3.0 https://github.com/seanleecoder/agent-check.git
 git clone https://github.com/seanleecoder/consensus.git
 python3 -B agent-check/install-checks.py    # installs the agent-check command in ~/.local/bin
 python3 -B consensus/tools/install.py       # links agent-check into consensus, then the skill
@@ -50,13 +51,17 @@ python3 -B consensus/tools/install.py       # links agent-check into consensus, 
 | Harness | Link |
 |---|---|
 | Claude Code | `~/.claude/skills/consensus` |
-| Codex | `~/.agents/skills/consensus` |
+| Codex, Cursor CLI | `~/.agents/skills/consensus` |
+| Grok Build, when `~/.grok` exists | `~/.grok/skills/consensus` |
+| Antigravity, when agent-config's plugin is registered | `~/.gemini/config/plugins/agent-config/skills/consensus` |
 
 It refuses to replace any existing entry it does not recognise, before changing
-anything. Links run the checkout in place: a `git pull` needs no reinstall. Pull
-both repositories together; a consensus revision is tested against the
-agent-check `main` of the same date (see [CHANGELOG.md](CHANGELOG.md)). CI pins
-the agent-check commit it tests against in `.github/workflows/tests.yml`.
+anything. Links run the checkout in place, so an update needs no reinstall.
+
+CI tests consensus against the agent-check release named above, pinned in
+`.github/workflows/tests.yml`. Consensus refuses an agent-check older than 0.2.0. When the
+[changelog](CHANGELOG.md) names a newer one, run `git -C agent-check fetch --tags` and check
+out that tag.
 
 To check the install, open a session in any Git repository and ask for
 "consensus with Codex on a plan to …" (from Claude Code) or "… with Claude"

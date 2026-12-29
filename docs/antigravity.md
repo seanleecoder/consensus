@@ -194,7 +194,7 @@ malicious binaries.
 ### Live gates
 
 Run `agy update` on its own. New builds work without any admission step. The gates are
-for releases, adapter or runner changes, and a build that misbehaves. Skipping them
+for adapter or runner changes and a build that misbehaves, and are optional for a release. Skipping them
 accepts the risk that a change to native permissions, hooks, MCP startup, session resume
 or stream reporting first shows up during real work. For sensitive checkouts use another
 suitable provider. Re-run them when agy changes how it reports `read_file` steps, because the
