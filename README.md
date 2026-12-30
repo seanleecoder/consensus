@@ -76,9 +76,15 @@ python3 -B consensus/tools/install.py --uninstall
 ```
 
 Run it from the checkout that installed. It removes the links that still point
-at this checkout and leaves anything else alone. Then delete the checkouts and, if you
-want, the run archive (below). agent-check's README explains how to uninstall
-its command.
+at this checkout and leaves anything else alone. Then:
+
+1. If you installed the optional `cs` command, [remove it](docs/mobile.md#remove-cs).
+2. Unless you use agent-check elsewhere, uninstall it as its README explains, then delete its
+   checkout.
+3. Delete the consensus checkout, and `~/.local/state/consensus`, which holds only the
+   installer's lock file and leftovers of v0.1.0. If you used v0.1.0 with `XDG_STATE_HOME` set,
+   also delete `$XDG_STATE_HOME/consensus/agy-qualification`.
+4. If you want, delete the run archive (below). It holds all your past runs.
 
 ## What a run sends, keeps and costs
 

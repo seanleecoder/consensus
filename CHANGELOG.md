@@ -12,6 +12,7 @@ release may change commands, options, modes and run formats; every such change i
   fetch or commit here or in a linked worktree, as a possible cause. SKILL.md, the README and the references now say that a
   fetch during a turn aborts the run. Two references called a fetch safe without saying that this holds only between
   calls.
+- The uninstall steps cover the `cs` command and the installer's state folder.
 
 ## v0.2.0 — 2026-12-29
 

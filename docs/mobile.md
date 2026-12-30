@@ -24,6 +24,7 @@ To install once, run this in Bash from the consensus checkout with
 The launcher points at this checkout and is independent of the skill installer.
 
 ```bash
+hash -r  # forget where a removed cs was
 if ! command -v cs >/dev/null && [[ -f tools/cs.py && ! -L ~/.local/bin/cs ]]; then
   mkdir -p ~/.local/bin &&
     (set -C
@@ -31,6 +32,22 @@ if ! command -v cs >/dev/null && [[ -f tools/cs.py && ! -L ~/.local/bin/cs ]]; t
     chmod 700 ~/.local/bin/cs
 fi
 ```
+
+### Remove cs
+
+Check that the file is this launcher, two lines that name `tools/cs.py`:
+
+```bash
+cat ~/.local/bin/cs
+```
+
+Only if it is, delete it:
+
+```bash
+rm ~/.local/bin/cs
+```
+
+Do the same before you move the checkout, then install `cs` again from the new place.
 
 ## Save the prompts you repeat
 
