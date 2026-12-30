@@ -283,8 +283,8 @@ GROK_DENY = ('Bash(git push*)', 'Bash(git remote*)', 'Bash(git fetch*)', 'Bash(*
 GROK_READ_TOOLS = ('Read', 'Grep', 'Glob')
 # Home-relative paths whose reads every Grok and Cursor turn denies: harness logins and transcripts.
 GROK_DENIED_HOME = ('.grok/auth*', '.grok/agent-host/**', '.grok/sessions/**', '.claude/projects/**', '.codex/sessions/**',
-                    '.config/cursor/auth*', '.cursor/chats/**', '.cursor/projects/**', '.claude/.credentials.json',
-                    '.claude.json', '.codex/auth*', '.gemini/antigravity-cli/**')
+                    '.config/cursor/auth*', '.cursor/auth*', '.cursor/chats/**', '.cursor/projects/**',
+                    '.claude/.credentials.json', '.claude.json', '.codex/auth*', '.gemini/antigravity-cli/**')
 GROK_RULE_SYNTAX = frozenset('*?[](),\\')
 GROK_ISOLATION = {'GROK_SANDBOX': 'off', 'GROK_MEMORY': '0', 'GROK_WORKFLOWS': '0', 'GROK_DISABLE_AUTOUPDATER': '1',
                   'GROK_TELEMETRY_ENABLED': '0',

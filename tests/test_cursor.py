@@ -20,7 +20,6 @@ consult = fixtures.consult
 from consensus_core import cursor, rendering, reports  # noqa: E402 (loaded by the fixture's consult.py)
 from consensus_core.errors import Cancelled  # noqa: E402
 capture, config, grok = consult.capture, consult.config, consult.grok
-DARWIN = consult.platform_policy.is_darwin()
 
 CURSOR_FAKE = r"""import hashlib, json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
@@ -193,7 +192,7 @@ class CursorDriver(fixtures.ConsultFixture, unittest.TestCase):
     def test_grok_is_denied_other_harnesses_logins_and_records(self):
         rules = consult.grok.deny_rules(Path('/state'))
         home = str(Path.home().resolve())
-        for relative in ('.config/cursor/auth*', '.cursor/chats/**', '.cursor/projects/**', '.codex/auth*',
+        for relative in ('.config/cursor/auth*', '.cursor/auth*', '.cursor/chats/**', '.cursor/projects/**', '.codex/auth*',
                          '.claude/.credentials.json', '.claude.json', '.gemini/antigravity-cli/**'):
             for tool in ('Read', 'Grep', 'Glob'):
                 self.assertIn(f'{tool}({home}/{relative})', rules)
@@ -234,12 +233,10 @@ class CursorFixture(fixtures.ConsultFixture):
             self.assertEqual(code, 0, out + err)
 
 
-@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
 class CursorGuards(CursorFixture, fixtures.Guards, unittest.TestCase):
     """The tripwire, timeout, cancellation and lock bracket Cursor turns too."""
 
 
-@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
 class CursorConsult(CursorFixture, unittest.TestCase):
     def ask(self, run, **spec):
         self.queue('cursor', {'text': 'answer', **spec})
@@ -334,7 +331,6 @@ class CursorConsult(CursorFixture, unittest.TestCase):
         self.assertIn('inside the Git checkout', err)
 
 
-@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
 class CursorSelection(CursorFixture, unittest.TestCase):
     """The model and effort selected in Cursor reach the private configuration of every turn."""
     ask = CursorConsult.ask
@@ -781,7 +777,6 @@ class CursorSelection(CursorFixture, unittest.TestCase):
                 self.assertEqual([transcript.count(text) for _, text in order], [1, 1])
 
 
-@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
 class CursorReview(CursorFixture, unittest.TestCase):
     def test_native_review_as_counterpart(self):
         base, _ = self.branch()
@@ -860,7 +855,6 @@ class CursorReview(CursorFixture, unittest.TestCase):
         self.assertFalse((self.home / 'fake/cursor.log').exists())
 
 
-@unittest.skipIf(DARWIN, 'consensus does not start Cursor on macOS')
 class CursorVerification(CursorFixture, unittest.TestCase):
     def verified_run(self):
         run = self.review_new(extra=('--verify',))
@@ -1035,14 +1029,11 @@ class CursorUnit(unittest.TestCase):
         self.assertEqual([c['status'] for c in result['commands']], ['validator'])
         self.assertFalse(capture.has_execution([result]))
 
-    def test_macos_is_refused_only_where_cursor_would_start(self):
+    def test_which_runs_start_cursor(self):
         for args, starts in ((('cursor', 'claude', 'plan', False), True), (('claude', 'cursor', 'plan', False), False),
                              (('claude', 'cursor', 'review', False), True), (('claude', 'cursor', 'respond', True), True),
                              (('claude', 'cursor', 'respond', False), False), (('claude', 'codex', 'review', False), False)):
             self.assertEqual(cursor.headless(*args), starts, args)
-        with mock.patch.object(cursor.platform_policy, 'is_darwin', return_value=True):
-            with self.assertRaisesRegex(consult.Failed, 'macOS'):
-                cursor.check_platform()
 
     def test_android_needs_the_guarded_wrapper(self):
         with tempfile.TemporaryDirectory() as tmp, \

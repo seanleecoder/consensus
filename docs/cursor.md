@@ -3,7 +3,7 @@
 **Experimental, and meant to be temporary.** The legacy Cursor CLI (`cursor-agent`) can be the
 counterpart in every mode and can drive every mode. It is here for accounts that cannot use
 [Grok Build](grok.md) yet; see [Removing it](#removing-it). The adapter was developed against
-`cursor-agent` 2026.12.23 on Termux.
+`cursor-agent` 2026.12.23 on Termux; the live gates also passed with that version on macOS arm64.
 
 ```sh
 # Claude Code or Codex driving, Cursor as counterpart:
@@ -12,10 +12,6 @@ python3 -I -B ~/.claude/skills/consensus/consult.py new --mode review --with cur
 # Cursor driving (CURSOR_CONVERSATION_ID identifies it); --with is always explicit:
 python3 -I -B ~/.agents/skills/consensus/consult.py new --mode plan --with codex --title "Plan" </dev/null
 ```
-
-Consensus does not start `cursor-agent` on macOS yet, because its live gates have only run on Termux.
-Cursor can still drive `plan`, `investigate` and `respond` without `--discover` there: those modes
-start no headless Cursor.
 
 ## Native review
 
@@ -105,9 +101,12 @@ inside; Cursor decides that and does not report it.
   as are all edits and MCP tools. Only verified turns have a shell. Their `Shell` rules deny
   `git push`, `git remote`, `git fetch` and any command containing `consult.py`. Rules match command text
   only: a shell `cat` can still read a denied path, and a shell command can still write to the repository.
-  The repository tripwire is the integrity check.
+  The repository tripwire is the integrity check. This also holds on macOS, where verified Codex and Grok turns
+  run under a Seatbelt profile: Cursor's own sandbox stays off, and nothing else confines its shell.
 - **`--force` on verified turns.** Without it a headless Cursor refuses every command that redirects input
   or output. Deny rules still win.
+- **Login on macOS.** Cursor keeps its login in the Keychain, which it finds through the linked `~/Library`. A
+  login stored in a file (`AGENT_CLI_CREDENTIAL_STORE=file`) is not passed on to turns.
 - **Environment.** Turns receive the same allowlisted environment as Claude and Grok turns.
 - Run files are read from a staged read-only copy, and answers are prompted and validated, both
   [as for Grok](grok.md#what-differs-from-claude-code-and-codex).

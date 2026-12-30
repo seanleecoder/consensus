@@ -546,8 +546,6 @@ def cmd_new(args):
         if args.verify and agy_counterpart:
             antigravity.require_verification()
             counterpart_state['antigravity_runner'] = darwin_probes.identity()
-    if cursor.headless(args.counterpart, args.driver, args.mode, args.discover):
-        cursor.check_platform()
     # After Antigravity's own, more specific repository refusals; before anything is created.
     check_run_location(STATE_ROOT, repo, args.verify, args.counterpart, args.driver,
                        new=True, mode=args.mode, discover=args.discover)

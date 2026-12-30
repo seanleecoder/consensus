@@ -8,6 +8,10 @@ release may change commands, options, modes and run formats; every such change i
 
 ### Changed
 
+- Consensus now starts the Cursor CLI on macOS too, as counterpart and for its own reviews as driver. The live gates
+  passed there with `cursor-agent` 2026.12.23. Cursor's shell in verified turns has no system sandbox, unlike those of
+  Codex and Grok on macOS ([docs](docs/cursor.md#isolation)).
+- Grok and Cursor turns are also denied reads of `~/.cursor/auth*`, where Cursor on macOS can keep a login file.
 - When the repository changes during a turn, the message no longer blames the counterpart: it also names an edit, or a
   fetch or commit here or in a linked worktree, as a possible cause. SKILL.md, the README and the references now say that a
   fetch during a turn aborts the run. Two references called a fetch safe without saying that this holds only between

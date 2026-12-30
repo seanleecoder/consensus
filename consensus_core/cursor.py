@@ -51,12 +51,6 @@ def headless(counterpart, driver, mode, discover):
     return counterpart == 'cursor' or (driver == 'cursor' and (mode == 'review' or bool(discover)))
 
 
-def check_platform():
-    if platform_policy.is_darwin():
-        raise Failed('consensus does not start the Cursor CLI on macOS yet: its live gates have only run on Termux. '
-                     'Driving with Cursor in plan, investigate and respond without --discover works there')
-
-
 def check_location(repo, state_root):
     """Run folders hold Cursor's working directory: a Git checkout around them would bring its own hooks."""
     grok.check_checkout(repo, state_root, 'Cursor')
@@ -474,7 +468,6 @@ def launch(argv, prompt, layout, env, raw, session):
 
 def cursor_turn(run, state, session, prompt, schema, scope, capture=None, *, side='counterpart', sources=(),
                 facts=None):
-    check_platform()
     caller_run = Path(run).resolve()
     run = platform_policy.canonical_path(caller_run)
     repo, state_root = Path(state['repo']), caller_run.parent

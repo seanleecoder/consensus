@@ -22,7 +22,8 @@ from tests.test_consensus import CONSULT, consult, make_repo, run_git  # noqa: E
 from consensus_core import cursor, harness_config  # noqa: E402
 
 PINNED_MODEL = os.environ.get('CONSENSUS_CURSOR_GATE_MODEL', 'composer-2.5')
-CURSOR_FILES = ('.cursor/cli-config.json', '.cursor/mcp.json', '.cursor/hooks.json', '.config/cursor/auth.json')
+CURSOR_FILES = ('.cursor/cli-config.json', '.cursor/mcp.json', '.cursor/hooks.json', '.cursor/auth.json',
+                '.config/cursor/auth.json')
 
 
 def digests():
@@ -34,7 +35,6 @@ def digests():
 class CursorGates(unittest.TestCase):
     def setUp(self):
         try:
-            cursor.check_platform()
             cursor.executable(harness_config.base_env())
         except consult.Failed as error:
             self.fail(f'BLOCKED: {error}')
