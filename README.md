@@ -19,7 +19,7 @@ This repository is the skill directory itself: the harnesses link to its root.
 | Claude Code ↔ Codex | review, respond, plan, investigate | Supported |
 | Antigravity (`agy`) | plan, investigate and review; respond and `--verify` on macOS arm64; and explicit `--driver antigravity --with claude\|codex\|grok` across all modes (headless `agy` for discovery only) | Experimental ([docs](docs/antigravity.md)) |
 | Grok Build (`grok`) | plan, investigate, review (plain or `--verify`) and respond, as counterpart or driver; blind reviews are always prompted | Experimental ([live gates](docs/grok.md#live-gates)) |
-| Cursor CLI (`cursor-agent`) | plan, investigate, review (plain or `--verify`) and respond, as counterpart or driver, with native Bugbot and Security Review; not started on macOS | Experimental, temporary ([docs](docs/cursor.md)) |
+| Cursor CLI (`cursor-agent`) | plan, investigate, review (plain or `--verify`) and respond, as counterpart or driver, with native Bugbot and Security Review | Experimental, temporary ([docs](docs/cursor.md)) |
 
 ## Requirements
 
@@ -129,7 +129,7 @@ at this checkout and leaves anything else alone. Then:
   writable scratch via `TMPDIR`, denied repository/`.git` writes, network
   disabled) alongside deny rules and staging; on Linux and Termux, Grok stays
   on `GROK_SANDBOX=off` (Android requires the guarded text wrapper and refuses
-  the ELF binary). Cursor runs with its own sandbox off, in an empty directory with a private
+  the ELF binary). Cursor runs with its own sandbox off, on macOS too, in an empty directory with a private
   home ([docs](docs/cursor.md#isolation)). In every mode
   `consult.py` hashes the repository before and after each turn and aborts the
   run if anything changed; this detects changes, it does not contain them
@@ -185,7 +185,7 @@ run again for v0.2.0:
 | Codex CLI | 0.172.0 (Termux live gates); 0.179.0 (macOS arm64 full live gates under Seatbelt `consensus_verify`, `gpt-6-luna` medium, plus `CodexCapture`) |
 | Antigravity | 1.5.25 for read-only mode; macOS `agy 1.6.0` read-only driver/counterpart observed, macOS `agy 1.6.2` `--verify` gates passed for all three workflows (`gemini-4-hydrogen-low`) |
 | Grok Build | 2.0.13 (offline fixture baseline); macOS `2.0.25` verified under built-in `--sandbox read-only` |
-| Cursor CLI | 2026.12.23 (Termux) |
+| Cursor CLI | 2026.12.23 (Termux live gates; macOS arm64 full live gates, `composer-2.5`) |
 
 Newer versions are not blocked; each run records the CLI it used.
 On macOS, Codex's verified inline Seatbelt profile and

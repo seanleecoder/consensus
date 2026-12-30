@@ -77,6 +77,7 @@ export CONSENSUS_AGY_MODEL=gemini-4-hydrogen-low
 | Claude `haiku` low, macOS arm64 | Claude Code 2.1.353: passes; `respond_contracts_claude` needed one retry |
 | Codex, macOS arm64 | Codex CLI 0.179.0: `followup`, `respond` and `respond_contracts` failed at low effort and passed at `medium` |
 | Grok, macOS arm64 | grok 2.0.25 under `--sandbox read-only`: 3/3 |
+| Cursor `composer-2.5`, macOS arm64 | 2026-12-30, cursor-agent 2026.12.23: 6/6; one review listing was rejected and passed on the gate's own retry |
 
 Five repetitions are a small sample. When Codex fails a judgement case at low effort,
 repeat it at `medium` before suspecting the code. Re-measure after changing guidance or
