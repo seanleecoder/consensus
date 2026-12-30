@@ -32,6 +32,17 @@ if ! command -v cs >/dev/null && [[ -f tools/cs.py && ! -L ~/.local/bin/cs ]]; t
 fi
 ```
 
+### Remove cs
+
+Check that the file is this launcher, two lines that name `tools/cs.py`, then delete it:
+
+```bash
+cat ~/.local/bin/cs
+rm ~/.local/bin/cs
+```
+
+Do the same before you move the checkout, then install `cs` again from the new place.
+
 ## Save the prompts you repeat
 
 Recall a prompt from input history or save its reusable part as a keyboard

@@ -76,9 +76,13 @@ python3 -B consensus/tools/install.py --uninstall
 ```
 
 Run it from the checkout that installed. It removes the links that still point
-at this checkout and leaves anything else alone. Then delete the checkouts and, if you
-want, the run archive (below). agent-check's README explains how to uninstall
-its command.
+at this checkout and leaves anything else alone. Then:
+
+1. If you installed the optional `cs` command, [remove it](docs/mobile.md#remove-cs).
+2. Uninstall agent-check's command as its README explains, unless you use it elsewhere.
+3. Delete the checkouts, and `~/.local/state/consensus`, which holds only the installer's lock
+   file and leftovers of v0.1.0.
+4. If you want, delete the run archive (below). It holds all your past runs.
 
 ## What a run sends, keeps and costs
 
