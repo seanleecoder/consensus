@@ -46,9 +46,12 @@ movement ends the run as `stalled`.
 ## Constraints an agent must know
 
 - **Do not touch the repository while a turn runs.** The tripwire below sees changes,
-  not who made them: your edit during a turn aborts the run as the harness's. Wait for
-  `findings`, `assess`, `ask` and `review` to finish. In review/respond, do not touch it between
-  calls either: the scope check refuses the run.
+  not who made them. An edit, commit, `git fetch` or `git pull` during a turn aborts the run,
+  also when an editor or another session makes it. A commit or fetch in a linked worktree
+  counts too, because it writes to the same `.git`. Paths such as `.git/FETCH_HEAD`, `.git/refs/remotes/` or
+  `COMMIT_EDITMSG` in the message point to that. Wait for `findings`, `assess`, `ask` and
+  `review` to finish, or work in a separate clone. In review/respond, do not edit, stage or
+  commit between calls either: the scope check refuses the run.
 - **No harness may edit the repository.** After every turn — also one that failed,
   timed out or was cancelled, and the driver side's review and listing included —
   `consult.py` kills what is left of the harness's process group, then compares a
@@ -71,7 +74,8 @@ movement ends the run as `stalled`.
 - **Review/respond scope check** is a second hash, taken inside that bracket before every
   call: the pinned base, each repository's HEAD and staged entries, and the contents of
   every tracked and non-ignored untracked file, submodules included. It leaves out
-  git's object store and refs, so a fetch or a gc passes.
+  git's object store and refs, so a fetch or a gc between calls passes. During a turn the
+  check above still aborts the run.
   Respond freezes at `supply`, including before any counterpart turn; local imports
   and registry changes also run inside the repository check.
 - **The registry and the raw reviews are hashed in `state.json`.** Editing, removing or
@@ -120,7 +124,7 @@ movement ends the run as `stalled`.
 - **For a branch review, pass `--base <ref>` to `new`** (e.g. `--base origin/main`),
   whichever counterpart you use. The ref is resolved to a commit once, at `new`, and
   every turn's prompt states the scope as `git diff <base commit>...<HEAD commit>`; a
-  fetch or a deleted ref mid-run does not move it. Claude also gets that diff as
+  fetch or a deleted ref between calls does not move it. Claude also gets that diff as
   `base.diff`, since it cannot ask git outside its review turn.
 - **Plan items** (plan and investigate mode) **are numbered** `1.`, `2.`, … at the start of a
   line. The verdict must answer each number exactly once; a verdict that skips one is a

@@ -4,6 +4,15 @@ consensus follows [Semantic Versioning](https://semver.org). While the version i
 release may change commands, options, modes and run formats; every such change is listed under
 **Breaking**.
 
+## Unreleased
+
+### Changed
+
+- When the repository changes during a turn, the message no longer blames the counterpart: it also names an edit, or a
+  fetch or commit here or in a linked worktree, as a possible cause. SKILL.md, the README and the references now say that a
+  fetch during a turn aborts the run. Two references called a fetch safe without saying that this holds only between
+  calls.
+
 ## v0.2.0 — 2026-12-29
 
 Tested with agent-check v0.3.0 by the offline suite on Linux. The live gates and the macOS suite were not run for this

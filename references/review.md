@@ -91,7 +91,8 @@
 
 The code under review is frozen by the first `findings`: a commit, a staging change or
 an edited, added or deleted file afterwards makes every later call exit 1 ("the reviewed
-code changed"). Start a new run then. A `git fetch` does not count.
+code changed"). Start a new run then. A `git fetch` between calls does not count, but during
+a call it aborts the run.
 
 
 ## MR review threads

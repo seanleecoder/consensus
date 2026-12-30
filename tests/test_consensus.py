@@ -872,6 +872,20 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
                 self.assertEqual(self.state(run)['status'], 'aborted')
                 self.assertEqual(self.consult('review', str(run))[0], 1)  # Aborted for good.
 
+    def test_git_activity_during_a_turn_aborts_without_blaming_the_harness(self):
+        linked = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'wt'
+        run_git(self.repo, 'worktree', 'add', '-q', '-b', 'wt', str(linked))
+        for name in ('FETCH_HEAD', 'worktrees/wt/COMMIT_EDITMSG'):  # Left by a fetch, and by a commit elsewhere.
+            with self.subTest(name):
+                run = self.new()
+                self.script('codex', {'text': verdict(), 'write': str(self.repo / '.git' / name)})
+                code, _, err = self.consult('review', str(run))
+                self.assertEqual(code, 1, err)
+                self.assertIn("something changed the repository during codex's turn", err)
+                self.assertIn('a git fetch or commit here or in a linked worktree', err)
+                self.assertIn(f'.git/{name}', err)
+                self.assertEqual(self.state(run)['status'], 'aborted')
+
     def clean_filter(self, command):
         """Every file through `command` as git's clean filter, and tracked.txt modified, so
         that `git status` reads it through the filter (same size: content decides)."""

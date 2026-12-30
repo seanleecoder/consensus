@@ -91,6 +91,9 @@ its command.
   `findings` makes two such turns, so one call can take over 30 minutes. The timeout
   counts time the device is awake: on Android a sleeping phone stretches a turn by
   wall clock (hold `termux-wake-lock` for long runs).
+- **Leave the repository alone during a turn.** An edit, commit, `git fetch` or `git pull`
+  aborts the run, also from another session or an editor that fetches automatically. A
+  commit or fetch in a linked worktree counts too. Work in a separate clone meanwhile.
 - **What the counterpart sees.** Its prompt includes the plan or proposal, the
   repository's Git status and diff for the run's scope, a list of checkout
   files, and any supplied review threads. It can read files in the repository
