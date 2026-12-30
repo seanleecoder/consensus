@@ -403,7 +403,10 @@ def _turn(run, state, prompt, schema, side='counterpart', brief=True, phase=None
         try:
             try:
                 changed = changes(before, snapshot(repo))
-                why = changed and (f'{harness} changed the repository during its turn; run aborted. '
+                # The snapshots show what changed, not who changed it.
+                why = changed and (f"something changed the repository during {harness}'s turn; run aborted. It was "
+                                   f'{harness}, or you, an editor or another session: an edit here, or a git fetch '
+                                   'or commit here or in a linked worktree. '
                                    f'Inspect before continuing: {", ".join(changed)}')
             except Failed as error:  # A repository that cannot be read is not a verified one.
                 why = f'could not verify the repository after the turn; run aborted: {error}'

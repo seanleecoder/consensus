@@ -176,6 +176,9 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
 - Native execution capture proves observed activity, not per-ID truth. Unknown
   formats, missing terminal results and malformed execution streams cannot give
   credit. Do not relabel failed executed assessment as static to bypass capture.
+- While a turn runs, in every mode, any write to the repository or its `.git` aborts the run:
+  no edit, commit, fetch or pull, and no commit or fetch in a linked worktree either. Do such
+  work before the call or in a separate clone, and tell the user when they have to wait.
 - Freeze code in review/respond. Do not edit during turns or between frozen calls.
   Changed source needs a new run. Interrupted `in-progress` runs remain refused;
   inspect the repository and restart. A verified turn that times out or is
@@ -185,7 +188,7 @@ Read [merge verdict](references/merge-verdict.md) before any review or respond r
   not containment. Ignored/external files and escaped process groups remain outside
   their protection. Codex's Termux read-only sandbox is not enforced.
 - Pins cover registry, raw sources and execution history. Never repair hashes or
-  edit those artifacts. Fetching does not move the pinned base.
+  edit those artifacts. A fetch between calls does not move the pinned base.
 
 ## Act on the exit code
 
