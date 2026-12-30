@@ -118,7 +118,8 @@ these docs or the tests. See the [Grok adapter](docs/grok.md).
 
 The Cursor CLI supports every mode as counterpart or driver. Its `findings` turn is native: Cursor's own
 `/review-bugbot` and `/review-security` together. Leave `CONSENSUS_CURSOR_MODEL` unset so runs use the model
-and effort selected in Cursor; set it only when the user names a model. When a run warns about an auto router or a replaced selection, ask the user which model to use.
+and effort selected in Cursor; set it only when the user names a model. When a run warns about an auto router
+or a replaced selection, ask the user which model to use.
 See the [Cursor adapter](docs/cursor.md).
 
 `findings` makes two bounded provider turns plus integrity/setup overhead.
