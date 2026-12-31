@@ -88,8 +88,13 @@ ID. Each fix adds at most one regression test for its own finding. `cim` and
 After the fixes are committed, `cs next` prints one line to paste into the agent
 that drives the follow-up. It names the driver, counterpart, parent run, scope
 and base, following the [chain budget](../references/merge-verdict.md#chain-budget).
+A base that moves with your work, such as the reviewed branch on the remote or
+`FETCH_HEAD`, is printed as its recorded commit. If the run has no base, it uses
+that of an earlier run in the chain on the same branch and says so.
+
 To use another counterpart, edit the line. `cs next` starts nothing. It refuses
-when the run needs no follow-up or when the next step is your decision.
+when the recorded verdict needs no follow-up or leaves the next step to you. It
+does not look at the checkout: `cs chain` shows whether a verdict is still current.
 
 It reads only the chosen run and its ancestors. It does not notice a newer
 follow-up of that run, so pick the latest one. It also cannot tell whether the

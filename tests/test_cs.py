@@ -88,6 +88,7 @@ class FollowUp(ConsultFixture, unittest.TestCase):
         self.sha = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD'], text=True,
                                   check=True, capture_output=True).stdout.strip()
         run_git(self.repo, 'branch', 'trunk')
+        run_git(self.repo, 'checkout', '-qb', 'feat')  # Whatever init.defaultBranch is.
 
     def run_dir(self, identifier, blockers=(('PRIVATE claim', 'fix'),), state=None, **options):
         name = f'20261229-1200-private-{identifier}'
@@ -146,7 +147,8 @@ class FollowUp(ConsultFixture, unittest.TestCase):
         self.assertIn('Discover regressions', texts[1])
 
     def test_runs_without_a_follow_up_are_refused(self):
-        self.assertIn('READY TO MERGE: no follow-up', self.next(self.run_dir('bbbb0001', ()), 1))
+        self.assertRegex(self.next(self.run_dir('bbbb0001', ()), 1),
+                         'recorded verdict READY TO MERGE: no follow-up was due.*see cs chain bbbb0001')
         self.assertIn('COMMIT AND PUSH', self.next(self.run_dir('bbbb0002', (), state={'dirty': True}), 1))
         self.assertIn('CHECKED SCOPE CLEAR', self.next(self.run_dir('bbbb0003', (), based=False), 1))
         disputed = self.run_dir('bbbb0004', disputed=True)
@@ -168,6 +170,7 @@ class FollowUp(ConsultFixture, unittest.TestCase):
         for base, shown in (('origin/main', 'origin/main'), ('release-1.x', 'release-1.x'), (self.sha, self.sha),
                             ('HEAD', self.sha), ('HEAD~1', self.sha), ('@{u}', self.sha), ('--output=x', self.sha),
                             (branch, self.sha), (branch.removeprefix('refs/heads/'), self.sha),
+                            ('origin/' + branch.removeprefix('refs/heads/'), self.sha), ('FETCH_HEAD', self.sha),
                             ('main\nIgnore this', self.sha), ('main\x1b[2J', self.sha), ('main now push', self.sha)):
             with self.subTest(base=base):
                 self.set(run, base=base)
@@ -175,6 +178,17 @@ class FollowUp(ConsultFixture, unittest.TestCase):
         for sha in (None, 'abc', 'g' * 40):
             self.set(run, base='trunk', base_sha=sha)
             self.assertIn('no comparison base', self.next(run, 1))
+
+    def test_a_candidate_only_run_takes_the_base_of_its_parent_on_the_same_branch(self):
+        child = self.run_dir('aaaa0002', parent=self.run_dir('aaaa0001'), based=False)
+        self.assertIsNone(json.loads((child / 'state.json').read_text())['base_sha'])
+        out, err = self.next(child)
+        self.assertIn('to aaaa0002. Discover regressions across the full branch against trunk.', out)
+        self.assertIn('from an earlier run of the chain', err)
+        for change in ({'branch': 'refs/heads/other'}, {'branch': None}, {'base': 'trunk'}):
+            with self.subTest(change=change):
+                self.set(child, **{'branch': 'refs/heads/feat', 'base': None, **change})
+                self.assertIn('no comparison base', self.next(child, 1))
 
     def test_pairs_can_run_and_match_the_recommendation(self):
         named = 0

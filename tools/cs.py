@@ -25,11 +25,11 @@ FILES = {'show': 'outcome.md', 'chat': 'transcript.md'}
 VIEWS = {'time': '--timing', 'chain': '--chain'}
 NAMES = {'claude': 'Claude', 'codex': 'Codex', 'cursor': 'Cursor'}
 REFUSED = {
-    'READY': 'no follow-up is needed',
-    'READY_DIRTY': 'commit and push the reviewed changes, no follow-up is needed',
-    'SCOPED': 'the checked scope has no open blockers',
-    'UNRESOLVED': 'you decide the open items first, see cs show',
-    'CHAIN': 'the chain is at its limit and you decide, see cs show',
+    'READY': 'no follow-up was due. The checkout was not checked, see cs chain {id}',
+    'READY_DIRTY': 'commit and push exactly the reviewed changes. The checkout was not checked, see cs chain {id}',
+    'SCOPED': 'no open blockers in the checked scope. The checkout was not checked, see cs chain {id}',
+    'UNRESOLVED': 'you decide the open items first, see cs show {id}',
+    'CHAIN': 'the chain is at its limit and you decide, see cs show {id}',
 }
 
 
@@ -69,15 +69,28 @@ def next_pair(driver, other):
 
 
 def next_base(state):
-    """The recorded base, or its commit when the name is unusual or moves with the reviewed branch."""
+    """The recorded base, or its commit when the name is unusual, a pseudo-ref or moves
+    with the reviewed branch, here or on a remote."""
     base, sha = state.get('base'), state.get('base_sha')
     if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', sha):
         raise Failed('this run has no comparison base, choose one and write the prompt yourself')
-    branch = str(state.get('branch') or '')
-    moving = {'HEAD', branch, branch.removeprefix('refs/'), branch.removeprefix('refs/heads/')}
-    if not isinstance(base, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._/-]*', base) or base in moving:
+    if not isinstance(base, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._/-]*', base):
         return sha
-    return base
+    # A longer name that only ends like the branch, such as release/main, also gives the commit. That is safe.
+    branch = str(state.get('branch') or '').removeprefix('refs/heads/')
+    moving = re.fullmatch(r'(.*/)?[A-Z_]*HEAD', base) or (branch and f'/{base}'.endswith(f'/{branch}'))
+    return sha if moving else base
+
+
+def base_state(states):
+    """The chosen run or, if it recorded no base, the nearest earlier run with one on the same named branch."""
+    tip = states[-1]
+    for state in reversed(states):
+        if state is not tip and (not tip.get('branch') or state.get('branch') != tip['branch']):
+            break
+        if state.get('base') or state.get('base_sha'):
+            return state
+    return tip
 
 
 def follow_up(run, identifier):
@@ -90,22 +103,25 @@ def follow_up(run, identifier):
         with registry.archive_snapshot(run) as (saved, files):
             chain = chain_view.pinned_chain(run, saved, files)
         tip = chain[-1][1]
-        discoveries = sum(bool(discovery.ran_discovery(snapshot['state'])) for _, snapshot, *_ in chain)
+        states = [snapshot['state'] for _, snapshot, *_ in chain]
+        discoveries = sum(bool(discovery.ran_discovery(state)) for state in states)
         state = {**tip['state'], 'chain_depth': len(chain), 'discovery_runs': discoveries}
         kind, verdict, _ = reports.merge_verdict(state, tip['registry'], tip['proposal'])
     except chain_view.UNREADABLE:
         # The cause can quote paths or claims from the archive.
         raise Failed('the saved chain cannot be verified, see cs chain') from None
     if kind != 'FIX':
-        raise Failed(f'{verdict}: {REFUSED[kind]}')
+        raise Failed(f'recorded verdict {verdict}: {REFUSED[kind].format(id=identifier)}')
     driver, other = (NAMES[name] for name in next_pair(state.get('driver'), state.get('with')))
-    fresh = discoveries < config.MAX_DISCOVERY_RUNS
-    task = (f'Discover regressions across the full branch against {next_base(state)}.' if fresh else
+    fresh, based = discoveries < config.MAX_DISCOVERY_RUNS, base_state(states)
+    task = (f'Discover regressions across the full branch against {next_base(based)}.' if fresh else
             'Check only the existing candidates, without fresh discovery.')
     print(f'Consensus respond, driven by {driver} with {other}, to {identifier}. {task} '
           'Report the merge verdict first, then stop. Do not edit, commit or push.')
     print(f'Paste into {driver}, in the reviewed checkout, after the fixes are committed.'
-          + ('' if fresh else ' Another discovery needs your explicit authorization.'), file=sys.stderr)
+          + (' Another discovery needs your explicit authorization.' if not fresh else
+             ' The base comes from an earlier run of the chain, check it first.' if based is not states[-1] else ''),
+          file=sys.stderr)
 
 
 def main(args):
