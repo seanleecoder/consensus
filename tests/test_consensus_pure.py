@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from tests import test_consensus as fixtures
-from consensus_core import metrics, projections, replay, reports, lifecycle
+from consensus_core import darwin_probes, metrics, projections, replay, reports, lifecycle
 
 consult = fixtures.consult
 verdict, answer = fixtures.verdict, fixtures.answer
@@ -157,6 +157,27 @@ class Protocol(unittest.TestCase):
         self.assertNotIn('old.py', reports.verdict_section(state, registry, proposal)[1])
         state['status'] = 'no-consensus'
         self.assertIn('`old.py:10` [pending]', reports.verdict_section(state, registry, {'items': []})[1])
+
+    def test_provider_schemas_have_no_empty_enum_value(self):
+        """Gemini refuses a request whose schema has one, before the model answers."""
+        def empty(node, path):
+            if isinstance(node, dict):
+                if '' in node.get('enum', ()):
+                    yield path
+                for key, value in node.items():
+                    yield from empty(value, f'{path}.{key}')
+        self.assertEqual(list(empty({'tag': {'type': 'string', 'enum': ['', 'fix']}}, 'probe')), ['probe.tag'])
+        schemas = {f'{module.__name__}.{name}': value for module in (consult.config, darwin_probes)
+                   for name, value in vars(module).items() if isinstance(value, dict) and value.get('type') == 'object'}
+        self.assertLessEqual({'consensus_core.config.REVIEW_ANSWER', 'consensus_core.config.REVIEW_VERIFY_ANSWER',
+                              'consensus_core.config.RESPOND_ANSWER', 'consensus_core.darwin_probes.REQUEST'}, set(schemas))
+        self.assertEqual([path for name, schema in schemas.items() for path in empty(schema, name)], [])
+
+    def test_the_prompt_names_the_tags_a_suggestion_may_have(self):
+        line = next(line for line in consult.config.CANDIDATES.split('\n- ') if line.startswith('"suggestion"'))
+        for tag in consult.config.TAGS:
+            self.assertIn(f'"{tag}"', line)
+            self.assertIn(f'"{tag}"', consult.config.RETRY_HINTS['fields'])
 
     def test_answer_schema_is_enforced_locally(self):
         state = {'with': 'codex', 'revision': 2, 'plan_sha': 'a' * 64, 'mode': 'review'}

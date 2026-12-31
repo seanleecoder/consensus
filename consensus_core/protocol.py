@@ -205,9 +205,10 @@ def answer_prerequisite(answer, state, ids):
             raise bad('item keys or types', 'fields')
         suggestion = item['suggestion']
         if not isinstance(suggestion, dict) or set(suggestion) != set(SUGGESTION_KEYS) \
-                or not all(isinstance(text, str) for text in suggestion.values()) \
-                or suggestion['tag'] not in SUGGESTION_TAGS:
+                or not all(isinstance(text, str) for text in suggestion.values()):
             raise bad(f'item {item["id"]!r}: suggestion', 'fields')
+        if suggestion['tag'] not in SUGGESTION_TAGS:
+            raise bad(f'item {item["id"]!r}: suggestion tag must be one of {list(SUGGESTION_TAGS)}', 'fields')
         if item['disposition'] not in DISPOSITIONS or item['wording'] not in WORDING:
             raise bad(f'item {item["id"]!r}: disposition or wording', 'fields')
         if verified and item['check'] not in CHECKS:

@@ -19,6 +19,13 @@ release may change commands, options, modes and run formats; every such change i
   calls.
 - The uninstall steps cover the `cs` command and the installer's state folder.
 
+### Fixed
+
+- With Antigravity as counterpart, every `review` round of a review or respond run failed in v0.2.0 with
+  `INVALID_ARGUMENT ... enum[0]: cannot be empty`. Gemini refuses a list of allowed values that contains an empty one, so
+  the answer schema no longer lists the tags of a suggested thread. The prompt and the retry hint name them, and the
+  local check still refuses any other tag.
+
 ## v0.2.0 — 2026-12-29
 
 Tested with agent-check v0.3.0 by the offline suite on Linux. The live gates and the macOS suite were not run for this
