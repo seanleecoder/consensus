@@ -86,7 +86,8 @@ Every Grok turn runs with an allowlisted environment and the following settings:
   between inspection and launch.
 - `--deny` rules for `Read`, `Grep` and `Glob` on the consensus state root, on
   `~/.grok/auth*`, `~/.grok/agent-host/**`, `~/.grok/sessions/**`, `~/.claude/projects/**`,
-  `~/.codex/sessions/**`, `~/.config/cursor/auth*`, `~/.cursor/auth*`, `~/.cursor/chats/**`, `~/.cursor/projects/**` and the logins of
+  `~/.codex/sessions/**`, `~/.config/cursor/auth*`, `~/.cursor/auth*`, `~/.cursor/chats/**`, `~/.cursor/projects/**`,
+  `~/Library/Application Support/Cursor/**` and the logins of
   the other harnesses (`~/.claude/.credentials.json`, `~/.claude.json`, `~/.codex/auth*`,
   `~/.gemini/antigravity-cli/**`). Shell rules deny `git push`, `git remote`,
   `git fetch` and
