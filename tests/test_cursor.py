@@ -192,8 +192,9 @@ class CursorDriver(fixtures.ConsultFixture, unittest.TestCase):
     def test_grok_is_denied_other_harnesses_logins_and_records(self):
         rules = consult.grok.deny_rules(Path('/state'))
         home = str(Path.home().resolve())
-        for relative in ('.config/cursor/auth*', '.cursor/auth*', '.cursor/chats/**', '.cursor/projects/**', '.codex/auth*',
-                         '.claude/.credentials.json', '.claude.json', '.gemini/antigravity-cli/**'):
+        for relative in ('.config/cursor/auth*', '.cursor/auth*', '.cursor/chats/**', '.cursor/projects/**',
+                         'Library/Application Support/Cursor/**', '.codex/auth*', '.claude/.credentials.json',
+                         '.claude.json', '.gemini/antigravity-cli/**'):
             for tool in ('Read', 'Grep', 'Glob'):
                 self.assertIn(f'{tool}({home}/{relative})', rules)
 
