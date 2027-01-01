@@ -46,7 +46,9 @@ Parent locks are opened read-only without creating files, so completed records
 can be imported from read-only archives. Missing locks and invalid parents are
 refused without changing their directories.
 
-Discovery requires an explicit valid `--base`, pinned at new. Both reviews
+Discovery requires an explicit valid `--base`, pinned at new. A base without committed
+changes up to HEAD, such as the branch's own remote ref after a push, is refused: name
+the branch the work started from, or leave out `--discover`. Both reviews
 receive the same range and no previous claims, decisions or replies. Review both
 raw reports against their inventories; register omissions after both inventories.
 

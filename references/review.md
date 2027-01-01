@@ -66,7 +66,9 @@
    Arguments for the counterpart go in `reason` and `evidence`. A review that may become
    threads needs `--base` at `new`, and the changes already committed and pushed, so that
    line numbers refer to a commit the merge request shows. If they are not, ask the user
-   to commit and push them before the run. **Never commit or push yourself.**
+   to commit and push them before the run. **Never commit or push yourself.** A base without
+   committed changes up to HEAD, such as the branch's own remote ref after a push, is
+   refused. Leave out `--base` to review only uncommitted changes.
 5. **Review loop.** `review`, with a note if you have one. The counterpart decides every
    ID on its own, approves or objects to the wording of each thread you both retain,
    and may add candidates. The per-ID table shows each status: `agreed`, `disputed`

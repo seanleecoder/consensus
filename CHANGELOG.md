@@ -4,6 +4,15 @@ consensus follows [Semantic Versioning](https://semver.org). While the version i
 release may change commands, options, modes and run formats; every such change is listed under
 **Breaking**.
 
+## Unreleased
+
+### Breaking
+
+- **A review needs something to compare.** `review --base REF` and `respond --discover --base REF` are refused when HEAD
+  has no committed changes compared with `REF`, for example when `REF` is the branch's own remote ref after a push. Both
+  sides reviewed nothing there, and the run could still end as ready to merge. The check runs at `new` and again before
+  the first provider call. To review only uncommitted changes, leave out `--base`.
+
 ## v0.3.0 — 2027-01-01
 
 Tested with agent-check v0.3.0 by the offline suite on Linux. The macOS suite was not run for this release. Since v0.2.0,

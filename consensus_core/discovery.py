@@ -13,7 +13,7 @@ findings is unaffected: it always judges the full current code.
 import json
 from pathlib import Path
 
-from .config import NO_FILTERS, PINNED, SIDES
+from .config import NO_FILTERS, PINNED, SIDES, SUBMODULE_DIFF
 from .errors import Failed
 from .integrity import git, head, replacement_pin, scope_fingerprint
 from .rendering import prompted_review, side_harness, side_record
@@ -117,6 +117,23 @@ def linear_continuation(repo, old_base, old_head, base, current):
     if git(repo, 'rev-list', '--merges', f'{old_head}..{current}').strip():
         return 'merge commits were added since the previous review'
     return None
+
+
+def empty_range(repo, rng, **options):
+    """Whether a commit range changes no file, not even a submodule that Git is told to ignore."""
+    return not git(repo, 'diff', '--name-only', '--no-renames', *SUBMODULE_DIFF, *NO_FILTERS, rng, '--',
+                   **options)
+
+
+def require_changes(mode, repo, base, base_sha, tip):
+    """Refuse a discovery run without committed changes: it would review nothing and could still end as ready to
+    merge. Uncommitted changes do not count, because a native review may get only the commit range."""
+    if empty_range(repo, f'{base_sha}...{tip}'):
+        other = ('leave out --base to review uncommitted changes' if mode == 'review'
+                 else 'leave out --discover to check only the known findings')
+        raise Failed(f'nothing to review: HEAD has no committed changes compared with --base {base} ({base_sha[:12]}). '
+                     'Start a new run with the base the branch started from, such as origin/main, commit the changes '
+                     f'first, or {other}')
 
 
 def shortstat(repo, rng):

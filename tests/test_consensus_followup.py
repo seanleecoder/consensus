@@ -29,6 +29,10 @@ class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
         respond_fixtures.Respond.assess, respond_fixtures.Respond.review, respond_fixtures.Respond.ready)
     review_run = fixtures.Consult.review_run
 
+    def setUp(self):
+        super().setUp()
+        self.commit('feature.txt', 'feature\n')  # Discovery needs committed changes after its base.
+
     def agree(self, run, choices, tags=None, proposal_overrides=None, **relations):
         self.propose(run, choices, tags=tags, **relations, **(proposal_overrides or {}))
         for step in (self.assess, self.review):
@@ -49,7 +53,7 @@ class FollowUp(fixtures.ConsultFixture, unittest.TestCase):
         return run
 
     def child(self, parent, data=None, discover=False, extra=()):
-        extra = ('--previous', str(parent), *(('--discover', '--base', 'HEAD') if discover else ()), *extra)
+        extra = ('--previous', str(parent), *(('--discover', '--base', 'HEAD~1') if discover else ()), *extra)
         run = self.new(mode='respond', plan=None, rounds=None, extra=extra)
         result = self.consult('supply', str(run), stdin=json.dumps(data) if data is not None else '')
         self.assertEqual(result[0], 0, result)
@@ -237,11 +241,59 @@ registry.append = append
         self.assertFalse((self.home / 'state').exists())
         self.assertEqual(self.calls(self.counterpart), [])
 
+    def test_discovery_without_committed_changes_is_refused_at_new(self):
+        parent = self.parent()
+        runs = Path(parent).parent
+        fixtures.run_git(self.repo, 'branch', 'pushed')  # Like the branch's own remote ref after a push.
+        fixtures.run_git(self.repo, 'checkout', '-qb', 'ahead')
+        self.commit('later.txt', 'later\n')
+        fixtures.run_git(self.repo, 'checkout', '-q', '-')
+        review = ('--mode', 'review')
+        respond = ('--mode', 'respond', '--previous', str(parent))
+        before = set(runs.iterdir())
+
+        def new(*args):
+            return self.consult('new', '--with', self.counterpart, '--driver',
+                                consult.DEFAULT_WITH[self.counterpart], '--title', 'T', *args)
+
+        for dirty in (False, True):
+            if dirty:
+                (self.repo / 'tracked.txt').write_text('uncommitted\n')
+            for base in ('pushed', 'ahead'):
+                for args, hint in ((review, 'leave out --base'), ((*respond, '--discover'), 'leave out --discover')):
+                    with self.subTest(dirty=dirty, base=base, args=args[1]):
+                        code, out, err = new(*args, '--base', base)
+                        self.assertEqual((code, out), (1, ''), err)
+                        self.assertIn(f'no committed changes compared with --base {base} ', err)
+                        self.assertIn(hint, err)
+        self.assertEqual(set(runs.iterdir()), before)
+        for args in (review, (*respond, '--base', 'pushed'), ('--mode', 'plan', '--base', 'pushed'),
+                     (*review, '--base', 'HEAD~1')):
+            with self.subTest(allowed=args):
+                self.assertEqual(new(*args)[0], 0)
+
+    def test_discovery_emptied_after_new_is_refused_before_any_call(self):
+        parent = self.parent()
+        base = consult.head(self.repo, 'HEAD~1')
+        review = self.new(mode='review', plan=None, extra=('--base', base))
+        respond = self.new(mode='respond', plan=None, rounds=None,
+                           extra=('--previous', str(parent), '--discover', '--base', base))
+        fixtures.run_git(self.repo, 'reset', '-q', '--hard', base)
+        calls = len(self.calls(self.counterpart))
+        for verb, run in (('findings', review), ('supply', respond)):
+            with self.subTest(verb):
+                code, _, err = self.consult(verb, str(run))
+                self.assertEqual(code, 1)
+                self.assertIn('nothing to review', err)
+                self.assertIsNone(self.state(run)['scope'])
+        self.assertIsNone(self.state(respond)['supplied'])
+        self.assertEqual(len(self.calls(self.counterpart)), calls)
+
     def test_full_discovery_order_blindness_coverage_and_output(self):
         parent = self.parent()
         root = self.registry(parent)[0]['root_id']
         bundle = self.response_bundle(root, 'PRIVATE_REPLY says fixed, but verify it.')
-        run = self.new(mode='respond', plan=None, rounds=None, extra=('--previous', str(parent), '--discover', '--base', 'HEAD'))
+        run = self.new(mode='respond', plan=None, rounds=None, extra=('--previous', str(parent), '--discover', '--base', 'HEAD~1'))
         self.assertEqual(self.consult('findings', str(run))[0], 1)
         self.assertEqual(self.consult('supply', str(run), stdin=json.dumps(bundle))[0], 0)
         self.propose(run, {'1': 'retain'})
@@ -365,6 +417,7 @@ registry.append = append
         (self.repo / 'tracked.txt').write_text('rewritten history\n')
         fixtures.run_git(self.repo, 'add', '.')
         fixtures.run_git(self.repo, 'commit', '-qm', 'new root')
+        self.commit('rewritten.txt')
         fixtures.run_git(self.repo, 'branch', '-D', original_branch)
         fixtures.run_git(self.repo, 'reflog', 'expire', '--expire=now', '--all')
         fixtures.run_git(self.repo, 'gc', '--prune=now')
@@ -373,7 +426,7 @@ registry.append = append
         self.discover(run)
         note = consult.source_note(run, self.state(run))
         self.assertIn('unavailable historical commit', note)
-        self.assertEqual(self.state(run)['base_sha'], consult.head(self.repo))
+        self.assertEqual(self.state(run)['base_sha'], consult.head(self.repo, 'HEAD~1'))
 
     def test_parent_proposal_hash_is_required_even_if_round_matches_archive(self):
         parent = self.parent()
@@ -1699,7 +1752,7 @@ registry.append = append
         self.assertIn('completed consensus run(s) overlap this review', err)
         self.assertIn(str(parent), err)
         self.assertEqual(self.state(Path(out.strip()))['earlier_runs'], [str(parent)])
-        unrelated = self.new(mode='review', plan=None, extra=('--base', 'HEAD'))
+        unrelated = self.new(mode='review', plan=None, extra=('--base', 'HEAD~1'))
         self.assertEqual(self.state(unrelated)['earlier_runs'], [])
         run = self.followup(parent, base)
         self.discover(run)
@@ -1758,7 +1811,7 @@ registry.append = append
     def test_restart_warning_after_amend_uses_the_named_branch_and_review_base(self):
         base = consult.head(self.repo)
         upstream = consult.git(self.repo, 'branch', '--show-current').decode().strip()
-        base_review = fixtures.Consult.collect(self, counterpart=self.counterpart, base=base)
+        base_review = fixtures.Consult.collect(self, counterpart=self.counterpart, base='HEAD~1')
         fixtures.Consult.propose(self, base_review, {})
         result = fixtures.Consult.review(self, base_review, {}, harness=self.counterpart)
         self.assertEqual(result[0], 0, result)
