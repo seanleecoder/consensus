@@ -667,6 +667,10 @@ class GrokCheck(unittest.TestCase):
                                        {'1': 'retain'}, {'1': 'object'}, checks={'1': 'static'},
                                        suggestions={'1': {'tag': 'nit', 'body': 'x'}})['text']}),
                                     "answer.items[0].suggestion is missing ['path', 'line', 'title']"),
+                                   (json.dumps({'revision': 2, 'proposal_sha': 'abc', **fixtures.answer(
+                                       {'1': 'retain'}, {'1': 'object'}, checks={'1': 'static'},
+                                       suggestions={'1': fixtures.suggestion('x', tag='nit')})['text']}),
+                                    "['', 'fix', 'discuss', \"won't fix\"]"),
                                    (json.dumps({'revision': 2}), 'missing')):
                 with self.subTest(message=message):
                     bad = self.run_check(spec, draft)

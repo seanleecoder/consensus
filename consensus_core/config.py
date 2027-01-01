@@ -171,7 +171,7 @@ ADDITION_KEYS = ('claim', 'path', 'line', 'reason', 'evidence')
 SUGGESTION_KEYS = ('tag', 'path', 'line', 'title', 'body')
 SUGGESTION_TAGS = ('', *TAGS)
 SUGGESTION = {'type': 'object', 'additionalProperties': False, 'required': list(SUGGESTION_KEYS),
-              'properties': {**strings(*SUGGESTION_KEYS), 'tag': {'type': 'string', 'enum': list(SUGGESTION_TAGS)}}}
+              'properties': strings(*SUGGESTION_KEYS)}  # No tag enum: Gemini refuses one that contains "".
 
 ITEM_FIELDS = {'disposition': {'type': 'string', 'enum': list(DISPOSITIONS)},
                'wording': {'type': 'string', 'enum': list(WORDING)}, 'suggestion': SUGGESTION}
@@ -507,10 +507,11 @@ Answer every registered ID ({ids}) exactly once, with your own decision, not the
 - "reason" and "evidence" (file:line, command output, a concrete failing case): never blank.
 - "wording": when you and the driver both retain, "approve" only if the proposed text is right
   {wording_guidance}, otherwise "object".
-- "suggestion": with "object", the complete thread as you would have it: "tag", repository-relative
-  "path", "line", "title" and "body". The driver can accept it exactly as written, which ends the
-  exchange: fill in the fields you keep too, and put remarks about the change in "reason". All five
-  are "" when you approve and when either of you withdraws.
+- "suggestion": with "object", the complete thread as you would have it: "tag" ("fix" or "discuss";
+  "won't fix" only for a risk the user accepted), repository-relative "path", "line", "title" and
+  "body". The driver can accept it exactly as written, which ends the exchange: fill in the fields
+  you keep too, and put remarks about the change in "reason". All five are "" when you approve and
+  when either of you withdraws.
 - "additions": {addition_guidance}
   A change to a registered candidate is an "object" on its ID, never an addition.
   A path names an existing entry. """ + MISSING_FILE_GUIDANCE + """
@@ -654,7 +655,8 @@ RETRY_HINTS = {
     'not-json': 'it was not a single JSON object; reply with the JSON object only',
     'shape': 'its top-level shape was wrong; follow the output checklist exactly',
     'fields': 'an item had missing, extra or mistyped fields, an invalid disposition, position or check, or a '
-              '"suggestion" that was not an object with its five string fields and a valid tag',
+              '"suggestion" that was not an object with its five string fields and the tag "", "fix", "discuss" or '
+              '"won\'t fix"',
     'coverage': 'it did not decide every listed ID exactly once',
     'evidence': 'an "agree" item had blank evidence; name what you checked for every item you agree with',
     'revision': 'it named the wrong revision or digest; copy them from this prompt',
