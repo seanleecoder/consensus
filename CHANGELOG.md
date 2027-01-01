@@ -4,7 +4,14 @@ consensus follows [Semantic Versioning](https://semver.org). While the version i
 release may change commands, options, modes and run formats; every such change is listed under
 **Breaking**.
 
-## Unreleased
+## v0.3.0 — 2027-01-01
+
+Tested with agent-check v0.3.0 by the offline suite on Linux. The macOS suite was not run for this release. Since v0.2.0,
+only the Cursor live gates on macOS and two Antigravity live checks on Termux were run. The README lists the
+[CLI versions last tested](README.md#supported-cli-versions).
+
+If you use Antigravity as counterpart, update from v0.2.0: reviews with it fail there. Run formats are unchanged, and an
+open run that failed this way can continue after the update.
 
 ### Added
 

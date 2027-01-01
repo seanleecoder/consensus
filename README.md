@@ -39,7 +39,7 @@ Clone both repositories side by side, in any directory you like:
 
 ```bash
 git clone --branch v0.3.0 https://github.com/seanleecoder/agent-check.git
-git clone --branch v0.2.0 https://github.com/seanleecoder/consensus.git
+git clone --branch v0.3.0 https://github.com/seanleecoder/consensus.git
 python3 -B agent-check/install-checks.py    # installs the agent-check command in ~/.local/bin
 python3 -B consensus/tools/install.py       # links agent-check into consensus, then the skill
 ```
@@ -176,14 +176,14 @@ python3 -I -B tools/replay.py --corpus tests/fixtures/consensus/acceptance.json
 
 The adapters depend on specific CLI flags and JSON event shapes (for example
 `claude --json-schema`, `codex exec --output-schema`, `codex exec review --base`,
-`agy --json-schema`). These are the versions last tested; the live gates were not
-run again for v0.2.0:
+`agy --json-schema`). These are the versions last tested. Since v0.2.0,
+only the Cursor gates on macOS and two Antigravity checks on Termux were run:
 
 | CLI | Version |
 |---|---|
 | Claude Code | 2.1.332 (Termux live gates); 2.1.353 (macOS arm64 full live gates, `haiku` low) |
 | Codex CLI | 0.172.0 (Termux live gates); 0.179.0 (macOS arm64 full live gates under Seatbelt `consensus_verify`, `gpt-6-luna` medium, plus `CodexCapture`) |
-| Antigravity | 1.5.25 for read-only mode; macOS `agy 1.6.0` read-only driver/counterpart observed, macOS `agy 1.6.2` `--verify` gates passed for all three workflows (`gemini-4-hydrogen-low`) |
+| Antigravity | 1.5.25 for read-only mode; macOS `agy 1.6.0` read-only driver/counterpart observed, macOS `agy 1.6.2` `--verify` gates passed for all three workflows (`gemini-4-hydrogen-low`); 1.6.7 on Termux for the review answer schemas and one review exchange only |
 | Grok Build | 2.0.13 (offline fixture baseline); macOS `2.0.25` verified under built-in `--sandbox read-only` |
 | Cursor CLI | 2026.12.23 (Termux live gates; macOS arm64 full live gates, `composer-2.5`) |
 
