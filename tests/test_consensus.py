@@ -1840,7 +1840,9 @@ class Consult(ConsultFixture, Guards, unittest.TestCase):
                 self.assertNotIn('Line numbers refer to', text)
 
     def test_threads_from_a_run_that_never_recorded_dirtiness(self):
-        run = self.review_run(base='HEAD')
+        (self.repo / 'tracked.txt').write_text('y\n')
+        run_git(self.repo, 'commit', '-qam', 'change')
+        run = self.review_run(base='HEAD~1')
         self.assertIsNone(self.state(run)['dirty'])  # As `new` writes it, before any turn has looked.
         consult.threads(run, {**self.state(run), 'revision': 1, 'rounds': 1}, {'items': []}, [])
         self.assertIn('uncommitted or untracked changes', (run / 'threads.md').read_text())
@@ -4440,7 +4442,7 @@ class AntigravityDriver(ConsultFixture, unittest.TestCase):
             (('--with', 'grok', '--mode', 'plan'), ignored_env),
             (('--with', 'codex', '--mode', 'respond'), ignored_env),
             (('--with', 'codex', '--mode', 'review'), ignored_with_agy),
-            (('--with', 'codex', '--mode', 'respond', '--discover', '--base', 'HEAD'), ignored_with_agy),
+            (('--with', 'codex', '--mode', 'respond', '--discover', '--base', 'HEAD~1'), ignored_with_agy),
         ):
             with self.subTest(args=args, ignored=env is not unignored_env):
                 code, _, err = self.consult('new', '--driver', 'antigravity', *args, '--title', 'T', env=env)

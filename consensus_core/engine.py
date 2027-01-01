@@ -537,6 +537,8 @@ def cmd_new(args):
     base_sha = args.base and head(repo, args.base)  # Pinned: a fetch mid-run must not move the scope.
     if args.base and not base_sha:  # Now, not on the first turn: a typo must not cost a run.
         raise Failed(f'--base {args.base} is not a commit in {repo}')
+    if base_sha and (args.mode == 'review' or args.discover):
+        discovery.require_changes(args.mode, repo, args.base, base_sha, 'HEAD')
     agy_counterpart = args.counterpart == 'antigravity'
     agy_driver_discovery = args.driver == 'antigravity' and (args.mode == 'review' or args.discover)
     agy_headless = agy_counterpart or agy_driver_discovery

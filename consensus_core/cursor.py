@@ -22,10 +22,10 @@ from .config import (
     CURSOR_AUTO_ROUTER, CURSOR_DENY, CURSOR_EVENTS, CURSOR_FLAGS, CURSOR_HOME_EXCLUDED, CURSOR_REVIEW,
     CURSOR_REVIEW_TOOLS, CURSOR_SCOPES, CURSOR_TOOLS, CURSOR_VERIFY_DENY, CURSOR_VERIFY_NOTE,
     CURSOR_VERIFY_TOOLS, GROK_ANSWER, GROK_DENIED_HOME, GROK_NO_RECURSION, GROK_SELF_CHECK, LOCAL_OBJECTS, MODEL_ENV,
-    NO_FILTERS, QUIET_GIT, SUBMODULE_DIFF, model_flags,
+    QUIET_GIT, model_flags,
 )
 from .errors import Aborted, Exited, Failed
-from .integrity import git, write_context
+from .integrity import write_context
 from .process import bounded_result
 from .rendering import denied_note
 from .storage import atomic
@@ -400,9 +400,7 @@ def native_report(events, repo, base_sha, empty_scope):
 
 def scope_is_empty(state, scope):
     """Whether local Git agrees that there is nothing to review."""
-    return not state['dirty'] and (not scope or not git(
-        state['repo'], 'diff', '--name-only', '--no-renames', *SUBMODULE_DIFF, *NO_FILTERS, scope, '--',
-        extra_env=LOCAL_OBJECTS).strip())
+    return not state['dirty'] and (not scope or discovery.empty_range(state['repo'], scope, extra_env=LOCAL_OBJECTS))
 
 
 def saved_settings(state, side):

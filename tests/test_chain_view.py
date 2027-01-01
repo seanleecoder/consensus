@@ -44,7 +44,8 @@ class ChainView(ConsultFixture, unittest.TestCase):
             if not parent:
                 state['chain_depth'] = 1
             state['scope'] = None
-            in_scope(state)
+            with unittest.mock.patch('consensus_core.discovery.require_changes'):  # Archives can have an empty range.
+                in_scope(state)
         else:
             state['scope'] = integrity.scope_digest(state)
 

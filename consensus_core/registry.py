@@ -45,6 +45,9 @@ def in_scope(state):
         digest, _, replacements = scope_fingerprint({**state, 'scope_version': SCOPE_VERSION})
         if head(state['repo']) != state['head']:
             raise Failed('HEAD moved as the run started; nothing was sent. Start a new run with `new`')
+        if state.get('base_sha') and discovery.ran_discovery(state):  # HEAD can have moved since `new`.
+            discovery.require_changes(state['mode'], state['repo'], state['base'], state['base_sha'],
+                                      state['head'] or 'HEAD')
         state.update(scope=digest, scope_version=SCOPE_VERSION, replacement_digest=replacements,
                      branch=current_branch(state['repo']))
         if state.get('chain_depth') == 1:
