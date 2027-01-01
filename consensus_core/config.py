@@ -9,7 +9,7 @@ from .errors import Failed
 
 
 # The release, kept equal to the newest CHANGELOG.md heading and the release tag.
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 
 
 def state_home():
